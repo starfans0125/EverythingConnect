@@ -1,0 +1,25 @@
+# EverythingConnect Daemon
+
+`ec serve daemon` starts the control plane on `127.0.0.1:43900`. Use
+`--port 0` for an ephemeral port, `--unix-socket` for a second local transport,
+and `--mcp-port 0` to opt into a dedicated loopback Streamable HTTP MCP listener.
+That listener is for trusted local callers. It is distinct from the authenticated
+control API and advertises qualified names such as `my-package.my-tool`.
+
+The state directory is selected in this order: explicit `stateDir` (or
+`--state-dir` when serving), `ECONNECT_HOME`, then `.econnect` in the detected
+workspace or home directory. Set `ECONNECT_HOME` when using a daemon started in a
+non-default state directory. `DaemonClient` discovers the daemon using the private
+record in that directory. It only falls back to direct execution when it cannot
+connect, never after the daemon may have received the request.
+
+Destructive calls default to `prompt`. A connected caller waits for a decision,
+cancellation, or timeout. Studio can read the queue at `GET /api/audit` and
+resolve a call at `POST /api/approvals/:id`. Trusted CLI calls can use `--yes`
+for one call; `deny` overrides it. Dry runs do not require approval. Only import
+trusted packages: bindings run with the local process's permissions.
+
+`ec serve studio` opens the existing desktop renderer from `apps/desktop/dist`
+or `--studio-dist <dir>`. The launcher grants the browser a same-origin session
+through an expiring one-use URL. An Electron main process can call the same
+daemon via `DaemonClient` and subscribe with `connectEvents`.

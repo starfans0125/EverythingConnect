@@ -1,0 +1,239 @@
+import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { performance } from "node:perf_hooks";
+import type { DriverExecutionResult } from "@everything-connect/drivers";
+import { errorMessage, validateCapabilityInput, type Capability, type Evidence, type Inputs, type SafetyLevel } from "@everything-connect/ir";
+import { AuditStore } from "./audit-store.js";
+
+export type CallProtocol = "cli" | "mcp" | "acp" | "http" | "studio";
+export type DestructivePolicy = "prompt" | "allow" | "deny";
+export interface AuditEntry {
+  id: string;
+  timestamp: string;
+  packageId: string;
+  capabilityId: string;
+  protocol: CallProtocol;
+  safetyLevel: SafetyLevel;
+  args: Inputs;
+  dryRun: boolean;
+  status: "completed" | "failed" | "blocked" | "pending-approval";
+  durationMs: number;
+  resultSummary: string;
+  evidenceUsed: Evidence[];
+}
+
+export interface AuditFilter {
+  packageId?: string;
+  protocol?: CallProtocol;
+  status?: AuditEntry["status"];
+  limit?: number;
+}
+
+export interface PendingApproval {
+  id: string;
+  createdAt: string;
+  packageId: string;
+  capabilityId: string;
+  args: Inputs;
+  resolve(approved: boolean): void;
+}
+
+export type ApprovalSummary = Omit<PendingApproval, "resolve">;
+export interface AuditSnapshot { entries: AuditEntry[]; pendingApprovals: ApprovalSummary[] }
+type CallSummary = Pick<AuditEntry, "id" | "timestamp" | "packageId" | "capabilityId" | "protocol" | "safetyLevel" | "dryRun">;
+export interface SafetyEvents {
+  "call:started": [CallSummary];
+  "call:finished": [CallSummary & Pick<AuditEntry, "status" | "durationMs">];
+  "approval:pending": [Omit<ApprovalSummary, "args">];
+  "approval:resolved": [Omit<ApprovalSummary, "args"> & { approved: boolean; reason: string }];
+}
+export interface SafetyGuardOptions {
+  destructivePolicy?: DestructivePolicy;
+  auditCapacity?: number;
+  auditDbPath?: string;
+  maxPendingApprovals?: number;
+  approvalTimeoutMs?: number;
+  interactive?: boolean;
+}
+interface GuardCall {
+  packageId: string;
+  capability: Capability;
+  args: Inputs;
+  protocol: CallProtocol;
+  dryRun?: boolean;
+  approveOnce?: boolean;
+  signal?: AbortSignal;
+  isCurrent?: () => boolean;
+}
+
+function limit(value: number, max: number, name: string): number {
+  if (!Number.isSafeInteger(value) || value < 1 || value > max) throw new RangeError("Invalid " + name);
+  return value;
+}
+
+export class SafetyGuard extends EventEmitter<SafetyEvents> {
+  private readonly policy: DestructivePolicy;
+  private readonly timeout: number;
+  private readonly maxPending: number;
+  private readonly audit: (AuditEntry | undefined)[];
+  private store?: AuditStore;
+  private cursor = 0;
+  private readonly pending = new Map<string, {
+    summary: ApprovalSummary;
+    audit: AuditEntry;
+    isCurrent?: () => boolean;
+    settle: (approved: boolean, reason: string) => void;
+  }>();
+  private closed = false;
+  private active = 0;
+  private closing?: Promise<void>;
+  private onIdle?: () => void;
+
+  constructor(private readonly options: SafetyGuardOptions = {}) {
+    super();
+    this.policy = options.destructivePolicy ?? "prompt";
+    if (!["prompt", "allow", "deny"].includes(this.policy)) throw new Error("Invalid destructive capability policy");
+    this.timeout = limit(options.approvalTimeoutMs ?? 60_000, 600_000, "approval timeout");
+    this.maxPending = limit(options.maxPendingApprovals ?? 32, 256, "pending approval limit");
+    this.audit = Array(limit(options.auditCapacity ?? 1000, 10_000, "audit capacity"));
+    if (options.auditDbPath) this.openAudit(options.auditDbPath);
+  }
+
+  openAudit(path: string): void {
+    if (this.closed || this.store || this.active || this.cursor || this.audit[0]) throw new Error("Audit persistence must be initialized before calls");
+    const store = new AuditStore(path, this.audit.length);
+    try {
+      for (const entry of store.load()) this.record(entry);
+      this.store = store;
+    } catch (error) {
+      store.close();
+      throw error;
+    }
+  }
+
+  private record(entry: AuditEntry): void {
+    this.audit[this.cursor] = entry;
+    this.cursor = (this.cursor + 1) % this.audit.length;
+  }
+
+  listAudit(filter: AuditFilter = {}): AuditEntry[] {
+    const final = [...this.audit.slice(this.cursor), ...this.audit.slice(0, this.cursor)];
+    const entries = [...final, ...[...this.pending.values()].map(entry => entry.audit)].reverse()
+      .filter((entry): entry is AuditEntry => !!entry &&
+        (filter.packageId === undefined || filter.packageId === entry.packageId) &&
+        (filter.protocol === undefined || filter.protocol === entry.protocol) &&
+        (filter.status === undefined || filter.status === entry.status));
+    return structuredClone(entries.slice(0, filter.limit));
+  }
+
+  get activeApprovals(): number { return this.pending.size; }
+
+  listPendingApprovals(): PendingApproval[] {
+    return [...this.pending.values()].map(({ summary }) => ({
+      ...structuredClone(summary), resolve: approved => { this.resolveApproval(summary.id, approved); },
+    }));
+  }
+
+  auditSnapshot(filter?: AuditFilter): AuditSnapshot {
+    return { entries: this.listAudit(filter), pendingApprovals: [...this.pending.values()].map(({ summary }) => structuredClone(summary)) };
+  }
+
+  invalidateStaleApprovals(packageId: string, includeOwnPackage = true): void {
+    for (const request of this.pending.values()) {
+      if ((includeOwnPackage || request.summary.packageId !== packageId) && request.isCurrent?.() === false) {
+        request.settle(false, "Capability changed while the call was pending; retry against the current package");
+      }
+    }
+  }
+  resolveApproval(id: string, approved: boolean): boolean {
+    if (typeof approved !== "boolean") throw new TypeError("Approval decision must be a boolean");
+    const request = this.pending.get(id);
+    if (!request) return false;
+    request.settle(approved, approved ? "Approved" : "Rejected");
+    return true;
+  }
+
+  private requestApproval(audit: AuditEntry, { signal, isCurrent }: GuardCall): Promise<{ approved: boolean; reason: string }> {
+    if (this.pending.size >= this.maxPending) return Promise.resolve({ approved: false, reason: "Approval queue is full" });
+    const { id, timestamp: createdAt, packageId, capabilityId, args } = audit;
+    const details = { id, createdAt, packageId, capabilityId };
+    return new Promise(resolve => {
+      const settle = (approved: boolean, reason: string) => {
+        if (!this.pending.delete(id)) return;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        resolve({ approved, reason });
+        this.emit("approval:resolved", { ...details, approved, reason });
+      };
+      const onAbort = () => settle(false, "Request cancelled");
+      const timer = setTimeout(() => settle(false, "Approval timed out"), this.timeout);
+      this.pending.set(id, { summary: { ...details, args }, audit: { ...audit, status: "pending-approval", resultSummary: "Awaiting approval" }, settle, isCurrent });
+      if (signal?.aborted) { onAbort(); return; }
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.emit("approval:pending", details);
+    });
+  }
+
+  async execute(call: GuardCall, run: (args: Inputs) => Promise<DriverExecutionResult>): Promise<DriverExecutionResult> {
+    this.active++;
+    try { return await this.executeCall(call, run); }
+    finally { if (--this.active === 0) this.onIdle?.(); }
+  }
+
+  private async executeCall(call: GuardCall, run: (args: Inputs) => Promise<DriverExecutionResult>): Promise<DriverExecutionResult> {
+    const start = performance.now();
+    const meta: CallSummary = {
+      id: randomUUID(), timestamp: new Date().toISOString(), packageId: call.packageId, capabilityId: call.capability.id,
+      protocol: call.protocol, safetyLevel: call.capability.safetyLevel, dryRun: call.dryRun === true,
+    };
+    const audit: AuditEntry = { ...meta, args: structuredClone(call.args), status: "failed", durationMs: 0, resultSummary: "", evidenceUsed: [] };
+    const failure = (reason: string): DriverExecutionResult => ({
+      ok: false, output: null, error: reason, dryRun: call.dryRun || undefined, durationMs: performance.now() - start,
+    });
+    const blocked = (reason: string) => {
+      audit.status = "blocked";
+      return failure(reason);
+    };
+    this.emit("call:started", meta);
+    let result: DriverExecutionResult;
+    try {
+      result = await (async () => {
+        if (this.closed) return blocked("Safety guard is closed");
+        call.signal?.throwIfAborted();
+        const input = validateCapabilityInput(call.capability, audit.args);
+        if (!call.dryRun && call.capability.safetyLevel === "destructive") {
+          if (this.policy === "deny") return blocked("Destructive calls are denied by policy");
+          if (this.policy === "prompt" && call.approveOnce !== true) {
+            if (this.options.interactive === false) return blocked("Destructive call requires approval; pass --yes or use Studio");
+            const decision = await this.requestApproval(audit, call);
+            if (!decision.approved) return blocked(decision.reason);
+          }
+        }
+        if (this.closed) return blocked("Safety guard is closed");
+        call.signal?.throwIfAborted();
+        return run(input);
+      })();
+    } catch (error) { result = failure(errorMessage(error)); }
+    if (audit.status !== "blocked") audit.status = result.ok ? "completed" : "failed";
+    audit.durationMs = performance.now() - start;
+    audit.resultSummary = result.ok ? (call.dryRun ? "Dry run completed" : "Capability completed") : (result.error ?? "Capability failed").slice(0, 512);
+    audit.evidenceUsed = structuredClone(result.evidenceUsed ?? []);
+    this.record(audit);
+    try { this.store?.append(audit); }
+    finally { this.emit("call:finished", { ...meta, status: audit.status, durationMs: audit.durationMs }); }
+    return result;
+  }
+
+  close(): Promise<void> {
+    if (this.closing) return this.closing;
+    this.closed = true;
+    const idle = this.active ? new Promise<void>(resolve => { this.onIdle = resolve; }) : Promise.resolve();
+    this.closing = idle.then(() => {
+      this.onIdle = undefined;
+      this.store?.close();
+      this.store = undefined;
+    });
+    for (const request of this.pending.values()) request.settle(false, "Safety guard is closed");
+    return this.closing;
+  }
+}

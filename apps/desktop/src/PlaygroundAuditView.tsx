@@ -1,0 +1,181 @@
+import { useState, type FormEvent } from "react";
+import { Activity, CircleSlash2, Clock3, Code2, FlaskConical, ListFilter, LoaderCircle, Play, ShieldAlert, ShieldCheck } from "lucide-react";
+import type { AuditEntry, CallRequest } from "@everything-connect/daemon";
+import type { Capability, ConnectPackage, JsonSchema } from "@everything-connect/ir";
+import { api, json, message, type AuditFilter, type CallResult } from "./api.js";
+import { PipelineOutput } from "./Phase3PackageTools.js";
+import { Badge, CopyButton, DriverBadge, Empty, EvidenceList, PageHead, safetyLabels, safetyTone, time } from "./ui.js";
+import type { Studio } from "./useStudio.js";
+
+export type PlaySelection = { packageId: string; capabilityId?: string };
+type Decision = Studio["pending"][number];
+type Scalar = string | number | boolean | null;
+type Fields = Record<string, unknown>;
+type FieldSchema = { type?: unknown; enum?: unknown[]; title?: string; description?: string; default?: unknown; $ref?: string };
+const callStates = { completed: "已完成", failed: "失败", blocked: "已拦截", "pending-approval": "待审批", active: "调用中" };
+const auditProtocols = ["cli", "mcp", "acp", "http", "studio"] as const;
+const auditStatuses = ["completed", "failed", "blocked", "pending-approval"] as const;
+
+function object(value: unknown): value is Fields { return !!value && typeof value === "object" && !Array.isArray(value); }
+function parseObject(value: string): Fields {
+  let parsed: unknown;
+  try { parsed = JSON.parse(value); } catch { throw new Error("参数不是有效的 JSON。"); }
+  if (!object(parsed)) throw new Error("调用参数必须是 JSON 对象。");
+  return parsed;
+}
+function fieldSchema(value: unknown, root: JsonSchema): FieldSchema {
+  if (!object(value)) return {};
+  const schema = value as FieldSchema;
+  if (typeof schema.$ref !== "string" || !schema.$ref.startsWith("#/")) return schema;
+  let resolved: unknown = root;
+  for (const key of schema.$ref.slice(2).split("/")) {
+    const name = key.replaceAll("~1", "/").replaceAll("~0", "~");
+    resolved = object(resolved) && Object.hasOwn(resolved, name) ? resolved[name] : undefined;
+  }
+  return object(resolved) ? { ...resolved, ...schema } : schema;
+}
+const isScalar = (value: unknown): value is Scalar => value === null || ["string", "number", "boolean"].includes(typeof value);
+
+function CapabilityForm({ pkg, cap, update }: { pkg: ConnectPackage; cap: Capability; update: () => Promise<void> }) {
+  const fields = Object.entries(object(cap.inputSchema.properties) ? cap.inputSchema.properties : {}).map(([name, schema]) => [name, fieldSchema(schema, cap.inputSchema)] as const);
+  const required = new Set(Array.isArray(cap.inputSchema.required) ? cap.inputSchema.required : []);
+  const [args, setArgs] = useState<Fields>(() => Object.fromEntries(fields.flatMap(([name, schema]) => schema.default !== undefined ? [[name, schema.default]] : [])));
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [mode, setMode] = useState<"form" | "json">("form");
+  const [raw, setRaw] = useState(() => json(args));
+  const [dryRun, setDryRun] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState("");
+  const [outcome, setOutcome] = useState<CallResult>();
+
+  function assign(name: string, value: unknown) {
+    setArgs(current => {
+      if (value !== undefined) return { ...current, [name]: value };
+      const next = { ...current }; delete next[name]; return next;
+    });
+  }
+  function values() {
+    const next = { ...args };
+    for (const [name, draft] of Object.entries(drafts)) {
+      if (!draft.trim()) { delete next[name]; continue; }
+      try { Object.defineProperty(next, name, { value: JSON.parse(draft), enumerable: true, configurable: true, writable: true }); }
+      catch { throw new Error(`参数「${name}」不是有效的 JSON。`); }
+    }
+    return next;
+  }
+  function switchMode(next: typeof mode) {
+    if (next === mode) return;
+    try {
+      if (next === "json") setRaw(json(values()));
+      else { setArgs(parseObject(raw)); setDrafts({}); }
+      setMode(next); setProblem("");
+    } catch (error) { setProblem(message(error)); }
+  }
+  async function submit(event: FormEvent) {
+    event.preventDefault(); setProblem("");
+    let data: Fields;
+    try { data = mode === "json" ? parseObject(raw) : values(); }
+    catch (error) { setProblem(message(error)); return; }
+    setOutcome(undefined); setBusy(true);
+    const body: CallRequest = { packageId: pkg.id, capabilityId: cap.id, args: data, dryRun };
+    try { setOutcome(await api<CallResult>("call", { method: "POST", body })); }
+    catch (error) { setProblem(message(error)); }
+    finally { setBusy(false); void update(); }
+  }
+
+  return <>
+    <form className="form invocation-form" onSubmit={event => void submit(event)}>
+      <div className="row spread wrap"><div className="row wrap"><Badge tone={safetyTone[cap.safetyLevel]}>{safetyLabels[cap.safetyLevel]}</Badge><DriverBadge driver={cap.binding.type} /></div>
+        <div className="segments narrow" aria-label="参数编辑模式"><button type="button" className={mode === "form" ? "selected" : ""} onClick={() => switchMode("form")} aria-pressed={mode === "form"}><ListFilter size={14} />表单</button><button type="button" className={mode === "json" ? "selected" : ""} onClick={() => switchMode("json")} aria-pressed={mode === "json"}><Code2 size={14} />JSON</button></div></div>
+      {cap.description && <p className="muted">{cap.description}</p>}
+      {mode === "json" ? <label className="field">调用参数（JSON）<textarea className="json-editor" value={raw} onChange={event => setRaw(event.target.value)} spellCheck={false} rows={9} /></label> : fields.length ? <div className="schema-fields">{fields.map(([name, schema]) => {
+        const value = Object.hasOwn(args, name) ? args[name] : undefined;
+        const options = schema.enum?.every(isScalar) ? schema.enum : undefined;
+        const label = typeof schema.title === "string" ? schema.title : name;
+        const numeric = schema.type === "number" || schema.type === "integer";
+        return <label className="field schema-field" key={name}>
+          <span>{label}{required.has(name) && <span className="required"> · 必填</span>}</span>
+          {options ? <select value={String(options.findIndex(item => item === value))} onChange={event => assign(name, options[Number(event.target.value)])}>
+            <option value="-1">未设置</option>{options.map((option, index) => <option key={index} value={index}>{String(option)}</option>)}</select>
+            : schema.type === "boolean" ? <select value={value === undefined ? "" : String(value)} onChange={event => assign(name, event.target.value === "" ? undefined : event.target.value === "true")}><option value="">未设置</option><option value="true">是（true）</option><option value="false">否（false）</option></select>
+            : schema.type === "string" || numeric ? <input type={numeric ? "number" : "text"} step={schema.type === "integer" ? 1 : "any"} value={typeof value === "number" || typeof value === "string" ? value : ""} onChange={event => assign(name, numeric ? event.target.value === "" ? undefined : event.target.valueAsNumber : event.target.value)} spellCheck={false} />
+            : <textarea rows={3} spellCheck={false} value={Object.hasOwn(drafts, name) ? drafts[name] : value === undefined ? "" : json(value)} onChange={event => setDrafts(current => ({ ...current, [name]: event.target.value }))} placeholder={schema.type === "array" ? "[]" : schema.type === "object" ? "{}" : "JSON"} />}
+          {typeof schema.description === "string" && <small className="muted">{schema.description}</small>}
+        </label>;
+      })}</div> : <p className="inline-empty">没有声明的表单参数。</p>}
+      <details className="details"><summary>查看输入 JSON Schema</summary><pre>{json(cap.inputSchema)}</pre></details>
+      <div className="call-controls row spread wrap"><label className="protocol-toggle"><input type="checkbox" className="switch" role="switch" aria-label="Dry-Run 安全预演" checked={dryRun} disabled={busy} onChange={event => setDryRun(event.target.checked)} />Dry-Run 安全预演</label><button className={`button ${!dryRun && cap.safetyLevel === "destructive" ? "danger" : "primary"}`} disabled={busy}>{busy ? <LoaderCircle size={16} className="spin" /> : dryRun ? <FlaskConical size={16} /> : <Play size={16} />}{busy ? "调用进行中" : "执行调用"}</button></div>
+      {!dryRun && cap.safetyLevel === "destructive" && <p className="warning"><ShieldAlert size={16} />此能力会产生高危变更。是否进入审批队列由守护进程策略决定。</p>}
+      {problem && <p className="error" role="alert">{problem}</p>}
+    </form>
+    <section className="outcome" aria-live="polite"><h3>调用输出</h3>{outcome ? <div className="form">
+      <div className="row wrap"><Badge tone={outcome.ok ? "mint" : "red"}>{outcome.ok ? "调用成功" : "调用未完成"}</Badge>{outcome.dryRun && <Badge tone="cyan">安全预演</Badge>}<Badge><Clock3 size={13} />{Math.round(outcome.durationMs)} ms</Badge></div>
+      {outcome.error && <p className="error">{outcome.error}</p>}
+      {cap.binding.type === "pipeline" && outcome.output !== null ? <PipelineOutput binding={cap.binding} output={outcome.output} /> :
+        <><CopyButton value={json(outcome.output)} label="复制输出" /><pre>{json(outcome.output)}</pre></>}
+      {outcome.rawText && outcome.rawText !== outcome.output && <details className="details"><summary>原始输出</summary><pre>{outcome.rawText}</pre></details>}
+      <details className="details" open><summary>匹配证据（{outcome.evidenceUsed?.length ?? 0}）</summary><EvidenceList evidence={outcome.evidenceUsed ?? []} /></details>
+    </div> : <p className="muted">{busy ? "等待守护进程返回结果…" : "尚无调用输出。"}</p>}</section>
+  </>;
+}
+
+export function ApprovalDecision({ item, decide }: { item: Decision; decide: Studio["decide"] }) {
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState("");
+  async function resolve(approve: boolean) {
+    setBusy(true); setProblem("");
+    try { await decide(item.id, approve); }
+    catch (error) { setProblem(message(error)); }
+    finally { setBusy(false); }
+  }
+  return <div className="form approval-item">
+    <div className="row spread wrap"><span className="mono break-text">{item.packageId} / {item.capabilityId}</span><time>{time(item.createdAt)}</time></div>
+    <details className="details"><summary>审批参数</summary>{item.args ? <pre>{json(item.args)}</pre> : <p className="muted">正在读取审批参数…</p>}</details>
+    <div className="row wrap"><button className="button danger compact" disabled={busy || !item.args} onClick={() => void resolve(true)}><ShieldAlert size={15} />批准执行</button><button className="button compact" disabled={busy} onClick={() => void resolve(false)}><CircleSlash2 size={15} />拒绝拦截</button></div>
+    {problem && <p className="error" role="alert">{problem}</p>}
+  </div>;
+}
+
+function AuditRow({ item }: { item: AuditEntry }) {
+  return <details className="audit-row"><summary><time>{time(item.timestamp)}</time><span className="audit-name">{item.packageId} / {item.capabilityId}<small>{item.protocol.toUpperCase()} · {safetyLabels[item.safetyLevel]}{item.dryRun ? " · 安全预演" : ""}</small></span><Badge tone={item.status === "completed" ? "mint" : item.status === "pending-approval" ? "amber" : "red"}>{callStates[item.status]}</Badge></summary>
+    <div className="audit-details form"><span className="mono">{Math.round(item.durationMs)} ms</span><p>{item.resultSummary}</p><pre>{json(item.args)}</pre><EvidenceList evidence={item.evidenceUsed} /></div></details>;
+}
+
+export function PlaygroundAuditView({ studio, selection, select, goLab, goMatrix }: { studio: Studio; selection?: PlaySelection; select: (value: PlaySelection) => void; goLab: () => void; goMatrix: () => void }) {
+  const pkg = studio.packages.find(item => item.id === selection?.packageId) ?? studio.packages[0];
+  const cap = pkg?.capabilities.find(item => item.id === selection?.capabilityId) ?? pkg?.capabilities[0];
+  const { audit, auditFilter, auditError, auditLoading, changeAuditFilter } = studio;
+  const live = auditFilter.status ? [] : studio.liveCalls.filter(event =>
+    (!auditFilter.protocol || auditFilter.protocol === event.protocol) && !studio.pending.some(item => item.id === event.id));
+  return <>
+    <PageHead index="04" eyebrow="运行时" title="实时调试与安全审计台" actions={<Badge dot tone={studio.ws === "online" ? "mint" : ""}>{studio.ws === "online" ? "审计流在线" : "审计流未连接"}</Badge>} />
+    <div className="play-grid">
+      <section className="glass tool-panel"><header className="section-head"><div className="section-title"><FlaskConical size={18} /><h2>能力调试</h2></div></header>
+        <div className="tool-body form">{pkg ? <><div className="form form-pair"><label className="field">连接包<select aria-label="连接包" value={pkg.id} onChange={event => select({ packageId: event.target.value })}>{studio.packages.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}</select></label>
+          <label className="field">能力<select aria-label="能力" value={cap?.id ?? ""} disabled={!cap} onChange={event => select({ packageId: pkg.id, capabilityId: event.target.value })}>{!cap && <option value="">暂无能力</option>}{pkg.capabilities.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}</select></label></div>
+          {cap ? <CapabilityForm key={`${pkg.id}/${JSON.stringify(cap)}`} cap={cap} pkg={pkg} update={studio.reloadAudit} /> : <Empty title="此连接包没有可调用能力"><button className="button" onClick={goMatrix}>查看转换矩阵</button></Empty>}
+        </> : <Empty icon={FlaskConical} title="没有可调试的连接包"><button className="button" onClick={goLab}>接入来源</button></Empty>}</div>
+      </section>
+      <section className="glass tool-panel"><header className="section-head"><div className="section-title"><ShieldCheck size={18} /><h2>安全护栏</h2></div><Badge tone={studio.pending.length ? "red" : "mint"}>{studio.pending.length} 项待审批</Badge></header>
+        <div className="tool-body audit-panel"><h3>审批队列</h3>{studio.pending.length ? studio.pending.map(item => <ApprovalDecision key={item.id} item={item} decide={studio.decide} />) : <p className="inline-empty"><ShieldCheck size={16} />暂无待审批操作</p>}
+          <div className="section-title audit-heading"><Activity size={17} /><h3>调用审计流</h3></div>
+          <div className="form form-pair">
+            <label className="field">审计协议<select aria-label="审计协议" value={auditFilter.protocol ?? ""} onChange={event =>
+              changeAuditFilter({ ...auditFilter, protocol: (event.target.value || undefined) as AuditFilter["protocol"] })}>
+              <option value="">全部协议</option>{auditProtocols.map(protocol => <option key={protocol} value={protocol}>{protocol === "studio" ? "Studio" : protocol.toUpperCase()}</option>)}
+            </select></label>
+            <label className="field">审计状态<select aria-label="审计状态" value={auditFilter.status ?? ""} onChange={event =>
+              changeAuditFilter({ ...auditFilter, status: (event.target.value || undefined) as AuditFilter["status"] })}>
+              <option value="">全部状态</option>{auditStatuses.map(status => <option key={status} value={status}>{callStates[status]}</option>)}
+            </select></label>
+          </div>
+          {auditError && <p className="error" role="alert">{auditError}</p>}
+          {live.map(item => <div className="audit-row live-row" key={item.id}><time>{time(item.timestamp)}</time><span className="audit-name">{item.packageId} / {item.capabilityId}</span><Badge tone="cyan" dot>{callStates.active}</Badge></div>)}
+          {audit.map(item => <AuditRow key={item.id} item={item} />)}
+          {!audit.length && !live.length && !auditError && <p className="inline-empty">{auditLoading ? "正在读取审计记录…" :
+            auditFilter.protocol || auditFilter.status ? "没有符合筛选条件的调用记录" : "尚无调用记录"}</p>}
+        </div>
+      </section>
+    </div>
+  </>;
+}

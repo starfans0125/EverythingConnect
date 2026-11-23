@@ -1,0 +1,417 @@
+import { timingSafeEqual } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { lstat, unlink } from "node:fs/promises";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createConnection } from "node:net";
+import { dirname, join, resolve } from "node:path";
+import { performance } from "node:perf_hooks";
+import { fileURLToPath } from "node:url";
+import { WebSocket, WebSocketServer } from "ws";
+import { z } from "zod";
+import { DriverDispatcher, type DriverExecutionContext, type DriverExecutionResult } from "@everything-connect/drivers";
+import { errorMessage } from "@everything-connect/ir";
+import { exportOpenApiSpec, exportSkillMarkdown, listHubTemplates, McpGatewayServer } from "@everything-connect/transpilers";
+import { generateClientConfigs, type ClientConfigOptions } from "./client-configs.js";
+import { claimDiscovery, newToken, socketPath } from "./discovery.js";
+import { closeServer, listen, requestJson, resolveStudioRoot, respond, serveStatic } from "./http.js";
+import { DaemonRequestError, hasCode, PackageRegistry, type RegistryChange, type StateOptions } from "./registry.js";
+import {
+  applyHostLinks, applyHostLinksSchema, auditFilterSchema, callCapability, callSchema, cdpPreviewSchema, deconstructPackage,
+  deconstructSchema, doctorPackage, doctorPackages, exportPackage, exportSchema, exposureSchema, hostLinksSchema, planHostLinks,
+  fingerprintCapability, getRunningApps, hubInstallSchema, ingestPackage, ingestSchema, installHubTemplate, parseRequest,
+  previewCdpTraffic, requirePackage, validateExposures, type CallRequest, type DeconstructProgress,
+} from "./runtime.js";
+import { SafetyGuard, type SafetyEvents, type SafetyGuardOptions } from "./safety-guard.js";
+
+export interface DaemonOptions extends StateOptions, SafetyGuardOptions {
+  port?: number;
+  unixSocket?: boolean;
+  mcp?: boolean | { port?: number };
+  studioDistDir?: string;
+  cliLaunch?: ClientConfigOptions["cliLaunch"];
+  driverContext?: Pick<DriverExecutionContext, "axProbeBinaryPath" | "cwd" | "timeoutMs">;
+}
+export interface DaemonHealth {
+  ok: true;
+  pid: number;
+  uptimeMs: number;
+  packageCount: number;
+  activeApprovals: number;
+  mcpEndpoint?: string;
+}
+
+export type DaemonEvent =
+  { type: "package:updated"; timestamp: string } & Omit<RegistryChange, "package"> |
+  { type: "deconstruct:progress"; timestamp: string } & DeconstructProgress |
+  { [K in keyof SafetyEvents]: { type: K; timestamp: string } & SafetyEvents[K][0] }[keyof SafetyEvents];
+
+const approvalSchema = z.strictObject({ approve: z.boolean() });
+const cookieName = "econnect_studio";
+function equalsToken(candidate: string | null | undefined, token: string): boolean {
+  return !!candidate && /^[a-f0-9]{64}$/.test(candidate) &&
+    timingSafeEqual(Buffer.from(candidate, "hex"), Buffer.from(token, "hex"));
+}
+
+async function findStudio(options: DaemonOptions): Promise<string | undefined> {
+  if (options.studioDistDir) {
+    const root = await resolveStudioRoot(resolve(options.studioDistDir));
+    if (!root) throw new Error("Studio directory has no index.html: " + options.studioDistDir);
+    return root;
+  }
+  for (const start of [options.workspaceDir ?? process.cwd(), dirname(fileURLToPath(import.meta.url))]) {
+    for (let dir = resolve(start); ; dir = dirname(dir)) {
+      const root = await resolveStudioRoot(join(dir, "apps", "desktop", "dist"));
+      if (root) return root;
+      if (dirname(dir) === dir) break;
+    }
+  }
+}
+
+async function removeStaleSocket(path: string): Promise<void> {
+  const entry = await lstat(path).catch(error => {
+    if (hasCode(error, "ENOENT")) return undefined;
+    throw error;
+  });
+  if (!entry) return;
+  if (!entry.isSocket() || (process.getuid && entry.uid !== process.getuid())) {
+    throw new Error("Refusing to replace existing path: " + path);
+  }
+  await new Promise<void>((done, reject) => {
+    const socket = createConnection(path);
+    socket.once("error", error => hasCode(error, "ECONNREFUSED", "ENOENT") ? done() : reject(error));
+    socket.once("connect", () => { socket.destroy(); reject(new Error("An active server is listening at " + path)); });
+    socket.setTimeout(2_000, () => { socket.destroy(); reject(new Error("Could not check existing daemon socket")); });
+  });
+  const current = await lstat(path).catch(error => {
+    if (hasCode(error, "ENOENT")) return undefined;
+    throw error;
+  });
+  if (current?.ino === entry.ino && current.dev === entry.dev) await unlink(path);
+}
+
+export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent] }> {
+  readonly registry: PackageRegistry;
+  readonly safetyGuard: SafetyGuard;
+  readonly dispatcher = new DriverDispatcher();
+  private readonly stop = new AbortController();
+  private readonly sockets = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024, perMessageDeflate: false });
+  private readonly jobs = new Set<Promise<void>>();
+  private readonly studioSession = newToken();
+  private readonly studioTickets = new Map<string, number>();
+  private studioRoot?: string;
+  private tcp?: Server;
+  private unix?: Server;
+  private gateway?: McpGatewayServer;
+  private discovery?: Awaited<ReturnType<typeof claimDiscovery>>;
+  private starting?: Promise<this>;
+  private closing?: Promise<void>;
+  private stopped?: Promise<void>;
+  private heartbeat?: ReturnType<typeof setInterval>;
+  private startedAt = performance.now();
+  private boundPort?: number;
+  private endpoint?: string;
+
+  constructor(private readonly options: DaemonOptions = {}) {
+    super();
+    this.registry = new PackageRegistry({ ...options, validateSnapshot: validateExposures });
+    this.safetyGuard = new SafetyGuard({ ...options, auditDbPath: undefined });
+    this.registry.on("change", ({ action, packageId }, invalidateApprovals) => {
+      if (!this.stop.signal.aborted) this.gateway?.updatePackages(this.registry.list());
+      this.safetyGuard.invalidateStaleApprovals(packageId, invalidateApprovals === true);
+      this.broadcast({ type: "package:updated", timestamp: new Date().toISOString(), action, packageId });
+    });
+    this.safetyGuard.on("call:started", event => this.broadcast({ type: "call:started", ...event }));
+    this.safetyGuard.on("call:finished", event => this.broadcast({ type: "call:finished", ...event }));
+    this.safetyGuard.on("approval:pending", event => this.broadcast({ type: "approval:pending", timestamp: event.createdAt, ...event }));
+    this.safetyGuard.on("approval:resolved", event => this.broadcast({ type: "approval:resolved", timestamp: new Date().toISOString(), ...event }));
+  }
+
+  get stateDir(): string { return this.registry.stateDir; }
+  get port(): number | undefined { return this.boundPort; }
+  get url(): string | undefined { return this.port === undefined ? undefined : "http://127.0.0.1:" + this.port; }
+  get mcpEndpoint(): string | undefined { return this.endpoint; }
+  get studioUrl(): string | undefined { return this.studioRoot && this.url ? this.url + "/" : undefined; }
+  get unixSocketPath(): string | undefined { return this.unix?.listening ? socketPath(this.stateDir) : undefined; }
+
+  /** Returns a short-lived, single-use URL; do not log it. */
+  createStudioLaunchUrl(): string | undefined {
+    if (!this.studioUrl) return;
+    const now = Date.now();
+    for (const [ticket, expires] of this.studioTickets) if (expires <= now) this.studioTickets.delete(ticket);
+    if (this.studioTickets.size >= 32) this.studioTickets.delete(this.studioTickets.keys().next().value!);
+    const ticket = newToken();
+    this.studioTickets.set(ticket, now + 120_000);
+    return this.url + "/api/studio/connect?ticket=" + ticket;
+  }
+
+  health(): DaemonHealth {
+    return {
+      ok: true, pid: process.pid, uptimeMs: Math.floor(performance.now() - this.startedAt),
+      packageCount: this.registry.size, activeApprovals: this.safetyGuard.activeApprovals,
+      ...(this.endpoint ? { mcpEndpoint: this.endpoint } : {}),
+    };
+  }
+
+  private context(signal?: AbortSignal): DriverExecutionContext {
+    return {
+      ...this.options.driverContext,
+      signal: signal ? AbortSignal.any([this.stop.signal, signal]) : this.stop.signal,
+    };
+  }
+
+  call(request: CallRequest, signal?: AbortSignal): Promise<DriverExecutionResult> {
+    return callCapability(this.registry, this.dispatcher, this.safetyGuard, request, this.context(signal));
+  }
+
+  private broadcast(event: DaemonEvent): void {
+    const message = JSON.stringify(event);
+    for (const socket of this.sockets.clients) if (socket.readyState === WebSocket.OPEN) {
+      if (socket.bufferedAmount > 512 * 1024) socket.terminate();
+      else socket.send(message, error => { if (error) socket.terminate(); });
+    }
+    this.emit("event", event);
+  }
+
+  private acceptableHost(request: IncomingMessage, unix: boolean): boolean {
+    const host = unix ? "localhost" : "127.0.0.1:" + this.port;
+    const origin = request.headers.origin;
+    return request.headers.host === host && (origin === undefined || (!unix && origin === this.url)) &&
+      request.headers["sec-fetch-site"] !== "cross-site";
+  }
+
+  private authority(request: IncomingMessage, unix: boolean): "control" | "studio" | undefined {
+    const authorization = request.headers.authorization;
+    if (authorization?.startsWith("Bearer ") && this.discovery && equalsToken(authorization.slice(7), this.discovery.token)) return "control";
+    if (unix || !this.studioRoot) return undefined;
+    const site = request.headers["sec-fetch-site"];
+    if (request.headers.origin !== this.url && site !== "same-origin") return undefined;
+    const cookie = request.headers.cookie?.split(";").map(value => value.trim())
+      .find(value => value.startsWith(cookieName + "_" + this.port + "="))?.split("=")[1];
+    return equalsToken(cookie, this.studioSession) ? "studio" : undefined;
+  }
+
+  private controlServer(unix: boolean): Server {
+    return createServer({ requestTimeout: 30_000, headersTimeout: 10_000 }, (request, response) => {
+      const active = new AbortController();
+      const cancel = () => { if (!response.writableEnded) active.abort(new Error("Caller disconnected")); };
+      response.once("close", cancel);
+      const job = this.handle(request, response, unix, this.context(active.signal)).catch(error => {
+        request.resume();
+        if (response.destroyed) return;
+        if (response.headersSent) { response.destroy(); return; }
+        const status = error instanceof DaemonRequestError ? error.status : error instanceof URIError ? 400 : 500;
+        respond(response, status, { error: errorMessage(error) });
+      });
+      this.jobs.add(job);
+      void job.then(() => { this.jobs.delete(job); response.off("close", cancel); });
+    });
+  }
+
+  private async handle(req: IncomingMessage, res: ServerResponse, unix: boolean, context: DriverExecutionContext): Promise<void> {
+    if (!this.acceptableHost(req, unix)) throw new DaemonRequestError(403, "Untrusted Host or Origin");
+    if (this.stop.signal.aborted) throw new DaemonRequestError(503, "Daemon is shutting down");
+    const uri = req.url;
+    if (!uri?.startsWith("/") || uri.startsWith("//") || uri.includes("\\")) throw new DaemonRequestError(400, "Invalid request target");
+    const url = new URL(uri, unix ? "http://localhost" : this.url);
+    const path = url.pathname, method = req.method;
+    if (method === "GET" && path === "/api/health") { respond(res, 200, this.health()); return; }
+    if (method === "GET" && path === "/api/studio/connect" && !unix && this.studioRoot) {
+      const ticket = url.searchParams.get("ticket");
+      if (!ticket || (this.studioTickets.get(ticket) ?? 0) <= Date.now()) {
+        throw new DaemonRequestError(403, "Studio launch link is invalid or expired");
+      }
+      this.studioTickets.delete(ticket);
+      res.writeHead(303, {
+        Location: "/", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+        "Set-Cookie": cookieName + "_" + this.port + "=" + this.studioSession + "; Path=/; HttpOnly; SameSite=Strict",
+      });
+      res.end();
+      return;
+    }
+    if (!path.startsWith("/api/")) {
+      if (!unix && this.studioRoot && await serveStatic(this.studioRoot, req, res, url)) return;
+      throw new DaemonRequestError(404, "Not found");
+    }
+    const auth = this.authority(req, unix);
+    if (!auth) throw new DaemonRequestError(401, "Daemon credentials are required");
+    if (auth === "studio" && method !== "GET" && req.headers.origin !== this.url) throw new DaemonRequestError(403, "Studio requests require a matching Origin");
+    if (path === "/api/studio/launch" && method === "POST") {
+      if (auth !== "control") throw new DaemonRequestError(403, "Studio launch requires daemon control credentials");
+      const url = this.createStudioLaunchUrl();
+      if (!url) throw new DaemonRequestError(404, "Studio build is not available on this daemon");
+      respond(res, 200, { url }); return;
+    }
+    if (path === "/api/packages") {
+      if (method === "GET") { respond(res, 200, this.registry.list()); return; }
+      if (method === "POST") {
+        const replace = url.searchParams.get("replace");
+        if (replace !== null && replace !== "true" && replace !== "false") throw new DaemonRequestError(400, "replace must be true or false");
+        respond(res, 201, await this.registry.register(await requestJson(req), { replace: replace === null ? undefined : replace === "true" }));
+        return;
+      }
+    }
+    const parts = /^\/api\/(packages|skills|openapi|approvals|client-configs|doctor)\/([^/]+)(\/protocols)?$/.exec(path);
+    if (parts) {
+      const [, collection, encoded, protocols] = parts;
+      const id = decodeURIComponent(encoded);
+      if (collection === "packages") {
+        if (!protocols && method === "GET") { respond(res, 200, requirePackage(this.registry, id)); return; }
+        if (!protocols && method === "PUT") {
+          respond(res, 200, await this.registry.update(id, await requestJson(req))); return;
+        }
+        if (!protocols && method === "DELETE") {
+          if (!await this.registry.remove(id)) throw new DaemonRequestError(404, "Unknown package: " + id);
+          respond(res, 200, { removed: true }); return;
+        }
+        if (protocols && method === "PATCH") {
+          const pkg = await this.registry.setProtocolExposure(id, parseRequest(exposureSchema, await requestJson(req)));
+          if (!pkg) throw new DaemonRequestError(404, "Unknown package: " + id);
+          respond(res, 200, pkg); return;
+        }
+      }
+      if (!protocols && collection === "approvals" && method === "POST") {
+        const { approve } = parseRequest(approvalSchema, await requestJson(req));
+        if (!this.safetyGuard.resolveApproval(id, approve)) throw new DaemonRequestError(404, "Unknown pending approval");
+        respond(res, 200, { resolved: true }); return;
+      }
+      if (!protocols && method === "GET") {
+        if (collection === "doctor") { respond(res, 200, await doctorPackage(this.registry, id, context)); return; }
+        if (collection === "skills") { respond(res, 200, exportSkillMarkdown(requirePackage(this.registry, id)), "text/markdown"); return; }
+        if (collection === "openapi") { respond(res, 200, exportOpenApiSpec(requirePackage(this.registry, id))); return; }
+        if (collection === "client-configs") { respond(res, 200, this.configs(url.searchParams.get("all") === "true" ? undefined : id)); return; }
+      }
+    }
+    if (method === "GET") {
+      if (path === "/api/hub/templates") { respond(res, 200, listHubTemplates()); return; }
+      if (path === "/api/system/running-apps") { respond(res, 200, await getRunningApps(context)); return; }
+      if (path === "/api/audit") {
+        respond(res, 200, this.safetyGuard.auditSnapshot(parseRequest(auditFilterSchema, Object.fromEntries(url.searchParams)))); return;
+      }
+      if (path === "/api/doctor") { respond(res, 200, await doctorPackages(this.registry, context, context.signal)); return; }
+      if (path === "/api/client-configs" && url.searchParams.get("all") === "true") { respond(res, 200, this.configs()); return; }
+    }
+    if (method === "POST") {
+      if (path === "/api/host-links/plan") {
+        const body = parseRequest(hostLinksSchema, await requestJson(req));
+        respond(res, 200, planHostLinks(this.registry, body, this.options.cliLaunch)); return;
+      }
+      if (path === "/api/host-links/apply") {
+        const body = parseRequest(applyHostLinksSchema, await requestJson(req));
+        context.signal?.throwIfAborted();
+        respond(res, 200, applyHostLinks(this.registry, body, this.options.cliLaunch)); return;
+      }
+      if (path === "/api/hub/install") {
+        respond(res, 201, await installHubTemplate(this.registry, parseRequest(hubInstallSchema, await requestJson(req)), context)); return;
+      }
+      if (path === "/api/cdp/synthesize") {
+        respond(res, 200, await previewCdpTraffic(parseRequest(cdpPreviewSchema, await requestJson(req)), context.signal)); return;
+      }
+      if (path === "/api/call") {
+        const request = parseRequest(callSchema, await requestJson(req));
+        if (auth === "studio" && (request.approveDestructive || (request.protocol && !["studio", "http"].includes(request.protocol)))) {
+          throw new DaemonRequestError(403, "Studio must resolve a pending approval to confirm a destructive call");
+        }
+        respond(res, 200, await this.call({ ...request, protocol: request.protocol ?? (auth === "studio" ? "studio" : "http") }, context.signal)); return;
+      }
+      if (path === "/api/ingest") { respond(res, 200, await ingestPackage(this.registry, parseRequest(ingestSchema, await requestJson(req)), context)); return; }
+      if (path === "/api/deconstruct") {
+        const result = await deconstructPackage(this.registry, parseRequest(deconstructSchema, await requestJson(req)), context,
+          event => this.broadcast({ type: "deconstruct:progress", timestamp: new Date().toISOString(), ...event }));
+        respond(res, 200, result); return;
+      }
+      if (path === "/api/export") { respond(res, 200, await exportPackage(this.registry, parseRequest(exportSchema, await requestJson(req)))); return; }
+    }
+    throw new DaemonRequestError(404, "Unknown API route or method");
+  }
+
+  private configs(id?: string) {
+    return generateClientConfigs({
+      stateDir: this.stateDir, package: id ? requirePackage(this.registry, id) : undefined,
+      mcpEndpoint: this.endpoint, cliLaunch: this.options.cliLaunch,
+    });
+  }
+
+  private async open(): Promise<this> {
+    this.discovery = await claimDiscovery(this.stateDir);
+    await this.registry.loadAll();
+    this.safetyGuard.openAudit(this.options.auditDbPath ?? join(this.stateDir, "audit.sqlite"));
+    this.studioRoot = await findStudio(this.options);
+    this.tcp = this.controlServer(false);
+    await listen(this.tcp, { host: "127.0.0.1", port: this.options.port ?? 43900 });
+    const address = this.tcp.address();
+    if (!address || typeof address === "string") throw new Error("Unable to bind daemon TCP address");
+    this.boundPort = address.port;
+    this.tcp.on("upgrade", (request, socket, head) => {
+      const auth = this.authority(request, false);
+      if (!this.acceptableHost(request, false) || !auth || (auth === "studio" && request.headers.origin !== this.url) ||
+        request.url !== "/ws" || this.stop.signal.aborted) {
+        socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"); return;
+      }
+      if (this.sockets.clients.size >= 64) { socket.end("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n"); return; }
+      this.sockets.handleUpgrade(request, socket, head, client => {
+        client.on("error", () => client.terminate());
+        client.on("message", () => client.close(1008, "Event stream is receive-only"));
+      });
+    });
+    const outstanding = new WeakSet<WebSocket>();
+    this.heartbeat = setInterval(() => {
+      for (const client of this.sockets.clients) {
+        if (outstanding.has(client)) { client.terminate(); continue; }
+        if (client.readyState !== WebSocket.OPEN) continue;
+        outstanding.add(client);
+        client.once("pong", () => outstanding.delete(client));
+        client.ping(undefined, false, error => { if (error) client.terminate(); });
+      }
+    }, 30_000);
+    this.heartbeat.unref();
+    if (this.options.unixSocket) {
+      if (process.platform === "win32") throw new Error("Unix sockets are not supported on this platform");
+      const path = socketPath(this.stateDir);
+      if (Buffer.byteLength(path) >= (process.platform === "darwin" ? 104 : 108)) throw new Error("Daemon socket path is too long; select a shorter state directory");
+      await removeStaleSocket(path);
+      this.unix = this.controlServer(true);
+      await listen(this.unix, { path });
+    }
+    if (this.options.mcp) {
+      this.gateway = new McpGatewayServer(this.registry.list(), {
+        qualifyToolNames: true, context: this.context(),
+        executor: (pkg, capabilityId, args, ctx) => this.call({
+          packageId: pkg.id, capabilityId, args, protocol: "mcp", dryRun: ctx.dryRun,
+          expectedCapability: fingerprintCapability(pkg.capabilities.find(cap => cap.id === capabilityId)!, pkg, id => this.registry.get(id)),
+        }, ctx.signal),
+      });
+      this.endpoint = (await this.gateway.listen(typeof this.options.mcp === "object" ? this.options.mcp : {})).url;
+    }
+    this.startedAt = performance.now();
+    await this.discovery.publish(address.port, !!this.unix);
+    return this;
+  }
+
+  start(): Promise<this> {
+    if (this.closing) return Promise.reject(new Error("Daemon is closed"));
+    return this.starting ??= this.open().catch(async error => { await this.shutdown(); throw error; });
+  }
+
+  private shutdown(): Promise<void> {
+    return this.stopped ??= (async () => {
+      this.stop.abort(new Error("Daemon is shutting down"));
+      const audit = this.safetyGuard.close();
+      clearInterval(this.heartbeat);
+      for (const client of this.sockets.clients) client.terminate();
+      await Promise.allSettled([
+        closeServer(this.tcp), closeServer(this.unix), this.gateway?.close(),
+        new Promise<void>(done => this.sockets.close(() => done())),
+      ]);
+      await Promise.allSettled(this.jobs);
+      try { await Promise.all([this.dispatcher.close(), audit]); }
+      finally { await this.discovery?.close(); }
+    })();
+  }
+
+  close(): Promise<void> {
+    return this.closing ??= (async () => {
+      await this.starting?.catch(() => undefined);
+      await this.shutdown();
+    })();
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "name": "@everything-connect/deconstructor",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./self-host-mcp": {
+      "types": "./dist/self-host-mcp.d.ts",
+      "import": "./dist/self-host-mcp.js"
+    }
+  },
+  "bin": { "everything-connect-deconstructor": "./dist/self-host-mcp.js" },
+  "scripts": {
+    "build": "tsup src/index.ts src/self-host-mcp.ts --format esm --dts --clean",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@electron/asar": "^4.3.2",
+    "@everything-connect/drivers": "workspace:*",
+    "@everything-connect/ir": "workspace:*",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "acorn": "^8.14.0",
+    "acorn-walk": "^8.3.4",
+    "fast-xml-parser": "^5.0.8",
+    "ws": "^8.18.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.5.14"
+  }
+}

@@ -1,0 +1,97 @@
+import { createReadStream } from "node:fs";
+import { realpath, stat } from "node:fs/promises";
+import type { IncomingMessage, Server, ServerResponse } from "node:http";
+import { extname, isAbsolute, relative, resolve, sep } from "node:path";
+import { pipeline } from "node:stream/promises";
+import { DaemonRequestError, hasCode } from "./registry.js";
+
+export const maxRequestBytes = 8 * 1024 * 1024;
+export function respond(response: ServerResponse, status: number, value: unknown, format = "application/json"): void {
+  const body = format === "application/json" ? JSON.stringify(value) : String(value);
+  response.writeHead(status, {
+    "Content-Type": format + "; charset=utf-8", "Content-Length": Buffer.byteLength(body),
+    "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+  });
+  response.end(body);
+}
+
+export async function requestJson(request: IncomingMessage): Promise<unknown> {
+  if (!/^application\/json(?:\s*;|$)/i.test(request.headers["content-type"] ?? "")) {
+    throw new DaemonRequestError(415, "Expected application/json");
+  }
+  if (Number(request.headers["content-length"] ?? 0) > maxRequestBytes) throw new DaemonRequestError(413, "Request exceeds 8 MiB");
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const part of request.iterator({ destroyOnReturn: false })) {
+    const chunk = Buffer.isBuffer(part) ? part : Buffer.from(part);
+    size += chunk.length;
+    if (size > maxRequestBytes) throw new DaemonRequestError(413, "Request exceeds 8 MiB");
+    chunks.push(chunk);
+  }
+  try { return JSON.parse(Buffer.concat(chunks, size).toString("utf8")); }
+  catch { throw new DaemonRequestError(400, "Invalid JSON body"); }
+}
+
+export function listen(server: Server, destination: { port: number; host: string } | { path: string }): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const error = (reason: Error) => { server.off("listening", ready); reject(reason); };
+    const ready = () => { server.off("error", error); resolve(); };
+    server.once("error", error);
+    server.once("listening", ready);
+    server.listen(destination);
+  });
+}
+
+export function closeServer(server?: Server): Promise<void> {
+  if (!server?.listening) return Promise.resolve();
+  return new Promise(resolve => {
+    server.close(() => resolve());
+    server.closeAllConnections();
+  });
+}
+
+const contentTypes: Record<string, string> = {
+  ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8", ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png",
+  ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".avif": "image/avif", ".webp": "image/webp", ".gif": "image/gif",
+  ".ico": "image/x-icon", ".woff": "font/woff", ".woff2": "font/woff2", ".wasm": "application/wasm",
+};
+async function staticFile(root: string, name: string) {
+  const path = await realpath(resolve(root, name)).catch(error => {
+    if (hasCode(error, "ENOENT", "ENOTDIR")) return undefined;
+    throw error;
+  });
+  if (!path) return;
+  const rel = relative(root, path);
+  if (!rel || isAbsolute(rel) || rel.split(sep).some(part => part.startsWith("."))) return;
+  const info = await stat(path);
+  if (info.isFile()) return { path, size: info.size, rel };
+}
+
+export async function resolveStudioRoot(directory: string): Promise<string | undefined> {
+  const root = await realpath(directory).catch(error => {
+    if (hasCode(error, "ENOENT", "ENOTDIR")) return undefined;
+    throw error;
+  });
+  return root && await staticFile(root, "index.html") ? root : undefined;
+}
+
+export async function serveStatic(root: string, request: IncomingMessage, response: ServerResponse, url: URL): Promise<boolean> {
+  if (request.method !== "GET" && request.method !== "HEAD") return false;
+  const path = decodeURIComponent(url.pathname);
+  if (/[%\\\0]/.test(path) || path.split("/").some(part => part.startsWith("."))) return false;
+  const name = path === "/" ? "index.html" : path.slice(1);
+  const file = await staticFile(root, name) ?? (!extname(name) && !path.startsWith("/assets/") &&
+    (request.headers.accept ?? "").includes("text/html") ? await staticFile(root, "index.html") : undefined);
+  if (!file) return false;
+  response.writeHead(200, {
+    "Content-Type": contentTypes[extname(file.path)] ?? "application/octet-stream",
+    "Content-Length": file.size, "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-cache",
+    "Content-Security-Policy": "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; " +
+      "style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' " + url.origin.replace(/^http/, "ws"),
+  });
+  if (request.method === "HEAD") response.end();
+  else await pipeline(createReadStream(file.path), response);
+  return true;
+}

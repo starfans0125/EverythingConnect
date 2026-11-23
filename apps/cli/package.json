@@ -1,0 +1,24 @@
+{
+  "name": "@everything-connect/cli",
+  "version": "0.4.0",
+  "type": "module",
+  "bin": {
+    "econnect": "./dist/index.js",
+    "ec": "./dist/index.js"
+  },
+  "main": "./dist/index.js",
+  "scripts": {
+    "build": "tsup src/index.ts --format esm --clean",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@everything-connect/codegen": "workspace:*",
+    "@everything-connect/daemon": "workspace:*",
+    "@everything-connect/deconstructor": "workspace:*",
+    "@everything-connect/drivers": "workspace:*",
+    "@everything-connect/ir": "workspace:*",
+    "@everything-connect/transpilers": "workspace:*",
+    "commander": "^13.1.0",
+    "zod": "^4.6.7"
+  }
+}

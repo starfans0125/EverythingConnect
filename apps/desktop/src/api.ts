@@ -1,0 +1,63 @@
+import type { ApplyHostLinksRequest, AuditFilter, AuditSnapshot, CdpPreviewRequest, CdpTrafficPreview,
+  DaemonClient, DeconstructRequest, DoctorReport, HostLinksRequest, HubInstallRequest } from "@everything-connect/daemon";
+import type { DeconstructResult, PackageHealthReport } from "@everything-connect/deconstructor";
+import type { ConnectPackage } from "@everything-connect/ir";
+import type { HostProjectLinkPlan, HostProjectLinkResult, HubTemplate } from "@everything-connect/transpilers";
+import type { DesktopBridge } from "../electron/bridge.js";
+
+declare global { interface Window { ecDesktop?: DesktopBridge } }
+
+export type { AuditSnapshot, AuditFilter };
+export type CallResult = Awaited<ReturnType<DaemonClient["call"]>>;
+export type ExportResult = Awaited<ReturnType<DaemonClient["export"]>>;
+
+export class ApiError extends Error {
+  constructor(readonly status: number, message: string) { super(message); }
+}
+
+export async function api<T>(path: string, options: { method?: string; body?: unknown; text?: boolean; signal?: AbortSignal } = {}): Promise<T> {
+  const response = await fetch("/api/" + path, {
+    method: options.method ?? "GET", signal: options.signal, credentials: "same-origin", cache: "no-store",
+    ...(options.body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(options.body) }),
+  });
+  if (!response.ok) {
+    const problem = await response.json().catch(() => null);
+    throw new ApiError(response.status, response.status === 401 ? "Studio 会话未连接或已失效，请重新从终端或桌面应用打开。" :
+      problem?.error ? `请求失败：${problem.error}` : `请求失败（HTTP ${response.status}）`);
+  }
+  return (options.text ? await response.text() : await response.json()) as T;
+}
+export const route = (section: string, id: string) => `${section}/${encodeURIComponent(id)}`;
+export const message = (error: unknown) => error instanceof Error ? error.message : "操作未完成";
+export const json = (value: unknown) => JSON.stringify(value ?? null, null, 2);
+
+export const listHubTemplates = (signal?: AbortSignal) => api<HubTemplate[]>("hub/templates", { signal });
+export const installHubTemplate = (body: HubInstallRequest, signal?: AbortSignal) =>
+  api<ConnectPackage>("hub/install", { method: "POST", body, signal });
+export const deconstruct = (body: DeconstructRequest, signal?: AbortSignal) =>
+  api<DeconstructResult>("deconstruct", { method: "POST", body, signal });
+export const synthesizeCdpTraffic = (body: CdpPreviewRequest, signal?: AbortSignal) =>
+  api<CdpTrafficPreview>("cdp/synthesize", { method: "POST", body, signal });
+export const updatePackage = (id: string, body: unknown) =>
+  api<ConnectPackage>(route("packages", id), { method: "PUT", body });
+export const doctor = () => api<DoctorReport>("doctor");
+export const doctorPackage = (id: string) => api<PackageHealthReport>(route("doctor", id));
+export const planHostLinks = (body: HostLinksRequest) =>
+  api<HostProjectLinkPlan>("host-links/plan", { method: "POST", body });
+export const applyHostLinks = (body: ApplyHostLinksRequest) =>
+  api<HostProjectLinkResult>("host-links/apply", { method: "POST", body });
+export async function hostPlanDigest(plan: HostProjectLinkPlan): Promise<string> {
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(plan)));
+  return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
+}
+export function getAudit(filter: AuditFilter = {}) {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(filter)) if (value !== undefined) query.set(key, String(value));
+  return api<AuditSnapshot>("audit" + (query.size ? `?${query}` : ""));
+}
+
+export async function copyText(value: string): Promise<void> {
+  if (window.ecDesktop) await window.ecDesktop.copyText(value);
+  else if (navigator.clipboard) await navigator.clipboard.writeText(value);
+  else throw new Error("浏览器未开放剪贴板访问，请直接选择并复制文本。");
+}

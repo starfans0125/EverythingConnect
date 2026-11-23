@@ -1,0 +1,25 @@
+{
+  "name": "@everything-connect/transpilers",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsup src/index.ts --format esm --dts --clean",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "^2.9.1",
+    "@everything-connect/drivers": "workspace:*",
+    "@everything-connect/ir": "workspace:*",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "yaml": "^2.7.0",
+    "zod": "^4.6.7"
+  }
+}

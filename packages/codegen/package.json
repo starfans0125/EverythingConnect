@@ -1,0 +1,23 @@
+{
+  "name": "@everything-connect/codegen",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsup src/index.ts --format esm --dts --clean && tsup --config tsup.standalone.config.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@everything-connect/drivers": "workspace:*",
+    "@everything-connect/ir": "workspace:*",
+    "@everything-connect/transpilers": "workspace:*",
+    "zod": "^4.6.7"
+  }
+}

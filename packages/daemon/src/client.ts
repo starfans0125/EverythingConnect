@@ -1,0 +1,298 @@
+import { request as httpRequest } from "node:http";
+import { WebSocket } from "ws";
+import type { PackageHealthReport } from "@everything-connect/deconstructor";
+import { DriverDispatcher, type DriverExecutionContext, type DriverExecutionResult } from "@everything-connect/drivers";
+import type { ConnectPackage } from "@everything-connect/ir";
+import { exportOpenApiSpec, exportSkillMarkdown, listHubTemplates, type HostProjectLinkPlan, type HostProjectLinkResult, type HubTemplate } from "@everything-connect/transpilers";
+import { generateClientConfigs, type ClientConfigOptions } from "./client-configs.js";
+import { processExists, readDiscovery, socketPath, type DiscoveryRecord } from "./discovery.js";
+import { maxRequestBytes } from "./http.js";
+import { DaemonRequestError, hasCode, PackageRegistry, type ProtocolExposure, type StateOptions } from "./registry.js";
+import {
+  applyHostLinks, auditFilterSchema, callCapability, deconstructPackage, doctorPackage, doctorPackages, exportPackage,
+  getRunningApps, ingestPackage, parseRequest, planHostLinks, requirePackage, validateExposures,
+  type ApplyHostLinksRequest, type DoctorReport, type HostLinksRequest,
+  type CallRequest, type CdpPreviewRequest, type CdpTrafficPreview, type DeconstructRequest, type ExportRequest,
+  type HubInstallRequest, type IngestRequest,
+} from "./runtime.js";
+import { SafetyGuard, type AuditFilter, type AuditSnapshot, type DestructivePolicy } from "./safety-guard.js";
+import type { DaemonEvent, DaemonHealth } from "./server.js";
+
+export interface DaemonClientOptions extends StateOptions {
+  fallback?: boolean;
+  preferSocket?: boolean;
+  requestTimeoutMs?: number;
+  destructivePolicy?: DestructivePolicy;
+  cliLaunch?: ClientConfigOptions["cliLaunch"];
+  driverContext?: Pick<DriverExecutionContext, "axProbeBinaryPath" | "cwd" | "timeoutMs">;
+}
+
+export class DaemonUnavailableError extends Error {
+  constructor(cause?: unknown) { super("EverythingConnect daemon is not running", { cause }); }
+}
+
+interface RemoteRequest {
+  method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+  body?: unknown;
+  signal?: AbortSignal;
+  text?: boolean;
+}
+const idPath = (section: string, id: string) => "/api/" + section + "/" + encodeURIComponent(id);
+
+export class DaemonClient {
+  readonly registry: PackageRegistry;
+  private readonly guard: SafetyGuard;
+  private readonly dispatcher = new DriverDispatcher();
+  private readonly stop = new AbortController();
+  private readonly sockets = new Set<WebSocket>();
+  private readonly timeout: number;
+
+  constructor(private readonly options: DaemonClientOptions = {}) {
+    this.registry = new PackageRegistry({ ...options, validateSnapshot: validateExposures });
+    this.guard = new SafetyGuard({ destructivePolicy: options.destructivePolicy, interactive: false });
+    this.timeout = options.requestTimeoutMs ?? 720_000;
+    if (!Number.isSafeInteger(this.timeout) || this.timeout < 1 || this.timeout > 2_147_483_647) throw new Error("Invalid client request timeout");
+  }
+
+  get stateDir(): string { return this.registry.stateDir; }
+
+  private getSignal(signal?: AbortSignal): AbortSignal {
+    return AbortSignal.any([this.stop.signal, ...(signal ? [signal] : [])]);
+  }
+
+  private async connection(): Promise<DiscoveryRecord & { port: number }> {
+    const record = await readDiscovery(this.stateDir);
+    if (!record || !processExists(record.pid)) throw new DaemonUnavailableError();
+    if (!record.port) {
+      throw new DaemonRequestError(503, "Daemon is starting; try again shortly");
+    }
+    return { ...record, port: record.port };
+  }
+
+  private async request<T>(path: string, options: RemoteRequest = {}, allowSocket = true): Promise<T> {
+    const signal = AbortSignal.any([this.getSignal(options.signal), AbortSignal.timeout(this.timeout)]);
+    signal.throwIfAborted();
+    const record = await this.connection();
+    signal.throwIfAborted();
+    const socket = allowSocket && this.options.preferSocket && record.socket;
+    const body = options.body === undefined ? undefined : JSON.stringify(options.body);
+    if (body !== undefined && Buffer.byteLength(body) > maxRequestBytes) throw new DaemonRequestError(413, "Request exceeds 8 MiB");
+    return new Promise<T>((done, reject) => {
+      let connected = false;
+      const request = httpRequest({
+        method: options.method ?? "GET", path, hostname: socket ? "localhost" : "127.0.0.1", port: record.port,
+        socketPath: socket ? socketPath(this.stateDir) : undefined, agent: false, signal,
+        headers: {
+          Host: socket ? "localhost" : "127.0.0.1:" + record.port,
+          Authorization: "Bearer " + record.token,
+          ...(body !== undefined ? { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) } : {}),
+        },
+      }, response => {
+        connected = true;
+        const chunks: Buffer[] = [];
+        let size = 0;
+        response.on("error", reject);
+        response.on("data", (chunk: Buffer) => {
+          size += chunk.length;
+          if (size > 64 * 1024 * 1024) {
+            reject(new Error("Daemon response exceeds 64 MiB"));
+            response.destroy();
+          } else chunks.push(chunk);
+        });
+        response.on("end", () => {
+          try {
+            const text = Buffer.concat(chunks, size).toString("utf8");
+            const status = response.statusCode ?? 500;
+            if (status < 200 || status >= 300) {
+              let message = "Daemon request failed (HTTP " + status + ")";
+              try { const data = JSON.parse(text); if (typeof data?.error === "string") message = data.error; } catch { /* No API error body. */ }
+              reject(new DaemonRequestError(status, message));
+            } else done((options.text ? text : JSON.parse(text)) as T);
+          } catch (error) { reject(error); }
+        });
+      });
+      request.on("socket", socket => {
+        if (!socket.connecting) connected = true;
+        else socket.once("connect", () => { connected = true; });
+      });
+      request.on("error", error => {
+        // Never retry a request once the daemon could have received it.
+        reject(!connected && hasCode(error, "ECONNREFUSED", "ENOENT") ? new DaemonUnavailableError(error) : error);
+      });
+      request.end(body);
+    }).catch(error => {
+      if (socket && error instanceof DaemonUnavailableError) return this.request<T>(path, options, false);
+      throw error;
+    });
+  }
+
+  private async apply<T>(path: string, options: RemoteRequest, local: () => T | Promise<T>): Promise<T> {
+    try { return await this.request<T>(path, options); }
+    catch (error) {
+      if (!(error instanceof DaemonUnavailableError) || this.options.fallback === false) throw error;
+      this.getSignal(options.signal).throwIfAborted();
+      await this.registry.loadAll();
+      this.getSignal(options.signal).throwIfAborted();
+      return local();
+    }
+  }
+
+  async health(): Promise<DaemonHealth | null> {
+    try { return await this.request<DaemonHealth>("/api/health"); }
+    catch (error) {
+      if (error instanceof DaemonUnavailableError) return null;
+      throw error;
+    }
+  }
+
+  async createStudioLaunchUrl(): Promise<string> {
+    const { url } = await this.request<{ url: string }>("/api/studio/launch", { method: "POST" });
+    return url;
+  }
+
+  listPackages(): Promise<ConnectPackage[]> {
+    return this.apply("/api/packages", {}, () => this.registry.list());
+  }
+
+  async getPackage(id: string): Promise<ConnectPackage | undefined> {
+    try { return await this.apply(idPath("packages", id), {}, () => requirePackage(this.registry, id)); }
+    catch (error) {
+      if (error instanceof DaemonRequestError && error.status === 404) return undefined;
+      throw error;
+    }
+  }
+
+  register(pkg: unknown, { replace }: { replace?: boolean } = {}): Promise<ConnectPackage> {
+    const path = "/api/packages" + (replace === undefined ? "" : "?replace=" + replace);
+    return this.apply(path, { method: "POST", body: pkg }, () => this.registry.register(pkg, { replace }));
+  }
+
+  updatePackage(id: string, pkg: unknown): Promise<ConnectPackage> {
+    return this.apply(idPath("packages", id), { method: "PUT", body: pkg }, () => this.registry.update(id, pkg));
+  }
+
+  doctor(): Promise<DoctorReport> {
+    return this.apply("/api/doctor", {}, () => doctorPackages(this.registry, this.options.driverContext, this.stop.signal));
+  }
+
+  doctorPackage(id: string): Promise<PackageHealthReport> {
+    return this.apply(idPath("doctor", id), {}, () => doctorPackage(this.registry, id, this.options.driverContext));
+  }
+
+  planHostLinks(body: HostLinksRequest): Promise<HostProjectLinkPlan> {
+    return this.apply("/api/host-links/plan", { method: "POST", body }, () => planHostLinks(this.registry, body, this.options.cliLaunch));
+  }
+
+  applyHostLinks(body: ApplyHostLinksRequest): Promise<HostProjectLinkResult> {
+    return this.apply("/api/host-links/apply", { method: "POST", body }, () => applyHostLinks(this.registry, body, this.options.cliLaunch));
+  }
+
+  setProtocolExposure(id: string, exposure: ProtocolExposure): Promise<ConnectPackage> {
+    return this.apply(idPath("packages", id) + "/protocols", { method: "PATCH", body: exposure }, async () => {
+      await this.registry.setProtocolExposure(id, exposure);
+      return requirePackage(this.registry, id);
+    });
+  }
+
+  async remove(id: string): Promise<boolean> {
+    try {
+      const result = await this.apply(idPath("packages", id), { method: "DELETE" }, async () => ({ removed: await this.registry.remove(id) }));
+      return result.removed;
+    } catch (error) {
+      if (error instanceof DaemonRequestError && error.status === 404) return false;
+      throw error;
+    }
+  }
+
+  call(body: CallRequest, signal?: AbortSignal): Promise<DriverExecutionResult> {
+    return this.apply("/api/call", { method: "POST", body, signal }, () =>
+      callCapability(this.registry, this.dispatcher, this.guard, body, { ...this.options.driverContext, signal: this.getSignal(signal) }));
+  }
+
+  ingest(body: IngestRequest, signal?: AbortSignal) {
+    return this.apply("/api/ingest", { method: "POST", body, signal }, () =>
+      ingestPackage(this.registry, body, { ...this.options.driverContext, signal: this.getSignal(signal) }));
+  }
+
+  deconstruct(body: DeconstructRequest, signal?: AbortSignal) {
+    return this.apply("/api/deconstruct", { method: "POST", body, signal }, () =>
+      deconstructPackage(this.registry, body, { ...this.options.driverContext, signal: this.getSignal(signal) }));
+  }
+
+  async listHubTemplates(signal?: AbortSignal): Promise<HubTemplate[]> {
+    try { return await this.request<HubTemplate[]>("/api/hub/templates", { signal }); }
+    catch (error) {
+      if (!(error instanceof DaemonUnavailableError) || this.options.fallback === false) throw error;
+      this.getSignal(signal).throwIfAborted();
+      return listHubTemplates();
+    }
+  }
+
+  installHubTemplate(body: HubInstallRequest, signal?: AbortSignal): Promise<ConnectPackage> {
+    return this.request("/api/hub/install", { method: "POST", body, signal });
+  }
+
+  synthesizeCdpTraffic(body: CdpPreviewRequest, signal?: AbortSignal): Promise<CdpTrafficPreview> {
+    return this.request("/api/cdp/synthesize", { method: "POST", body, signal });
+  }
+
+  runningApps() {
+    return this.apply("/api/system/running-apps", {}, () => getRunningApps({ ...this.options.driverContext, signal: this.stop.signal }));
+  }
+
+  export(body: ExportRequest) {
+    return this.apply("/api/export", { method: "POST", body }, () => exportPackage(this.registry, body));
+  }
+
+  skill(id: string): Promise<string> {
+    return this.apply(idPath("skills", id), { text: true }, () => exportSkillMarkdown(requirePackage(this.registry, id)));
+  }
+
+  openApi(id: string) {
+    return this.apply(idPath("openapi", id), {}, () => exportOpenApiSpec(requirePackage(this.registry, id)));
+  }
+
+  clientConfigs(id?: string) {
+    return this.apply(id ? idPath("client-configs", id) : "/api/client-configs?all=true", {}, () => generateClientConfigs({
+      stateDir: this.stateDir, package: id ? requirePackage(this.registry, id) : undefined, cliLaunch: this.options.cliLaunch,
+    }));
+  }
+
+  async getAudit(filter: AuditFilter = {}): Promise<AuditSnapshot> {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(parseRequest(auditFilterSchema, filter))) {
+      if (value !== undefined) query.set(key, String(value));
+    }
+    return this.apply("/api/audit" + (query.size ? "?" + query : ""), {}, () => this.guard.auditSnapshot(filter));
+  }
+
+  audit(filter?: AuditFilter): Promise<AuditSnapshot> { return this.getAudit(filter); }
+
+  resolveApproval(id: string, approve: boolean): Promise<{ resolved: true }> {
+    return this.request(idPath("approvals", id), { method: "POST", body: { approve } });
+  }
+
+  async connectEvents(onEvent: (event: DaemonEvent) => void): Promise<WebSocket> {
+    this.stop.signal.throwIfAborted();
+    const record = await this.connection();
+    this.stop.signal.throwIfAborted();
+    const socket = new WebSocket("ws://127.0.0.1:" + record.port + "/ws", {
+      headers: { Authorization: "Bearer " + record.token }, handshakeTimeout: 3_000, maxPayload: 512 * 1024,
+    });
+    this.sockets.add(socket);
+    socket.once("close", () => { this.sockets.delete(socket); });
+    socket.on("message", data => onEvent(JSON.parse(data.toString()) as DaemonEvent));
+    await new Promise<void>((resolve, reject) => {
+      socket.once("open", resolve);
+      socket.on("error", reject);
+      socket.once("close", () => reject(new DaemonUnavailableError()));
+    });
+    return socket;
+  }
+
+  async close(): Promise<void> {
+    this.stop.abort(new Error("Daemon client closed"));
+    for (const socket of this.sockets) socket.terminate();
+    await Promise.all([this.guard.close(), this.dispatcher.close()]);
+  }
+}

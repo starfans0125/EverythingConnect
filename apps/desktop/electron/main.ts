@@ -1,0 +1,173 @@
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, shell, Tray, type IpcMainInvokeEvent } from "electron";
+import type { DaemonClient, DaemonHealth, EverythingConnectDaemon } from "@everything-connect/daemon";
+import { channels } from "./bridge.js";
+
+let ownedDaemon: EverythingConnectDaemon | undefined;
+let client: DaemonClient | undefined;
+let studioOrigin: string | undefined;
+let window: BrowserWindow | undefined;
+let tray: Tray | undefined;
+let refresh: ReturnType<typeof setInterval> | undefined;
+let quitting = false;
+let quitReady = false;
+let startup: Promise<void> | undefined;
+
+function frame(event: IpcMainInvokeEvent): BrowserWindow {
+  const sender = event.senderFrame;
+  if (!window || event.sender !== window.webContents || sender !== window.webContents.mainFrame ||
+    !studioOrigin || sender.url.split(/[?#]/, 1)[0] !== studioOrigin + "/") {
+    throw new Error("不受信任的 Studio 窗口");
+  }
+  return window;
+}
+
+ipcMain.handle(channels.pickAppOrFile, async event => {
+  const result = await dialog.showOpenDialog(frame(event), {
+    title: "选择应用、ASAR 或 OpenAPI 文件",
+    properties: ["openFile", "dontAddToRecent"], // Omitting treatPackageAsDirectory makes .app selectable on macOS.
+    filters: [{ name: "应用与协议文件", extensions: ["app", "asar", "json", "yaml", "yml"] }, { name: "所有文件", extensions: ["*"] }],
+  });
+  return result.canceled ? null : result.filePaths[0] ?? null;
+});
+ipcMain.handle(channels.pickExportDirectory, async event => {
+  const result = await dialog.showOpenDialog(frame(event), {
+    title: "选择空目录", properties: ["openDirectory", "createDirectory", "dontAddToRecent"],
+  });
+  return result.canceled ? null : result.filePaths[0] ?? null;
+});
+ipcMain.handle(channels.revealInFinder, (event, path: unknown) => {
+  frame(event);
+  if (typeof path !== "string" || !isAbsolute(path) || path.includes("\0")) throw new Error("需要绝对路径");
+  shell.showItemInFolder(path);
+});
+ipcMain.handle(channels.copyText, (event, text: unknown) => {
+  frame(event);
+  if (typeof text !== "string" || text.length > 8 * 1024 * 1024) throw new Error("剪贴板文本无效或过长");
+  clipboard.writeText(text);
+});
+
+function showStudio(): void { window?.show(); window?.focus(); }
+function toggleStudio(): void { if (window?.isVisible()) window.hide(); else showStudio(); }
+
+function trayIcon() {
+  const size = 36;
+  const pixels = Buffer.alloc(size * size * 4);
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    const distance = Math.abs(x - 17.5) + Math.abs(y - 17.5);
+    if ((distance >= 11 && distance <= 14) || distance <= 5 || (Math.abs(y - 17.5) <= 1.5 && Math.abs(x - 17.5) < 16)) {
+      pixels[(y * size + x) * 4 + 3] = 255;
+    }
+  }
+  const icon = nativeImage.createFromBitmap(pixels, { width: size, height: size, scaleFactor: 2 });
+  icon.setTemplateImage(true);
+  return icon;
+}
+
+function setTray(health: DaemonHealth | null): void {
+  if (!tray) return;
+  const status = health ? `守护进程在线 · ${health.packageCount} 个连接包` : "守护进程离线";
+  tray.setToolTip(`EverythingConnect · ${status}`);
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: status, enabled: false },
+    { label: health?.mcpEndpoint ? `MCP · ${health.mcpEndpoint}` : "MCP HTTP 未启用", enabled: false },
+    { type: "separator" }, { label: "显示或隐藏工作台", click: toggleStudio },
+    { label: "退出 EverythingConnect", click: () => app.quit() },
+  ]));
+}
+
+async function existing(client: DaemonClient): Promise<DaemonHealth | null> {
+  for (let attempt = 0; ; attempt++) {
+    try { return await client.health(); }
+    catch (error) {
+      if (!(error instanceof Error && "status" in error && error.status === 503) || attempt >= 15) throw error;
+      await wait(150);
+    }
+  }
+}
+
+async function launch(): Promise<void> {
+  // The daemon and its workspace dependencies publish ESM; keep this import native in the CJS bundle.
+  const { DaemonClient, EverythingConnectDaemon, resolveStateDir } = await import("@everything-connect/daemon");
+  const appRoot = app.getAppPath();
+  const workspace = join(appRoot, "../..");
+  const resources = app.isPackaged ? process.resourcesPath : undefined;
+  const stateDir = resolveStateDir(resources
+    ? { stateDir: process.env.ECONNECT_HOME || join(app.getPath("home"), ".econnect") }
+    : { workspaceDir: workspace });
+  client = new DaemonClient({ stateDir, fallback: false, requestTimeoutMs: 2_500 });
+  if (!await existing(client) && !quitting) {
+    const cli = join(workspace, "apps/cli/dist/index.js");
+    const node = resources ? undefined : spawnSync("node", ["-p", "process.execPath"], { encoding: "utf8", timeout: 1_500 }).stdout?.trim();
+    const embedded = new EverythingConnectDaemon({
+      stateDir, port: 0, studioDistDir: resources ? join(resources, "app", "dist") : join(appRoot, "dist"),
+      mcp: { port: 0 }, interactive: true,
+      driverContext: resources ? { axProbeBinaryPath: join(resources, "bin", "ec-ax-probe") } : undefined,
+      cliLaunch: resources ? { command: join(resources, "bin", "ec") } :
+        node && isAbsolute(node) && existsSync(cli) ? { command: node, args: [cli] } : undefined,
+    });
+    try { ownedDaemon = await embedded.start(); }
+    catch (error) {
+      if (!await existing(client)) throw error;
+    }
+  }
+  if (quitting) return;
+  const url = ownedDaemon?.createStudioLaunchUrl() ?? await client.createStudioLaunchUrl();
+  const launchUrl = new URL(url);
+  if (launchUrl.protocol !== "http:" || launchUrl.hostname !== "127.0.0.1" || launchUrl.pathname !== "/api/studio/connect") {
+    throw new Error("守护进程返回了无效的本地 Studio 地址");
+  }
+  studioOrigin = launchUrl.origin;
+  window = new BrowserWindow({
+    title: "EverythingConnect", width: 1440, height: 960, minWidth: 720, minHeight: 600,
+    titleBarStyle: "hiddenInset", backgroundColor: "#080B12", show: false,
+    webPreferences: { preload: join(__dirname, "preload.cjs"), contextIsolation: true, sandbox: true, nodeIntegration: false },
+  });
+  window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  window.webContents.on("will-frame-navigate", event => {
+    if (!event.isMainFrame || event.url !== studioOrigin + "/") event.preventDefault();
+  });
+  window.webContents.on("will-redirect", event => {
+    if (event.url !== studioOrigin + "/") event.preventDefault();
+  });
+  window.on("close", event => { if (!quitting) { event.preventDefault(); window?.hide(); } });
+  window.on("closed", () => { window = undefined; });
+  await window.loadURL(url).catch(() => { throw new Error("无法加载本地 Studio，请检查守护进程是否可用。"); });
+  if (quitting) return;
+  showStudio();
+  tray = new Tray(trayIcon());
+  const update = async () => {
+    const health = ownedDaemon?.health() ?? await client?.health().catch(() => null) ?? null;
+    setTray(health);
+  };
+  void update();
+  refresh = setInterval(() => void update(), 5_000);
+  ownedDaemon?.registry.on("change", () => void update());
+}
+
+app.setName("EverythingConnect");
+app.on("activate", showStudio);
+app.on("before-quit", event => {
+  if (quitReady) return;
+  event.preventDefault();
+  if (quitting) return;
+  quitting = true;
+  void (async () => {
+    await startup?.catch(() => undefined);
+    clearInterval(refresh);
+    tray?.destroy();
+    tray = undefined;
+    await Promise.allSettled([ownedDaemon?.close(), client?.close()]);
+    quitReady = true;
+    app.quit();
+  })();
+});
+startup = app.whenReady().then(() => quitting ? undefined : launch());
+void startup.catch(error => {
+  if (quitting) return;
+  dialog.showErrorBox("无法启动 EverythingConnect", error instanceof Error ? error.message : "启动失败");
+  app.quit();
+});

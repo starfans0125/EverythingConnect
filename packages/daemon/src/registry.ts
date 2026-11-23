@@ -1,0 +1,244 @@
+import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { constants, existsSync } from "node:fs";
+import { lstat, mkdir, open, readdir, rename, unlink, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { errorMessage, parseConnectPackage, validateConnectPackage, validatePackageCatalog, type ConnectPackage } from "@everything-connect/ir";
+import { ZodError } from "zod";
+
+export interface StateOptions { stateDir?: string; workspaceDir?: string }
+export type ProtocolExposure = Partial<ConnectPackage["exposedProtocols"]>;
+export interface RegisterOptions { createOnly?: boolean; replace?: boolean }
+export type RegistryChange = { action: "registered" | "updated" | "removed"; packageId: string; package?: ConnectPackage };
+export interface RegistryOptions extends StateOptions {
+  validateSnapshot?: (packages: readonly ConnectPackage[]) => void;
+}
+
+export class DaemonRequestError extends Error {
+  constructor(readonly status: number, message: string) { super(message); }
+}
+
+export function hasCode(error: unknown, ...codes: string[]): boolean {
+  return error instanceof Error && "code" in error && codes.includes(String(error.code));
+}
+
+export function resolveStateDir(options: StateOptions = {}): string {
+  const explicit = options.stateDir ?? process.env.ECONNECT_HOME;
+  if (explicit) return resolve(explicit);
+  if (options.workspaceDir) return resolve(options.workspaceDir, ".econnect");
+  for (let dir = process.cwd(); ; dir = dirname(dir)) {
+    if ([".econnect", ".git", "pnpm-workspace.yaml"].some(name => existsSync(join(dir, name)))) return join(dir, ".econnect");
+    if (dirname(dir) === dir) return join(homedir(), ".econnect");
+  }
+}
+
+export async function ensureStateDirectory(dir: string): Promise<void> {
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  await checkStateDirectory(dir);
+}
+
+async function checkStateDirectory(dir: string, optional = false): Promise<void> {
+  const entry = await lstat(dir).catch(error => {
+    if (optional && hasCode(error, "ENOENT")) return undefined;
+    throw error;
+  });
+  if (!entry) return;
+  if (!entry.isDirectory() || (process.getuid && (entry.uid !== process.getuid() || (entry.mode & 0o022)))) {
+    throw new Error("State directory must be owned by the current user and not writable by others: " + dir);
+  }
+}
+
+const packageIdPattern = /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$/;
+
+export function assertPackageId(id: string): void {
+  if (!packageIdPattern.test(id) || id.endsWith(".")) throw new DaemonRequestError(400, "Invalid package ID");
+}
+
+export function checkPackage(value: unknown): ConnectPackage {
+  try {
+    const pkg = typeof value === "string" ? parseConnectPackage(value) : validateConnectPackage(value);
+    assertPackageId(pkg.id);
+    return pkg;
+  } catch (error) {
+    const message = error instanceof ZodError ? error.issues.map(issue =>
+      (issue.path.length ? issue.path.join(".") + ": " : "") + issue.message).join("\n") : errorMessage(error);
+    throw new DaemonRequestError(400, message);
+  }
+}
+
+export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, invalidateApprovals?: boolean] }> {
+  readonly stateDir: string;
+  readonly packagesDir: string;
+  private packages = new Map<string, ConnectPackage>();
+  private queue = Promise.resolve();
+  private loaded = false;
+
+  constructor(private readonly options: RegistryOptions = {}) {
+    super();
+    this.stateDir = resolveStateDir(options);
+    this.packagesDir = join(this.stateDir, "packages");
+  }
+
+  private serialize<T>(work: () => Promise<T>): Promise<T> {
+    const operation = this.queue.then(work);
+    this.queue = operation.then(() => undefined, () => undefined);
+    return operation;
+  }
+
+  private validateSnapshot(packages: Map<string, ConnectPackage>): void {
+    const catalog = [...packages.values()];
+    try {
+      validatePackageCatalog(catalog);
+      this.options.validateSnapshot?.(catalog);
+    }
+    catch (error) { throw new DaemonRequestError(409, errorMessage(error)); }
+  }
+
+  private async read(): Promise<void> {
+    await checkStateDirectory(this.stateDir, true);
+    await checkStateDirectory(this.packagesDir, true);
+    const next = new Map<string, ConnectPackage>();
+    const filenames = new Set<string>();
+    const entries = await readdir(this.packagesDir, { withFileTypes: true }).catch(error => {
+      if (hasCode(error, "ENOENT")) return [];
+      throw error;
+    });
+    for (const entry of entries) {
+      if (!entry.name.endsWith(".json")) continue;
+      try {
+        if (!entry.isFile()) throw new Error("Expected a regular file");
+        const file = await open(join(this.packagesDir, entry.name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        let data: string;
+        try {
+          const info = await file.stat();
+          if (!info.isFile() || info.size > 8 * 1024 * 1024) throw new Error("Expected a package file of at most 8 MiB");
+          data = await file.readFile("utf8");
+        } finally { await file.close(); }
+        const pkg = checkPackage(JSON.parse(data));
+        if (entry.name !== pkg.id + ".json") throw new Error("Filename does not match the package ID");
+        if (filenames.has(pkg.id.toLowerCase())) {
+          throw new Error("Duplicate package ID (case-insensitive): " + pkg.id);
+        }
+        filenames.add(pkg.id.toLowerCase());
+        next.set(pkg.id, pkg);
+      } catch (error) { throw new Error("Cannot load " + entry.name + ": " + errorMessage(error), { cause: error }); }
+    }
+    this.validateSnapshot(next);
+    const previous = this.loaded ? this.packages : undefined;
+    this.packages = next;
+    this.loaded = true;
+    if (previous) {
+      for (const [id, pkg] of next) {
+        if (!isDeepStrictEqual(previous.get(id), pkg)) this.emit("change", {
+          action: previous.has(id) ? "updated" : "registered", packageId: id, package: structuredClone(pkg),
+        });
+      }
+      for (const id of previous.keys()) if (!next.has(id)) this.emit("change", { action: "removed", packageId: id });
+    }
+  }
+
+  loadAll(): Promise<ConnectPackage[]> {
+    return this.serialize(async () => {
+      await this.read();
+      return this.list();
+    });
+  }
+
+  list(): ConnectPackage[] {
+    return [...this.packages.keys()].sort().map(id => structuredClone(this.packages.get(id)!));
+  }
+
+  get size(): number { return this.packages.size; }
+
+  get(id: string): ConnectPackage | undefined {
+    const pkg = this.packages.get(id);
+    return pkg && structuredClone(pkg);
+  }
+
+  private async persist(pkg: ConnectPackage, invalidateApprovals = false): Promise<ConnectPackage> {
+    for (const id of this.packages.keys()) {
+      if (id !== pkg.id && id.toLowerCase() === pkg.id.toLowerCase()) throw new DaemonRequestError(409, "Package ID conflicts with " + id);
+    }
+    const next = new Map(this.packages).set(pkg.id, pkg);
+    this.validateSnapshot(next);
+    await ensureStateDirectory(this.stateDir);
+    await ensureStateDirectory(this.packagesDir);
+    const file = join(this.packagesDir, pkg.id + ".json");
+    const temporary = join(this.packagesDir, "." + randomUUID() + ".tmp");
+    const data = JSON.stringify(pkg) + "\n";
+    if (Buffer.byteLength(data) > 8 * 1024 * 1024) throw new DaemonRequestError(413, "Package exceeds 8 MiB");
+    try {
+      await writeFile(temporary, data, { flag: "wx", mode: 0o600, flush: true });
+      await rename(temporary, file);
+    } finally {
+      await unlink(temporary).catch(error => { if (!hasCode(error, "ENOENT")) throw error; });
+    }
+    const action = this.packages.has(pkg.id) ? "updated" : "registered";
+    this.packages = next;
+    this.emit("change", { action, packageId: pkg.id, package: structuredClone(pkg) }, invalidateApprovals);
+    return structuredClone(pkg);
+  }
+
+  async register(value: unknown, { createOnly = false, replace }: RegisterOptions = {}): Promise<ConnectPackage> {
+    const pkg = checkPackage(value);
+    return this.serialize(async () => {
+      if (!this.loaded) await this.read();
+      if ((createOnly || replace === false) && this.packages.has(pkg.id)) {
+        throw new DaemonRequestError(409, "Package is already registered: " + pkg.id);
+      }
+      return this.persist(pkg, replace === true);
+    });
+  }
+
+  async update(id: string, value: unknown): Promise<ConnectPackage> {
+    assertPackageId(id);
+    return this.serialize(async () => {
+      if (!this.loaded) await this.read();
+      if (!this.packages.has(id)) throw new DaemonRequestError(404, "Unknown package: " + id);
+      const pkg = checkPackage(value);
+      if (pkg.id !== id) throw new DaemonRequestError(400, "Package ID must match " + id);
+      return this.persist(pkg, true);
+    });
+  }
+
+  async remove(id: string): Promise<boolean> {
+    assertPackageId(id);
+    return this.serialize(async () => {
+      if (!this.loaded) await this.read();
+      if (!this.packages.has(id)) return false;
+      const next = new Map(this.packages);
+      next.delete(id);
+      this.validateSnapshot(next);
+      await checkStateDirectory(this.stateDir, true);
+      await checkStateDirectory(this.packagesDir, true);
+      await unlink(join(this.packagesDir, id + ".json")).catch(error => { if (!hasCode(error, "ENOENT")) throw error; });
+      this.packages = next;
+      this.emit("change", { action: "removed", packageId: id }, true);
+      return true;
+    });
+  }
+
+  async setProtocolExposure(id: string, exposure: ProtocolExposure): Promise<ConnectPackage | undefined> {
+    assertPackageId(id);
+    const patch = { ...exposure };
+    return this.serialize(async () => {
+      if (!this.loaded) await this.read();
+      const pkg = this.packages.get(id);
+      if (!pkg) return undefined;
+      const protocols = { ...pkg.exposedProtocols };
+      for (const protocol of ["cli", "mcp", "acp"] as const) {
+        const enabled = patch[protocol];
+        if (enabled !== undefined) {
+          if (typeof enabled !== "boolean") throw new DaemonRequestError(400, "Protocol exposure must be boolean");
+          protocols[protocol] = enabled;
+        }
+      }
+      if (Object.keys(protocols).every(key => protocols[key as keyof typeof protocols] === pkg.exposedProtocols[key as keyof typeof protocols])) {
+        return structuredClone(pkg);
+      }
+      return this.persist({ ...pkg, exposedProtocols: protocols }, true);
+    });
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "name": "@everything-connect/desktop",
+  "version": "0.4.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist-electron/main.cjs",
+  "scripts": {
+    "dev:renderer": "vite",
+    "build:renderer": "vite build",
+    "build:electron": "tsup electron/main.ts electron/preload.ts --format cjs --target node22 --out-dir dist-electron --external electron --clean",
+    "build": "pnpm run build:renderer && pnpm run build:electron",
+    "desktop:bundle": "node scripts/bundle-macos-app.mjs",
+    "start": "pnpm run build && electron .",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@everything-connect/codegen": "workspace:*",
+    "@everything-connect/daemon": "workspace:*",
+    "@everything-connect/deconstructor": "workspace:*",
+    "@everything-connect/ir": "workspace:*",
+    "@everything-connect/transpilers": "workspace:*",
+    "lucide-react": "^0.475.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@types/react": "^19.0.8",
+    "@types/react-dom": "^19.0.3",
+    "@types/ws": "^8.5.14",
+    "@vitejs/plugin-react": "^4.3.4",
+    "electron": "45.3.3",
+    "vite": "^6.1.0",
+    "ws": "^8.18.0"
+  }
+}
