@@ -3,11 +3,11 @@ import { validateConnectPackage, type Capability, type ConnectPackage, type Inpu
 export interface GatewayCommand { name: string; pkg: ConnectPackage; capability: Capability }
 export const ACP_INPUT_SCHEMA_META = "io.everythingconnect/inputSchema";
 export const ACP_SAFETY_META = "io.everythingconnect/safetyLevel";
-export function gatewayCommands(packages: ConnectPackage | readonly ConnectPackage[], protocol: "mcp" | "acp",
+export function gatewayCommands(packages: ConnectPackage | readonly ConnectPackage[], protocol: "mcp" | "acp" | "openapi",
   qualifyNames = false):
   Map<string, GatewayCommand> {
   const selected = (Array.isArray(packages) ? packages : [packages]).map(validateConnectPackage)
-    .filter(pkg => pkg.exposedProtocols[protocol] !== false);
+    .filter(pkg => Boolean(pkg.exposedProtocols[protocol]));
   if (new Set(selected.map(pkg => pkg.id)).size !== selected.length) throw new Error("Duplicate package ID in gateway");
   const commands = new Map<string, GatewayCommand>();
   for (const pkg of selected) for (const capability of pkg.capabilities) {

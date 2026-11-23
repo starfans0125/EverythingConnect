@@ -10,7 +10,7 @@ import { WebSocket, WebSocketServer } from "ws";
 import { z } from "zod";
 import { DriverDispatcher, type DriverExecutionContext, type DriverExecutionResult } from "@everything-connect/drivers";
 import { errorMessage } from "@everything-connect/ir";
-import { exportOpenApiSpec, exportSkillMarkdown, listHubTemplates, McpGatewayServer } from "@everything-connect/transpilers";
+import { exportOpenApiSpec, exportSkillMarkdown, listHubTemplates, McpGatewayServer, OpenApiGatewayServer } from "@everything-connect/transpilers";
 import { generateClientConfigs, type ClientConfigOptions } from "./client-configs.js";
 import { claimDiscovery, newToken, socketPath } from "./discovery.js";
 import { closeServer, listen, requestJson, resolveStudioRoot, respond, serveStatic } from "./http.js";
@@ -19,7 +19,7 @@ import {
   applyHostLinks, applyHostLinksSchema, auditFilterSchema, callCapability, callSchema, cdpPreviewSchema, deconstructPackage,
   deconstructSchema, doctorPackage, doctorPackages, exportPackage, exportSchema, exposureSchema, hostLinksSchema, planHostLinks,
   fingerprintCapability, getRunningApps, hubInstallSchema, ingestPackage, ingestSchema, installHubTemplate, parseRequest,
-  previewCdpTraffic, requirePackage, validateExposures, type CallRequest, type DeconstructProgress,
+  previewCdpTraffic, requirePackage, validateExposures, verifyPackage, verifyPackages, verifyRequestSchema, type CallRequest, type DeconstructProgress,
 } from "./runtime.js";
 import { SafetyGuard, type SafetyEvents, type SafetyGuardOptions } from "./safety-guard.js";
 
@@ -27,6 +27,7 @@ export interface DaemonOptions extends StateOptions, SafetyGuardOptions {
   port?: number;
   unixSocket?: boolean;
   mcp?: boolean | { port?: number };
+  openapi?: boolean | { port?: number; bearerToken?: string };
   studioDistDir?: string;
   cliLaunch?: ClientConfigOptions["cliLaunch"];
   driverContext?: Pick<DriverExecutionContext, "axProbeBinaryPath" | "cwd" | "timeoutMs">;
@@ -38,6 +39,7 @@ export interface DaemonHealth {
   packageCount: number;
   activeApprovals: number;
   mcpEndpoint?: string;
+  openapiEndpoint?: string;
 }
 
 export type DaemonEvent =
@@ -102,6 +104,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
   private tcp?: Server;
   private unix?: Server;
   private gateway?: McpGatewayServer;
+  private openapiGateway?: OpenApiGatewayServer;
   private discovery?: Awaited<ReturnType<typeof claimDiscovery>>;
   private starting?: Promise<this>;
   private closing?: Promise<void>;
@@ -110,13 +113,18 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
   private startedAt = performance.now();
   private boundPort?: number;
   private endpoint?: string;
+  private openapiUrl?: string;
 
   constructor(private readonly options: DaemonOptions = {}) {
     super();
     this.registry = new PackageRegistry({ ...options, validateSnapshot: validateExposures });
     this.safetyGuard = new SafetyGuard({ ...options, auditDbPath: undefined });
     this.registry.on("change", ({ action, packageId }, invalidateApprovals) => {
-      if (!this.stop.signal.aborted) this.gateway?.updatePackages(this.registry.list());
+      if (!this.stop.signal.aborted && (this.gateway || this.openapiGateway)) {
+        const packages = this.registry.list();
+        this.gateway?.updatePackages(packages);
+        this.openapiGateway?.updatePackages(packages);
+      }
       this.safetyGuard.invalidateStaleApprovals(packageId, invalidateApprovals === true);
       this.broadcast({ type: "package:updated", timestamp: new Date().toISOString(), action, packageId });
     });
@@ -130,6 +138,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
   get port(): number | undefined { return this.boundPort; }
   get url(): string | undefined { return this.port === undefined ? undefined : "http://127.0.0.1:" + this.port; }
   get mcpEndpoint(): string | undefined { return this.endpoint; }
+  get openapiEndpoint(): string | undefined { return this.openapiUrl; }
   get studioUrl(): string | undefined { return this.studioRoot && this.url ? this.url + "/" : undefined; }
   get unixSocketPath(): string | undefined { return this.unix?.listening ? socketPath(this.stateDir) : undefined; }
 
@@ -149,6 +158,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       ok: true, pid: process.pid, uptimeMs: Math.floor(performance.now() - this.startedAt),
       packageCount: this.registry.size, activeApprovals: this.safetyGuard.activeApprovals,
       ...(this.endpoint ? { mcpEndpoint: this.endpoint } : {}),
+      ...(this.openapiEndpoint ? { openapiEndpoint: this.openapiEndpoint } : {}),
     };
   }
 
@@ -250,7 +260,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
         return;
       }
     }
-    const parts = /^\/api\/(packages|skills|openapi|approvals|client-configs|doctor)\/([^/]+)(\/protocols)?$/.exec(path);
+    const parts = /^\/api\/(packages|skills|openapi|approvals|client-configs|doctor|verify)\/([^/]+)(\/protocols)?$/.exec(path);
     if (parts) {
       const [, collection, encoded, protocols] = parts;
       const id = decodeURIComponent(encoded);
@@ -274,6 +284,10 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
         if (!this.safetyGuard.resolveApproval(id, approve)) throw new DaemonRequestError(404, "Unknown pending approval");
         respond(res, 200, { resolved: true }); return;
       }
+      if (!protocols && collection === "verify" && method === "POST") {
+        const body = parseRequest(verifyRequestSchema, await requestJson(req, true));
+        respond(res, 200, await verifyPackage(this.registry, id, body, context)); return;
+      }
       if (!protocols && method === "GET") {
         if (collection === "doctor") { respond(res, 200, await doctorPackage(this.registry, id, context)); return; }
         if (collection === "skills") { respond(res, 200, exportSkillMarkdown(requirePackage(this.registry, id)), "text/markdown"); return; }
@@ -291,6 +305,10 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       if (path === "/api/client-configs" && url.searchParams.get("all") === "true") { respond(res, 200, this.configs()); return; }
     }
     if (method === "POST") {
+      if (path === "/api/verify") {
+        const body = parseRequest(verifyRequestSchema, await requestJson(req, true));
+        respond(res, 200, await verifyPackages(this.registry, body, context)); return;
+      }
       if (path === "/api/host-links/plan") {
         const body = parseRequest(hostLinksSchema, await requestJson(req));
         respond(res, 200, planHostLinks(this.registry, body, this.options.cliLaunch)); return;
@@ -327,7 +345,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
   private configs(id?: string) {
     return generateClientConfigs({
       stateDir: this.stateDir, package: id ? requirePackage(this.registry, id) : undefined,
-      mcpEndpoint: this.endpoint, cliLaunch: this.options.cliLaunch,
+      mcpEndpoint: this.endpoint, openapiEndpoint: this.openapiEndpoint, cliLaunch: this.options.cliLaunch,
     });
   }
 
@@ -382,6 +400,17 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       });
       this.endpoint = (await this.gateway.listen(typeof this.options.mcp === "object" ? this.options.mcp : {})).url;
     }
+    if (this.options.openapi) {
+      const options = typeof this.options.openapi === "object" ? this.options.openapi : {};
+      this.openapiGateway = new OpenApiGatewayServer(this.registry.list(), {
+        qualifyOperationNames: true, bearerToken: options.bearerToken, context: this.context(),
+        executor: (pkg, capabilityId, args, ctx) => this.call({
+          packageId: pkg.id, capabilityId, args, protocol: "openapi", dryRun: ctx.dryRun,
+          expectedCapability: fingerprintCapability(pkg.capabilities.find(cap => cap.id === capabilityId)!, pkg, ctx.resolvePackage),
+        }, ctx.signal),
+      });
+      this.openapiUrl = (await this.openapiGateway.listen(options)).url;
+    }
     this.startedAt = performance.now();
     await this.discovery.publish(address.port, !!this.unix);
     return this;
@@ -399,9 +428,10 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       clearInterval(this.heartbeat);
       for (const client of this.sockets.clients) client.terminate();
       await Promise.allSettled([
-        closeServer(this.tcp), closeServer(this.unix), this.gateway?.close(),
+        closeServer(this.tcp), closeServer(this.unix), this.gateway?.close(), this.openapiGateway?.close(),
         new Promise<void>(done => this.sockets.close(() => done())),
       ]);
+      this.openapiUrl = undefined;
       await Promise.allSettled(this.jobs);
       try { await Promise.all([this.dispatcher.close(), audit]); }
       finally { await this.discovery?.close(); }

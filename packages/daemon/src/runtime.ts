@@ -3,8 +3,8 @@ import { readFile, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { z } from "zod";
 import { exportStandalonePackage } from "@everything-connect/codegen";
-import { captureCdpHttpTraces, deconstructTarget, verifyPackageHealth, type DeconstructOptions, type DeconstructResult,
-  type PackageHealthOptions, type PackageHealthReport, type PackageHealthStatus, type ProbeStatus } from "@everything-connect/deconstructor";
+import { captureCdpHttpTraces, deconstructTarget, verifyPackageContracts, verifyPackageHealth, type DeconstructOptions, type DeconstructResult,
+  type PackageHealthOptions, type PackageHealthReport, type PackageHealthStatus, type PackageVerificationReport, type ProbeStatus } from "@everything-connect/deconstructor";
 import { DriverDispatcher, responseText, runAxProbe, type DriverExecutionContext, type DriverExecutionResult, type RunningApp } from "@everything-connect/drivers";
 import { errorMessage, resolvePipelinePackages, type Capability, type ConnectPackage, type EvidenceLayer, type Inputs } from "@everything-connect/ir";
 import { applyHostProjectLinks, gatewayCommands, getHubTemplate, ingestAcp, ingestCli, ingestMcp, ingestOpenApi,
@@ -27,15 +27,15 @@ export const ingestSchema = z.discriminatedUnion("kind", [
 export const deconstructSchema = z.strictObject({
   appPath: text, pid: z.number().int().min(1).max(2 ** 31 - 1).optional(),
   cdpPort: z.number().int().min(1).max(65535).optional(), registerDraft: z.boolean().optional(),
-  requestId: z.uuid().optional(), sqlitePaths: z.array(filePath).max(16).optional(),
+  requestId: z.uuid().optional(), sqlitePaths: z.array(filePath).max(16).optional(), plistPaths: z.array(filePath).max(16).optional(),
 });
 export const callSchema = z.strictObject({
   packageId: text, capabilityId: text, args: z.record(z.string(), z.json()).optional(),
   dryRun: z.boolean().optional(), approveDestructive: z.boolean().optional(),
-  protocol: z.enum(["cli", "mcp", "acp", "http", "studio"]).optional(),
+  protocol: z.enum(["cli", "mcp", "acp", "openapi", "http", "studio"]).optional(),
   expectedCapability: z.string().regex(/^[0-9a-f]{64}$/).optional(),
 });
-export const exposureSchema = z.strictObject({ cli: z.boolean().optional(), mcp: z.boolean().optional(), acp: z.boolean().optional() });
+export const exposureSchema = z.strictObject({ cli: z.boolean().optional(), mcp: z.boolean().optional(), acp: z.boolean().optional(), openapi: z.boolean().optional() });
 export const hubInstallSchema = z.strictObject({
   templateId: z.string().min(1).max(128), id: z.string().min(1).max(128).optional(),
   name: z.string().trim().min(1).max(256).optional(), cwd: filePath.optional(), dbPath: filePath.optional(),
@@ -47,8 +47,9 @@ export const cdpPreviewSchema = z.strictObject({
   maxRequests: z.number().int().min(1).max(500).optional(),
 });
 export const exportSchema = z.strictObject({
-  packageId: text, outDir: text, target: z.enum(["cli", "mcp", "acp", "all"]),
+  packageId: text, outDir: text, target: z.enum(["cli", "mcp", "acp", "openapi", "all"]),
 });
+export const verifyRequestSchema = z.strictObject({ liveReadOnly: z.boolean().optional() });
 export const auditFilterSchema = z.strictObject({
   packageId: text.max(128).optional(),
   protocol: callSchema.shape.protocol,
@@ -67,6 +68,8 @@ export const applyHostLinksSchema = hostLinksSchema.extend({
 export type HostLinksRequest = z.input<typeof hostLinksSchema>;
 export type ApplyHostLinksRequest = z.input<typeof applyHostLinksSchema>;
 export interface DoctorReport { status: PackageHealthStatus; packages: PackageHealthReport[] }
+export interface VerifyReport { status: PackageVerificationReport["status"]; packages: PackageVerificationReport[] }
+export type VerifyRequest = z.input<typeof verifyRequestSchema>;
 export type IngestRequest = z.input<typeof ingestSchema>;
 export type DeconstructRequest = z.input<typeof deconstructSchema>;
 export type HubInstallRequest = z.input<typeof hubInstallSchema>;
@@ -107,6 +110,7 @@ export function requirePackage(registry: PackageRegistry, id: string): ConnectPa
 export function validateExposures(packages: readonly ConnectPackage[]): void {
   gatewayCommands(packages, "mcp", true);
   gatewayCommands(packages, "acp");
+  gatewayCommands(packages, "openapi", true);
 }
 
 export async function doctorPackages(registry: PackageRegistry, options?: PackageHealthOptions, signal?: AbortSignal): Promise<DoctorReport> {
@@ -122,6 +126,25 @@ export async function doctorPackages(registry: PackageRegistry, options?: Packag
 
 export function doctorPackage(registry: PackageRegistry, id: string, options?: PackageHealthOptions): Promise<PackageHealthReport> {
   return verifyPackageHealth(requirePackage(registry, id), { ...options, packages: registry.list() });
+}
+
+export async function verifyPackages(registry: PackageRegistry, request?: VerifyRequest, context?: DriverExecutionContext,
+  signal = context?.signal): Promise<VerifyReport> {
+  const { liveReadOnly } = parseRequest(verifyRequestSchema, request === undefined ? {} : request);
+  const catalog = registry.list();
+  const packages: PackageVerificationReport[] = [];
+  signal?.throwIfAborted();
+  for (const pkg of catalog) {
+    packages.push(await verifyPackageContracts(pkg, { ...context, packages: catalog, liveReadOnly, signal }));
+  }
+  return { status: packages.some(pkg => pkg.status === "failed") ? "failed" :
+    packages.some(pkg => pkg.status === "partial") ? "partial" : "passed", packages };
+}
+
+export async function verifyPackage(registry: PackageRegistry, id: string, request?: VerifyRequest,
+  context?: DriverExecutionContext): Promise<PackageVerificationReport> {
+  const { liveReadOnly } = parseRequest(verifyRequestSchema, request === undefined ? {} : request);
+  return verifyPackageContracts(requirePackage(registry, id), { ...context, packages: registry.list(), liveReadOnly });
 }
 
 export function planHostLinks(registry: PackageRegistry, value: HostLinksRequest, cliLaunch?: ClientConfigOptions["cliLaunch"]) {
@@ -183,7 +206,7 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
     throw new DaemonRequestError(409, "Capability changed; refresh its definition before calling it");
   }
   const exposed = (value: ConnectPackage) =>
-    protocol === "http" || protocol === "studio" || value.exposedProtocols[protocol];
+    protocol === "http" || protocol === "studio" || Boolean(value.exposedProtocols[protocol]);
   if (!exposed(pkg)) throw new DaemonRequestError(403, protocol.toUpperCase() + " exposure is disabled for " + pkg.id);
   const currentPackage = () => {
     const current = registry.get(pkg.id);
@@ -252,6 +275,7 @@ export async function deconstructPackage(registry: PackageRegistry, value: Decon
   const options: DeconstructOptions = {
     appPath, pid: request.pid, cdpPort: request.cdpPort, axProbeBinaryPath: context.axProbeBinaryPath,
     sqlitePaths: request.sqlitePaths?.map(path => resolve(cwd, path)),
+    plistPaths: request.plistPaths?.map(path => resolve(cwd, path)),
     timeoutMs: context.timeoutMs, signal: context.signal,
     onProbeProgress: (layer, status, report) => progress?.({ id, appPath, stage: "probe", layer, status,
       ...(report && { summary: { count: report.capabilities.length, capabilities: report.capabilities.slice(0, 4)

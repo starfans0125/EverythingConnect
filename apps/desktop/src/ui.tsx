@@ -12,7 +12,7 @@ export const sourceMeta: Record<ConnectPackage["sourceType"], { label: string; i
   openapi: { label: "OpenAPI 规范", icon: FileJson2, tone: "cyan" },
   custom: { label: "自定义连接包", icon: Boxes, tone: "violet" },
 };
-export const protocols = ["cli", "mcp", "acp"] as const;
+export const protocols = ["cli", "mcp", "acp", "openapi"] as const;
 export const safetyLabels: Record<SafetyLevel, string> = { "read-only": "只读", mutating: "有状态变更", destructive: "高危" };
 export const safetyTone: Record<SafetyLevel, string> = { "read-only": "mint", mutating: "amber", destructive: "red" };
 export const time = (value: string) => new Date(value).toLocaleTimeString("zh-CN", { hour12: false });
@@ -23,6 +23,7 @@ export function Badge({ children, tone = "", dot = false }: { children: ReactNod
 
 export function DriverBadge({ driver }: { driver: DriverBinding["type"] }) {
   if (driver === "sqlite") return <Badge tone="mint"><Database size={13} />SQLite</Badge>;
+  if (driver === "plist") return <Badge tone="cyan">Plist</Badge>;
   if (driver === "l4-hook") return <Badge tone="amber"><Binary size={13} />L4 Hook</Badge>;
   if (driver === "pipeline") return <Badge tone="violet"><Workflow size={13} />流水线</Badge>;
   return <Badge>{driver}</Badge>;
@@ -33,6 +34,15 @@ export function HealthBadge({ status }: { status: PackageHealthStatus }) {
     healthy: { label: "健康", tone: "mint" },
     degraded: { label: "降级", tone: "amber" },
     broken: { label: "失效", tone: "red" },
+  }[status];
+  return <Badge dot tone={tone}>{label}</Badge>;
+}
+
+export function VerifyBadge({ status }: { status: "passed" | "partial" | "failed" }) {
+  const { label, tone } = {
+    passed: { label: "通过", tone: "mint" },
+    partial: { label: "部分跳过", tone: "amber" },
+    failed: { label: "未通过", tone: "red" },
   }[status];
   return <Badge dot tone={tone}>{label}</Badge>;
 }

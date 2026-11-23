@@ -12,11 +12,44 @@ export const EvidenceLayerSchema = z.enum([
 const text = z.string().min(1);
 const strings = z.record(z.string(), z.string());
 const identifier = text.regex(/^[A-Za-z0-9_.-]+$/);
+const forbiddenPathKeys = new Set(["__proto__", "constructor", "prototype"]);
+export function isSafePathKey(key: string): boolean {
+  return key.length > 0 && !forbiddenPathKeys.has(key);
+}
+
+export function assertSafeJsonKeys(value: unknown): void {
+  const pending = [value];
+  const seen = new WeakSet<object>();
+  while (pending.length) {
+    const current = pending.pop();
+    if (current === null || typeof current !== "object" || seen.has(current)) continue;
+    seen.add(current);
+    for (const key of Object.keys(current)) {
+      if (forbiddenPathKeys.has(key)) throw new Error("Unsafe JSON key: " + key);
+      pending.push(Object.getOwnPropertyDescriptor(current, key)?.value);
+    }
+  }
+}
 export const EvidenceSchema = z.strictObject({
   layer: EvidenceLayerSchema, source: text, locator: text,
   confidence: z.number().min(0).max(1), verifiedAt: z.iso.datetime({ offset: true }).optional(),
   notes: z.string().optional(),
 });
+
+export const PipelineConditionSchema = z.strictObject({
+  path: text.max(512),
+  exists: z.boolean().optional(), equals: z.json().optional(), notEquals: z.json().optional(),
+  gt: z.number().finite().optional(), lt: z.number().finite().optional(), in: z.array(z.json()).max(100).optional(),
+}).superRefine((cond, ctx) => {
+  if (cond.path.split(".").some(part => !isSafePathKey(part))) {
+    ctx.addIssue({ code: "custom", path: ["path"], message: "Unsafe pipeline condition path" });
+  }
+  if (cond.exists === undefined && cond.equals === undefined && cond.notEquals === undefined &&
+      cond.gt === undefined && cond.lt === undefined && cond.in === undefined) {
+    ctx.addIssue({ code: "custom", path: [], message: "Pipeline step condition requires at least one operator" });
+  }
+});
+export type PipelineCondition = z.infer<typeof PipelineConditionSchema>;
 
 export const DriverBindingSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("exec"), binary: text, argsTemplate: z.array(z.string()),
@@ -38,14 +71,18 @@ export const DriverBindingSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("script"), entryFile: text, exportFunction: text.optional() }),
   z.strictObject({ type: z.literal("sqlite"), dbPath: text, sql: text.max(65_536),
     params: z.array(text).max(999).optional(), mode: z.enum(["read-only", "read-write"]).default("read-only").optional() }),
+  z.strictObject({ type: z.literal("plist"), plistPath: text,
+    operation: z.enum(["read", "get", "set", "delete"]).optional(), keyPath: text.max(1024).optional(),
+    valueParam: identifier.optional(), valueType: z.enum(["string", "integer", "number", "boolean", "json"]).optional(),
+    mode: z.enum(["read-only", "read-write"]).optional() }),
   z.strictObject({ type: z.literal("l4-hook"), pluginId: text, symbolOrOffset: text,
     signature: z.record(z.string(), z.json()).optional() }),
   z.strictObject({ type: z.literal("pipeline"), steps: z.array(z.strictObject({
     id: identifier, packageId: identifier.optional(), capabilityId: identifier, argsTemplate: z.record(z.string(), z.json()).optional(),
-  })).min(1).max(16) }),
+    when: PipelineConditionSchema.optional(),
+  })).min(1).max(16), outputTemplate: z.json().optional() }),
 ]);
 
-const forbiddenPathKeys = new Set(["__proto__", "constructor", "prototype"]);
 const safetyRank = { "read-only": 0, mutating: 1, destructive: 2 } as const;
 
 export const JsonSchemaObjectSchema = z.record(z.string(), z.json());
@@ -58,6 +95,20 @@ export const CapabilitySchema = z.strictObject({
     ctx.addIssue({ code: "custom", path: ["binding", "mode"],
       message: "Read-only capabilities cannot open SQLite in read-write mode" });
   }
+  const binding = cap.binding;
+  if (binding.type === "plist") {
+    const issue = (key: string, message: string) => ctx.addIssue({ code: "custom", path: ["binding", key], message });
+    const writes = binding.operation === "set" || binding.operation === "delete";
+    if (cap.safetyLevel === "read-only" && (binding.mode === "read-write" || writes)) {
+      issue("mode", "Read-only capabilities cannot use a write-enabled plist binding");
+    }
+    if (binding.keyPath !== undefined && binding.keyPath.split(".").some(part => !isSafePathKey(part))) {
+      issue("keyPath", "Unsafe plist key path");
+    }
+    if ((writes || binding.operation === "get") && binding.keyPath === undefined) issue("keyPath", "A plist key path is required");
+    if (writes && binding.mode !== "read-write") issue("mode", "Writing a plist requires read-write mode");
+    if (binding.operation === "set" && !binding.valueParam) issue("valueParam", "Setting a plist value requires valueParam");
+  }
 });
 export const ConnectPackageSchema = z.strictObject({
   irVersion: z.literal("1.0"), id: identifier, name: text, version: text, description: z.string(),
@@ -65,7 +116,7 @@ export const ConnectPackageSchema = z.strictObject({
   targetApp: z.strictObject({ appPath: text.optional(), bundleId: text.optional(),
     executablePath: text.optional() }).optional(),
   sessionStrategy: z.enum(["stateless", "daemon-pooled"]),
-  exposedProtocols: z.strictObject({ cli: z.boolean(), mcp: z.boolean(), acp: z.boolean() }),
+  exposedProtocols: z.strictObject({ cli: z.boolean(), mcp: z.boolean(), acp: z.boolean(), openapi: z.boolean().optional() }),
   capabilities: z.array(CapabilitySchema),
 }).superRefine((pkg, ctx) => {
   const seen = new Set<string>();
@@ -240,6 +291,7 @@ function validator(schema: JsonSchema): ValidateFunction {
 }
 
 export function validateConnectPackage(value: unknown): ConnectPackage {
+  assertSafeJsonKeys(value);
   const pkg = ConnectPackageSchema.parse(value);
   for (const cap of pkg.capabilities) {
     try {
@@ -261,6 +313,7 @@ export function serializeConnectPackage(pkg: ConnectPackage, format: "yaml" | "j
 }
 
 export function validateCapabilityInput(capability: Pick<Capability, "inputSchema">, input: unknown): Inputs {
+  assertSafeJsonKeys(input);
   const value = JsonSchemaObjectSchema.parse(input);
   const validate = validator(capability.inputSchema);
   if (!validate(value)) {
@@ -271,6 +324,14 @@ export function validateCapabilityInput(capability: Pick<Capability, "inputSchem
   return value;
 }
 
+export function validateCapabilityOutput(capability: Pick<Capability, "outputSchema">, output: unknown): void {
+  if (!capability.outputSchema) return;
+  assertSafeJsonKeys(output);
+  const validate = validator(capability.outputSchema);
+  if (!validate(output)) throw new Error("Invalid capability output: " + validate.errors?.map(e =>
+    (e.instancePath || "/") + " " + e.message).join("; "));
+}
+
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -279,8 +340,10 @@ const token = /\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g;
 const wholeToken = /^\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}$/;
 const optionalArgToken = /^\{\{\?([A-Za-z0-9_.-]+)\}\}$/;
 export function inputValue(input: Inputs, key: string): unknown {
-  if (!Object.hasOwn(input, key) || input[key] === undefined) throw new Error("Missing template parameter: " + key);
-  return input[key];
+  if (forbiddenPathKeys.has(key)) throw new Error("Unsafe template parameter: " + key);
+  const value = Object.getOwnPropertyDescriptor(input, key)?.value;
+  if (value === undefined) throw new Error("Missing template parameter: " + key);
+  return value;
 }
 export function scalarText(value: unknown): string {
   if (typeof value === "string" || typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))) {
@@ -306,35 +369,38 @@ export function interpolateValue(template: unknown, params: Inputs): unknown {
   return template;
 }
 
-export function resolvePipelineStepArgs(template: Binding<"pipeline">["steps"][number]["argsTemplate"],
-  input: Inputs, stepOutputs: Readonly<Inputs>, preview?: {
-    stepOutput(reference: string): string;
-    isPlaceholder(value: unknown): boolean;
-  }): Inputs {
-  const own = (value: unknown, key: string): unknown =>
-    value !== null && typeof value === "object" ? Object.getOwnPropertyDescriptor(value, key)?.value : undefined;
-  const lookup = (reference: string): unknown => {
-    const path = reference.split(".");
-    if (path.some(key => !key || forbiddenPathKeys.has(key))) throw new Error("Unsafe pipeline template path: " + reference);
-    let value: unknown;
-    if (path[0] === "steps" && path.length > 1) {
-      const parts = path.slice(1);
-      // Prefer the longest known step ID, since IDs can contain dots.
-      for (let i = parts.length - 1; i > 0; i--) {
-        if (parts[i] !== "output") continue;
-        const id = parts.slice(0, i).join(".");
-        if (!Object.hasOwn(stepOutputs, id)) continue;
-        if (preview) return preview.stepOutput(reference);
-        value = parts.slice(i + 1).reduce<unknown>(own, own(stepOutputs, id));
-        break;
-      }
-    } else {
-      const keys = path[0] === "input" && path.length > 1 ? path.slice(1) : path;
-      const exact = own(input, keys.join("."));
-      value = exact === undefined ? keys.reduce<unknown>((current, key) =>
-        preview?.isPlaceholder(current) ? current : own(current, key), input) : exact;
+export interface PipelinePreview {
+  stepOutput(reference: string): string;
+  isPlaceholder(value: unknown): boolean;
+}
+
+const own = (value: unknown, key: string): unknown =>
+  value !== null && typeof value === "object" ? Object.getOwnPropertyDescriptor(value, key)?.value : undefined;
+
+function lookupPipelinePath(reference: string, input: Inputs, stepOutputs: Readonly<Inputs>, preview?: PipelinePreview): unknown {
+  const path = reference.split(".");
+  if (path.some(key => !isSafePathKey(key))) throw new Error("Unsafe pipeline template path: " + reference);
+  if (path[0] === "steps" && path.length > 1) {
+    // Prefer the longest known step ID, since IDs can contain dots.
+    for (let i = path.length - 1; i > 1; i--) {
+      if (path[i] !== "output") continue;
+      const id = path.slice(1, i).join(".");
+      if (!Object.hasOwn(stepOutputs, id)) continue;
+      return preview ? preview.stepOutput(reference) : path.slice(i + 1).reduce<unknown>(own, own(stepOutputs, id));
     }
+    return undefined;
+  }
+  const keys = path[0] === "input" && path.length > 1 ? path.slice(1) : path;
+  const exact = own(input, keys.join("."));
+  return exact === undefined ? keys.reduce<unknown>((current, key) =>
+    preview?.isPlaceholder(current) ? current : own(current, key), input) : exact;
+}
+
+export function resolvePipelineValue(template: unknown, input: Inputs, stepOutputs: Readonly<Inputs>, preview?: PipelinePreview): unknown {
+  const lookup = (reference: string): unknown => {
+    const value = lookupPipelinePath(reference, input, stepOutputs, preview);
     if (value === undefined) throw new Error("Missing pipeline template parameter: " + reference);
+    assertSafeJsonKeys(value);
     return value;
   };
   const render = (value: unknown): unknown => {
@@ -349,7 +415,37 @@ export function resolvePipelineStepArgs(template: Binding<"pipeline">["steps"][n
     }));
     return value;
   };
-  return render(template ?? {}) as Inputs;
+  return render(template);
+}
+
+export function resolvePipelineStepArgs(template: Binding<"pipeline">["steps"][number]["argsTemplate"],
+  input: Inputs, stepOutputs: Readonly<Inputs>, preview?: PipelinePreview): Inputs {
+  return resolvePipelineValue(template ?? {}, input, stepOutputs, preview) as Inputs;
+}
+
+function jsonEquals(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object" || Array.isArray(a) !== Array.isArray(b)) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every(key =>
+    !forbiddenPathKeys.has(key) && Object.hasOwn(b, key) && jsonEquals(own(a, key), own(b, key)));
+}
+
+export function evaluatePipelineCondition(condition: PipelineCondition, input: Inputs, stepOutputs: Readonly<Inputs>,
+  preview?: PipelinePreview): "matched" | "skipped" | "deferred" {
+  let deferred = false;
+  const value = lookupPipelinePath(condition.path, input, stepOutputs, preview && {
+    isPlaceholder: v => preview.isPlaceholder(v),
+    stepOutput: reference => { deferred = true; return preview.stepOutput(reference); },
+  });
+  if (deferred || preview?.isPlaceholder(value)) return "deferred";
+  const finite = typeof value === "number" && Number.isFinite(value);
+  return ((condition.exists === undefined || condition.exists === (value !== undefined)) &&
+    (condition.equals === undefined || jsonEquals(value, condition.equals)) &&
+    (condition.notEquals === undefined || !jsonEquals(value, condition.notEquals)) &&
+    (condition.gt === undefined || (finite && value > condition.gt)) &&
+    (condition.lt === undefined || (finite && value < condition.lt)) &&
+    (condition.in === undefined || condition.in.some(item => jsonEquals(value, item)))) ? "matched" : "skipped";
 }
 
 const flagPattern = /^(?:--[A-Za-z0-9][A-Za-z0-9_.-]*|-[A-Za-z0-9])$/;

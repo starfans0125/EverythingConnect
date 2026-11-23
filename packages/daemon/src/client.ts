@@ -1,6 +1,6 @@
 import { request as httpRequest } from "node:http";
 import { WebSocket } from "ws";
-import type { PackageHealthReport } from "@everything-connect/deconstructor";
+import type { PackageHealthReport, PackageVerificationReport } from "@everything-connect/deconstructor";
 import { DriverDispatcher, type DriverExecutionContext, type DriverExecutionResult } from "@everything-connect/drivers";
 import type { ConnectPackage } from "@everything-connect/ir";
 import { exportOpenApiSpec, exportSkillMarkdown, listHubTemplates, type HostProjectLinkPlan, type HostProjectLinkResult, type HubTemplate } from "@everything-connect/transpilers";
@@ -10,10 +10,10 @@ import { maxRequestBytes } from "./http.js";
 import { DaemonRequestError, hasCode, PackageRegistry, type ProtocolExposure, type StateOptions } from "./registry.js";
 import {
   applyHostLinks, auditFilterSchema, callCapability, deconstructPackage, doctorPackage, doctorPackages, exportPackage,
-  getRunningApps, ingestPackage, parseRequest, planHostLinks, requirePackage, validateExposures,
+  getRunningApps, ingestPackage, parseRequest, planHostLinks, requirePackage, validateExposures, verifyPackage, verifyPackages,
   type ApplyHostLinksRequest, type DoctorReport, type HostLinksRequest,
   type CallRequest, type CdpPreviewRequest, type CdpTrafficPreview, type DeconstructRequest, type ExportRequest,
-  type HubInstallRequest, type IngestRequest,
+  type HubInstallRequest, type IngestRequest, type VerifyReport, type VerifyRequest,
 } from "./runtime.js";
 import { SafetyGuard, type AuditFilter, type AuditSnapshot, type DestructivePolicy } from "./safety-guard.js";
 import type { DaemonEvent, DaemonHealth } from "./server.js";
@@ -177,6 +177,16 @@ export class DaemonClient {
 
   doctorPackage(id: string): Promise<PackageHealthReport> {
     return this.apply(idPath("doctor", id), {}, () => doctorPackage(this.registry, id, this.options.driverContext));
+  }
+
+  verify(body?: VerifyRequest): Promise<VerifyReport> {
+    return this.apply("/api/verify", { method: "POST", body }, () =>
+      verifyPackages(this.registry, body, { ...this.options.driverContext, signal: this.stop.signal }));
+  }
+
+  verifyPackage(id: string, body?: VerifyRequest): Promise<PackageVerificationReport> {
+    return this.apply(idPath("verify", id), { method: "POST", body }, () =>
+      verifyPackage(this.registry, id, body, { ...this.options.driverContext, signal: this.stop.signal }));
   }
 
   planHostLinks(body: HostLinksRequest): Promise<HostProjectLinkPlan> {

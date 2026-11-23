@@ -1,9 +1,10 @@
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { realpath } from "node:fs/promises";
 import { XMLParser, XMLValidator } from "fast-xml-parser";
 import { capabilityId, emptyInput, errorMessage, type Capability, type Evidence, type JsonSchema } from "@everything-connect/ir";
-import { deadline, inspectSqliteDatabase, quoteAppleScript, runAxProbe, runFile, sqliteTableCapabilities, untilAborted,
-  type AxNode, type DriverExecutionContext, type RunningApp, type SqliteSchemaReport } from "@everything-connect/drivers";
+import { deadline, inspectPlistFile, inspectSqliteDatabase, isValidAxSelector, plistCapabilities, PlistDriver, quoteAppleScript,
+  runAxProbe, runFile, sqliteTableCapabilities, untilAborted,
+  type AxNode, type DriverExecutionContext, type PlistSchemaReport, type RunningApp, type SqliteSchemaReport } from "@everything-connect/drivers";
 import { evidence, type AppTarget, type DeconstructOptions, type ProbeReport } from "./model.js";
 import { inspectAppEntitlements, type AppEntitlements } from "./entitlements.js";
 import { inspectAutomationHints, inspectObjCMetadata, inspectOptionalBinaryFormat, listEmbeddedHelperBinaries,
@@ -19,8 +20,7 @@ const ctx = (opts: DeconstructOptions) => ({ axProbeBinaryPath: opts.axProbeBina
   timeoutMs: opts.timeoutMs ?? 8_000, signal: opts.signal });
 
 export async function readAppInfoPlist(plist: string, context: DriverExecutionContext): Promise<Obj> {
-  if (await realpath(plist) !== plist) throw new Error("Symbolic Info.plist paths are not inspected");
-  const result = await runFile("/usr/bin/plutil", ["-convert", "json", "-o", "-", plist], context);
+  const result = await new PlistDriver().execute({ type: "plist", plistPath: plist }, {}, context);
   if (!result.ok) throw new Error(result.error);
   return asObj(result.output);
 }
@@ -90,6 +90,7 @@ function scriptCapability(command: ScriptCommand, appPath: string): Capability |
 export interface SystemData {
   schemes: string[]; scriptingCommands: ScriptCommand[]; listeningPorts: number[];
   entitlements?: AppEntitlements; sqliteDatabases?: SqliteSchemaReport[];
+  plistFiles?: PlistSchemaReport[];
 }
 export class L1SystemProbe {
   async run(target: AppTarget, options: DeconstructOptions): Promise<ProbeReport<SystemData>> {
@@ -102,6 +103,7 @@ export class L1SystemProbe {
         options.signal?.throwIfAborted();
         try {
           const canonical = await realpath(path);
+          if (canonical !== resolve(path)) throw new Error("Symbolic SQLite paths are not allowed");
           if (seen.has(canonical)) continue;
           seen.add(canonical);
           const schema = inspectSqliteDatabase(canonical);
@@ -111,13 +113,28 @@ export class L1SystemProbe {
         } catch (error) { report.diagnostics.push("SQLite schema: " + errorMessage(error)); }
       }
     }
+    if (options.plistPaths?.length) {
+      data.plistFiles = [];
+      for (const path of new Set(options.plistPaths.map(path => resolve(path)))) {
+        options.signal?.throwIfAborted();
+        try {
+          const schema = await inspectPlistFile(path, ctx(options));
+          data.plistFiles.push(schema);
+          report.capabilities.push(...plistCapabilities(schema));
+          if (schema.truncated) report.diagnostics.push("Plist schema budget reached: " + path);
+        } catch (error) {
+          options.signal?.throwIfAborted();
+          report.diagnostics.push("Plist schema: " + errorMessage(error));
+        }
+      }
+    }
     if (process.platform !== "darwin" || !target.appPath.toLowerCase().endsWith(".app")) {
       const directMachO = process.platform === "darwin" && target.executablePath === target.appPath;
       if (directMachO) {
         try { data.entitlements = await inspectAppEntitlements(target.appPath, ctx(options)); }
         catch (error) { report.diagnostics.push("Entitlements: " + errorMessage(error)); }
       }
-      if (directMachO || options.sqlitePaths?.length) report.status = report.diagnostics.length ? "partial" : "ok";
+      if (directMachO || options.sqlitePaths?.length || options.plistPaths?.length) report.status = report.diagnostics.length ? "partial" : "ok";
       else {
         report.status = "skipped";
         report.diagnostics.push("System metadata requires a macOS .app bundle");
@@ -189,6 +206,31 @@ export class L1SystemProbe {
   }
 }
 
+const editableAxRoles = new Set(["AXTextField", "AXSearchField", "AXTextArea", "AXComboBox"]);
+const readableAxRoles = new Set(["AXTextField", "AXSearchField", "AXTextArea", "AXStaticText"]);
+export function axNodeCapabilities(node: AxNode, bundleId: string): Capability[] {
+  const name = node.title || node.identifier || node.descriptionText;
+  if (!name || !isValidAxSelector(node.selectorPath)) return [];
+  const create = (prefix: string, action: string, safetyLevel: Capability["safetyLevel"], inputSchema = emptyInput): Capability => ({
+    id: prefix + key(name), name, description: action + " on the observed " + node.role + ".",
+    safetyLevel, inputSchema,
+    binding: { type: "os-ax", bundleId, selectorPath: node.selectorPath, action,
+      ...(action === "AXSetValue" ? { valueParam: "value" } : {}) },
+    evidence: [evidence("L3-UI-AX", bundleId, node.selectorPath, 0.75, "Observed element; UI state and selector may change")],
+  });
+  const caps: Capability[] = [];
+  if ((node.title || node.identifier) && ["AXMenuItem", "AXButton"].includes(node.role) && node.actions?.includes("AXPress")) {
+    caps.push(create("ax-", "AXPress", "destructive"));
+  }
+  if (/secure[\s_-]*(?:text|field|entry)|pass[\s_-]*(?:word|code)/i.test(
+    [node.role, node.subrole, node.descriptionText, node.title, node.identifier].join(" "))) return caps;
+  if (editableAxRoles.has(node.role)) caps.push(create("ax-set-", "AXSetValue", "mutating", {
+    type: "object", properties: { value: { type: "string" } }, required: ["value"], additionalProperties: false,
+  }));
+  if ((node.identifier || node.title) && readableAxRoles.has(node.role)) caps.push(create("ax-read-", "AXReadValue", "read-only"));
+  return caps;
+}
+
 export class L3AxProbe {
   async run(target: AppTarget, options: DeconstructOptions): Promise<ProbeReport<{ trusted?: boolean; pid?: number; nodes: number }>> {
     const data: { trusted?: boolean; pid?: number; nodes: number } = { nodes: 0 };
@@ -222,14 +264,8 @@ export class L3AxProbe {
         for (let i = 0; i < queue.length; i++) {
           const node = queue[i];
           queue.push(...node.children);
-          const name = node.title ?? node.identifier;
-          if (!name || !["AXMenuItem", "AXButton"].includes(node.role) || !node.actions.includes("AXPress")) continue;
-          report.capabilities.push({
-            id: "ax-" + key(name), name, description: "Press the observed " + node.role + ".",
-            safetyLevel: "destructive", inputSchema: emptyInput,
-            binding: { type: "os-ax", bundleId: target.bundleId, selectorPath: node.selectorPath, action: "AXPress" },
-            evidence: [evidence("L3-UI-AX", target.bundleId, node.selectorPath, 0.75, "Observed action; UI state and selector may change")],
-          });
+          const available = 120 - report.capabilities.length;
+          if (available > 0) report.capabilities.push(...axNodeCapabilities(node, target.bundleId).slice(0, available));
         }
         data.nodes = queue.length;
         report.status = queue.length >= (options.axMaxNodes ?? 600) ? "partial" : "ok";

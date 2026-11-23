@@ -5,7 +5,7 @@ import type { DriverExecutionResult } from "@everything-connect/drivers";
 import { errorMessage, validateCapabilityInput, type Capability, type Evidence, type Inputs, type SafetyLevel } from "@everything-connect/ir";
 import { AuditStore } from "./audit-store.js";
 
-export type CallProtocol = "cli" | "mcp" | "acp" | "http" | "studio";
+export type CallProtocol = "cli" | "mcp" | "acp" | "openapi" | "http" | "studio";
 export type DestructivePolicy = "prompt" | "allow" | "deny";
 export interface AuditEntry {
   id: string;

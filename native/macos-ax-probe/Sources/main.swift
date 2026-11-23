@@ -36,17 +36,30 @@ func printJSON<T: Codable>(_ value: T) {
     }
 }
 
-func getAttrString(_ element: AXUIElement, _ attr: String) -> String? {
+func getAttribute(_ element: AXUIElement, _ attr: String) -> CFTypeRef? {
     var value: CFTypeRef?
     let err = AXUIElementCopyAttributeValue(element, attr as CFString, &value)
-    guard err == .success, let unwrapped = value else { return nil }
+    return err == .success ? value : nil
+}
+
+func getAttrString(_ element: AXUIElement, _ attr: String, limit: Int? = 160) -> String? {
+    guard let unwrapped = getAttribute(element, attr) else { return nil }
     if let str = unwrapped as? String {
-        return str.isEmpty ? nil : String(str.prefix(160))
+        return str.isEmpty ? nil : limit.map { String(str.prefix($0)) } ?? str
     }
     if let num = unwrapped as? NSNumber {
         return num.stringValue
     }
     return nil
+}
+
+func isSecureField(_ element: AXUIElement) -> Bool {
+    getAttrString(element, kAXSubroleAttribute) == "AXSecureTextField" ||
+        getAttrString(element, kAXRoleAttribute) == "AXSecureTextField"
+}
+
+func safeSelectorValue(_ value: String) -> Bool {
+    !value.isEmpty && !value.unicodeScalars.contains { "/'\n\r\0".unicodeScalars.contains($0) }
 }
 
 func getActions(_ element: AXUIElement) -> [String] {
@@ -64,36 +77,41 @@ func getChildren(_ element: AXUIElement) -> [AXUIElement] {
 }
 
 func dumpElement(_ element: AXUIElement, pathPrefix: String, depth: Int, maxDepth: Int, includeValues: Bool, nodeBudget: inout Int) -> AXNodeInfo? {
-    if nodeBudget <= 0 { return nil }
+    if nodeBudget <= 0 || isSecureField(element) { return nil }
     nodeBudget -= 1
 
     let role = getAttrString(element, kAXRoleAttribute) ?? "AXUnknown"
     let title = getAttrString(element, kAXTitleAttribute)
     let desc = getAttrString(element, kAXDescriptionAttribute)
     let ident = getAttrString(element, kAXIdentifierAttribute)
-    let isSecure = getAttrString(element, kAXSubroleAttribute) == "AXSecureTextField"
-    let valPreview = includeValues && !isSecure ? getAttrString(element, kAXValueAttribute) : nil
+    let valPreview = includeValues ? getAttrString(element, kAXValueAttribute) : nil
     let actions = getActions(element)
 
     var childNodes: [AXNodeInfo] = []
     if depth < maxDepth && nodeBudget > 0 {
         let rawChildren = getChildren(element).map { child in
-            (child, getAttrString(child, kAXRoleAttribute) ?? "AXUnknown", getAttrString(child, kAXIdentifierAttribute))
+            (child, getAttrString(child, kAXRoleAttribute) ?? "AXUnknown",
+             getAttrString(child, kAXIdentifierAttribute, limit: nil), getAttrString(child, kAXTitleAttribute, limit: nil))
         }
         var identifierCounts: [String: Int] = [:]
-        for (_, role, id) in rawChildren {
+        var titleCounts: [String: Int] = [:]
+        for (_, role, id, title) in rawChildren {
             if let id { identifierCounts[role + "\0" + id, default: 0] += 1 }
+            if let title { titleCounts[role + "\0" + title, default: 0] += 1 }
         }
         var roleCounters: [String: Int] = [:]
-        for (child, childRole, childIdent) in rawChildren {
+        for (child, childRole, childIdent, childTitle) in rawChildren {
             if nodeBudget <= 0 { break }
             let idx = roleCounters[childRole, default: 0]
             roleCounters[childRole] = idx + 1
 
             let segment: String
-            if let cid = childIdent, !cid.contains("/") && !cid.contains("'"),
+            if let cid = childIdent, safeSelectorValue(cid),
                identifierCounts[childRole + "\0" + cid] == 1 {
                 segment = "\(childRole)[@id='\(cid)']"
+            } else if let title = childTitle, title.count <= 80, safeSelectorValue(title),
+                      titleCounts[childRole + "\0" + title] == 1 {
+                segment = "\(childRole)[@title='\(title)']"
             } else {
                 segment = "\(childRole)[\(idx)]"
             }
@@ -117,20 +135,22 @@ func dumpElement(_ element: AXUIElement, pathPrefix: String, depth: Int, maxDept
 }
 
 func resolveSelector(root: AXUIElement, selector: String) -> AXUIElement? {
-    var segments = selector.split(separator: "/").map(String.init)
-    guard let first = segments.first else { return nil }
+    var segments = selector.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+    guard let first = segments.first, !segments.contains("") else { return nil }
     if first == getAttrString(root, kAXRoleAttribute) { segments.removeFirst() }
     var current = root
     for seg in segments {
         let children = getChildren(current)
-        if let idRange = seg.range(of: "[@id='"), seg.hasSuffix("']") {
-            let rolePart = String(seg[..<idRange.lowerBound])
-            let idStart = idRange.upperBound
-            let idEnd = seg.index(seg.endIndex, offsetBy: -2)
-            let targetId = String(seg[idStart..<idEnd])
+        let idRange = seg.range(of: "[@id='")
+        if let range = idRange ?? seg.range(of: "[@title='"), seg.hasSuffix("']"),
+           range.upperBound <= seg.index(seg.endIndex, offsetBy: -2) {
+            let rolePart = String(seg[..<range.lowerBound])
+            let value = String(seg[range.upperBound..<seg.index(seg.endIndex, offsetBy: -2)])
+            guard safeSelectorValue(value) else { return nil }
+            let attribute = idRange != nil ? kAXIdentifierAttribute : kAXTitleAttribute
             let matches = children.filter {
                 (getAttrString($0, kAXRoleAttribute) ?? "AXUnknown") == rolePart &&
-                getAttrString($0, kAXIdentifierAttribute) == targetId
+                getAttrString($0, attribute, limit: nil) == value
             }
             guard matches.count == 1 else { return nil }
             current = matches[0]
@@ -238,7 +258,24 @@ case "perform":
         printJSON(CommandResponse<[String: String]>(ok: false, error: "SELECTOR_NOT_FOUND: \(selector)", data: nil))
         exit(4)
     }
-    if action == "AXSetValue" {
+    if (action == "AXReadValue" || action == "AXSetValue") && isSecureField(targetEl) {
+        printJSON(CommandResponse<[String: String]>(ok: false, error: "AX_SECURE_FIELD_BLOCKED", data: nil))
+        exit(6)
+    }
+    if action == "AXReadValue" {
+        struct ReadValue: Codable {
+            let bundleId: String; let selector: String; let action: String
+            let role: String?; let title: String?; let descriptionText: String?; let identifier: String?
+            let enabled: Bool?; let value: String?
+        }
+        let value = getAttribute(targetEl, kAXValueAttribute)
+        printJSON(CommandResponse(ok: true, error: nil, data: ReadValue(bundleId: bundleId, selector: selector, action: action,
+            role: getAttrString(targetEl, kAXRoleAttribute), title: getAttrString(targetEl, kAXTitleAttribute),
+            descriptionText: getAttrString(targetEl, kAXDescriptionAttribute), identifier: getAttrString(targetEl, kAXIdentifierAttribute),
+            enabled: getAttribute(targetEl, kAXEnabledAttribute) as? Bool,
+            value: (value as? String).map { String($0.prefix(4096)) } ?? (value as? NSNumber)?.stringValue)))
+        break
+    } else if action == "AXSetValue" {
         guard let val = argValue("--value") else {
             printJSON(CommandResponse<[String: String]>(ok: false, error: "Missing --value for AXSetValue", data: nil))
             exit(1)
@@ -260,5 +297,5 @@ case "perform":
 
 default:
     struct HelpInfo: Codable { let commands: [String] }
-    printJSON(CommandResponse(ok: true, error: nil, data: HelpInfo(commands: ["check-permission [--prompt]", "list-apps", "dump --bundle-id <id> [--max-depth 5] [--max-nodes 400] [--include-values]", "perform --bundle-id <id> --selector <path> --action <act> [--value <v>]"])))
+    printJSON(CommandResponse(ok: true, error: nil, data: HelpInfo(commands: ["check-permission [--prompt]", "list-apps", "dump --bundle-id <id> [--max-depth 5] [--max-nodes 400] [--include-values]", "perform --bundle-id <id> --selector <path> --action AXReadValue|AXPress|AXSetValue [--value <v>]"])))
 }

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ArrowRight, Box, Boxes, Clipboard, Compass, Database, FileText, Folder, GitBranch, LoaderCircle, NotebookPen, Plug2, Radio, RefreshCw, Square } from "lucide-react";
 import type { CdpTrafficPreview } from "@everything-connect/daemon";
-import type { BinaryData, ProbeReport, SystemData } from "@everything-connect/deconstructor";
+import type { BinaryData, ElectronData, ElectronFinding, ProbeReport, SystemData } from "@everything-connect/deconstructor";
 import type { ConnectPackage } from "@everything-connect/ir";
 import type { HubTemplate, HubTemplateId } from "@everything-connect/transpilers";
 import { message } from "./api.js";
@@ -140,7 +140,42 @@ export function LabProbeDetails({ report }: { report: ProbeReport }) {
         <div className="lab-metadata">{db.tables.map(table => <dl className="lab-columns" key={table.name}><dt><code>{table.name}</code></dt>
           {table.columns.map(column => <dd key={column.name}><code>{column.name}</code><span className="muted">{column.type}{column.primaryKeyOrder > 0 ? " · 主键" : ""}</span></dd>)}</dl>)}</div>
       </details>)}
+      {data?.plistFiles?.map(file => <details className="details" key={file.plistPath}>
+        <summary>Plist 结构（{file.entryCount}{file.truncated ? "+" : ""}）</summary>
+        <p className="row wrap break-text"><code>{file.plistPath}</code><Badge>{file.format}</Badge></p>
+        {file.entries.length > 0 && <ul className="lab-metadata">{file.entries.map(({ keyPath, valueType }) =>
+          <li className="break-text" key={keyPath}><code>{keyPath}</code><span className="muted"> · {valueType}</span></li>)}</ul>}
+      </details>)}
     </>;
+  }
+  if (report.layer === "L2-ELECTRON") {
+    const data = report.data as ElectronData | null | undefined;
+    const findings = data?.findings ?? [];
+    const handlers = findings.filter(item => item.kind === "ipc-handle" || item.kind === "ipc-on");
+    const bridgeMethods = findings.flatMap(bridge => (bridge.methods ?? []).map(method => ({ bridge, method })));
+    if (!bridgeMethods.length && !handlers.length) return null;
+    const byChannel = new Map<string, ElectronFinding | null>();
+    for (const handler of handlers) if (handler.confidence >= 0.9) {
+      const key = handler.kind + ":" + handler.name;
+      byChannel.set(key, byChannel.has(key) ? null : handler);
+    }
+    return <details className="details"><summary>Electron 桥接与 IPC 签名</summary>
+      <ul className="lab-metadata">
+        {bridgeMethods.map(({ bridge, method }, index) => {
+          const kind = method.ipcMode === "send" ? "ipc-on" : "ipc-handle";
+          const handler = method.ipcChannel && byChannel.get(kind + ":" + method.ipcChannel);
+          const params = [...(method.params ?? []), ...(method.restParam ? ["..." + method.restParam] : [])];
+          return <li className="break-text" key={index}><code>{bridge.name}.{method.name}({params.join(", ")})</code>
+            {method.ipcChannel && <span className="muted"> → {method.ipcMode}: <code>{method.ipcChannel}</code>
+              {handler && <> · <code>{handler.file}:{handler.line}</code></>}</span>}
+          </li>;
+        })}
+        {handlers.map((handler, index) => <li className="break-text" key={"ipc:" + index}>
+          <code>ipcMain.{handler.kind === "ipc-handle" ? "handle" : "on"}: {handler.name}{handler.params && `(${handler.params.join(", ")})`}</code>
+          <span className="muted"> · <code>{handler.file}:{handler.line}</code></span>
+        </li>)}
+      </ul>
+    </details>;
   }
   if (report.layer !== "L4-BINARY") return null;
   const data = report.data as BinaryData | null | undefined;

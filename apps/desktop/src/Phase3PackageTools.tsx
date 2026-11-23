@@ -1,12 +1,12 @@
 import { useState, type FormEvent } from "react";
 import { Check, FileCode2, FolderOpen, ListChecks, LoaderCircle, Plus, Save, TriangleAlert, Workflow, X } from "lucide-react";
-import type { HostLinksRequest } from "@everything-connect/daemon";
+import type { HostLinksRequest, PackageVerificationReport } from "@everything-connect/daemon";
 import type { BinaryData, PackageHealthReport } from "@everything-connect/deconstructor";
 import type { Binding, Capability, ConnectPackage, SafetyLevel } from "@everything-connect/ir";
 import { parseStructuredDocument, stringifyStructuredDocument } from "@everything-connect/ir/document";
 import type { HostProjectLinkPlan, HostProjectLinkResult, HostProjectTarget } from "@everything-connect/transpilers";
 import { applyHostLinks, hostPlanDigest, json, message, planHostLinks } from "./api.js";
-import { Badge, CopyButton, DialogSurface, HealthBadge, time } from "./ui.js";
+import { Badge, CopyButton, DialogSurface, HealthBadge, VerifyBadge, time } from "./ui.js";
 
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 const emptySchema = { type: "object", properties: {} };
@@ -28,6 +28,24 @@ export function DoctorDetails({ report }: { report: PackageHealthReport }) {
   </details>;
 }
 
+export function VerifyDetails({ report }: { report: PackageVerificationReport }) {
+  const stages = { synthesis: "输入生成", "dry-run": "预演", "live-read-only": "实跑只读" };
+  const labels = { verified: "验证通过", skipped: "跳过", failed: "失败" };
+  const tones = { verified: "mint", skipped: "amber", failed: "red" };
+  return <details className="details phase3-details">
+    <summary>契约验证详情 · {report.capabilities.length} 项能力</summary>
+    <div className="row wrap doctor-totals"><VerifyBadge status={report.status} />
+      <span className="muted">{stages[report.mode]} · {report.summary.verified} 验证通过 / {report.summary.skipped} 跳过 / {report.summary.failed} 失败</span>
+      <time dateTime={report.verifiedAt}>{time(report.verifiedAt)}</time></div>
+    {report.capabilities.map(cap => <details className="details doctor-capability" key={cap.capabilityId}>
+      <summary><code>{cap.capabilityId}</code> <Badge tone={tones[cap.status]}>{labels[cap.status]}</Badge> <span className="muted">{stages[cap.stage]}</span></summary>
+      {cap.sampleInput !== undefined && <><p className="muted">示例输入</p><pre>{json(cap.sampleInput)}</pre></>}
+      {cap.preview !== undefined && <><p className="muted">预演输出</p><pre>{json(cap.preview)}</pre></>}
+      {cap.error && <p className={cap.status === "failed" ? "error" : "warning"}>{cap.error}</p>}
+    </details>)}
+  </details>;
+}
+
 type Format = "json" | "yaml";
 const parseSource = (source: string, format: Format): unknown => format === "json" ? JSON.parse(source) : parseStructuredDocument(source);
 type PipelineTarget = Pick<Capability, "id" | "name" | "safetyLevel">;
@@ -42,7 +60,7 @@ function sourceCapabilities(value: unknown): PipelineTarget[] | undefined {
   return caps;
 }
 
-type DraftStep = { key: number; packageId: string; capabilityId: string; args: string };
+type DraftStep = { key: number; packageId: string; capabilityId: string; args: string; when: string };
 function PipelineComposer({ packageId, targets, allPackages, insert, close }: {
   packageId: string; targets: PipelineTarget[]; allPackages: readonly ConnectPackage[];
   insert: (cap: Capability) => void; close: () => void;
@@ -50,7 +68,8 @@ function PipelineComposer({ packageId, targets, allPackages, insert, close }: {
   const [id, setId] = useState("pipeline");
   const [name, setName] = useState("组合流水线");
   const [steps, setSteps] = useState<DraftStep[]>(() => [0, 1].map(key =>
-    ({ key, packageId, capabilityId: targets[key]?.id ?? targets[0]?.id ?? "", args: "" })));
+    ({ key, packageId, capabilityId: targets[key]?.id ?? targets[0]?.id ?? "", args: "", when: "" })));
+  const [projection, setProjection] = useState("");
   const [nextKey, setNextKey] = useState(2);
   const [error, setError] = useState("");
   const external = allPackages.filter(pkg => pkg.id !== packageId);
@@ -65,14 +84,29 @@ function PipelineComposer({ packageId, targets, allPackages, insert, close }: {
       if (!/^[A-Za-z0-9_.-]+$/.test(id.trim()) || !name.trim()) throw new Error("请填写有效的能力标识和名称。");
       if (targets.some(cap => cap.id === id.trim())) throw new Error("能力标识已存在。");
       if (!validSteps) throw new Error("请为每一步选择可用的能力。");
-      const binding: Binding<"pipeline"> = { type: "pipeline", steps: steps.map((step, index) => {
+      let outputTemplate: Binding<"pipeline">["outputTemplate"];
+      if (projection.trim()) {
+        try { outputTemplate = JSON.parse(projection); }
+        catch { throw new Error("输出投影模板不是有效的 JSON。"); }
+      }
+      const binding: Binding<"pipeline"> = { type: "pipeline", ...(outputTemplate === undefined ? {} : { outputTemplate }), steps: steps.map((step, index) => {
         const { capabilityId, args } = step;
         let template: unknown;
         if (args.trim()) {
           try { template = JSON.parse(args); } catch { throw new Error(`第 ${index + 1} 步的参数不是有效的 JSON。`); }
           if (!isRecord(template)) throw new Error(`第 ${index + 1} 步的参数必须是 JSON 对象。`);
         }
-        return { id: "step" + (index + 1), capabilityId, ...(step.packageId !== packageId && { packageId: step.packageId }),
+        let when: Binding<"pipeline">["steps"][number]["when"];
+        if (step.when.trim()) {
+          let condition: unknown;
+          try { condition = JSON.parse(step.when); }
+          catch { throw new Error(`第 ${index + 1} 步的条件守卫不是有效的 JSON。`); }
+          if (!isRecord(condition) || typeof condition.path !== "string" || !condition.path.trim()) {
+            throw new Error(`第 ${index + 1} 步的条件守卫必须是含 path 的 JSON 对象。`);
+          }
+          when = condition as typeof when;
+        }
+        return { id: "step" + (index + 1), capabilityId, ...(when && { when }), ...(step.packageId !== packageId && { packageId: step.packageId }),
           ...(isRecord(template) && { argsTemplate: template as Binding<"pipeline">["steps"][number]["argsTemplate"] }) };
       }) };
       insert({ id: id.trim(), name: name.trim(), description: "", safetyLevel, evidence: [], inputSchema: emptySchema, binding });
@@ -105,10 +139,12 @@ function PipelineComposer({ packageId, targets, allPackages, insert, close }: {
         </select></label>
       </div>
       <label className="field">参数模板（JSON，可选）<textarea rows={2} className="mono" value={step.args} onChange={event => changeStep(step.key, { args: event.target.value })} spellCheck={false} /></label>
+      <label className="field">条件守卫 when（JSON，可选）<textarea rows={2} className="mono" value={step.when} onChange={event => changeStep(step.key, { when: event.target.value })} spellCheck={false} /></label>
     </li>)}</ol>
+    <label className="field">输出投影模板（JSON，可选）<textarea rows={2} className="mono" value={projection} onChange={event => { setProjection(event.target.value); setError(""); }} spellCheck={false} /></label>
     {error && <p className="error" role="alert">{error}</p>}
     <div className="row wrap"><button className="button" type="button" disabled={steps.length >= 16} onClick={() => {
-      setSteps([...steps, { key: nextKey, packageId, capabilityId: targets[0]?.id ?? "", args: "" }]); setNextKey(nextKey + 1);
+      setSteps([...steps, { key: nextKey, packageId, capabilityId: targets[0]?.id ?? "", args: "", when: "" }]); setNextKey(nextKey + 1);
     }}><Plus size={15} />添加步骤</button><button className="button primary" disabled={!validSteps}><Check size={15} />添加到 ConnectIR</button>
       {validSteps && <output className="muted">最低安全等级：<code>{safetyLevel}</code></output>}</div>
   </form>;
@@ -254,15 +290,18 @@ export function L4AutomationDetails({ data }: { data: Pick<BinaryData, "helperBi
 }
 
 export function PipelineOutput({ binding, output }: { binding: Binding<"pipeline">; output: unknown }) {
-  const steps = isRecord(output) && isRecord(output.steps) ? output.steps : undefined;
-  const completed = isRecord(output) && Array.isArray(output.completedSteps) ? output.completedSteps : [];
-  const failed = isRecord(output) ? output.failedStep : undefined;
+  const value = isRecord(output) ? output : {};
+  const steps = isRecord(value.steps) ? value.steps : undefined;
+  const completed = Array.isArray(value.completedSteps) ? value.completedSteps : [];
+  const skipped = Array.isArray(value.skippedSteps) ? value.skippedSteps : [];
+  const failed = value.failedStep;
+  const projected = Object.hasOwn(value, "projected");
   return <div className="form">
-    {steps && <><h3>最终输出</h3><pre>{json(isRecord(output) && output.lastOutput)}</pre></>}
+    {steps && <><h3>{projected ? "输出投影" : "最终输出"}</h3><pre>{json(projected ? value.projected : value.lastOutput)}</pre></>}
     <ol className="phase3-steps">{binding.steps.map(step => {
       const done = steps ? Object.hasOwn(steps, step.id) : completed.includes(step.id);
-      const status = done ? "已完成" : failed === step.id ? "失败" : "未执行";
-      return <li key={step.id}><details className="details"><summary><Badge tone={done ? "mint" : failed === step.id ? "red" : ""}>{status}</Badge>{" "}
+      const status = done ? "已完成" : failed === step.id ? "失败" : skipped.includes(step.id) ? "已跳过" : "未执行";
+      return <li key={step.id}><details className="details"><summary><Badge tone={done ? "mint" : status === "失败" ? "red" : status === "已跳过" ? "amber" : ""}>{status}</Badge>{" "}
         <code>{step.id} → {step.packageId ? step.packageId + ":" : ""}{step.capabilityId}</code></summary>
         {steps && done ? <pre>{json(steps[step.id])}</pre> : <p className="muted">{done ? "失败前已完成此步骤。" : status}</p>}
       </details></li>;

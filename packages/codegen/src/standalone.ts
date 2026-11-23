@@ -1,11 +1,22 @@
-import { readFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { open, realpath } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 import { errorMessage, parseConnectPackage, validateConnectPackage, validatePackageCatalog, type ConnectPackage, type Inputs } from "@everything-connect/ir";
 import { DriverDispatcher, type DriverExecutionContext } from "@everything-connect/drivers";
-import { AcpGatewayAgent, McpGatewayServer, parseFlagArguments, parseJsonObject } from "@everything-connect/transpilers";
+import { AcpGatewayAgent, McpGatewayServer, OpenApiGatewayServer, parseFlagArguments, parseJsonObject } from "@everything-connect/transpilers";
 
+async function readExportFile(location: URL): Promise<string> {
+  const path = fileURLToPath(location);
+  if (await realpath(path) !== path) throw new Error("Symbolic standalone package files are not allowed");
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    if (!(await file.stat()).isFile()) throw new Error("Expected a regular standalone package file");
+    return await file.readFile("utf8");
+  } finally { await file.close(); }
+}
 async function readExport(location: URL) {
-  const pkg = parseConnectPackage(await readFile(location, "utf8"));
-  const bundledFile = await readFile(new URL("./bundled-packages.json", location), "utf8").catch(error => {
+  const pkg = parseConnectPackage(await readExportFile(location));
+  const bundledFile = await readExportFile(new URL("./bundled-packages.json", location)).catch(error => {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     return "[]";
   });
@@ -116,6 +127,33 @@ export async function serveStandaloneAcp(location: URL): Promise<void> {
   process.once("SIGTERM", stop).once("SIGINT", stop);
   try { await connection.closed; }
   finally {
+    process.off("SIGTERM", stop).off("SIGINT", stop);
+    await gateway.close();
+  }
+}
+
+export async function serveStandaloneOpenApi(location: URL, argv: readonly string[] = []): Promise<void> {
+  const flags = new Map<string, string>();
+  for (let i = 0; i < argv.length; i++) {
+    const flag = argv[i], value = argv[++i];
+    if (!["--port", "--token"].includes(flag) || flags.has(flag) || !value || value.startsWith("--")) {
+      throw new Error("Usage: openapi-server.mjs [--port <n>] [--token <t>]");
+    }
+    flags.set(flag, value);
+  }
+  const port = flags.get("--port") ?? process.env.EC_OPENAPI_PORT ?? "0";
+  if (!/^\d{1,5}$/.test(port) || Number(port) > 65535) throw new Error("Invalid OpenAPI port");
+  const bearerToken = flags.get("--token") ?? process.env.EC_OPENAPI_TOKEN;
+  const { pkg, context } = await readExport(location);
+  const gateway = new OpenApiGatewayServer(pkg, { context, bearerToken });
+  let stop!: () => void;
+  const stopped = new Promise<void>(resolve => { stop = resolve; });
+  process.once("SIGTERM", stop).once("SIGINT", stop);
+  try {
+    const { url, specUrl } = await gateway.listen({ port: Number(port) });
+    process.stdout.write("OpenAPI gateway: " + url + "\nOpenAPI spec: " + specUrl + "\n");
+    await stopped;
+  } finally {
     process.off("SIGTERM", stop).off("SIGINT", stop);
     await gateway.close();
   }

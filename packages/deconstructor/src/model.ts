@@ -11,6 +11,7 @@ export interface DeconstructOptions extends Pick<DriverExecutionContext, "axProb
   maxJsFiles?: number;
   maxJsBytes?: number;
   sqlitePaths?: string[];
+  plistPaths?: string[];
   l4Plugins?: readonly L4ProbePlugin[];
 }
 export type ProbeStatus = "ok" | "partial" | "skipped" | "error" | "permission-denied" | "not-running";

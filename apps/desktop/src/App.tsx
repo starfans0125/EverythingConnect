@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import { Activity, AlertCircle, Boxes, FlaskConical, GitBranch, Radio, ScanLine, ShieldAlert, ShieldCheck, Terminal, Unplug } from "lucide-react";
+import { Activity, AlertCircle, Boxes, FileJson2, FlaskConical, GitBranch, Radio, ScanLine, ShieldAlert, ShieldCheck, Terminal, Unplug } from "lucide-react";
 import type { ConnectPackage } from "@everything-connect/ir";
 import { DeconstructLabView, type LabShortcut } from "./DeconstructLabView.js";
 import { PackageMatrixView, PackageOverlay, type PackageDialog } from "./PackageMatrixView.js";
@@ -46,6 +46,7 @@ export default function App() {
         <Badge dot tone={studio.ws === "online" ? "cyan" : ""}>{studio.ws === "online" ? "WebSocket 在线" : studio.ws === "connecting" ? "WebSocket 连接中" : "WebSocket 离线"}</Badge>
         <Badge tone={studio.running?.accessibilityTrusted === true ? "mint" : studio.running?.accessibilityTrusted === false ? "amber" : ""}><ShieldCheck size={14} />{studio.running?.accessibilityTrusted === true ? "辅助功能已授权" : studio.running?.accessibilityTrusted === false ? "辅助功能未授权" : "辅助功能状态未知"}</Badge>
         <Badge tone={studio.health?.mcpEndpoint ? "violet" : ""}><Unplug size={14} /><span className="mcp-text" title={studio.health?.mcpEndpoint}>{studio.health?.mcpEndpoint ? <>MCP <code>{studio.health.mcpEndpoint.replace(/^https?:\/\//, "")}</code></> : "MCP HTTP 未启用"}</span></Badge>
+        {studio.health?.openapiEndpoint && <Badge tone="amber"><FileJson2 size={14} /><span title={studio.health.openapiEndpoint + "/openapi.json"}>OpenAPI <code>{new URL(studio.health.openapiEndpoint).host}</code></span></Badge>}
         <button className="icon-button status-refresh" title="刷新辅助功能状态" aria-label="刷新辅助功能状态" onClick={() => void studio.reloadApps()} disabled={studio.appsLoading}><Activity size={16} /></button>
       </div></header>
       <main className="workspace-scroll" ref={main}><div className="workspace-content">

@@ -9,8 +9,9 @@ export {
   type ApplyHostLinksRequest, type DoctorReport, type HostLinksRequest,
   type CallRequest, type CdpPreviewRequest, type CdpTrafficPreview, type DeconstructProgress, type DeconstructRequest,
   type ExportRequest, type HubInstallRequest, type IngestRequest,
-  type RunningAppsResult,
+  type RunningAppsResult, type VerifyReport, type VerifyRequest,
 } from "./runtime.js";
+export type { CapabilityVerification, PackageVerificationReport } from "@everything-connect/deconstructor";
 export {
   SafetyGuard, type ApprovalSummary, type AuditEntry, type AuditFilter, type AuditSnapshot, type CallProtocol, type DestructivePolicy,
   type PendingApproval, type SafetyGuardOptions,

@@ -214,6 +214,20 @@ export function ingestOpenApi(specOrObject: string | object, baseUrl?: string): 
         properties[body.key] = bundle.rewrite(entry.schema ?? (type === "text/plain" ? { type: "string" } : {}));
         if (request.required === true) required.add(body.key);
       }
+      const security = array(operation.security ?? document.security);
+      const bearerSchemes = isObj(document.components) && isObj(document.components.securitySchemes)
+        ? document.components.securitySchemes : undefined;
+      const securityName = security.length === 1 && isObj(security[0]) && Object.keys(security[0]).length === 1
+        ? Object.keys(security[0])[0] : undefined;
+      const scheme = securityName && bearerSchemes && Object.hasOwn(bearerSchemes, securityName) ? bearerSchemes[securityName] : undefined;
+      let headers: Record<string, string> | undefined;
+      if (isObj(scheme) && scheme.type === "http" && string(scheme.scheme)?.toLowerCase() === "bearer" &&
+          !mapping.some(param => param.in === "header" && param.name.toLowerCase() === "authorization")) {
+        const key = unique("bearerToken");
+        properties[key] = { type: "string", pattern: "^[A-Za-z0-9._~+/-]+=*$", writeOnly: true };
+        required.add(key);
+        headers = { Authorization: "Bearer {{" + key + "}}" };
+      }
       const safety = operation["x-ec-safety-level"];
       const safetyLevel = safety === "read-only" || safety === "mutating" || safety === "destructive" ? safety :
         ["get", "head", "options", "trace"].includes(verb) ? "read-only" : verb === "delete" ? "destructive" : "mutating";
@@ -223,7 +237,8 @@ export function ingestOpenApi(specOrObject: string | object, baseUrl?: string): 
         inputSchema: bundle.finish({ type: "object", properties, required: [...required], additionalProperties: false,
           "x-ec-http": { parameters: mapping, ...(body ? { body } : {}) } }),
         outputSchema: schemaOutput(document, operation.responses, is30),
-        binding: { type: "http", method: verb.toUpperCase(), urlTemplate: base.href.replace(/\/+$/, "") + replaced },
+        binding: { type: "http", method: verb.toUpperCase(), urlTemplate: base.href.replace(/\/+$/, "") + replaced,
+          ...(headers ? { headers } : {}) },
         evidence: [protocolEvidence(title, "paths:" + route + ":" + verb,
           "Declared OpenAPI operation; server was not contacted during ingestion")],
       });

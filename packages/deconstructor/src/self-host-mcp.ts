@@ -3,13 +3,14 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { open, realpath } from "node:fs/promises";
+import { open, realpath, stat } from "node:fs/promises";
 import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { errorMessage, parseConnectPackage, serializeConnectPackage, validateConnectPackage } from "@everything-connect/ir";
 import { runAxProbe, type AxNode, type RunningApp } from "@everything-connect/drivers";
-import { captureCdpHttpTraces, deconstructTarget, disassembleMachOSymbol, inspectAppEntitlements,
-  inspectSqliteDatabase, listAsarFiles, readAsarFile, synthesizeCapabilitiesFromHttpTraces, type CdpHttpCaptureOptions } from "./index.js";
+import { captureCdpHttpTraces, deconstructTarget, disassembleMachOSymbol, inspectAppEntitlements, inspectPlistFile,
+  inspectSqliteDatabase, listAsarFiles, readAsarFile, synthesizeCapabilitiesFromHttpTraces, verifyPackageContracts,
+  type CdpHttpCaptureOptions } from "./index.js";
 import { verifyPackageHealthWithPolicy } from "./doctor.js";
 
 export interface SelfHostOptions {
@@ -30,24 +31,27 @@ const readOnly = { readOnlyHint: true, destructiveHint: false, openWorldHint: fa
 export async function createSelfHostMcpServer(options: SelfHostOptions = {}): Promise<McpServer> {
   const roots = await Promise.all((options.allowedReadRoots ?? [process.cwd()]).map(path => realpath(path)));
   const outputRoot = options.outputRoot && await realpath(options.outputRoot);
-  const server = new McpServer({ name: "everything-connect-deconstructor", version: "0.1.0" });
+  const server = new McpServer({ name: "everything-connect-deconstructor", version: "0.5.0" });
   const allowed = async (path: string) => {
     const actual = await realpath(path);
+    if (actual !== resolve(path)) throw new Error("Symbolic paths are not allowed");
     if (!roots.some(root => {
       const rel = relative(root, actual);
       return !isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep);
     })) throw new Error("Target is outside the configured read roots");
     return actual;
   };
-  const path = z.string().min(1);
+  const path = z.string().min(1).refine(value => !value.includes("\0"), "Path cannot contain NUL");
   const targetPort = z.number().int().min(1).max(65535).optional();
   const axCtx = { axProbeBinaryPath: options.axProbeBinaryPath, timeoutMs: 8000 };
 
   server.registerTool("deconstruct_app", {
     description: "Inspect permitted local app metadata, Electron sources, Accessibility actions, and binary metadata without invoking discovered actions.",
-    inputSchema: { appPath: path, cdpPort: targetPort, sqlitePaths: z.array(path).max(16).optional() }, annotations: readOnly,
-  }, ({ appPath, cdpPort, sqlitePaths }, { signal }) => respond(async () =>
-    deconstructTarget({ appPath: await allowed(appPath), cdpPort, sqlitePaths: sqlitePaths && await Promise.all(sqlitePaths.map(allowed)), ...axCtx, signal })));
+    inputSchema: { appPath: path, cdpPort: targetPort, sqlitePaths: z.array(path).max(16).optional(),
+      plistPaths: z.array(path).max(16).optional() }, annotations: readOnly,
+  }, ({ appPath, cdpPort, sqlitePaths, plistPaths }, { signal }) => respond(async () =>
+    deconstructTarget({ appPath: await allowed(appPath), cdpPort, sqlitePaths: sqlitePaths && await Promise.all(sqlitePaths.map(allowed)),
+      plistPaths: plistPaths && await Promise.all(plistPaths.map(allowed)), ...axCtx, signal })));
 
   server.registerTool("inspect_app_entitlements", {
     description: "Read declared sandbox, app-group, Mach/XPC and network entitlements from a path in the configured read roots.",
@@ -69,6 +73,12 @@ export async function createSelfHostMcpServer(options: SelfHostOptions = {}): Pr
     signal.throwIfAborted();
     return inspectSqliteDatabase(actual);
   }));
+
+  server.registerTool("inspect_plist_schema", {
+    description: "Inspect the types and keys of a permitted plist without returning primitive values.",
+    inputSchema: { plistPath: path }, annotations: readOnly,
+  }, ({ plistPath }, { signal }) => respond(async () =>
+    inspectPlistFile(await allowed(plistPath), { ...axCtx, signal })));
 
   server.registerTool("capture_and_synthesize_cdp", {
     description: "Observe HTTP shapes on the host-configured local development CDP target. Returns a disabled draft without auth or payload values.",
@@ -151,6 +161,15 @@ export async function createSelfHostMcpServer(options: SelfHostOptions = {}): Pr
       signal.throwIfAborted();
       return allowed(target);
     });
+  }));
+  server.registerTool("verify_package_contracts", {
+    description: "Synthesize representative inputs and dry-run ConnectIR capabilities without executing target operations.",
+    inputSchema: { ir: z.union([z.string(), z.record(z.string(), z.json())]), cwd: path.optional() }, annotations: readOnly,
+  }, ({ ir, cwd }, { signal }) => respond(async () => {
+    const pkg = typeof ir === "string" ? parseConnectPackage(ir) : validateConnectPackage(ir);
+    const base = await allowed(cwd ?? roots[0] ?? process.cwd());
+    if (!(await stat(base)).isDirectory()) throw new Error("Contract verification cwd must be a directory");
+    return verifyPackageContracts(pkg, { cwd: base, axProbeBinaryPath: options.axProbeBinaryPath, liveReadOnly: false, signal });
   }));
   return server;
 }

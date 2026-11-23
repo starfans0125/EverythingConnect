@@ -68,8 +68,15 @@ export function resolveAxProbe(ctx: DriverExecutionContext = {}): string {
 
 export interface RunningApp { bundleId: string; name: string; pid: number; bundlePath?: string }
 export interface AxNode {
-  role: string; title?: string; descriptionText?: string; identifier?: string;
+  role: string; subrole?: string; title?: string; descriptionText?: string; identifier?: string;
   valuePreview?: string; actions: string[]; selectorPath: string; children: AxNode[];
+}
+
+export function isValidAxSelector(selector: string): boolean {
+  return selector.split("/").every(segment => {
+    const match = /^AX[A-Za-z0-9_]+(?:\[([0-9]+)\]|\[@(?:id|title)='([^/'\r\n\0]+)'\])?$/.exec(segment);
+    return match?.[0] === segment && (match[1] === undefined || Number.isSafeInteger(Number(match[1])));
+  });
 }
 
 type ProbeCommand = "check-permission" | "list-apps" | "dump" | "perform";
@@ -131,6 +138,7 @@ export class OsAutomationDriver {
         ...(binding.language === "jxa" ? ["-l", "JavaScript"] : []), "-e", script,
       ], ctx);
     }
+    if (!isValidAxSelector(binding.selectorPath)) throw new Error("Invalid AX selector syntax");
     const params = ["--bundle-id", binding.bundleId, "--selector", binding.selectorPath, "--action", binding.action];
     if (binding.valueParam) params.push("--value", scalarText(inputValue(args, binding.valueParam)));
     if (ctx.dryRun) return { ok: true, output: { bundleId: binding.bundleId, action: binding.action, selector: binding.selectorPath } };

@@ -1,7 +1,8 @@
 import { constants } from "node:fs";
 import { access, lstat, open, readdir, realpath, stat } from "node:fs/promises";
 import { basename, delimiter, extname, isAbsolute, join, resolve } from "node:path";
-import { isMachOFile, openSqlite, runFile, verifySqliteBindingSql } from "@everything-connect/drivers";
+import { inspectPlistFile, inspectPlistKeys, isMachOFile, isValidAxSelector, openSqlite, resolveAxProbe,
+  runFile, verifySqliteBindingSql } from "@everything-connect/drivers";
 import { errorMessage, type ConnectPackage, type Evidence } from "@everything-connect/ir";
 import { inspectAutomationHints } from "./binary.js";
 import { inspectAsarMembers } from "./electron.js";
@@ -64,6 +65,17 @@ export async function verifyPackageHealthWithPolicy(pkg: ConnectPackage, options
     };
   };
   const plist = cached(async path => readAppInfoPlist(await checked(path), staticTools));
+  const schemaPlistPath = async (path: string) => {
+    const expected = resolve(cwd, path);
+    if (await checked(path) !== expected) throw new Error("Symbolic plist paths are not allowed");
+    return expected;
+  };
+  const schemaPlist = cached(async path => inspectPlistFile(await schemaPlistPath(path), staticTools));
+  const schemaKeys = cached(async path => inspectPlistKeys(await schemaPlistPath(path), staticTools));
+  const schemaKey = async (path: string, key: string) => {
+    if (!(await schemaKeys(path))(key)) throw new Error("Plist key is no longer present: " + key);
+    return "Plist key remains present";
+  };
   const archive = cached(async path => inspectAsarMembers(await checked(path)));
   const exports = cached(async path => {
     const executable = await checked(path);
@@ -124,6 +136,12 @@ export async function verifyPackageHealthWithPolicy(pkg: ConnectPackage, options
 
   function evidenceCheck(item: Evidence): (() => Promise<string>) | undefined {
     const { source, locator, layer } = item;
+    if (layer === "L1-SYSTEM" && locator.startsWith("plist:")) return async () => {
+      const key = locator.slice("plist:".length);
+      if (key) return schemaKey(source, key);
+      await schemaPlist(source);
+      return "Plist remains readable";
+    };
     if (layer === "L1-SYSTEM" && locator.startsWith("CFBundleURLTypes:")) return async () => {
       const path = /\.app$/i.test(source) ? join(source, "Contents", "Info.plist") : source;
       const scheme = locator.slice("CFBundleURLTypes:".length).toLowerCase();
@@ -222,6 +240,28 @@ export async function verifyPackageHealthWithPolicy(pkg: ConnectPackage, options
       if (cap.safetyLevel === "read-only" && binding.mode === "read-write") throw new Error("Read-only capability uses a read-write SQLite binding");
       verifySqliteBindingSql(binding.dbPath === ":memory:" ? binding.dbPath : await dbFile(binding.dbPath), binding);
       return "SQLite statement compiles without executing";
+    });
+    if (binding.type === "plist") await check(report, "plist:" + binding.plistPath, "broken", async () => {
+      const writes = binding.operation === "set" || binding.operation === "delete";
+      if (cap.safetyLevel === "read-only" && (binding.mode === "read-write" || writes)) {
+        throw new Error("Read-only capability uses a write-enabled plist binding");
+      }
+      if ((writes && (binding.mode !== "read-write" || !binding.keyPath)) || (binding.operation === "set" && !binding.valueParam)) {
+        throw new Error("Invalid plist write binding");
+      }
+      if ((binding.operation ?? (binding.keyPath ? "get" : "read")) === "get") {
+        if (!binding.keyPath) throw new Error("A plist key path is required");
+        return schemaKey(binding.plistPath, binding.keyPath);
+      }
+      await schemaPlist(binding.plistPath);
+      return "Plist parses without executing the binding";
+    });
+    if (binding.type === "os-ax") await check(report, "os-ax:" + binding.selectorPath, "broken", async () => {
+      if (!isValidAxSelector(binding.selectorPath)) throw new Error("Invalid AX selector syntax");
+      const probe = await checked(resolveAxProbe({ cwd, axProbeBinaryPath: options.axProbeBinaryPath }));
+      if (!(await stat(probe)).isFile()) throw new Error("AX probe is not a regular executable");
+      await access(probe, constants.X_OK);
+      return "AX probe is executable and selector syntax is valid; live UI not checked";
     });
     for (const item of cap.evidence) {
       const job = evidenceCheck(item);

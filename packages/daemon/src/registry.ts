@@ -228,7 +228,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
       const pkg = this.packages.get(id);
       if (!pkg) return undefined;
       const protocols = { ...pkg.exposedProtocols };
-      for (const protocol of ["cli", "mcp", "acp"] as const) {
+      for (const protocol of ["cli", "mcp", "acp", "openapi"] as const) {
         const enabled = patch[protocol];
         if (enabled !== undefined) {
           if (typeof enabled !== "boolean") throw new DaemonRequestError(400, "Protocol exposure must be boolean");

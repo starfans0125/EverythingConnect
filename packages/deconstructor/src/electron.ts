@@ -3,9 +3,9 @@ import { parse, type Node } from "acorn";
 import { simple } from "acorn-walk";
 import { constants } from "node:fs";
 import { lstat, open, readdir, realpath, stat } from "node:fs/promises";
-import { basename, extname, isAbsolute, join, relative, sep } from "node:path";
+import { basename, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { CdpDriver, discoverCdpTargets, deadline, type CdpTarget } from "@everything-connect/drivers";
-import { capabilityId, emptyInput, errorMessage, type Capability } from "@everything-connect/ir";
+import { capabilityId, emptyInput, errorMessage, isSafePathKey, type Capability } from "@everything-connect/ir";
 import { evidence, type AppTarget, type DeconstructOptions, type ProbeReport } from "./model.js";
 
 const JS_EXTENSION = /\.(?:[cm]?js|jsx)$/i;
@@ -15,7 +15,7 @@ const DEFAULT_FILE_BYTES = 2 * 1024 * 1024;
 
 function memberPath(path: string): string {
   if (isAbsolute(path) || path.includes("\\") || path.includes("\0") || path.includes(":") ||
-    path.split("/").some(part => !part || part === "." || part === "..")) throw new Error("Invalid archive member path");
+    path.split("/").some(part => !isSafePathKey(part) || part === "." || part === "..")) throw new Error("Invalid archive member path");
   return path;
 }
 function contained(root: string, path: string): boolean {
@@ -42,6 +42,7 @@ async function readLocal(root: string, path: string, limit: number): Promise<Buf
 
 async function checkedArchive(path: string): Promise<string> {
   const actual = await realpath(path);
+  if (actual !== resolve(path)) throw new Error("Symbolic ASAR paths are not allowed");
   if (extname(actual).toLowerCase() !== ".asar") throw new Error("Expected an .asar archive");
   const handle = await open(actual, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
@@ -110,14 +111,19 @@ export async function readAsarFile(path: string, file: string, maxBytes = DEFAUL
 }
 
 type Ast = Node & { name?: string; value?: unknown; computed?: boolean; callee?: Ast;
-  object?: Ast; property?: Ast; arguments?: Ast[]; properties?: Ast[]; key?: Ast };
+  object?: Ast; property?: Ast; arguments?: Ast[]; properties?: Ast[]; key?: Ast;
+  params?: Ast[]; body?: Ast; left?: Ast; right?: Ast; argument?: Ast; operator?: string; kind?: string };
+interface BridgeMethod {
+  name: string; line: number; params?: string[]; restParam?: string; ipcChannel?: string; ipcMode?: "invoke" | "send";
+}
 export interface ElectronFinding {
   kind: "ipc-handle" | "ipc-on" | "bridge" | "endpoint";
   name: string;
   file: string;
   line: number;
   confidence: number;
-  methods?: { name: string; line: number }[];
+  params?: string[];
+  methods?: BridgeMethod[];
 }
 function astName(node?: Ast): string | undefined {
   if (node?.type === "Identifier") return node.name;
@@ -126,6 +132,43 @@ function astName(node?: Ast): string | undefined {
 }
 function owner(node?: Ast): string | undefined {
   return node?.type === "MemberExpression" ? astName(node.property) : astName(node);
+}
+function functionSignature(node?: Ast, skip = 0): Pick<BridgeMethod, "params" | "restParam"> | undefined {
+  if (!node || !["FunctionExpression", "ArrowFunctionExpression"].includes(node.type)) return;
+  const params: string[] = [];
+  let restParam: string | undefined;
+  for (const param of (node.params ?? []).slice(skip)) {
+    const arg = param.type === "AssignmentPattern" ? param.left : param.type === "RestElement" ? param.argument : param;
+    if (arg?.type !== "Identifier" || !arg.name || !isSafePathKey(arg.name)) return;
+    if (param.type === "RestElement") restParam = arg.name;
+    else params.push(arg.name);
+  }
+  if (new Set(params).size === params.length) return { params, restParam };
+}
+
+function bridgeMethods(node?: Ast): BridgeMethod[] {
+  if (node?.type !== "ObjectExpression") return [];
+  return (node.properties ?? []).slice(0, 100).flatMap(property => {
+    const name = property.computed && property.key?.type !== "Literal" ? undefined : astName(property.key);
+    if (!name) return [];
+    const result: BridgeMethod = { name, line: property.loc!.start.line };
+    const fn = property.value as Ast | undefined;
+    const signature = property.kind === "init" && functionSignature(fn);
+    if (!signature) return [result];
+    Object.assign(result, signature);
+    const channels = new Map<string, "invoke" | "send">();
+    if (fn?.body) simple(fn.body, { CallExpression(node) {
+      const { callee, arguments: args } = node as Ast;
+      const mode = astName(callee?.property), channel = args?.[0]?.type === "Literal" && astName(args[0]);
+      if (callee?.type === "MemberExpression" && owner(callee.object) === "ipcRenderer" &&
+          (mode === "invoke" || mode === "send") && channel) channels.set(mode + "\0" + channel, mode);
+    } });
+    if (channels.size === 1) {
+      const [key, mode] = [...channels][0];
+      result.ipcMode = mode; result.ipcChannel = key.slice(mode.length + 1);
+    }
+    return [result];
+  });
 }
 function endpoint(value: string): string | undefined {
   if (!/^(?:https?|wss?):\/\//i.test(value)) return;
@@ -138,8 +181,8 @@ function endpoint(value: string): string | undefined {
 export function scanElectronJavaScript(source: string, file: string): ElectronFinding[] {
   const findings: ElectronFinding[] = [];
   const add = (kind: ElectronFinding["kind"], name: string, line: number, confidence: number,
-    methods?: ElectronFinding["methods"]) => {
-    if (findings.length < 1000) findings.push({ kind, name: name.slice(0, 2048), file, line, confidence, methods });
+    extra?: Pick<ElectronFinding, "methods" | "params">) => {
+    if (findings.length < 1000 && name.length <= 2048) findings.push({ kind, name, file, line, confidence, ...extra });
   };
   try {
     let tree;
@@ -152,13 +195,21 @@ export function scanElectronJavaScript(source: string, file: string): ElectronFi
         const name = astName(args[0]), method = astName(callee.property), receiver = owner(callee.object);
         if (!name) return;
         if (receiver === "ipcMain" && (method === "handle" || method === "on")) {
-          add(method === "handle" ? "ipc-handle" : "ipc-on", name, node.loc!.start.line, 0.95);
+          const signature = functionSignature(args[1], 1);
+          add(method === "handle" ? "ipc-handle" : "ipc-on", name, node.loc!.start.line, 0.95,
+            signature && !signature.restParam ? { params: signature.params } : undefined);
         } else if (receiver === "contextBridge" && method === "exposeInMainWorld") {
-          const methods = (args[1]?.properties ?? []).flatMap(property => {
-            const name = property.computed && property.key?.type !== "Literal" ? undefined : astName(property.key);
-            return name ? [{ name, line: property.loc!.start.line }] : [];
-          }).slice(0, 100);
-          add("bridge", name, node.loc!.start.line, 0.95, methods);
+          add("bridge", name, node.loc!.start.line, 0.95, { methods: bridgeMethods(args[1]) });
+        }
+      },
+      AssignmentExpression(node) {
+        const { left, right, operator } = node as Ast;
+        if (operator !== "=" || left?.type !== "MemberExpression" || right?.type !== "ObjectExpression" ||
+            !["window", "globalThis"].includes(astName(left.object) ?? "") ||
+            (left.computed && left.property?.type !== "Literal")) return;
+        const methods = bridgeMethods(right), name = astName(left.property);
+        if (name && methods.some(method => method.ipcChannel)) {
+          add("bridge", name, node.loc!.start.line, 0.9, { methods });
         }
       },
       Literal(node) {
@@ -223,9 +274,12 @@ async function dirFiles(root: string, limit: number, signal: AbortSignal): Promi
   return { files, truncated: false };
 }
 
+const cdpLiteral = (value: string | string[]) => JSON.stringify(value).replace(/[{}]/g, char =>
+  char === "{" ? "\\u007b" : "\\u007d");
+
 function bridgeCapability(finding: ElectronFinding, origin: string, port?: number): Capability {
-  const name = JSON.stringify(finding.name);
-  const methods = JSON.stringify((finding.methods ?? []).map(method => method.name));
+  const name = cdpLiteral(finding.name);
+  const methods = cdpLiteral((finding.methods ?? []).map(method => method.name));
   const expressionTemplate = "(() => { const d = Object.getOwnPropertyDescriptor(globalThis, " + name +
     "); const v = d && d.value; return { exposed: !!d, methods: Object.fromEntries(" + methods +
     ".map(k => [k, typeof (v && Object.getOwnPropertyDescriptor(v, k)?.value)])) }; })()";
@@ -236,6 +290,30 @@ function bridgeCapability(finding: ElectronFinding, origin: string, port?: numbe
     binding: { type: "cdp", expressionTemplate, targetPort: port, awaitPromise: true },
     evidence: [evidence(L2, origin, finding.file + ":" + finding.line, finding.confidence, "Static bridge candidate"),
       ...(finding.methods ?? []).map(method => evidence(L2, origin, finding.file + ":" + method.line, finding.confidence, method.name))],
+  };
+}
+
+function invokeBridge(finding: ElectronFinding, method: BridgeMethod, source: string,
+  handler: { finding: ElectronFinding; source: string } | undefined, port?: number): Capability {
+  const params = method.params?.length || !method.restParam ? method.params! : handler?.finding.params;
+  const invocation = params ? params.map(param => /^[A-Za-z0-9_]+$/.test(param) ? "{{" + param + "}}" :
+    "ecInputs[" + cdpLiteral(param) + "]").join(", ") : "...({{args}} ?? [])";
+  const required = params ?? ["args"];
+  const properties = params ? Object.fromEntries(params.map(param => [param, {}])) : { args: { type: "array", items: {} } };
+  const bridge = cdpLiteral(finding.name), name = cdpLiteral(method.name);
+  return {
+    id: "bridge-" + capabilityId(finding.name.toLowerCase()) + "-" + capabilityId(method.name.toLowerCase()),
+    name: finding.name + "." + method.name, description: "Invoke the observed Electron bridge method.",
+    safetyLevel: "destructive",
+    inputSchema: { type: "object", properties, required, additionalProperties: false },
+    binding: { type: "cdp", targetPort: port, awaitPromise: true, expressionTemplate:
+      "(() => { const bridge = Object.getOwnPropertyDescriptor(globalThis, " + bridge + ")?.value;" +
+      " const method = bridge && Object.getOwnPropertyDescriptor(bridge, " + name + ")?.value;" +
+      " if (typeof method !== 'function') throw new Error('Electron bridge method unavailable');" +
+      " return Reflect.apply(method, bridge, [" + invocation + "]); })()" },
+    evidence: [evidence(L2, source, finding.file + ":" + method.line, finding.confidence, "Static preload method"),
+      ...(handler ? [evidence(L2, handler.source, handler.finding.file + ":" + handler.finding.line,
+        handler.finding.confidence, "Correlated IPC handler")] : [])],
   };
 }
 
@@ -298,6 +376,7 @@ export class L2ElectronProbe {
         }
       }
       let skipped = 0, totalBytes = 0, attempted = 0;
+      const origins = new Map<ElectronFinding, string>();
       const length = Math.max(0, ...queues.map(queue => queue.files.length));
       scan: for (let offset = 0; offset < length; offset++) {
         for (const { source, reader, files } of queues) {
@@ -316,10 +395,24 @@ export class L2ElectronProbe {
             const findings = scanElectronJavaScript(content.toString("utf8"), locator).slice(0, 2000 - data.findings.length);
             data.findings.push(...findings);
             data.filesScanned++;
-            for (const finding of findings) if (report.capabilities.length < 100 && finding.kind === "bridge" && finding.confidence >= 0.9) {
-              report.capabilities.push(bridgeCapability(finding, source.path, options.cdpPort));
-            }
+            for (const finding of findings) origins.set(finding, source.path);
           } catch { skipped++; }
+        }
+      }
+      const bridges = data.findings.filter(finding => finding.kind === "bridge" && finding.confidence >= 0.9);
+      const handlers = new Map<string, { finding: ElectronFinding; source: string } | null>();
+      for (const finding of data.findings) if (finding.confidence >= 0.9 && (finding.kind === "ipc-handle" || finding.kind === "ipc-on")) {
+        const key = finding.kind + "\0" + finding.name;
+        handlers.set(key, handlers.has(key) ? null : { finding, source: origins.get(finding)! });
+      }
+      for (const finding of bridges.slice(0, 100)) report.capabilities.push(bridgeCapability(finding, origins.get(finding)!, options.cdpPort));
+      for (const finding of bridges) {
+        for (const method of finding.methods ?? []) {
+          if (report.capabilities.length >= 100) break;
+          if (!(method.params?.length || method.restParam) || !isSafePathKey(finding.name) ||
+              !isSafePathKey(method.name) || method.name.length > 2048) continue;
+          const handler = method.ipcChannel && handlers.get((method.ipcMode === "send" ? "ipc-on" : "ipc-handle") + "\0" + method.ipcChannel);
+          report.capabilities.push(invokeBridge(finding, method, origins.get(finding)!, handler || undefined, options.cdpPort));
         }
       }
       if (skipped) report.diagnostics.push(skipped + " JavaScript files were unreadable or above the per-file limit");

@@ -1,14 +1,14 @@
 import { createRequire } from "node:module";
-import { lstat, mkdir, readFile, readdir, rmdir, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, readdir, realpath, rmdir, unlink, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { validateConnectPackage, validatePackageCatalog, serializeConnectPackage, type ConnectPackage } from "@everything-connect/ir";
 import { exportSkillMarkdown } from "@everything-connect/transpilers";
 
-export type ExportTarget = "cli" | "mcp" | "acp" | "all";
+export type ExportTarget = "cli" | "mcp" | "acp" | "openapi" | "all";
 export interface StandaloneExportOptions { outDir: string; target: ExportTarget; bundlePackages?: readonly ConnectPackage[] }
 export interface StandaloneExport { outDir: string; files: string[] }
 type Protocol = Exclude<ExportTarget, "all">;
-const protocols = ["cli", "mcp", "acp"] as const;
+const protocols = ["cli", "mcp", "acp", "openapi"] as const;
 
 async function versionOf(from: string, name: string, specifier = name): Promise<string> {
   const local = createRequire(from);
@@ -76,6 +76,7 @@ function readme(pkg: ConnectPackage, selected: readonly Protocol[], sqlite: bool
     ...(selected.includes("cli") ? ["- CLI: \x60node bin/cli.mjs --help\x60. Use \x60--dry-run\x60 to preview without driver side effects."] : []),
     ...(selected.includes("mcp") ? ["- MCP (stdio): configure \x60node src/mcp-server.mjs\x60 in your MCP host."] : []),
     ...(selected.includes("acp") ? ["- ACP (stdio): configure \x60node src/acp-agent.mjs\x60 as a deterministic agent. Destructive commands require approval."] : []),
+    ...(selected.includes("openapi") ? ["- OpenAPI (loopback HTTP): run \x60npm run openapi\x60. Set \x60EC_OPENAPI_TOKEN\x60 to require bearer authentication; discover operations at the printed spec URL."] : []),
     "",
     "The bundled runtime does not include external target binaries, custom hook modules, native plugins, or an AX probe.",
     "Set \x60EC_AX_PROBE_PATH\x60 for macOS AX bindings, and use trusted local bindings and callers only.",
@@ -83,13 +84,14 @@ function readme(pkg: ConnectPackage, selected: readonly Protocol[], sqlite: bool
     "",
   ].join("\n");
 }
-function launcher(fn: string, cli = false): string {
+function launcher(fn: string, mode: "cli" | "stdio" | "http" = "stdio"): string {
+  const cli = mode === "cli";
   return [
     "#!/usr/bin/env node",
     "import { " + fn + " } from '" + (cli ? "../src/runtime.mjs" : "./runtime.mjs") + "';",
     "try {",
     "  " + (cli ? "process.exitCode = " : "") + "await " + fn +
-      "(new URL('../connect.ir.json', import.meta.url)" + (cli ? ", process.argv.slice(2)" : "") + ");",
+      "(new URL('../connect.ir.json', import.meta.url)" + (mode !== "stdio" ? ", process.argv.slice(2)" : "") + ");",
     "} catch (error) {",
     "  process.stderr.write((error instanceof Error ? error.message : String(error)) + '\\n');",
     "  process.exitCode = 1;",
@@ -100,13 +102,14 @@ function launcher(fn: string, cli = false): string {
 export async function exportStandalonePackage(value: ConnectPackage, options: StandaloneExportOptions): Promise<StandaloneExport> {
   const pkg = validateConnectPackage(value);
   if (options.target !== "all" && !protocols.includes(options.target)) throw new Error("Unknown standalone export target");
-  const selected = protocols.filter(protocol => pkg.exposedProtocols[protocol] &&
+  const selected = protocols.filter(protocol => Boolean(pkg.exposedProtocols[protocol]) &&
     (options.target === "all" || options.target === protocol));
   if (!selected.length) throw new Error("Requested export protocols are disabled in this package");
   if (!options.outDir) throw new Error("Missing export directory");
   const bundled = bundledDependencies(pkg, options.bundlePackages ?? []);
   const sqlite = [pkg, ...bundled].some(usesSqlite);
-  const visiblePackage = { ...pkg, exposedProtocols: { cli: selected.includes("cli"), mcp: selected.includes("mcp"), acp: selected.includes("acp") } };
+  const visiblePackage = { ...pkg, exposedProtocols: { cli: selected.includes("cli"), mcp: selected.includes("mcp"), acp: selected.includes("acp"),
+    ...(pkg.exposedProtocols.openapi === undefined ? {} : { openapi: selected.includes("openapi") }) } };
   const outDir = resolve(options.outDir);
   const version = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[\da-z.-]+)?(?:\+[\da-z.-]+)?$/i.test(pkg.version) ? pkg.version : "0.0.0";
   const name = packageName(pkg.id);
@@ -117,17 +120,19 @@ export async function exportStandalonePackage(value: ConnectPackage, options: St
   if (bundled.length) add("bundled-packages.json", JSON.stringify(bundled, null, 2) + "\n");
   add("README.md", readme(visiblePackage, selected, sqlite, bundled.length > 0));
   add("SKILL.md", exportSkillMarkdown(visiblePackage));
-  if (selected.includes("cli")) add("bin/cli.mjs", launcher("runStandaloneCli", true), 0o700);
+  if (selected.includes("cli")) add("bin/cli.mjs", launcher("runStandaloneCli", "cli"), 0o700);
   if (selected.includes("mcp")) add("src/mcp-server.mjs", launcher("serveStandaloneMcp"), 0o700);
   if (selected.includes("acp")) add("src/acp-agent.mjs", launcher("serveStandaloneAcp"), 0o700);
+  if (selected.includes("openapi")) add("src/openapi-server.mjs", launcher("serveStandaloneOpenApi", "http"), 0o700);
   add("package.json", JSON.stringify({
     name, version, private: true, type: "module", engines: { node: sqlite ? ">=24.10" : ">=22" },
     ...(selected.includes("cli") ? { bin: { [name]: "./bin/cli.mjs" } } : {}),
     scripts: Object.fromEntries(selected.map(protocol => [protocol, "node " +
-      ({ cli: "./bin/cli.mjs", mcp: "./src/mcp-server.mjs", acp: "./src/acp-agent.mjs" } as const)[protocol]])),
+      ({ cli: "./bin/cli.mjs", mcp: "./src/mcp-server.mjs", acp: "./src/acp-agent.mjs", openapi: "./src/openapi-server.mjs" } as const)[protocol]])),
     dependencies: await runtimeDependencies(),
   }, null, 2) + "\n");
 
+  if (await realpath(dirname(outDir)) !== dirname(outDir)) throw new Error("Symbolic standalone output paths are not allowed");
   const existing = await lstat(outDir).catch(error => {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     return undefined;

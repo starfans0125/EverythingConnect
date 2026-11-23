@@ -15,8 +15,9 @@ export function respond(response: ServerResponse, status: number, value: unknown
   response.end(body);
 }
 
-export async function requestJson(request: IncomingMessage): Promise<unknown> {
-  if (!/^application\/json(?:\s*;|$)/i.test(request.headers["content-type"] ?? "")) {
+export async function requestJson(request: IncomingMessage, allowEmpty = false): Promise<unknown> {
+  const isJson = /^application\/json(?:\s*;|$)/i.test(request.headers["content-type"] ?? "");
+  if (!allowEmpty && !isJson) {
     throw new DaemonRequestError(415, "Expected application/json");
   }
   if (Number(request.headers["content-length"] ?? 0) > maxRequestBytes) throw new DaemonRequestError(413, "Request exceeds 8 MiB");
@@ -28,6 +29,8 @@ export async function requestJson(request: IncomingMessage): Promise<unknown> {
     if (size > maxRequestBytes) throw new DaemonRequestError(413, "Request exceeds 8 MiB");
     chunks.push(chunk);
   }
+  if (allowEmpty && size === 0) return {};
+  if (!isJson) throw new DaemonRequestError(415, "Expected application/json");
   try { return JSON.parse(Buffer.concat(chunks, size).toString("utf8")); }
   catch { throw new DaemonRequestError(400, "Invalid JSON body"); }
 }

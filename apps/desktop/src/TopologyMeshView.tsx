@@ -1,5 +1,5 @@
 import { useState, type CSSProperties } from "react";
-import { Activity, AppWindow, ArrowDownUp, ArrowRight, ArrowUpRight, Cable, ChevronLeft, ChevronRight, GitBranch, Plug2, Plus, Terminal } from "lucide-react";
+import { Activity, AppWindow, ArrowDownUp, ArrowRight, ArrowUpRight, Cable, ChevronLeft, ChevronRight, FileJson2, GitBranch, Plug2, Plus, Terminal } from "lucide-react";
 import type { ConnectPackage } from "@everything-connect/ir";
 import { Badge, PageHead, protocols, sourceMeta, time } from "./ui.js";
 import type { Studio } from "./useStudio.js";
@@ -14,12 +14,13 @@ const outputs = [
   { icon: Terminal, title: "CLI", caption: "命令行接口", tone: "cyan" },
   { icon: Plug2, title: "MCP", caption: "工具与上下文", tone: "mint" },
   { icon: Cable, title: "ACP", caption: "智能体客户端", tone: "violet" },
+  { icon: FileJson2, title: "OpenAPI", caption: "HTTP 能力接口", tone: "amber" },
 ] as const;
 const leftY = [67, 149, 231, 313];
-const rightY = [108, 190, 272];
+const rightY = [67, 149, 231, 313];
 const incoming = leftY.map(y => `M 230 ${y} C 340 ${y}, 365 190, 530 190`);
 const outgoing = rightY.map(y => `M 530 190 C 670 190, 726 ${y}, 830 ${y}`);
-const colors = ["#63dedb", "#7be4b6", "#b4a1f8"];
+const colors = ["#63dedb", "#7be4b6", "#b4a1f8", "#f4be68"];
 
 export function TopologyMeshView({ studio, inspect, goLab, git, mac, goMatrix }: {
   studio: Studio; inspect: (pkg: ConnectPackage) => void; goLab: () => void; git: () => void; mac: () => void; goMatrix: () => void;
@@ -28,7 +29,7 @@ export function TopologyMeshView({ studio, inspect, goLab, git, mac, goMatrix }:
   const { packages, lastCall, audit } = studio;
   const safePage = Math.min(page, Math.max(0, Math.ceil(packages.length / 4) - 1));
   const recent = packages.slice(safePage * 4, safePage * 4 + 4);
-  const totals = protocols.map(protocol => packages.filter(pkg => pkg.exposedProtocols[protocol]).length);
+  const totals = protocols.map(protocol => packages.filter(pkg => Boolean(pkg.exposedProtocols[protocol])).length);
   const activeInput = recent.findIndex(pkg => pkg.id === lastCall?.packageId);
   const activeOutput = protocols.findIndex(protocol => protocol === lastCall?.protocol);
   const caps = packages.reduce((count, pkg) => count + pkg.capabilities.length, 0);

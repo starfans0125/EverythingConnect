@@ -1,4 +1,4 @@
-import { basename } from "node:path";
+import { basename, resolve } from "node:path";
 import { realpath, stat } from "node:fs/promises";
 import { capabilityId, errorMessage, validateConnectPackage, type EvidenceLayer } from "@everything-connect/ir";
 import { isMachOFile } from "@everything-connect/drivers";
@@ -12,9 +12,11 @@ export * from "./electron.js";
 export * from "./entitlements.js";
 export * from "./binary.js";
 export * from "./cdp-recorder.js";
+export * from "./verifier.js";
 export { verifyPackageHealth, type PackageHealthReport, type PackageHealthOptions, type PackageHealthStatus,
   type CapabilityHealth, type PackageHealthCheck } from "./doctor.js";
 export { inspectSqliteDatabase, type SqliteColumn, type SqliteTable, type SqliteSchemaReport } from "@everything-connect/drivers";
+export { inspectPlistFile, type PlistSchemaReport } from "@everything-connect/drivers";
 
 export async function deconstructTarget(options: DeconstructOptions): Promise<DeconstructResult> {
   for (const [key, value, min, max] of [
@@ -25,8 +27,13 @@ export async function deconstructTarget(options: DeconstructOptions): Promise<De
   if (options.sqlitePaths && (options.sqlitePaths.length > 16 || options.sqlitePaths.some(path => !path || path.includes("\0")))) {
     throw new Error("sqlitePaths requires at most 16 database paths");
   }
+  if (options.plistPaths !== undefined && (!Array.isArray(options.plistPaths) || options.plistPaths.length > 16 ||
+      options.plistPaths.some(path => typeof path !== "string" || !path || path.includes("\0")))) {
+    throw new Error("plistPaths requires at most 16 non-empty plist paths");
+  }
   options.signal?.throwIfAborted();
   const appPath = await realpath(options.appPath);
+  if (appPath !== resolve(options.appPath)) throw new Error("Symbolic deconstruction targets are not allowed");
   const metadata = await stat(appPath);
   const machO = metadata.isFile() && !/\.asar$/i.test(appPath) && process.platform === "darwin" && await isMachOFile(appPath);
   if (!metadata.isDirectory() && !(metadata.isFile() && /\.asar$/i.test(appPath)) && !machO) {

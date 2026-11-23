@@ -27,9 +27,9 @@ function frame(event: IpcMainInvokeEvent): BrowserWindow {
 
 ipcMain.handle(channels.pickAppOrFile, async event => {
   const result = await dialog.showOpenDialog(frame(event), {
-    title: "选择应用、ASAR 或 OpenAPI 文件",
+    title: "选择应用、ASAR、Plist 或 OpenAPI 文件",
     properties: ["openFile", "dontAddToRecent"], // Omitting treatPackageAsDirectory makes .app selectable on macOS.
-    filters: [{ name: "应用与协议文件", extensions: ["app", "asar", "json", "yaml", "yml"] }, { name: "所有文件", extensions: ["*"] }],
+    filters: [{ name: "应用与协议文件", extensions: ["app", "asar", "plist", "json", "yaml", "yml"] }, { name: "所有文件", extensions: ["*"] }],
   });
   return result.canceled ? null : result.filePaths[0] ?? null;
 });
@@ -74,6 +74,7 @@ function setTray(health: DaemonHealth | null): void {
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: status, enabled: false },
     { label: health?.mcpEndpoint ? `MCP · ${health.mcpEndpoint}` : "MCP HTTP 未启用", enabled: false },
+    { label: health?.openapiEndpoint ? `OpenAPI · ${health.openapiEndpoint}/openapi.json` : "OpenAPI 未启用", enabled: false },
     { type: "separator" }, { label: "显示或隐藏工作台", click: toggleStudio },
     { label: "退出 EverythingConnect", click: () => app.quit() },
   ]));
@@ -104,7 +105,7 @@ async function launch(): Promise<void> {
     const node = resources ? undefined : spawnSync("node", ["-p", "process.execPath"], { encoding: "utf8", timeout: 1_500 }).stdout?.trim();
     const embedded = new EverythingConnectDaemon({
       stateDir, port: 0, studioDistDir: resources ? join(resources, "app", "dist") : join(appRoot, "dist"),
-      mcp: { port: 0 }, interactive: true,
+      mcp: { port: 0 }, openapi: { port: 0 }, interactive: true,
       driverContext: resources ? { axProbeBinaryPath: join(resources, "bin", "ec-ax-probe") } : undefined,
       cliLaunch: resources ? { command: join(resources, "bin", "ec") } :
         node && isAbsolute(node) && existsSync(cli) ? { command: node, args: [cli] } : undefined,

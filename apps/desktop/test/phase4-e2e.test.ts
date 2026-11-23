@@ -144,9 +144,10 @@ it("invalidates pending and one-shot approvals when a transitive dependency chan
   } finally { await Promise.all([client.close(), daemon.close()]); }
 }));
 
-it("prints sourceable zsh, bash, and fish completions without status output", async () => {
+it("prints sourceable zsh, bash, and fish completions without status output", async () => fixture(async root => {
+  const env = { ...process.env, ECONNECT_HOME: join(root, "state") };
   for (const shell of ["zsh", "bash", "fish"]) {
-    const { stdout, stderr } = await exec(process.execPath, [cli, "completion", shell], { timeout: 5000 });
+    const { stdout, stderr } = await exec(process.execPath, [cli, "completion", shell], { env, timeout: 5000 });
     expect(stderr).toBe("");
     expect(stdout).toContain("completion");
     expect(stdout).toContain("serve");
@@ -163,8 +164,8 @@ it("prints sourceable zsh, bash, and fish completions without status output", as
       await exec("/bin/" + shell, ["-c", assertion], { timeout: 5000 });
     }
   }
-  await expect(exec(process.execPath, [cli, "completion", "unsupported"], { timeout: 5000 })).rejects.toMatchObject({ stdout: "" });
-});
+  await expect(exec(process.execPath, [cli, "completion", "unsupported"], { env, timeout: 5000 })).rejects.toMatchObject({ stdout: "" });
+}));
 
 it.skipIf(process.platform !== "darwin")("ships a signed app with a working embedded CLI and AX probe", async () => fixture(async root => {
   const contents = join(workspace, "release/EverythingConnect.app/Contents");
@@ -172,11 +173,12 @@ it.skipIf(process.platform !== "darwin")("ships a signed app with a working embe
   const bin = join(contents, "Resources/bin");
   const probe = join(bin, "ec-ax-probe");
   const env = { ...process.env, HOME: root, ECONNECT_HOME: join(root, "state"), TMPDIR: root, NODE_PATH: "", NODE_DISABLE_COMPILE_CACHE: "1" };
+  const { version } = JSON.parse(await readFile(join(workspace, "package.json"), "utf8"));
   expect(await readdir(join(workspace, "release"))).toContain("EverythingConnect.app");
   const extract = async (key: string) => (await exec("/usr/bin/plutil", ["-extract", key, "raw", "-o", "-", plist])).stdout.trim();
   for (const [key, value] of Object.entries({
     CFBundleName: "EverythingConnect", CFBundleDisplayName: "EverythingConnect", CFBundleIdentifier: "io.everythingconnect.desktop",
-    CFBundleExecutable: "EverythingConnect", CFBundleShortVersionString: "0.4.0",
+    CFBundleExecutable: "EverythingConnect", CFBundleShortVersionString: version,
   })) expect(await extract(key)).toBe(value);
   expect(await extract("NSAccessibilityUsageDescription")).toContain("Accessibility");
   expect(await extract("NSAppleEventsUsageDescription")).toContain("Apple Events");
@@ -185,6 +187,6 @@ it.skipIf(process.platform !== "darwin")("ships a signed app with a working embe
   await exec("/usr/bin/codesign", ["--verify", "--deep", "--strict", join(contents, "..")], { timeout: 15_000, env });
   expect(JSON.parse((await exec(probe, ["check-permission"], { cwd: root, env, timeout: 5000 })).stdout))
     .toMatchObject({ ok: true, data: { trusted: expect.any(Boolean) } });
-  expect((await exec(join(bin, "ec"), ["--version"], { cwd: root, env, timeout: 5000 })).stdout.trim()).toBe("0.4.0");
+  expect((await exec(join(bin, "ec"), ["--version"], { cwd: root, env, timeout: 5000 })).stdout.trim()).toBe(version);
   expect(JSON.parse((await exec(join(bin, "ec"), ["list", "--json"], { cwd: root, env, timeout: 5000 })).stdout)).toEqual([]);
 }), 25_000);

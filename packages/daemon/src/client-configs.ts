@@ -4,12 +4,13 @@ export interface ClientConfigOptions {
   stateDir: string;
   package?: ConnectPackage;
   mcpEndpoint?: string;
+  openapiEndpoint?: string;
   cliLaunch?: { command: string; args?: readonly string[] };
 }
 
 const shell = (value: string) => "'" + value.replaceAll("'", "'\"'\"'") + "'";
 
-export function generateClientConfigs({ stateDir, package: pkg, mcpEndpoint, cliLaunch }: ClientConfigOptions) {
+export function generateClientConfigs({ stateDir, package: pkg, mcpEndpoint, openapiEndpoint, cliLaunch }: ClientConfigOptions) {
   const id = pkg?.id ?? "everything-connect";
   const selection = pkg ? ["--", pkg.id] : ["--all"];
   const launch = cliLaunch ?? { command: "ec" };
@@ -21,6 +22,7 @@ export function generateClientConfigs({ stateDir, package: pkg, mcpEndpoint, cli
   const mcpEnabled = pkg?.exposedProtocols.mcp !== false;
   const startHttp = !pkg && mcpEndpoint ? null : command("serve", "mcp", "--http-port", "43901", ...selection);
   const endpoint = !pkg && mcpEndpoint ? mcpEndpoint : "http://127.0.0.1:43901/mcp";
+  const openapi = openapiEndpoint ?? "http://127.0.0.1:43902";
   const local = mcpEnabled ? mcp(stdio("mcp")) : null;
   const notes = [
     "Claude remote connectors cannot reach loopback. Its HTTP snippet launches a local stdio-to-HTTP bridge.",
@@ -47,6 +49,10 @@ export function generateClientConfigs({ stateDir, package: pkg, mcpEndpoint, cli
       capabilityId: capability.id, dryRun: command("call", pkg.id, capability.id, "--dry-run", "--json"),
     })) : [] },
     http: mcpEnabled ? { endpoint, start: startHttp } : null,
+    openapi: !pkg || Boolean(pkg.exposedProtocols.openapi) ? {
+      endpoint: openapi, specUrl: openapi + "/openapi.json",
+      start: openapiEndpoint ? null : command("serve", "openapi", "--port", "43902", ...selection),
+    } : null,
     deconstructor: { mcpServers: { "everything-connect-deconstructor": { command: launch.command, args: [...prefix, "deconstruct-mcp"], env } } },
     toml,
     notes,

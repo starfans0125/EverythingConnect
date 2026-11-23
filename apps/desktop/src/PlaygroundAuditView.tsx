@@ -13,7 +13,7 @@ type Scalar = string | number | boolean | null;
 type Fields = Record<string, unknown>;
 type FieldSchema = { type?: unknown; enum?: unknown[]; title?: string; description?: string; default?: unknown; $ref?: string };
 const callStates = { completed: "已完成", failed: "失败", blocked: "已拦截", "pending-approval": "待审批", active: "调用中" };
-const auditProtocols = ["cli", "mcp", "acp", "http", "studio"] as const;
+const auditProtocols = ["cli", "mcp", "acp", "openapi", "http", "studio"] as const;
 const auditStatuses = ["completed", "failed", "blocked", "pending-approval"] as const;
 
 function object(value: unknown): value is Fields { return !!value && typeof value === "object" && !Array.isArray(value); }

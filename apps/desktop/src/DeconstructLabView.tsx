@@ -34,6 +34,7 @@ export function DeconstructLabView({ studio, shortcut, inspect }: { studio: Stud
   const [pid, setPid] = useState<number>();
   const [cdp, setCdp] = useState("");
   const [sqlite, setSqlite] = useState("");
+  const [plist, setPlist] = useState("");
   const [showApps, setShowApps] = useState(false);
   const [showCdp, setShowCdp] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -71,9 +72,9 @@ export function DeconstructLabView({ studio, shortcut, inspect }: { studio: Stud
     setPath(app.bundlePath); setPid(app.pid); setShowApps(false); setProbeError("");
   }
 
-  async function deconstruct(target: string, processId?: number, port?: number, sqlitePaths?: string[]) {
+  async function deconstruct(target: string, processId?: number, port?: number, sqlitePaths?: string[], plistPaths?: string[]) {
     const requestId = crypto.randomUUID();
-    const body: DeconstructRequest = { appPath: target, pid: processId, cdpPort: port, requestId, sqlitePaths };
+    const body: DeconstructRequest = { appPath: target, pid: processId, cdpPort: port, requestId, sqlitePaths, plistPaths };
     setJob(requestId); setResult(undefined); setRegistered(undefined); setProbeError(""); setProbing(true);
     try { setResult(await studio.deconstruct(body)); }
     catch (error) { setProbeError(message(error)); }
@@ -102,7 +103,7 @@ export function DeconstructLabView({ studio, shortcut, inspect }: { studio: Stud
     else {
       const app = running?.apps.find(item => item.bundleId === "com.apple.Notes" && item.bundlePath);
       const target = app?.bundlePath ?? appPaths.notes;
-      setPath(target); setPid(app?.pid); setCdp(""); setSqlite(""); void deconstruct(target, app?.pid);
+      setPath(target); setPid(app?.pid); setCdp(""); setSqlite(""); setPlist(""); void deconstruct(target, app?.pid);
     }
   }, [shortcut, running, importing, probing, studio.ready]);
 
@@ -116,7 +117,12 @@ export function DeconstructLabView({ studio, shortcut, inspect }: { studio: Stud
 
   function applyPath(value: string, openApi = false) {
     if (openApi || /\.(ya?ml|json)$/i.test(value)) { setKind("openapi"); setSource(value); setImportError(""); }
-    else { setPath(value); setPid(undefined); setProbeError(""); }
+    else if (/\.plist$/i.test(value)) {
+      const paths = new Set(plist.split(/\r?\n/).map(path => path.trim()).filter(Boolean));
+      paths.add(value);
+      if (paths.size > 16) { setProbeError("最多可附加 16 个 Plist 配置文件。"); return; }
+      setPlist([...paths].join("\n")); setProbeError("");
+    } else { setPath(value); setPid(undefined); setProbeError(""); }
   }
 
   function drop(event: DragEvent, openApi = false) {
@@ -161,7 +167,10 @@ export function DeconstructLabView({ studio, shortcut, inspect }: { studio: Stud
           event.preventDefault();
           const databases = [...new Set(sqlite.split(/\r?\n/).map(value => value.trim()).filter(Boolean))];
           if (databases.length > 16) { setProbeError("最多可附加 16 个 SQLite 数据库。"); return; }
-          if (path.trim()) void deconstruct(path.trim(), pid, showCdp && cdp ? Number(cdp) : undefined, databases.length ? databases : undefined);
+          const plists = [...new Set(plist.split(/\r?\n/).map(value => value.trim()).filter(Boolean))];
+          if (plists.length > 16) { setProbeError("最多可附加 16 个 Plist 配置文件。"); return; }
+          if (path.trim()) void deconstruct(path.trim(), pid, showCdp && cdp ? Number(cdp) : undefined,
+            databases.length ? databases : undefined, plists.length ? plists : undefined);
         }}>
           <div className={`dropzone ${dragging ? "dragging" : ""}`} onDragOver={event => { event.preventDefault(); setDragging(true); }} onDragLeave={() => setDragging(false)} onDrop={dropEvent => drop(dropEvent)}>
             <span className="drop-icon"><Upload size={22} /></span><strong>{window.ecDesktop ? "拖入 .app / .asar" : "输入本机应用或 ASAR 路径"}</strong>
@@ -174,6 +183,7 @@ export function DeconstructLabView({ studio, shortcut, inspect }: { studio: Stud
           </div>}
           <label className="field">应用路径 <input value={path} onChange={event => { setPath(event.target.value); setPid(undefined); }} required placeholder="/Applications/应用.app" spellCheck={false} /></label>
           <label className="field">附加 SQLite 数据库路径（选填）<textarea rows={2} value={sqlite} onChange={event => setSqlite(event.target.value)} placeholder="/path/to/data.sqlite" spellCheck={false} /></label>
+          <label className="field">附加 Plist 配置文件路径（选填）<textarea rows={2} value={plist} onChange={event => setPlist(event.target.value)} placeholder="/path/to/settings.plist" spellCheck={false} /></label>
           <div className="row wrap"><button className="button text-button compact" type="button" onClick={() => applyPath(appPaths.notes)}>备忘录</button><button className="button text-button compact" type="button" onClick={() => applyPath(appPaths.finder)}>访达</button>{pid && <Badge>PID {pid}</Badge>}<button className="button text-button compact" type="button" onClick={() => setShowCdp(!showCdp)} aria-expanded={showCdp}>CDP 设置</button></div>
           {showCdp && <label className="field">本机 CDP 端口（选填）<input type="number" min={1} max={65535} value={cdp} onChange={event => setCdp(event.target.value)} /></label>}
           <div className="row wrap"><button className="button primary" disabled={probing || !path.trim() || !studio.ready}>{probing ? <LoaderCircle size={16} className="spin" /> : <ScanLine size={16} />}{probing ? "拆解进行中" : "开始四级拆解"}</button>

@@ -1,5 +1,5 @@
 import type { ApplyHostLinksRequest, AuditFilter, AuditSnapshot, CdpPreviewRequest, CdpTrafficPreview,
-  DaemonClient, DeconstructRequest, DoctorReport, HostLinksRequest, HubInstallRequest } from "@everything-connect/daemon";
+  DaemonClient, DeconstructRequest, DoctorReport, HostLinksRequest, HubInstallRequest, PackageVerificationReport, VerifyReport } from "@everything-connect/daemon";
 import type { DeconstructResult, PackageHealthReport } from "@everything-connect/deconstructor";
 import type { ConnectPackage } from "@everything-connect/ir";
 import type { HostProjectLinkPlan, HostProjectLinkResult, HubTemplate } from "@everything-connect/transpilers";
@@ -42,6 +42,9 @@ export const updatePackage = (id: string, body: unknown) =>
   api<ConnectPackage>(route("packages", id), { method: "PUT", body });
 export const doctor = () => api<DoctorReport>("doctor");
 export const doctorPackage = (id: string) => api<PackageHealthReport>(route("doctor", id));
+export const verify = (liveReadOnly?: boolean) => api<VerifyReport>("verify", { method: "POST", body: { liveReadOnly } });
+export const verifyPackage = (id: string, liveReadOnly?: boolean) =>
+  api<PackageVerificationReport>(route("verify", id), { method: "POST", body: { liveReadOnly } });
 export const planHostLinks = (body: HostLinksRequest) =>
   api<HostProjectLinkPlan>("host-links/plan", { method: "POST", body });
 export const applyHostLinks = (body: ApplyHostLinksRequest) =>

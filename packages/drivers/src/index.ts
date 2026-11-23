@@ -1,11 +1,12 @@
-import { errorMessage, resolvePipelinePackages, resolvePipelineStepArgs, validateCapabilityInput,
-  type Binding, type Capability, type ConnectPackage, type Evidence, type Inputs } from "@everything-connect/ir";
+import { errorMessage, evaluatePipelineCondition, resolvePipelinePackages, resolvePipelineStepArgs, resolvePipelineValue, validateCapabilityInput,
+  type Binding, type Capability, type ConnectPackage, type Evidence, type Inputs, type PipelinePreview } from "@everything-connect/ir";
 import { performance } from "node:perf_hooks";
 import { deadline, DriverSessionManager, type DriverExecutionContext, type DriverExecutionResult, type DriverOutcome } from "./core.js";
 import { ExecDriver, OsAutomationDriver, ScriptHookDriver, L4HookDriver, L4PluginRegistry } from "./local.js";
 import { CdpDriver, HttpWsDriver } from "./network.js";
 import { AcpClientDriver, McpClientDriver } from "./protocol-clients.js";
 import { SqliteDriver } from "./sqlite.js";
+import { PlistDriver } from "./plist.js";
 
 export * from "./core.js";
 export * from "./local.js";
@@ -14,6 +15,7 @@ export * from "./network.js";
 export * from "./protocol-clients.js";
 export * from "./sqlite.js";
 export * from "./sqlite-schema.js";
+export * from "./plist.js";
 
 export class DriverDispatcher {
   private readonly exec = new ExecDriver();
@@ -24,6 +26,7 @@ export class DriverDispatcher {
   private readonly acp = new AcpClientDriver();
   private readonly script = new ScriptHookDriver();
   private readonly sqlite = new SqliteDriver();
+  private readonly plist = new PlistDriver();
   private readonly hook: L4HookDriver;
   private readonly sessionPool = new DriverSessionManager();
 
@@ -78,6 +81,11 @@ export class DriverDispatcher {
             throw new Error("Read-only capabilities cannot open SQLite in read-write mode");
           }
           outcome = await this.sqlite.execute(binding, input, context); break;
+        case "plist":
+          if (cap.safetyLevel === "read-only" && (binding.mode === "read-write" || binding.operation === "set" || binding.operation === "delete")) {
+            return { ok: false, output: null, error: "Read-only capabilities cannot use a write-enabled plist binding" };
+          }
+          outcome = await this.plist.execute(binding, input, context); break;
         case "l4-hook": outcome = await this.hook.execute(binding, input, context, cap); break;
         default: throw new Error("Unknown driver type");
       }
@@ -94,6 +102,7 @@ export class DriverDispatcher {
     context: DriverExecutionContext, inherited: readonly string[]): Promise<DriverOutcome & { evidenceUsed?: Evidence[] }> {
     const steps: Inputs = Object.create(null);
     const completedSteps: string[] = [];
+    const skippedSteps: string[] = [];
     const evidence = new Map<string, Evidence>();
     const collect = (items: readonly Evidence[]) => {
       for (const item of items) {
@@ -105,15 +114,21 @@ export class DriverDispatcher {
     let lastOutput: unknown;
     const marker = (reference: string) => "EC_PREVIEW(" + reference + ")";
     const inheritedMarkers = new Set(inherited.map(marker));
+    const previewFor = (unresolved: Set<string>): PipelinePreview | undefined => context.dryRun ? {
+      stepOutput(reference) { unresolved.add(reference); return marker(reference); },
+      isPlaceholder(value) { return typeof value === "string" && inheritedMarkers.has(value); },
+    } : undefined;
     for (const step of binding.steps) {
       let failure: string;
       try {
         context.signal?.throwIfAborted();
         const unresolved = new Set<string>();
-        const args = resolvePipelineStepArgs(step.argsTemplate, input, steps, context.dryRun ? {
-          stepOutput(reference) { unresolved.add(reference); return marker(reference); },
-          isPlaceholder(value) { return typeof value === "string" && inheritedMarkers.has(value); },
-        } : undefined);
+        if (step.when) {
+          const decision = evaluatePipelineCondition(step.when, input, steps, previewFor(unresolved));
+          if (decision === "skipped") { skippedSteps.push(step.id); continue; }
+          if (decision === "deferred") unresolved.add(step.when.path);
+        }
+        const args = resolvePipelineStepArgs(step.argsTemplate, input, steps, previewFor(unresolved));
         if (inherited.length) {
           const rendered = JSON.stringify(args);
           for (const reference of inherited) if (rendered.includes(marker(reference))) unresolved.add(reference);
@@ -136,7 +151,16 @@ export class DriverDispatcher {
       return { ok: false, error: "Pipeline failed at step '" + step.id + "': " + failure,
         output: { completedSteps, failedStep: step.id } };
     }
-    return { ok: true, output: { steps, lastOutput }, evidenceUsed: [...evidence.values()] };
+    const skipped = skippedSteps.length ? { skippedSteps } : {};
+    if (binding.outputTemplate !== undefined) {
+      try {
+        const projected = resolvePipelineValue(binding.outputTemplate, input, steps, previewFor(new Set()));
+        return { ok: true, output: { steps, ...skipped, lastOutput: projected, projected }, evidenceUsed: [...evidence.values()] };
+      } catch (error) {
+        return { ok: false, error: "Pipeline output projection failed: " + errorMessage(error), output: { completedSteps, ...skipped } };
+      }
+    }
+    return { ok: true, output: { steps, ...skipped, lastOutput }, evidenceUsed: [...evidence.values()] };
   }
 }
 
