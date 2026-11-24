@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type PointerEvent } from "react";
 import {
   Activity, AlertCircle, Boxes, ChevronRight, FileJson2, FlaskConical, FolderOpen, GitBranch,
-  ListChecks, Monitor, Moon, RefreshCw, Search, ShieldAlert, ShieldCheck, Sparkles, Sun, Terminal, Unplug,
+  ListChecks, Monitor, Moon, RefreshCw, Search, ShieldAlert, ShieldCheck, Sparkles, Sun, Unplug,
 } from "lucide-react";
 import type { ConnectPackage } from "@everything-connect/ir";
 import { CommandMenu } from "./CommandMenu.js";
@@ -78,8 +78,8 @@ export default function App() {
     <div className={`shell ${window.ecDesktop ? "electron-shell" : ""}`}>
       <aside className="rail">
         <div className="brand">
-          <span className="brand-mark"><MobiusMark size={26} flowing={studio.liveCalls.length > 0} /></span>
-          <div><strong lang="en">EverythingConnect</strong><small>v0.5 · 万物直连</small></div>
+          <span className="brand-mark"><MobiusMark size={30} flowing={studio.liveCalls.length > 0} /></span>
+          <strong lang="en">EverythingConnect</strong>
         </div>
         <nav className="navigation" aria-label="工作台视图">
           <span className="nav-label">工作区</span>
@@ -102,16 +102,6 @@ export default function App() {
             </button>
           ))}
         </nav>
-        <div className="rail-footer">
-          <div className="row">
-            <span className="rail-terminal"><Terminal size={16} /></span>
-            <span>
-              <strong>本机网关</strong>
-              <small>{studio.health ? `在线 · ${studio.packages.length} 个应用` : "正在连接…"}</small>
-            </span>
-          </div>
-          <span className={`rail-dot ${studio.health ? "online" : ""}`} />
-        </div>
       </aside>
 
       <div className="workspace">
