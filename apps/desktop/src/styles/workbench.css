@@ -5,10 +5,10 @@
 .rail { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .brand { display: flex; align-items: center; gap: var(--s-2); min-height: 77px; padding: var(--s-3) var(--s-4); }
 .brand-mark {
-  display: grid; place-items: center; flex: none; width: 33px; height: 33px;
-  border: 1px solid var(--border-strong); border-radius: 9px; background: var(--bg-panel); color: var(--ink);
+  display: grid; place-items: center; flex: none; width: 34px; height: 34px;
+  border: 1px solid var(--border-strong); border-radius: 9px; background: var(--bg-elevated); color: var(--ink);
 }
-.brand-mark svg { width: 28px; height: 28px; }
+.brand-mark svg { width: 26px; height: auto; }
 .brand strong { display: block; font: italic 400 23px/1.05 var(--display); }
 .brand small, .rail-footer small { display: block; margin-top: var(--s-1); color: var(--text-faint); font: var(--fs-xs)/1 var(--mono); }
 .navigation { display: grid; gap: var(--s-1); padding: var(--s-4) var(--s-3); overflow-y: auto; }

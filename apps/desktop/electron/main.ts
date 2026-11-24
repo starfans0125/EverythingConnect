@@ -76,11 +76,22 @@ function showStudio(): void { window?.show(); window?.focus(); }
 function toggleStudio(): void { if (window?.isVisible()) window.hide(); else showStudio(); }
 
 function trayIcon() {
+  // Crisp 36x36 (@2x = 18pt) Tangent-Merged Center-Piercing E-C template icon for macOS menu bar.
   const size = 36;
   const pixels = Buffer.alloc(size * size * 4);
+  const cy = 18, r = 9.4, halfStroke = 1.45;
+  const ex = 6.5, cx = 22.8, yTop = cy - r, yBot = cy + r;
   for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
-    const distance = Math.abs(x - 17.5) + Math.abs(y - 17.5);
-    if ((distance >= 11 && distance <= 14) || distance <= 5 || (Math.abs(y - 17.5) <= 1.5 && Math.abs(x - 17.5) < 16)) {
+    const px = x + 0.5, py = y + 0.5;
+    const onSpine = Math.abs(px - ex) <= halfStroke && py >= yTop - halfStroke && py <= yBot + halfStroke;
+    const onTop = Math.abs(py - yTop) <= halfStroke && px >= ex && px <= cx;
+    const onBot = Math.abs(py - yBot) <= halfStroke && px >= ex && px <= cx;
+    const onMid = Math.abs(py - cy) <= halfStroke && px >= ex && px <= cx + 2.6;
+    const dc = Math.hypot(px - cx, py - cy);
+    const ac = Math.atan2(py - cy, px - cx);
+    const inArc = Math.abs(dc - r) <= halfStroke && Math.abs(ac) > 0.68;
+    const inGap = px < cx && Math.abs(py - cy) < 3.0;
+    if (onSpine || onTop || onBot || onMid || (inArc && !inGap)) {
       pixels[(y * size + x) * 4 + 3] = 255;
     }
   }
@@ -152,7 +163,9 @@ async function launch(): Promise<void> {
   } catch { /* No preference yet, or storage is unavailable. */ }
   window = new BrowserWindow({
     title: "EverythingConnect", width: 1440, height: 960, minWidth: 720, minHeight: 600,
-    titleBarStyle: "hiddenInset", backgroundColor: windowGround(), show: false,
+    titleBarStyle: "hiddenInset",
+    ...(process.platform === "darwin" ? { trafficLightPosition: { x: 16, y: 18 } } : {}),
+    backgroundColor: windowGround(), show: false,
     webPreferences: { preload: join(__dirname, "preload.cjs"), contextIsolation: true, sandbox: true, nodeIntegration: false,
       additionalArguments: [`--ec-theme=${nativeTheme.themeSource}`] },
   });

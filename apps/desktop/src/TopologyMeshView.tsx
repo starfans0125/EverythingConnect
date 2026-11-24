@@ -40,7 +40,7 @@ export function TopologyMeshView({ studio, inspect, goLab, git, mac, goMatrix }:
   const currentCall = lastCall?.type === "call:started" ? lastCall : undefined;
   const flowing = studio.liveCalls.length > 0;
   return <>
-    <PageHead index="01" eyebrow="协议路由" title="协议星图拓扑" actions={<button className="button primary" onClick={goLab}><Plus size={17} />接入来源</button>} />
+    <PageHead index="04" eyebrow="全景路由" title="星图与高级工具" actions={<button className="button primary" onClick={goLab}><Plus size={17} />连接新应用</button>} />
     <section className="mesh-panel" aria-label="ConnectIR 协议路由图">
       <header className="mesh-head section-head">
         <div><div className="section-title"><GitBranch size={16} /><h2>连接拓扑</h2></div>

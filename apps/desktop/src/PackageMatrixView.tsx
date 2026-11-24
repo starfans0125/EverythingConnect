@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { Activity, ArrowDownToLine, ArrowRight, ArrowUpRight, Boxes, FileCode2, FileJson2, FolderOpen, Link2, ListChecks, LoaderCircle, PencilLine, Plus, Search, Terminal } from "lucide-react";
+import { Activity, ArrowDownToLine, ArrowRight, ArrowUpRight, Boxes, FileCode2, FileJson2, FlaskConical, FolderOpen, Link2, ListChecks, LoaderCircle, PencilLine, Plus, Search, Terminal } from "lucide-react";
 import type { ClientConfigs, DoctorReport, ExportRequest, PackageVerificationReport, VerifyReport } from "@everything-connect/daemon";
 import type { PackageHealthReport } from "@everything-connect/deconstructor";
 import type { Capability, ConnectPackage } from "@everything-connect/ir";
 import { api, json, message, route, type ExportResult } from "./api.js";
-import { DoctorDetails, HostLinker, IrEditor, VerifyDetails } from "./Phase3PackageTools.js";
+import { DoctorDetails, IrEditor, VerifyDetails } from "./Phase3PackageTools.js";
 import type { Studio } from "./useStudio.js";
 import { Badge, CopyButton, DialogSurface, DriverBadge, Empty, EvidenceList, HealthBadge, PageHead, protocols, safetyLabels, safetyTone, sourceMeta, VerifyBadge } from "./ui.js";
 
@@ -12,8 +12,8 @@ export type PackageDialog = { packageId: string; kind: "inspect" | "skill" | "op
 const capText = (cap: Capability) => [cap.id, cap.name, cap.description, ...cap.evidence.flatMap(item => [item.source, item.locator])].join(" ").toLowerCase();
 type Checked = { report: PackageHealthReport; signature: string };
 
-function PackageCard({ pkg, open, studio, query, globalCheck, checkingAll, verification }: {
-  pkg: ConnectPackage; open: (value: PackageDialog) => void; studio: Studio; query: string; globalCheck?: Checked; checkingAll: boolean;
+function PackageCard({ pkg, open, play, studio, query, globalCheck, checkingAll, verification }: {
+  pkg: ConnectPackage; open: (value: PackageDialog) => void; play: (packageId: string, capabilityId?: string) => void; studio: Studio; query: string; globalCheck?: Checked; checkingAll: boolean;
   verification: { catalog: string; report?: PackageVerificationReport; liveReadOnly: boolean; verifyingAll: boolean };
 }) {
   const meta = sourceMeta[pkg.sourceType];
@@ -61,21 +61,25 @@ function PackageCard({ pkg, open, studio, query, globalCheck, checkingAll, verif
     </label>)}</div>
     {problem && <p className="error" role="alert">{problem}</p>}
     <div className="package-actions">
+      <button className="button primary compact" onClick={() => show("clients")}><Link2 size={15} />接入 Agent</button>
+      <button className="button compact" disabled={!pkg.capabilities.length} onClick={() => play(pkg.id, pkg.capabilities[0]?.id)}><FlaskConical size={15} />试运行</button>
       <button className="button compact" onClick={() => show("inspect")}><Boxes size={15} />{pkg.capabilities.length} 项能力</button>
-      <button className="icon-button" title="预览 SKILL.md" aria-label="预览 SKILL.md" onClick={() => show("skill")}><FileCode2 size={17} /></button>
-      <button className="icon-button" title="预览 OpenAPI 3.1" aria-label="预览 OpenAPI 3.1" onClick={() => show("openapi")}><FileJson2 size={17} /></button>
-      <button className="icon-button" title="客户端接入配置" aria-label="客户端接入配置" onClick={() => show("clients")}><Link2 size={17} /></button>
-      <button className="icon-button" title="导出独立代码包" aria-label="导出独立代码包" onClick={() => show("export")} disabled={!protocols.some(protocol => Boolean(pkg.exposedProtocols[protocol]))}><ArrowDownToLine size={17} /></button>
-    </div>
-    <div className="row wrap package-workflow">
-      <button className="button compact" onClick={() => show("edit")}><PencilLine size={15} />精修 IR</button>
-      <button className="button compact" disabled={checking || checkingAll} onClick={() => void check()}>{checking ? <LoaderCircle className="spin" size={15} /> : <Activity size={15} />}证据体检</button>
       {report && <HealthBadge status={report.status} />}
-      <button className="button compact" disabled={verifying || verification.verifyingAll} onClick={() => void runVerify()}>
-        {verifying ? <LoaderCircle className="spin" size={15} /> : <ListChecks size={15} />}契约预演
-      </button>
       {verified && <span role="status"><VerifyBadge status={verified.status} /></span>}
     </div>
+    <details className="details package-workflow">
+      <summary>高级工具（精修 IR · 体检 · 契约预演 · 导出）</summary>
+      <div className="row wrap package-advanced-actions">
+        <button className="button compact" onClick={() => show("edit")}><PencilLine size={15} />精修 IR</button>
+        <button className="button compact" disabled={checking || checkingAll} onClick={() => void check()}>{checking ? <LoaderCircle className="spin" size={15} /> : <Activity size={15} />}证据体检</button>
+        <button className="button compact" disabled={verifying || verification.verifyingAll} onClick={() => void runVerify()}>
+          {verifying ? <LoaderCircle className="spin" size={15} /> : <ListChecks size={15} />}契约预演
+        </button>
+        <button className="button compact" onClick={() => show("skill")}><FileCode2 size={15} />SKILL.md</button>
+        <button className="button compact" onClick={() => show("openapi")}><FileJson2 size={15} />OpenAPI</button>
+        <button className="button compact" onClick={() => show("export")} disabled={!protocols.some(protocol => Boolean(pkg.exposedProtocols[protocol]))}><ArrowDownToLine size={15} />导出独立包</button>
+      </div>
+    </details>
     {report && <DoctorDetails report={report} />}
     {verified && <VerifyDetails report={verified} />}
   </article>;
@@ -111,9 +115,9 @@ export function useMatrixActions(studio: Studio) {
 
 export type MatrixActions = ReturnType<typeof useMatrixActions>;
 
-export function PackageMatrixView({ studio, matrix, open, goLab, importGit }: { studio: Studio; matrix: MatrixActions; open: (value: PackageDialog) => void; goLab: () => void; importGit: () => void }) {
+export function PackageMatrixView({ studio, matrix, open, play, goLab, importGit }: { studio: Studio; matrix: MatrixActions; open: (value: PackageDialog) => void; play: (packageId: string, capabilityId?: string) => void; goLab: () => void; importGit: () => void }) {
   const [query, setQuery] = useState("");
-  const { enabled, showHost, setShowHost, checking, problem, result, liveReadOnly, setLiveReadOnly, verifyingAll, verified, catalog, checkAll, verifyAll } = matrix;
+  const { enabled, setShowHost, checking, problem, result, liveReadOnly, setLiveReadOnly, verifyingAll, verified, catalog, checkAll, verifyAll } = matrix;
   const currentVerification = verified?.catalog === catalog ? verified.report : undefined;
   const verificationReports = new Map(currentVerification?.packages.map(report => [report.packageId, report]));
   const needle = query.trim().toLowerCase();
@@ -123,25 +127,23 @@ export function PackageMatrixView({ studio, matrix, open, goLab, importGit }: { 
   const reports = new Map(result?.report.packages.map(report => [report.packageId,
     { report, signature: result.signatures.get(report.packageId) ?? "" }]));
   return <>
-    <PageHead index="03" eyebrow="注册表" title="连接包与转换矩阵" actions={<>
-      <button className="button" disabled={!enabled || checking} onClick={() => void checkAll()}>{checking ? <LoaderCircle className="spin" size={16} /> : <Activity size={16} />}全部体检</button>
-      <button className="button" disabled={!enabled || verifyingAll} onClick={() => void verifyAll()}>
-        {verifyingAll ? <LoaderCircle className="spin" size={16} /> : <ListChecks size={16} />}全部契约预演
-      </button>
+    <PageHead index="02" eyebrow="已连接应用" title="我的连接与协议转换" actions={<>
+      <button className="button" disabled={!enabled} onClick={() => setShowHost(true)}><FolderOpen size={16} />批量写入宿主配置</button>
+      <button className="button primary" onClick={goLab}><Plus size={17} />连接新应用</button></>} />
+    <div className="matrix-toolbar"><label className="search"><Search size={17} /><input aria-label="搜索连接包、能力或证据" value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索应用、能力或协议" /></label>
+      <Badge>{matches.length} / {studio.packages.length} 个应用</Badge>
+      <button className="button compact" disabled={!enabled || checking} onClick={() => void checkAll()}>{checking ? <LoaderCircle className="spin" size={14} /> : <Activity size={14} />}全部体检</button>
+      <button className="button compact" disabled={!enabled || verifyingAll} onClick={() => void verifyAll()}>{verifyingAll ? <LoaderCircle className="spin" size={14} /> : <ListChecks size={14} />}全部契约预演</button>
       <label className="protocol-toggle"><input type="checkbox" role="switch" className="switch" checked={liveReadOnly}
         disabled={verifyingAll} onChange={event => setLiveReadOnly(event.target.checked)} />实跑只读</label>
-      <button className="button" disabled={!enabled} onClick={() => setShowHost(true)}><FolderOpen size={16} />项目宿主配置</button>
-      <button className="button primary" onClick={goLab}><Plus size={17} />接入来源</button></>} />
-    <div className="matrix-toolbar"><label className="search"><Search size={17} /><input aria-label="搜索连接包、能力或证据" value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索连接包、能力或证据" /></label>
-      <Badge>{matches.length} / {studio.packages.length} 个连接包</Badge>{current && <span className="row" role="status">整体 <HealthBadge status={result.report.status} /></span>}
+      {current && <span className="row" role="status">整体 <HealthBadge status={result.report.status} /></span>}
       {currentVerification && <span className="row" role="status">全部契约 <VerifyBadge status={currentVerification.status} /></span>}</div>
     {problem && <p className="error matrix-message" role="alert">{problem}</p>}
-    {matches.length ? <div className="matrix-grid">{matches.map(pkg => <PackageCard key={pkg.id} pkg={pkg} open={open} studio={studio} query={needle}
+    {matches.length ? <div className="matrix-grid">{matches.map(pkg => <PackageCard key={pkg.id} pkg={pkg} open={open} play={play} studio={studio} query={needle}
       globalCheck={reports.get(pkg.id)} checkingAll={checking} verification={{ catalog, report: verificationReports.get(pkg.id), liveReadOnly, verifyingAll }} />)}</div>
-      : <section className="surface blank-panel"><Empty title={needle ? "没有匹配的连接包" : studio.ready ? "尚未注册连接包" : "注册表尚未连接"}>
-        {needle ? <button className="button" onClick={() => setQuery("")}>清除搜索</button> : <button className="button" disabled={!studio.ready} onClick={importGit}><Terminal size={16} />导入本机 Git CLI</button>}
+      : <section className="surface blank-panel"><Empty title={needle ? "没有匹配的应用" : studio.ready ? "还没有连接任何应用" : "注册表尚未连接"}>
+        {needle ? <button className="button" onClick={() => setQuery("")}>清除搜索</button> : <div className="row wrap"><button className="button primary" onClick={goLab}><Plus size={16} />前往「开始连接」</button><button className="button" disabled={!studio.ready} onClick={importGit}><Terminal size={16} />快速导入 Git CLI</button></div>}
       </Empty></section>}
-    {showHost && <HostLinker packages={studio.packages} close={() => setShowHost(false)} />}
   </>;
 }
 

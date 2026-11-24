@@ -149,7 +149,7 @@ export function PlaygroundAuditView({ studio, selection, select, goLab, goMatrix
   const live = auditFilter.status ? [] : studio.liveCalls.filter(event =>
     (!auditFilter.protocol || auditFilter.protocol === event.protocol) && !studio.pending.some(item => item.id === event.id));
   return <>
-    <PageHead index="04" eyebrow="运行时" title="实时调试与安全审计台" actions={<Badge dot tone={studio.ws === "online" ? "mint" : ""}>{studio.ws === "online" ? "审计流在线" : "审计流未连接"}</Badge>} />
+    <PageHead index="03" eyebrow="安全验证" title="在线试调与审批" actions={<Badge dot tone={studio.ws === "online" ? "mint" : ""}>{studio.ws === "online" ? "审计流在线" : "审计流未连接"}</Badge>} />
     <div className="play-grid">
       <section className="surface tool-panel"><header className="section-head"><div className="section-title"><FlaskConical size={18} /><h2>能力调试</h2></div></header>
         <div className="tool-body form">{pkg ? <><div className="form form-pair"><label className="field">连接包<select aria-label="连接包" value={pkg.id} onChange={event => select({ packageId: event.target.value })}>{studio.packages.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}</select></label>

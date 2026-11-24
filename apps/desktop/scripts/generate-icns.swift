@@ -9,6 +9,13 @@ func generateIcon(source: URL, output: URL) throws {
     guard let image = NSImage(contentsOf: source), image.isValid, image.size == NSSize(width: 256, height: 256) else {
         throw IconError.unreadableSVG(source)
     }
+    let smallURL = source.deletingPathExtension().appendingPathExtension("small").deletingPathExtension()
+    let siblingSmall = source.deletingLastPathComponent().appendingPathComponent(
+        source.deletingPathExtension().lastPathComponent + "-small." + source.pathExtension
+    )
+    let smallImage: NSImage? = FileManager.default.fileExists(atPath: siblingSmall.path)
+        ? NSImage(contentsOf: siblingSmall)
+        : (smallURL.path != source.path ? nil : nil)
     let files = FileManager.default
     let scratch = files.temporaryDirectory.appendingPathComponent("econnect-icns-" + UUID().uuidString, isDirectory: true)
     let iconset = scratch.appendingPathComponent("EverythingConnect.iconset", isDirectory: true)
@@ -16,9 +23,11 @@ func generateIcon(source: URL, output: URL) throws {
     defer { try? files.removeItem(at: scratch) }
 
     image.cacheMode = .never
+    smallImage?.cacheMode = .never
     for size in [16, 32, 128, 256, 512] {
         for scale in [1, 2] {
             let pixels = size * scale
+            let activeImage = (pixels <= 32 ? smallImage : nil) ?? image
             let name = "icon_\(size)x\(size)\(scale == 2 ? "@2x" : "").png"
             guard let bitmap = CGContext(data: nil, width: pixels, height: pixels, bitsPerComponent: 8,
                                          bytesPerRow: pixels * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
@@ -29,8 +38,8 @@ func generateIcon(source: URL, output: URL) throws {
             let context = NSGraphicsContext(cgContext: bitmap, flipped: false)
             NSGraphicsContext.current = context
             context.imageInterpolation = .high
-            image.draw(in: NSRect(x: 0, y: 0, width: pixels, height: pixels), from: .zero,
-                       operation: .sourceOver, fraction: 1)
+            activeImage.draw(in: NSRect(x: 0, y: 0, width: pixels, height: pixels), from: .zero,
+                             operation: .sourceOver, fraction: 1)
             NSGraphicsContext.restoreGraphicsState()
 
             let bytes = data.assumingMemoryBound(to: UInt8.self)
