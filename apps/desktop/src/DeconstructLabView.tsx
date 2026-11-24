@@ -162,7 +162,7 @@ export function DeconstructLabView({ studio, shortcut, inspect }: { studio: Stud
     <PageHead index="02" eyebrow="来源接入" title="拆解与导入实验室" actions={<Badge tone="cyan" dot>{window.ecDesktop ? "桌面文件接入" : "本机路径接入"}</Badge>} />
     <ConnectHubPanel studio={studio} inspect={inspect} />
     <div className="lab-grid">
-      <section className="glass tool-panel"><header className="section-head"><div className="section-title"><ScanLine size={18} /><h2>闭源软件四级拆解舱</h2></div><Badge>L1–L4</Badge></header>
+      <section className="surface tool-panel"><header className="section-head"><div className="section-title"><ScanLine size={18} /><h2>闭源软件四级拆解舱</h2></div><Badge>L1–L4</Badge></header>
         <form className="tool-body form" onSubmit={event => {
           event.preventDefault();
           const databases = [...new Set(sqlite.split(/\r?\n/).map(value => value.trim()).filter(Boolean))];
@@ -189,11 +189,11 @@ export function DeconstructLabView({ studio, shortcut, inspect }: { studio: Stud
           <div className="row wrap"><button className="button primary" disabled={probing || !path.trim() || !studio.ready}>{probing ? <LoaderCircle size={16} className="spin" /> : <ScanLine size={16} />}{probing ? "拆解进行中" : "开始四级拆解"}</button>
             {config ? <CopyButton value={config} label="复制自举拆解 MCP 配置" /> : <button type="button" className="button" disabled title={configError || undefined}><Plug2 size={16} />复制自举拆解 MCP 配置</button>}
           </div>
-          {config && <details className="details"><summary>交由宿主 Agent 深度精修</summary><pre>{config}</pre></details>}
+          {config && <details className="details"><summary><img className="agent-icon" src="/agents/claude.svg" width={16} height={16} alt="" /><img className="agent-icon" src="/agents/cursor.svg" width={16} height={16} alt="" /><img className="agent-icon" src="/agents/antigravity.svg" width={16} height={16} alt="" />交由宿主 Agent 深度精修</summary><pre>{config}</pre></details>}
           {probeError && <p className="error" role="alert">{probeError}</p>}
         </form>
       </section>
-      <section className="glass tool-panel"><header className="section-head"><div className="section-title"><Plug2 size={18} /><h2>既有协议导入舱</h2></div><Badge>L0</Badge></header>
+      <section className="surface tool-panel"><header className="section-head"><div className="section-title"><Plug2 size={18} /><h2>既有协议导入舱</h2></div><Badge>L0</Badge></header>
         <form className="tool-body form" onSubmit={submitImport} onDragOver={event => { if (kind === "openapi") event.preventDefault(); }} onDrop={event => { if (kind === "openapi") drop(event, true); }}>
           <div className="segments" aria-label="来源协议">{kinds.map(value => <button type="button" className={kind === value ? "selected" : ""} aria-pressed={kind === value} key={value} onClick={() => { setKind(value); setSource(""); setImportError(""); }} disabled={importing}>{kindLabels[value]}</button>)}</div>
           {kind === "mcp" && <label className="field">传输方式<select value={transport} onChange={event => { setTransport(event.target.value as typeof transport); setSource(""); }}><option value="stdio">stdio</option><option value="http">HTTP</option></select></label>}
@@ -214,7 +214,7 @@ export function DeconstructLabView({ studio, shortcut, inspect }: { studio: Stud
       const live = event?.stage === "probe" ? event : undefined;
       const state = report?.status ?? live?.status;
       const caps = report?.capabilities ?? live?.summary?.capabilities ?? [];
-      return <article className={`probe-card glass ${tone} ${state === "running" ? "probing" : ""}`} key={id}>
+      return <article className={`probe-card surface ${tone} ${state === "running" ? "probing" : ""}`} key={id}>
         <header><span className="node-icon"><Icon size={18} /></span><div><span className="eyebrow">L{index + 1}</span><h3>{label}</h3></div><Badge tone={state === "ok" ? "mint" : state === "error" ? "red" : state === "running" ? "cyan" : ""}>{state ? statuses[state] : "待探测"}</Badge></header>
         <p className="muted">{detail}</p>{state && state !== "running" && <p className="mono">{report?.capabilities.length ?? live?.summary?.count ?? 0} 项能力</p>}
         {report?.diagnostics.length ? <details className="details"><summary>探测诊断（{report.diagnostics.length}）</summary><ul>{report.diagnostics.map((line, i) => <li key={i}>{line}</li>)}</ul></details> : null}

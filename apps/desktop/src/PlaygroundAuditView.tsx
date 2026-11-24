@@ -128,10 +128,11 @@ export function ApprovalDecision({ item, decide }: { item: Decision; decide: Stu
     catch (error) { setProblem(message(error)); }
     finally { setBusy(false); }
   }
-  return <div className="form approval-item">
-    <div className="row spread wrap"><span className="mono break-text">{item.packageId} / {item.capabilityId}</span><time>{time(item.createdAt)}</time></div>
+  return <div className="form approval-item approval-prompt">
+    <span className="seal-stamp" aria-hidden="true">待批</span>
+    <div className="approval-heading"><p className="seal-kicker"><ShieldAlert size={14} />高危操作待审批</p><strong className="mono break-text">{item.packageId} / {item.capabilityId}</strong><time>{time(item.createdAt)}</time></div>
     <details className="details"><summary>审批参数</summary>{item.args ? <pre>{json(item.args)}</pre> : <p className="muted">正在读取审批参数…</p>}</details>
-    <div className="row wrap"><button className="button danger compact" disabled={busy || !item.args} onClick={() => void resolve(true)}><ShieldAlert size={15} />批准执行</button><button className="button compact" disabled={busy} onClick={() => void resolve(false)}><CircleSlash2 size={15} />拒绝拦截</button></div>
+    <div className="row wrap approval-actions"><button className="button seal-allow compact" disabled={busy || !item.args} onClick={() => void resolve(true)}><ShieldAlert size={15} />批准执行</button><button className="button compact" disabled={busy} onClick={() => void resolve(false)}><CircleSlash2 size={15} />拒绝拦截</button></div>
     {problem && <p className="error" role="alert">{problem}</p>}
   </div>;
 }
@@ -150,13 +151,13 @@ export function PlaygroundAuditView({ studio, selection, select, goLab, goMatrix
   return <>
     <PageHead index="04" eyebrow="运行时" title="实时调试与安全审计台" actions={<Badge dot tone={studio.ws === "online" ? "mint" : ""}>{studio.ws === "online" ? "审计流在线" : "审计流未连接"}</Badge>} />
     <div className="play-grid">
-      <section className="glass tool-panel"><header className="section-head"><div className="section-title"><FlaskConical size={18} /><h2>能力调试</h2></div></header>
+      <section className="surface tool-panel"><header className="section-head"><div className="section-title"><FlaskConical size={18} /><h2>能力调试</h2></div></header>
         <div className="tool-body form">{pkg ? <><div className="form form-pair"><label className="field">连接包<select aria-label="连接包" value={pkg.id} onChange={event => select({ packageId: event.target.value })}>{studio.packages.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}</select></label>
           <label className="field">能力<select aria-label="能力" value={cap?.id ?? ""} disabled={!cap} onChange={event => select({ packageId: pkg.id, capabilityId: event.target.value })}>{!cap && <option value="">暂无能力</option>}{pkg.capabilities.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}</select></label></div>
           {cap ? <CapabilityForm key={`${pkg.id}/${JSON.stringify(cap)}`} cap={cap} pkg={pkg} update={studio.reloadAudit} /> : <Empty title="此连接包没有可调用能力"><button className="button" onClick={goMatrix}>查看转换矩阵</button></Empty>}
         </> : <Empty icon={FlaskConical} title="没有可调试的连接包"><button className="button" onClick={goLab}>接入来源</button></Empty>}</div>
       </section>
-      <section className="glass tool-panel"><header className="section-head"><div className="section-title"><ShieldCheck size={18} /><h2>安全护栏</h2></div><Badge tone={studio.pending.length ? "red" : "mint"}>{studio.pending.length} 项待审批</Badge></header>
+      <section className="surface tool-panel"><header className="section-head"><div className="section-title"><ShieldCheck size={18} /><h2>安全护栏</h2></div><Badge tone={studio.pending.length ? "red" : "mint"}>{studio.pending.length} 项待审批</Badge></header>
         <div className="tool-body audit-panel"><h3>审批队列</h3>{studio.pending.length ? studio.pending.map(item => <ApprovalDecision key={item.id} item={item} decide={studio.decide} />) : <p className="inline-empty"><ShieldCheck size={16} />暂无待审批操作</p>}
           <div className="section-title audit-heading"><Activity size={17} /><h3>调用审计流</h3></div>
           <div className="form form-pair">

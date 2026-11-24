@@ -1,0 +1,63 @@
+/* Mobius 2.0: Paper, Ink, Tide and the human-needed Amber. */
+:root, [data-theme='light'] {
+  color-scheme: light;
+  --paper: #f5f3ee; --paper-2: #ece9e1; --ink: #132220;
+  --tide: #81d8d0; --tide-deep: #0e6b63; --tide-wash: #e1f3ef; --tide-ink: #0b2f2b;
+  --amber: #c08a35; --amber-strong: #8a5f1c; --amber-wash: #faf4e8; --amber-soft: #f1e3c4;
+  --amber-ink: #6b4a12; --on-amber: #2a1d06; --amber-button: #e8c174;
+  --moss: #2e7a50; --moss-wash: #e3f0e7;
+  --garnet: #a52a2e; --garnet-wash: #f6e2e0; --garnet-border: #e9c4c1;
+  --dusk: #4a5d86; --dusk-wash: #e7ebf3;
+
+  --bg: #ffffff; --bg-app: var(--paper-2); --bg-panel: #faf9f6;
+  --bg-subtle: #ece9e1; --bg-elevated: #ffffff; --segment-bg: #e1ddd3;
+  --border: #e3dfd5; --border-soft: #ebe8e0; --border-strong: #c9c3b6;
+  --text: #3a4845; --text-strong: #132220; --text-muted: #576461;
+  --text-soft: #606c69; --text-faint: #65716e;
+  --warning-border: #ecdcbb;
+  --accent-hover: #6fcfc6;
+  --mesh-ground: var(--bg-panel);
+  --mesh-dot: var(--border-strong);
+  --scrim: #13222066;
+  --shadow-sm: 0 1px 2px #13222014;
+  --shadow-shell: 0 1px 2px #1322200f, 0 8px 24px #13222012;
+  --shadow-float: 0 2px 4px #13222014, 0 24px 56px #13222029;
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+  --paper: #202020; --paper-2: #191919; --ink: #efefef;
+  --tide: #81d8d0; --tide-deep: #91dcd4; --tide-wash: #343434; --tide-ink: #173f3b;
+  --amber: #b9ac91; --amber-strong: #c0b49c; --amber-wash: #2c2a26; --amber-soft: #3a3731;
+  --amber-ink: #d2c7b3; --on-amber: #242424; --amber-button: #b9ac91;
+  --moss: #9eb5a5; --moss-wash: #272e29;
+  --garnet: #d09a9e; --garnet-wash: #302729; --garnet-border: #514044;
+  --dusk: #aab6c9; --dusk-wash: #282c32;
+
+  --bg: #202020; --bg-app: #191919; --bg-panel: #282828;
+  --bg-subtle: #333333; --bg-elevated: #303030; --segment-bg: #282828;
+  --border: #454545; --border-soft: #363636; --border-strong: #626262;
+  --text: #d5d5d5; --text-strong: #efefef; --text-muted: #bcbcbc;
+  --text-soft: #b0b0b0; --text-faint: #a3a3a3;
+  --warning-border: #49443b;
+  --accent-hover: #98dfd7;
+  --mesh-ground: var(--bg);
+  --mesh-dot: var(--border);
+  --scrim: #000000b3;
+  --shadow-sm: 0 1px 3px #00000055;
+  --shadow-shell: 0 0 0 1px #1a1a1a;
+  --shadow-float: 0 0 0 1px #262626, 0 4px 12px #00000099, 0 24px 60px #000000cc;
+}
+
+:root {
+  --sans: 'Geist', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  --mono: 'Geist Mono', 'SF Mono', ui-monospace, Menlo, Consolas, monospace;
+  --display: 'Instrument Serif', 'Iowan Old Style', 'Songti SC', Georgia, serif;
+  --display-zh: 'Noto Serif SC', 'Source Han Serif SC', 'Songti SC', 'STSong', serif;
+  --s-1: 4px; --s-2: 8px; --s-3: 12px; --s-4: 16px; --s-5: 24px; --s-6: 32px; --s-7: 48px;
+  --fs-xs: 11.5px; --fs-sm: 12.5px; --fs-md: 13.5px; --fs-lg: 15px; --fs-xl: 18px; --fs-page: 28px;
+  --radius-control: 10px; --radius-card: 14px; --radius-panel: 18px;
+  --ease-tide: cubic-bezier(.16, 1, .3, 1);
+  --dur-quick: 120ms; --dur-enter: 240ms;
+  --focus-ring: 0 0 0 3px color-mix(in srgb, var(--tide-deep) 28%, transparent);
+}

@@ -57,6 +57,25 @@ it("discovers the built Studio and serves authenticated package APIs and live We
     const wsOrigin = origin.replace(/^http:/, "ws:");
     expect(csp.get("connect-src")).toEqual(["'self'", wsOrigin]);
     expect(await page.text()).toBe(index);
+    const scripts = [...index.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
+    expect(scripts[0]?.[1]).toContain('src="/theme-boot.js"');
+    expect(scripts.every(([, attributes, content]) => /\bsrc="\//.test(attributes) && !content.trim())).toBe(true);
+    const boot = await request("/theme-boot.js");
+    expect(boot.status).toBe(200);
+    expect(boot.headers.get("content-type")).toMatch(/^text\/javascript/);
+    expect(await boot.text()).toContain("econnect.theme.v1");
+    for (const [path, type] of [
+      ["/fonts/geist-latin.woff2", "font/woff2"],
+      ["/fonts/geist-mono-latin.woff2", "font/woff2"],
+      ["/fonts/instrument-serif-latin-italic.woff2", "font/woff2"],
+      ["/fonts/noto-serif-sc-119-600.woff2", "font/woff2"],
+      ["/agents/claude.svg", "image/svg+xml"],
+      ["/agents/zed.svg", "image/svg+xml"],
+    ]) {
+      const response = await request(path, { method: "HEAD" });
+      expect(response.status, path).toBe(200);
+      expect(response.headers.get("content-type")).toBe(type);
+    }
     const entry = index.match(/<script[^>]+src="(\/assets\/[^"\s]+\.js)"/)?.[1];
     expect(entry).toBeDefined();
     const asset = await request(entry!);

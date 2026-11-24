@@ -1,0 +1,29 @@
+:root {
+  font: var(--fs-md)/1.5 var(--sans);
+  color: var(--text);
+  background: var(--bg-app);
+  -webkit-font-smoothing: antialiased;
+}
+*, *::before, *::after { box-sizing: border-box; }
+body { margin: 0; }
+[hidden] { display: none !important; }
+::selection { background: var(--tide); color: var(--tide-ink); }
+h1, h2, h3, p { margin: 0; }
+h1, h2, h3, strong { color: var(--text-strong); }
+h2 { font-size: var(--fs-lg); font-weight: 600; }
+h3 { font-size: var(--fs-md); font-weight: 600; }
+p { line-height: 1.55; overflow-wrap: anywhere; }
+svg { flex-shrink: 0; }
+code, pre, kbd, .mono, time { font-family: var(--mono); }
+small, time { font-size: var(--fs-xs); }
+time, .muted { color: var(--text-muted); }
+.break-text { overflow-wrap: anywhere; min-width: 0; }
+.page-head h1, .section-head h2, .section-title h2, .command-head h2 {
+  font-family: var(--display-zh);
+  font-weight: 600;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+:where(.page-head h1, .section-head h2, .section-title h2):lang(en) { font-family: var(--display); font-weight: 400; }
+.page-head h1 { margin-top: var(--s-1); font-size: var(--fs-page); }
+.section-head h2 { font-size: var(--fs-xl); }

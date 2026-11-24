@@ -52,7 +52,7 @@ function PackageCard({ pkg, open, studio, query, globalCheck, checkingAll, verif
     finally { setVerifying(false); }
   }
 
-  return <article className="package-card glass">
+  return <article className="package-card surface">
     <div className="package-main"><span className={`node-icon ${meta.tone}`}><Icon size={20} /></span><div className="package-name"><button className="bare" onClick={() => show("inspect")}><strong>{pkg.name}</strong><ArrowUpRight size={14} /></button><span className="mono muted">{pkg.id} · v{pkg.version}</span></div><Badge tone={meta.tone}>{meta.label}</Badge></div>
     <p className="package-desc muted">{pkg.description || `${pkg.capabilities.length} 项已注册能力`}</p>
     {matches.length > 0 && <div className="match-list">{matches.slice(0, 4).map(cap => <button key={cap.id} className="button compact" onClick={() => show("inspect", cap.id)}>{cap.name}</button>)}</div>}
@@ -81,8 +81,7 @@ function PackageCard({ pkg, open, studio, query, globalCheck, checkingAll, verif
   </article>;
 }
 
-export function PackageMatrixView({ studio, open, goLab, importGit }: { studio: Studio; open: (value: PackageDialog) => void; goLab: () => void; importGit: () => void }) {
-  const [query, setQuery] = useState("");
+export function useMatrixActions(studio: Studio) {
   const [showHost, setShowHost] = useState(false);
   const [checking, setChecking] = useState(false);
   const [problem, setProblem] = useState("");
@@ -91,6 +90,30 @@ export function PackageMatrixView({ studio, open, goLab, importGit }: { studio: 
   const [verifyingAll, setVerifyingAll] = useState(false);
   const [verified, setVerified] = useState<{ report: VerifyReport; catalog: string }>();
   const catalog = useMemo(() => JSON.stringify(studio.packages), [studio.packages]);
+  const enabled = studio.ready && studio.packages.length > 0;
+  async function checkAll() {
+    if (!enabled || checking) return;
+    setChecking(true); setProblem("");
+    const signatures = new Map(studio.packages.map(pkg => [pkg.id, JSON.stringify(pkg)]));
+    try { setResult({ report: await studio.doctor(), signatures }); }
+    catch (error) { setProblem(message(error)); }
+    finally { setChecking(false); }
+  }
+  async function verifyAll() {
+    if (!enabled || verifyingAll) return;
+    setVerifyingAll(true); setProblem("");
+    try { setVerified({ report: await studio.verify(liveReadOnly), catalog }); }
+    catch (error) { setProblem(message(error)); }
+    finally { setVerifyingAll(false); }
+  }
+  return { enabled, showHost, setShowHost, checking, problem, result, liveReadOnly, setLiveReadOnly, verifyingAll, verified, catalog, checkAll, verifyAll };
+}
+
+export type MatrixActions = ReturnType<typeof useMatrixActions>;
+
+export function PackageMatrixView({ studio, matrix, open, goLab, importGit }: { studio: Studio; matrix: MatrixActions; open: (value: PackageDialog) => void; goLab: () => void; importGit: () => void }) {
+  const [query, setQuery] = useState("");
+  const { enabled, showHost, setShowHost, checking, problem, result, liveReadOnly, setLiveReadOnly, verifyingAll, verified, catalog, checkAll, verifyAll } = matrix;
   const currentVerification = verified?.catalog === catalog ? verified.report : undefined;
   const verificationReports = new Map(currentVerification?.packages.map(report => [report.packageId, report]));
   const needle = query.trim().toLowerCase();
@@ -99,28 +122,15 @@ export function PackageMatrixView({ studio, open, goLab, importGit }: { studio: 
     studio.packages.every(pkg => result.signatures.get(pkg.id) === JSON.stringify(pkg));
   const reports = new Map(result?.report.packages.map(report => [report.packageId,
     { report, signature: result.signatures.get(report.packageId) ?? "" }]));
-  async function checkAll() {
-    setChecking(true); setProblem("");
-    const signatures = new Map(studio.packages.map(pkg => [pkg.id, JSON.stringify(pkg)]));
-    try { setResult({ report: await studio.doctor(), signatures }); }
-    catch (error) { setProblem(message(error)); }
-    finally { setChecking(false); }
-  }
-  async function verifyAll() {
-    setVerifyingAll(true); setProblem("");
-    try { setVerified({ report: await studio.verify(liveReadOnly), catalog }); }
-    catch (error) { setProblem(message(error)); }
-    finally { setVerifyingAll(false); }
-  }
   return <>
     <PageHead index="03" eyebrow="注册表" title="连接包与转换矩阵" actions={<>
-      <button className="button" disabled={!studio.ready || !studio.packages.length || checking} onClick={() => void checkAll()}>{checking ? <LoaderCircle className="spin" size={16} /> : <Activity size={16} />}全部体检</button>
-      <button className="button" disabled={!studio.ready || !studio.packages.length || verifyingAll} onClick={() => void verifyAll()}>
+      <button className="button" disabled={!enabled || checking} onClick={() => void checkAll()}>{checking ? <LoaderCircle className="spin" size={16} /> : <Activity size={16} />}全部体检</button>
+      <button className="button" disabled={!enabled || verifyingAll} onClick={() => void verifyAll()}>
         {verifyingAll ? <LoaderCircle className="spin" size={16} /> : <ListChecks size={16} />}全部契约预演
       </button>
       <label className="protocol-toggle"><input type="checkbox" role="switch" className="switch" checked={liveReadOnly}
         disabled={verifyingAll} onChange={event => setLiveReadOnly(event.target.checked)} />实跑只读</label>
-      <button className="button" disabled={!studio.ready || !studio.packages.length} onClick={() => setShowHost(true)}><FolderOpen size={16} />项目宿主配置</button>
+      <button className="button" disabled={!enabled} onClick={() => setShowHost(true)}><FolderOpen size={16} />项目宿主配置</button>
       <button className="button primary" onClick={goLab}><Plus size={17} />接入来源</button></>} />
     <div className="matrix-toolbar"><label className="search"><Search size={17} /><input aria-label="搜索连接包、能力或证据" value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索连接包、能力或证据" /></label>
       <Badge>{matches.length} / {studio.packages.length} 个连接包</Badge>{current && <span className="row" role="status">整体 <HealthBadge status={result.report.status} /></span>}
@@ -128,7 +138,7 @@ export function PackageMatrixView({ studio, open, goLab, importGit }: { studio: 
     {problem && <p className="error matrix-message" role="alert">{problem}</p>}
     {matches.length ? <div className="matrix-grid">{matches.map(pkg => <PackageCard key={pkg.id} pkg={pkg} open={open} studio={studio} query={needle}
       globalCheck={reports.get(pkg.id)} checkingAll={checking} verification={{ catalog, report: verificationReports.get(pkg.id), liveReadOnly, verifyingAll }} />)}</div>
-      : <section className="glass blank-panel"><Empty title={needle ? "没有匹配的连接包" : studio.ready ? "尚未注册连接包" : "注册表尚未连接"}>
+      : <section className="surface blank-panel"><Empty title={needle ? "没有匹配的连接包" : studio.ready ? "尚未注册连接包" : "注册表尚未连接"}>
         {needle ? <button className="button" onClick={() => setQuery("")}>清除搜索</button> : <button className="button" disabled={!studio.ready} onClick={importGit}><Terminal size={16} />导入本机 Git CLI</button>}
       </Empty></section>}
     {showHost && <HostLinker packages={studio.packages} close={() => setShowHost(false)} />}
@@ -166,7 +176,14 @@ function Preview({ kind, id }: { kind: "skill" | "openapi"; id: string }) {
   return content !== undefined ? <div className="form"><CopyButton value={content} label="复制原文" /><pre className="code-preview">{content}</pre></div> : <LoadState problem={problem} />;
 }
 
-const clients = [{ id: "antigravity", label: "Antigravity" }, { id: "claudeDesktop", label: "Claude Desktop" }, { id: "cursor", label: "Cursor" }, { id: "zed", label: "Zed" }, { id: "cli", label: "CLI" }, { id: "openapi", label: "OpenAPI" }] as const;
+const clients = [
+  { id: "antigravity", label: "Antigravity", icon: "antigravity" },
+  { id: "claudeDesktop", label: "Claude Desktop", icon: "claude" },
+  { id: "cursor", label: "Cursor", icon: "cursor" },
+  { id: "zed", label: "Zed", icon: "zed" },
+  { id: "cli", label: "CLI", icon: "cli" },
+  { id: "openapi", label: "OpenAPI", icon: "openapi" },
+] as const;
 function Configs({ id }: { id: string }) {
   const [configs, setConfigs] = useState<ClientConfigs>();
   const [selected, select] = useState<(typeof clients)[number]["id"]>("antigravity");
@@ -183,7 +200,7 @@ function Configs({ id }: { id: string }) {
   const isMcp = selected === "antigravity" || selected === "claudeDesktop" || selected === "cursor";
   const output = !value ? undefined : selected === "cli" ? [configs.cli.list, ...configs.cli.calls.map(call => call.dryRun)].join("\n") : json(value);
   return <div className="form">
-    <div className="segments" aria-label="客户端">{clients.map(client => <button className={selected === client.id ? "selected" : ""} aria-pressed={selected === client.id} key={client.id} onClick={() => select(client.id)}>{client.label}</button>)}</div>
+    <div className="segments" aria-label="客户端">{clients.map(client => <button className={selected === client.id ? "selected" : ""} aria-pressed={selected === client.id} key={client.id} onClick={() => select(client.id)}><img className="agent-icon" src={`/agents/${client.icon}.svg`} width={16} height={16} alt="" />{client.label}</button>)}</div>
     {isMcp && <div className="segments" aria-label="MCP 传输方式">{(["stdio", "http"] as const).map(item => <button className={item === transport ? "selected" : ""} aria-pressed={item === transport} key={item} onClick={() => setTransport(item)}>{item === "http" ? "HTTP" : "stdio"}</button>)}</div>}
     {output ? <><CopyButton key={`${selected}:${transport}`} value={output} label="复制接入配置" /><pre>{output}</pre></> : <p className="warning">
       {selected === "openapi" ? "请先启用此连接包的 OPENAPI 暴露。" : selected === "zed" ? "请先启用此连接包的 ACP 暴露。" : "请先启用此连接包的 MCP 暴露。"}</p>}

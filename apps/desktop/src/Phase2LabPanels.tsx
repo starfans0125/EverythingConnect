@@ -43,7 +43,7 @@ function TemplateCard({ template, studio, inspect }: { template: HubTemplate; st
     finally { setBusy(false); }
   }
 
-  return <article className="glass hub-card">
+  return <article className="surface hub-card">
     <div className="row spread"><div className="section-title"><Icon size={17} /><h3>{name}</h3></div>{template.platform && <Badge>macOS</Badge>}</div>
     <p className="muted">{summary}</p>
     <form className="form hub-card-form" onSubmit={event => void install(event)}>

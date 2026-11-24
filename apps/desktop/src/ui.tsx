@@ -63,7 +63,7 @@ export function DialogSurface({ title, close, children, drawer = false }: { titl
     dialog.showModal();
     return () => { if (dialog.open) dialog.close(); };
   }, []);
-  return <dialog ref={ref} className={`dialog ${drawer ? "drawer" : ""}`} aria-labelledby={titleId}
+  return <dialog ref={ref} className={`dialog modal ${drawer ? "drawer" : ""}`} aria-labelledby={titleId}
     onCancel={event => { event.preventDefault(); close(); }} onClick={event => { if (event.target === event.currentTarget) close(); }}>
     <div className="dialog-inner"><header className="section-head"><h2 id={titleId}>{title}</h2><button type="button" className="icon-button" aria-label="关闭" title="关闭" onClick={close}><X size={18} /></button></header>
       <div className="dialog-body">{children}</div></div>

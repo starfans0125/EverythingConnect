@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="title desc">
+  <title id="title">EverythingConnect app icon</title>
+  <desc id="desc">A dark Mobius connector with a turquoise node on a white rounded square.</desc>
+  <rect x="4" y="4" width="248" height="248" rx="56" fill="#FFFFFF"/>
+  <g transform="translate(14 57) scale(.89)">
+    <path d="M122 60 C107 37 82 24 57 37 C28 52 27 92 54 109 C79 125 104 111 128 80 C152 49 177 35 202 51 C229 68 228 108 199 123 C174 136 149 123 134 100" fill="none" stroke="#132220" stroke-width="19" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="122" cy="60" r="4.5" fill="#81d8d0"/>
+  </g>
+</svg>

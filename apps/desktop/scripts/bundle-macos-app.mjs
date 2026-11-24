@@ -123,11 +123,15 @@ async function build() {
       CFBundleExecutable: appName,
       CFBundleShortVersionString: desktopPackage.version,
       CFBundleVersion: desktopPackage.version,
+      CFBundleIconFile: appName,
       NSAccessibilityUsageDescription: "EverythingConnect uses Accessibility to inspect and run approved local app actions.",
       NSAppleEventsUsageDescription: "EverythingConnect uses Apple Events to run requested actions in connected apps.",
     })) run("/usr/bin/plutil", ["-replace", key, "-string", value, plist]);
 
     const resources = join(contents, "Resources");
+    run("/usr/bin/swift", ["apps/desktop/scripts/generate-icns.swift",
+      join(desktop, "assets", appName + ".appicon.svg"), join(resources, appName + ".icns")]);
+    await rm(join(resources, "electron.icns"), { force: true });
     const appRoot = join(resources, "app");
     const bin = join(resources, "bin");
     await mkdir(join(appRoot, "cli"), { recursive: true });
@@ -137,6 +141,8 @@ async function build() {
     }, null, 2) + "\n");
     await cp(join(desktop, "dist"), join(appRoot, "dist"), { recursive: true });
     await cp(join(desktop, "dist-electron"), join(appRoot, "dist-electron"), { recursive: true });
+    await cp(join(workspace, "THIRD_PARTY_NOTICES.md"), join(appRoot, "THIRD_PARTY_NOTICES.md"));
+    await cp(join(workspace, "licenses"), join(appRoot, "licenses"), { recursive: true });
     await cp(join(cli, "dist/index.js"), join(appRoot, "cli/index.js"));
     await stageModules(appRoot);
     const probe = join(bin, "ec-ax-probe");

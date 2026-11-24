@@ -1,0 +1,24 @@
+.mobius-mark { --mobius-phase: 0px; }
+:root.is-theme-fading::view-transition-old(root) { animation: theme-fade-out 260ms ease both; }
+:root.is-theme-fading::view-transition-new(root) { animation: theme-fade-in 260ms ease both; }
+@keyframes theme-fade-out { to { opacity: 0; } }
+@keyframes theme-fade-in { from { opacity: 0; } }
+
+:is(.matrix-grid, .hub-grid, .probe-grid) > * { animation: rise-in 400ms var(--ease-tide) backwards; }
+:is(.matrix-grid, .hub-grid, .probe-grid) > :nth-child(2) { animation-delay: 35ms; }
+:is(.matrix-grid, .hub-grid, .probe-grid) > :nth-child(3) { animation-delay: 70ms; }
+:is(.matrix-grid, .hub-grid, .probe-grid) > :nth-child(n+4) { animation-delay: 105ms; }
+@keyframes rise-in { from { opacity: 0; transform: translateY(7px); } }
+@keyframes seal-in { from { opacity: .55; transform: scale(.98); } }
+.spin { animation: spin .9s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  :is(.package-card, .hub-card, .probe-card):hover {
+    background-image: radial-gradient(210px circle at var(--spot-x, 50%) var(--spot-y, 0), color-mix(in srgb, var(--text-strong) 5%, transparent), transparent 72%);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0s !important; transition-duration: 0s !important; scroll-behavior: auto !important; }
+  .flow, .call-pulse { display: none; }
+}

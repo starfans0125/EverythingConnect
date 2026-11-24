@@ -1,8 +1,8 @@
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, shell, Tray, type IpcMainInvokeEvent } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, shell, Tray, type IpcMainInvokeEvent } from "electron";
 import type { DaemonClient, DaemonHealth, EverythingConnectDaemon } from "@everything-connect/daemon";
 import { channels } from "./bridge.js";
 
@@ -15,6 +15,7 @@ let refresh: ReturnType<typeof setInterval> | undefined;
 let quitting = false;
 let quitReady = false;
 let startup: Promise<void> | undefined;
+let appearanceFile: string | undefined;
 
 function frame(event: IpcMainInvokeEvent): BrowserWindow {
   const sender = event.senderFrame;
@@ -49,6 +50,27 @@ ipcMain.handle(channels.copyText, (event, text: unknown) => {
   if (typeof text !== "string" || text.length > 8 * 1024 * 1024) throw new Error("剪贴板文本无效或过长");
   clipboard.writeText(text);
 });
+
+const windowGround = () => nativeTheme.shouldUseDarkColors ? "#191919" : "#ece9e1";
+ipcMain.handle(channels.setTheme, (event, theme: unknown) => {
+  const studio = frame(event);
+  if (theme !== "light" && theme !== "dark" && theme !== "system") throw new Error("无效的外观模式");
+  const changed = nativeTheme.themeSource !== theme;
+  nativeTheme.themeSource = theme;
+  studio.setBackgroundColor(windowGround());
+  if (changed && appearanceFile) writeFileSync(appearanceFile, theme, { mode: 0o600 });
+});
+nativeTheme.on("updated", () => window?.setBackgroundColor(windowGround()));
+
+function installApplicationMenu(): void {
+  if (process.platform !== "darwin") return;
+  Menu.setApplicationMenu(Menu.buildFromTemplate([
+    { label: "EverythingConnect", submenu: [{ role: "about" }, { type: "separator" }, { role: "hide" }, { role: "hideOthers" }, { role: "unhide" }, { type: "separator" }, { role: "quit" }] },
+    { label: "编辑", submenu: [{ role: "undo" }, { role: "redo" }, { type: "separator" }, { role: "cut" }, { role: "copy" }, { role: "paste" }, { role: "selectAll" }] },
+    { label: "视图", submenu: [{ role: "reload" }, { role: "toggleDevTools" }, { type: "separator" }, { role: "resetZoom" }, { role: "zoomIn" }, { role: "zoomOut" }] },
+    { label: "窗口", submenu: [{ role: "minimize" }, { role: "close" }, { type: "separator" }, { role: "front" }] },
+  ]));
+}
 
 function showStudio(): void { window?.show(); window?.focus(); }
 function toggleStudio(): void { if (window?.isVisible()) window.hide(); else showStudio(); }
@@ -122,10 +144,17 @@ async function launch(): Promise<void> {
     throw new Error("守护进程返回了无效的本地 Studio 地址");
   }
   studioOrigin = launchUrl.origin;
+  // A new daemon port is a new localStorage origin. Keep appearance across native restarts.
+  appearanceFile = join(stateDir, "studio-theme");
+  try {
+    const saved = readFileSync(appearanceFile, "utf8");
+    if (saved === "light" || saved === "dark" || saved === "system") nativeTheme.themeSource = saved;
+  } catch { /* No preference yet, or storage is unavailable. */ }
   window = new BrowserWindow({
     title: "EverythingConnect", width: 1440, height: 960, minWidth: 720, minHeight: 600,
-    titleBarStyle: "hiddenInset", backgroundColor: "#080B12", show: false,
-    webPreferences: { preload: join(__dirname, "preload.cjs"), contextIsolation: true, sandbox: true, nodeIntegration: false },
+    titleBarStyle: "hiddenInset", backgroundColor: windowGround(), show: false,
+    webPreferences: { preload: join(__dirname, "preload.cjs"), contextIsolation: true, sandbox: true, nodeIntegration: false,
+      additionalArguments: [`--ec-theme=${nativeTheme.themeSource}`] },
   });
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   window.webContents.on("will-frame-navigate", event => {
@@ -166,7 +195,11 @@ app.on("before-quit", event => {
     app.quit();
   })();
 });
-startup = app.whenReady().then(() => quitting ? undefined : launch());
+startup = app.whenReady().then(() => {
+  if (quitting) return;
+  installApplicationMenu();
+  return launch();
+});
 void startup.catch(error => {
   if (quitting) return;
   dialog.showErrorBox("无法启动 EverythingConnect", error instanceof Error ? error.message : "启动失败");

@@ -1,0 +1,20 @@
+.mobius-mark { overflow: visible; }
+/* The moving Tiffany highlight must also read against the dark theme's ink. */
+.mobius-mark.is-flowing .mobius-loop { stroke: currentColor; }
+.mobius-flow { stroke: var(--tide, var(--quick-tide, #81d8d0)); pointer-events: none; }
+.mobius-trail-tail { --mobius-trail: 24px; opacity: .15; }
+.mobius-trail-body { --mobius-trail: 16px; opacity: .25; }
+.mobius-trail-lead { --mobius-trail: 9px; opacity: .45; }
+.mobius-trail-head { --mobius-trail: 3px; }
+/* Explicit lengths keep SVG dash offsets interpolable in Chromium. */
+.mobius-glint {
+  stroke-dasharray: var(--mobius-trail) calc(100px - var(--mobius-trail));
+  stroke-dashoffset: calc(var(--mobius-phase) + var(--mobius-trail));
+  animation: mobius-circuit 4.8s linear infinite;
+}
+@keyframes mobius-circuit {
+  from { stroke-dashoffset: calc(var(--mobius-phase) + var(--mobius-trail)); }
+  to { stroke-dashoffset: calc(var(--mobius-phase) + var(--mobius-trail) - 100px); }
+}
+@media (prefers-reduced-motion: reduce) { .mobius-flow { display: none; } }
+[data-motion='reduce'] .mobius-flow { display: none; }

@@ -1,6 +1,7 @@
 import { useState, type CSSProperties } from "react";
 import { Activity, AppWindow, ArrowDownUp, ArrowRight, ArrowUpRight, Cable, ChevronLeft, ChevronRight, FileJson2, GitBranch, Plug2, Plus, Terminal } from "lucide-react";
 import type { ConnectPackage } from "@everything-connect/ir";
+import { MobiusMark } from "./MobiusMark.js";
 import { Badge, PageHead, protocols, sourceMeta, time } from "./ui.js";
 import type { Studio } from "./useStudio.js";
 
@@ -18,9 +19,12 @@ const outputs = [
 ] as const;
 const leftY = [67, 149, 231, 313];
 const rightY = [67, 149, 231, 313];
-const incoming = leftY.map(y => `M 230 ${y} C 340 ${y}, 365 190, 530 190`);
-const outgoing = rightY.map(y => `M 530 190 C 670 190, 726 ${y}, 830 ${y}`);
-const colors = ["#63dedb", "#7be4b6", "#b4a1f8", "#f4be68"];
+const incoming = leftY.map(y => `M 270 ${y} C 375 ${y}, 393 190, 530 190`);
+const outgoing = rightY.map(y => `M 530 190 C 667 190, 685 ${y}, 790 ${y}`);
+const hosts = [
+  ["Antigravity", "antigravity"], ["Claude", "claude"], ["Cursor", "cursor"], ["Codex", "codex"],
+  ["Gemini", "gemini"], ["Copilot", "copilot"], ["Zed", "zed"], ["OpenAPI", "openapi"],
+] as const;
 
 export function TopologyMeshView({ studio, inspect, goLab, git, mac, goMatrix }: {
   studio: Studio; inspect: (pkg: ConnectPackage) => void; goLab: () => void; git: () => void; mac: () => void; goMatrix: () => void;
@@ -34,19 +38,24 @@ export function TopologyMeshView({ studio, inspect, goLab, git, mac, goMatrix }:
   const activeOutput = protocols.findIndex(protocol => protocol === lastCall?.protocol);
   const caps = packages.reduce((count, pkg) => count + pkg.capabilities.length, 0);
   const currentCall = lastCall?.type === "call:started" ? lastCall : undefined;
+  const flowing = studio.liveCalls.length > 0;
   return <>
     <PageHead index="01" eyebrow="协议路由" title="协议星图拓扑" actions={<button className="button primary" onClick={goLab}><Plus size={17} />接入来源</button>} />
-    <section className="mesh-panel glass" aria-label="ConnectIR 协议路由图">
-      <header className="mesh-head section-head"><div className="section-title"><GitBranch size={17} /><h2>连接拓扑</h2></div><Badge tone={studio.ws === "online" ? "mint" : ""} dot>{studio.ws === "online" ? "实时同步" : "实时流未连接"}</Badge></header>
+    <section className="mesh-panel" aria-label="ConnectIR 协议路由图">
+      <header className="mesh-head section-head">
+        <div><div className="section-title"><GitBranch size={16} /><h2>连接拓扑</h2></div>
+          <p className="mesh-statement"><em lang="en">Everything is connectable</em><span>万物皆可连接</span></p></div>
+        <Badge tone={studio.ws === "online" ? "mint" : ""} dot>{studio.ws === "online" ? "实时同步" : "实时流未连接"}</Badge>
+      </header>
       <div className="mesh-scroll"><div className="mesh-labels"><span><b>01</b> 已注册来源</span><span><b>02</b> 统一中间层</span><span><b>03</b> 协议出口</span></div>
         <div className="mesh-stage">
           <svg className="mesh-wires" viewBox="0 0 1060 380" preserveAspectRatio="none" aria-hidden="true">
             {incoming.map((d, i) => <path key={d} d={d} className={recent[i] ? "wire linked" : "wire"} />)}
-            {outgoing.map((d, i) => <path key={d} d={d} className={totals[i] ? "wire linked" : "wire"} style={{ "--wire-color": colors[i] } as CSSProperties} />)}
-            {incoming.map((d, i) => recent[i] && <path key={`in${i}`} d={d} className="flow" style={{ "--delay": `${-i * 1.4}s` } as CSSProperties} />)}
-            {outgoing.map((d, i) => totals[i] > 0 && <path key={`out${i}`} d={d} className="flow" style={{ "--wire-color": colors[i], "--delay": `${-i * 1.7}s` } as CSSProperties} />)}
-            {lastCall && activeInput >= 0 && <path key={`${lastCall.id}:${lastCall.type}:in`} d={incoming[activeInput]} className="call-pulse" />}
-            {lastCall && activeOutput >= 0 && <path key={`${lastCall.id}:${lastCall.type}:out`} d={outgoing[activeOutput]} className="call-pulse" style={{ "--wire-color": colors[activeOutput] } as CSSProperties} />}
+            {outgoing.map((d, i) => <path key={d} d={d} className={totals[i] ? "wire linked" : "wire"} />)}
+            {incoming.map((d, i) => recent[i] && <path key={`in${i}`} d={d} pathLength={100} className="flow" style={{ "--delay": `${-i * 1.4}s` } as CSSProperties} />)}
+            {outgoing.map((d, i) => totals[i] > 0 && <path key={`out${i}`} d={d} pathLength={100} className="flow" style={{ "--delay": `${-i * 1.7}s` } as CSSProperties} />)}
+            {lastCall && activeInput >= 0 && <path key={`${lastCall.id}:${lastCall.type}:in`} d={incoming[activeInput]} pathLength={100} className="call-pulse" />}
+            {lastCall && activeOutput >= 0 && <path key={`${lastCall.id}:${lastCall.type}:out`} d={outgoing[activeOutput]} pathLength={100} className="call-pulse" />}
           </svg>
           {inputs.map((slot, i) => {
             const pkg = recent[i];
@@ -59,18 +68,14 @@ export function TopologyMeshView({ studio, inspect, goLab, git, mac, goMatrix }:
               <span className="node-icon"><Icon size={18} /></span><span className="node-copy"><strong>{pkg?.name ?? slot.title}</strong><small>{pkg ? `${pkg.capabilities.length} 项能力 · ${layerBadge}` : slot.caption}</small></span>{pkg ? <ArrowUpRight size={14} className="node-end" /> : <span className="node-end empty-port" />}
             </button>;
           })}
-          <div className={`mesh-core ${currentCall ? "working" : ""}`}>
-            <svg className="core-mark" viewBox="0 0 220 184" aria-hidden="true" fill="none">
-              <defs><linearGradient id="core-fill" x1="0" y1="0" x2="1" y2="1" gradientUnits="objectBoundingBox"><stop stopColor="#173c47" /><stop offset="1" stopColor="#101a2b" /></linearGradient></defs>
-              <path className="orbital" d="M110 3 207 92 110 181 13 92Z" stroke="#244251" strokeDasharray="3 5" />
-              <path d="M110 15 193 92 110 169 27 92Z" fill="#0c1923" stroke="#315461" />
-              <path d="M110 29 178 92 110 155 42 92Z" fill="url(#core-fill)" stroke="#59b8bd" />
-              <path d="M110 44 161 92 110 140 59 92Z" stroke="#47838e" opacity=".6" />
-              <path d="M8 92h56m92 0h56M110 9v28m0 110v28" stroke="#416779" />
-              <path d="M110 64 139 92 110 120 81 92Z M110 72 131 92 110 112 89 92Z" stroke="#78e5de" strokeWidth="1.6" />
-              <path d="M95 92h30m-15-8 8 8-8 8-8-8Z" stroke="#d1fff5" strokeWidth="1.5" />
-              <g fill="#7ddbd6"><circle cx="27" cy="92" r="2.6" /><circle cx="193" cy="92" r="2.6" /><circle cx="110" cy="15" r="2.2" /><circle cx="110" cy="169" r="2.2" /></g>
-            </svg><strong>ConnectIR</strong><small>统一中间层枢纽</small>
+          <div className={`mesh-core ${flowing ? "working" : ""}`}>
+            <svg className="core-outline" viewBox="0 0 200 156" aria-hidden="true" fill="none">
+              <path d="M42 11h116l37 34v66l-37 34H42L5 111V45Z" fill="var(--mesh-ground)" stroke="var(--border-strong)" strokeDasharray="3 5" />
+              <path d="M49 22h102l32 29v54l-32 29H49l-32-29V51Z" fill="var(--bg-elevated)" stroke="var(--tide-deep)" />
+              <path d="M5 78h12m166 0h12M100 11v11m0 112v11" stroke="var(--border-strong)" />
+              <g fill="var(--tide)" stroke="var(--tide-deep)"><circle cx="17" cy="78" r="3" /><circle cx="183" cy="78" r="3" /></g>
+            </svg>
+            <div className="core-copy"><MobiusMark size={57} flowing={flowing} /><strong lang="en">ConnectIR</strong><small>统一中间层枢纽</small></div>
           </div>
           {outputs.map(({ icon: Icon, title, caption, tone }, i) => <button key={title} className={`mesh-node output-node ${tone}`} onClick={goMatrix}
             style={{ top: `${rightY[i] / 3.8}%` }} title={`查看 ${title} 转换矩阵`}><span className="node-icon"><Icon size={18} /></span><span className="node-copy"><strong>{title}</strong><small>{caption}</small></span><span className="node-count mono">{totals[i]}</span></button>)}
@@ -81,13 +86,17 @@ export function TopologyMeshView({ studio, inspect, goLab, git, mac, goMatrix }:
       </footer>
     </section>
     <div className="topology-bottom">
-      <section className="glass bottom-panel"><header className="section-title"><ArrowDownUp size={17} /><h2>快捷接入</h2></header>
+      <section className="bottom-panel"><header className="section-title"><ArrowDownUp size={17} /><h2>快捷接入</h2></header>
         <button className="quick-row" onClick={git}><span className="quick-icon cyan"><Terminal size={16} /></span><span><strong>导入本机 Git CLI</strong><small>手动确认后接入 CLI / MCP / ACP</small></span><ArrowRight size={16} /></button>
         <button className="quick-row" onClick={mac}><span className="quick-icon violet"><AppWindow size={16} /></span><span><strong>拆解 macOS 备忘录 / 访达</strong><small>从本机应用提取可验证的能力</small></span><ArrowRight size={16} /></button>
       </section>
-      <section className="glass bottom-panel"><header className="section-title"><Activity size={17} /><h2>近期协议活动</h2></header>
+      <section className="bottom-panel"><header className="section-title"><Activity size={17} /><h2>近期协议活动</h2></header>
         {lastCall || audit.length ? <div className="recent-list">{(lastCall ? [lastCall, ...audit.filter(item => item.id !== lastCall.id)] : audit).slice(0, 3).map(item => <div key={item.id}><time>{time(item.timestamp)}</time><span title={`${item.packageId}/${item.capabilityId}`}>{item.packageId} / {item.capabilityId}</span><Badge>{item.protocol.toUpperCase()}</Badge></div>)}</div> : <div className="quiet-state"><Activity size={16} /><span>尚无调用记录</span><small>等待首次调用</small></div>}
       </section>
     </div>
+    <section className="host-strip" aria-label="生态宿主与协议直连">
+      <header className="section-title"><Cable size={16} /><h2>生态宿主与协议直连</h2></header>
+      <ul>{hosts.map(([name, asset]) => <li key={asset}><span className="host-icon"><img className="agent-icon" src={`/agents/${asset}.svg`} width={16} height={16} alt="" /></span>{name}</li>)}</ul>
+    </section>
   </>;
 }

@@ -29,14 +29,17 @@ pnpm run build
 pnpm run desktop:bundle
 /usr/bin/codesign --verify --deep --strict release/EverythingConnect.app
 pnpm run typecheck
-test_home="$(mktemp -d "$PWD/.econnect-phase5-test.XXXXXX")"
-ECONNECT_HOME="$test_home" pnpm test
+(test_home="$(mktemp -d)" && trap 'rm -rf -- "$test_home"' EXIT && ECONNECT_HOME="$test_home" pnpm test)
 pnpm run desktop:start
 ```
 
 `desktop:start` 构建并启动 Electron；应用优先连接同一状态目录下的现有守护进程，否则启动内嵌实例。只需要浏览器版时，构建后运行 `pnpm ec serve studio --port 0`，命令会在默认浏览器打开一次性登录链接，并为 MCP 和 OpenAPI 分配独立的临时端口。源码工作区的状态默认保存在 `.econnect`，可用 `ECONNECT_HOME` 指定独立目录。
 
 `pnpm run desktop:bundle` 在 macOS 上使用已安装的 Electron 模板（`apps/desktop/node_modules/electron/dist/Electron.app`），离线构建并生成 `release/EverythingConnect.app`。它内置 Studio、守护进程、CLI 和 AX 探针，无需另外安装 Node.js。打包版默认用 `~/.econnect`，仍可通过 `ECONNECT_HOME` 指定目录。此应用使用本地 ad-hoc 签名，未经 Apple 公证；macOS 套件会验证生成的应用，请先打包再运行测试。
+
+`pnpm run desktop:install` 重新打包并验证签名，然后安装到 `/Applications/EverythingConnect.app`，刷新 macOS 的应用注册与图标。安装器只会替换相同 Bundle ID 的既有应用。
+
+Möbius 2.0 Studio 用 `⌘K` 打开命令面板，并可在外观菜单中选择浅色、深色或跟随系统。
 
 ## 命令行
 

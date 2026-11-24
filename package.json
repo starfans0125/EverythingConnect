@@ -14,6 +14,7 @@
     "test": "vitest run",
     "desktop:start": "pnpm --filter @everything-connect/desktop run start",
     "desktop:bundle": "pnpm --filter @everything-connect/desktop run desktop:bundle",
+    "desktop:install": "node apps/desktop/scripts/install-macos-app.mjs",
     "ec": "node apps/cli/dist/index.js"
   },
   "devDependencies": {

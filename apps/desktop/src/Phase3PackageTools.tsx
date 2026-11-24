@@ -209,11 +209,11 @@ export function IrEditor({ pkg, allPackages, save, close }: {
   </DialogSurface>;
 }
 
-const hostTargets: { id: HostProjectTarget; label: string; path: string }[] = [
-  { id: "mcp-json", label: "Claude Code", path: ".mcp.json" },
-  { id: "cursor", label: "Cursor", path: ".cursor/mcp.json" },
-  { id: "zed", label: "Zed ACP", path: ".zed/settings.json" },
-  { id: "skills", label: "Skills", path: "skills/<id>/SKILL.md" },
+const hostTargets: { id: HostProjectTarget; label: string; path: string; icon: string }[] = [
+  { id: "mcp-json", label: "Claude Code", path: ".mcp.json", icon: "claude" },
+  { id: "cursor", label: "Cursor", path: ".cursor/mcp.json", icon: "cursor" },
+  { id: "zed", label: "Zed ACP", path: ".zed/settings.json", icon: "zed" },
+  { id: "skills", label: "Skills", path: "skills/<id>/SKILL.md", icon: "skills" },
 ];
 const actions = { create: "新建", merge: "合并", update: "替换" } as const;
 
@@ -257,7 +257,7 @@ export function HostLinker({ packages, close }: { packages: ConnectPackage[]; cl
         <fieldset className="phase3-targets" disabled={!!busy}><legend>宿主目标</legend>{hostTargets.map(target =>
           <label key={target.id}><input type="checkbox" checked={targets.includes(target.id)} onChange={event => {
             setTargets(event.target.checked ? [...targets, target.id] : targets.filter(id => id !== target.id)); reset();
-          }} /><span>{target.label}<code>{target.path}</code></span></label>)}</fieldset>
+          }} /><img className="agent-icon" src={`/agents/${target.icon}.svg`} width={16} height={16} alt="" /><span>{target.label}<code>{target.path}</code></span></label>)}</fieldset>
         <div className="row wrap">{window.ecDesktop && <button type="button" className="button" disabled={!!busy} onClick={async () => {
           try { const path = await window.ecDesktop?.pickExportDirectory(); if (path) { setDirectory(path); reset(); } }
           catch (error) { setProblem(message(error)); }
