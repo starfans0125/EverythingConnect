@@ -356,6 +356,34 @@ export function resolvePipelinePackages(pkg: ConnectPackage, capabilityId: strin
   });
 }
 
+/** Fingerprint a capability and its reachable definitions from an already validated invocation graph. */
+export function fingerprintResolvedCapability(capability: Capability, pkg?: ConnectPackage,
+  resolvePackage?: (id: string) => ConnectPackage | undefined): string {
+  let definition: unknown = capability;
+  if (pkg && capability.binding.type === "pipeline") {
+    const pending = [{ packageId: pkg.id, capabilityId: capability.id }];
+    const seen = new Set<string>();
+    const entries = [];
+    while (pending.length) {
+      const { packageId, capabilityId } = pending.pop()!;
+      const key = packageId + ":" + capabilityId;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const owner = packageId === pkg.id ? pkg : resolvePackage?.(packageId);
+      const target = owner?.capabilities.find(cap => cap.id === capabilityId);
+      if (!owner || !target) throw new Error("Missing resolved pipeline capability: " + key);
+      entries.push({ packageId, sessionStrategy: owner.sessionStrategy, capability: target });
+      if (target.binding.type === "pipeline") for (const step of target.binding.steps) {
+        pending.push({ packageId: step.packageId ?? packageId, capabilityId: step.capabilityId });
+      }
+    }
+    definition = entries;
+  }
+  // Keep the original encoding: existing approval fingerprints and keyed receipts use these bytes.
+  return sha256Hex(JSON.stringify(definition, (_, value) => value && typeof value === "object" && !Array.isArray(value)
+    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value));
+}
+
 const options = { strict: false, allErrors: true, ownProperties: true, addUsedSchema: false };
 const ajv7 = new Ajv7(options);
 const Ajv2020 = Ajv2020Import as unknown as typeof import("ajv/dist/2020.js").Ajv2020;

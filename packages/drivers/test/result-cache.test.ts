@@ -1,0 +1,108 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer, type ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it } from "vitest";
+import { validateConnectPackage, type Capability } from "@everything-connect/ir";
+import { DriverDispatcher, DriverSessionManager } from "../dist/index.js";
+
+function reader(id: string, binding: Capability["binding"]) {
+  return validateConnectPackage({
+    irVersion: "2.0", id, name: id, version: "1.0.0", description: "Cached read fixture",
+    sourceType: "custom", sessionStrategy: "stateless", exposedProtocols: { cli: true, mcp: false, acp: false },
+    capabilities: [{ id: "read", name: "Read", description: "Read", safetyLevel: "read-only", cacheTtlMs: 60_000,
+      inputSchema: { type: "object" }, evidence: [], binding }],
+  });
+}
+
+it("isolates cached reads by working directory and session, and honors cancellation on hits", async () => {
+  const root = await mkdtemp(join(tmpdir(), "ec-cache-scope-"));
+  const driver = new DriverDispatcher();
+  const session = new DriverSessionManager();
+  try {
+    const pkg = reader("local-reader", { type: "exec", binary: process.execPath,
+      argsTemplate: ["-e", "process.stdout.write(require('node:fs').readFileSync('label'))"] });
+    for (const label of ["one", "two"]) {
+      const cwd = join(root, label);
+      await mkdir(cwd);
+      await writeFile(join(cwd, "label"), label);
+      const result = await driver.executeCapability(pkg, "read", {}, { cwd });
+      expect(result).toMatchObject({ ok: true, output: label });
+      expect(result.cacheHit).toBeUndefined();
+      expect((await driver.executeCapability(pkg, "read", {}, { cwd })).cacheHit).toBe(true);
+    }
+    const cwd = join(root, "one");
+    expect((await driver.executeCapability(pkg, "read", {}, { cwd, sessionPool: session })).cacheHit).toBeUndefined();
+    expect((await driver.executeCapability(pkg, "read", {}, { cwd, sessionPool: session })).cacheHit).toBe(true);
+    expect(await driver.executeCapability(pkg, "read", {}, { cwd, signal: AbortSignal.abort() }))
+      .toMatchObject({ ok: false, errorKind: "cancelled" });
+  } finally {
+    await Promise.all([driver.close(), session.close()]);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("refreshes a cached pipeline when a transitive binding changes", async () => {
+  const driver = new DriverDispatcher();
+  const pipeline = (id: string, child: string) => reader(id, { type: "pipeline",
+    steps: [{ id: "child", packageId: child, capabilityId: "read" }] });
+  const root = pipeline("root", "middle");
+  const middle = pipeline("middle", "leaf");
+  const leaf = (value: string) => reader("leaf", { type: "exec", binary: process.execPath, argsTemplate: ["-e", "process.stdout.write(process.argv[1])", value] });
+  const packages = new Map([[middle.id, middle], ["leaf", leaf("before")]]);
+  const context = { resolvePackage: (id: string) => packages.get(id) };
+  try {
+    const first = await driver.executeCapability(root, "read", {}, context);
+    expect(first.output).toMatchObject({ lastOutput: { lastOutput: "before" } });
+    expect((await driver.executeCapability(root, "read", {}, context)).cacheHit).toBe(true);
+    expect(await driver.executeCapability(root, "read", {}, { ...context, signal: AbortSignal.abort() }))
+      .toMatchObject({ ok: false, output: { failedStep: "child", completedSteps: [] } });
+    packages.set("leaf", leaf("after"));
+    const changed = await driver.executeCapability(root, "read", {}, context);
+    expect(changed.output).toMatchObject({ lastOutput: { lastOutput: "after" } });
+    expect(changed.cacheHit).toBeUndefined();
+  } finally { await driver.close(); }
+});
+
+it("keeps an in-flight read from refilling a cleared cache", async () => {
+  let receiveFirst!: (response: ServerResponse) => void;
+  const firstResponse = new Promise<ServerResponse>(resolve => { receiveFirst = resolve; });
+  let calls = 0;
+  const server = createServer((_req, res) => {
+    if (++calls === 1) receiveFirst(res);
+    else res.end(String(calls));
+  });
+  const driver = new DriverDispatcher();
+  try {
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing test port");
+    const pkg = reader("remote", { type: "http", method: "GET", urlTemplate: `http://127.0.0.1:${address.port}` });
+    const initial = driver.executeCapability(pkg, "read");
+    const res = await firstResponse;
+    driver.clearResultCache();
+    res.end("1");
+    expect((await initial).ok).toBe(true);
+    expect((await driver.executeCapability(pkg, "read")).cacheHit).toBeUndefined();
+    expect((await driver.executeCapability(pkg, "read")).cacheHit).toBe(true);
+    expect(calls).toBe(2);
+  } finally {
+    await driver.close();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+it("supports disabling the cache and rejects limits that cannot make progress", async () => {
+  expect(() => new DriverDispatcher(undefined, { maxConcurrentPerPackage: 0 })).toThrow(/positive integer/);
+  expect(() => new DriverDispatcher(undefined, { maxResultCacheEntries: NaN })).toThrow(/nonnegative integer/);
+  const driver = new DriverDispatcher(undefined, { maxResultCacheEntries: 0 });
+  try {
+    const pkg = reader("version", { type: "exec", binary: process.execPath, argsTemplate: ["--version"] });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await driver.executeCapability(pkg, "read");
+      expect(result.ok).toBe(true);
+      expect(result.cacheHit).toBeUndefined();
+    }
+  } finally { await driver.close(); }
+});

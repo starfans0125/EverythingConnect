@@ -11,7 +11,7 @@ import {
   type DriverExecutionContext, type DriverExecutionResult, type RunningApp,
 } from "@everything-connect/drivers";
 import {
-  canonicalJson, errorMessage, getSchemaCacheStats, resolvePipelinePackages, sha256Hex,
+  canonicalJson, errorMessage, fingerprintResolvedCapability, getSchemaCacheStats, resolvePipelinePackages, sha256Hex,
   type Capability, type ConnectPackage, type EvidenceLayer, type Inputs, type SchemaCacheStats,
 } from "@everything-connect/ir";
 import { applyHostProjectLinks, gatewayCommands, getHubTemplate, ingestAcp, ingestCli, ingestMcp, ingestOpenApi,
@@ -244,28 +244,11 @@ export function applyHostLinks(registry: PackageRegistry, value: ApplyHostLinksR
 
 export function fingerprintCapability(capability: Capability, pkg?: ConnectPackage,
   resolvePackage?: (id: string) => ConnectPackage | undefined): string {
-  let definition: unknown = capability;
   if (pkg && capability.binding.type === "pipeline") {
     const packages = resolvePipelinePackages(pkg, capability.id, resolvePackage);
-    const pending = [{ packageId: pkg.id, capabilityId: capability.id }];
-    const seen = new Set<string>();
-    const entries = [];
-    while (pending.length) {
-      const { packageId, capabilityId } = pending.pop()!;
-      const key = packageId + ":" + capabilityId;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const owner = packages.get(packageId)!;
-      const target = owner.capabilities.find(cap => cap.id === capabilityId)!;
-      entries.push({ packageId, sessionStrategy: owner.sessionStrategy, capability: target });
-      if (target.binding.type === "pipeline") for (const step of target.binding.steps) {
-        pending.push({ packageId: step.packageId ?? packageId, capabilityId: step.capabilityId });
-      }
-    }
-    definition = entries;
+    return fingerprintResolvedCapability(capability, packages.get(pkg.id), id => packages.get(id));
   }
-  return createHash("sha256").update(JSON.stringify(definition, (_, value) => value && typeof value === "object" && !Array.isArray(value)
-    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value)).digest("hex");
+  return fingerprintResolvedCapability(capability);
 }
 
 export function findCapabilityOrThrow(pkg: ConnectPackage, capabilityId: string): Capability {

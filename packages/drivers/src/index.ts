@@ -1,8 +1,10 @@
 import {
-  canonicalJson, errorMessage, evaluatePipelineCondition, resolvePipelinePackages, resolvePipelineStepArgs, resolvePipelineValue,
+  canonicalJson, errorMessage, evaluatePipelineCondition, fingerprintResolvedCapability, resolvePipelinePackages, resolvePipelineStepArgs, resolvePipelineValue,
   selectPointer, sha256Hex, validateCapabilityInput,
   type Binding, type Capability, type ConnectPackage, type Evidence, type Inputs, type PipelinePreview,
 } from "@everything-connect/ir";
+import { randomUUID } from "node:crypto";
+import { resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import { deadline, DriverSessionManager, type DriverExecutionContext, type DriverExecutionResult, type DriverOutcome } from "./core.js";
@@ -48,7 +50,9 @@ class PackageConcurrencyLimiter {
   private readonly active = new Map<string, number>();
   private readonly queues = new Map<string, Array<{ wake: () => void; cancel: (reason: unknown) => void }>>();
 
-  constructor(private readonly maxPerPackage = 16) {}
+  constructor(private readonly maxPerPackage = 16) {
+    if (!Number.isSafeInteger(maxPerPackage) || maxPerPackage < 1) throw new RangeError("maxConcurrentPerPackage must be a positive integer");
+  }
 
   async run<T>(packageId: string, signal: AbortSignal | undefined, task: () => Promise<T>): Promise<T> {
     signal?.throwIfAborted();
@@ -169,20 +173,26 @@ export class DriverDispatcher {
   private readonly sessionPool = new DriverSessionManager();
   private readonly bulkhead: PackageConcurrencyLimiter;
   private readonly resultCache = new Map<string, CachedOutcomeEntry>();
+  private cacheGeneration = 0;
+  private readonly cachePoolIds = new WeakMap<DriverSessionManager, string>();
   private readonly maxCacheEntries: number;
 
   constructor(readonly plugins = new L4PluginRegistry(), options: DriverDispatcherOptions = {}) {
     this.hook = new L4HookDriver(plugins);
     this.bulkhead = new PackageConcurrencyLimiter(options.maxConcurrentPerPackage ?? 16);
     this.maxCacheEntries = options.maxResultCacheEntries ?? 256;
+    if (!Number.isSafeInteger(this.maxCacheEntries) || this.maxCacheEntries < 0) {
+      throw new RangeError("maxResultCacheEntries must be a nonnegative integer");
+    }
   }
 
   clearResultCache(): void {
     this.resultCache.clear();
+    this.cacheGeneration++;
   }
 
   async close(): Promise<void> {
-    this.resultCache.clear();
+    this.clearResultCache();
     await this.sessionPool.close();
   }
 
@@ -209,6 +219,20 @@ export class DriverDispatcher {
     }
   }
 
+  private resultCacheKey(pkg: ConnectPackage, cap: Capability, input: Inputs, context: DriverExecutionContext): string {
+    const pool = context.sessionPool ?? (pkg.sessionStrategy === "daemon-pooled" ? this.sessionPool : undefined);
+    let poolId = pool && this.cachePoolIds.get(pool);
+    if (pool && !poolId) {
+      poolId = randomUUID();
+      this.cachePoolIds.set(pool, poolId);
+    }
+    return JSON.stringify([
+      pkg.id, pkg.sessionStrategy, fingerprintResolvedCapability(cap, pkg, context.resolvePackage), sha256Hex(canonicalJson(input)),
+      resolve(context.cwd ?? "."), context.axProbeBinaryPath ?? process.env.EC_AX_PROBE_PATH,
+      context.visionOcrBinaryPath ?? process.env.EC_VISION_OCR_PATH, context.timeoutMs, poolId,
+    ]);
+  }
+
   private lookupCachedOutcome(key: string): (DriverOutcome & { evidenceUsed?: Evidence[]; cacheHit: true }) | undefined {
     const hit = this.resultCache.get(key);
     if (!hit) return undefined;
@@ -221,10 +245,11 @@ export class DriverDispatcher {
     return { ...structuredClone(hit.outcome), cacheHit: true };
   }
 
-  private storeCachedOutcome(key: string, ttlMs: number, outcome: DriverOutcome & { evidenceUsed?: Evidence[] }): void {
-    if (ttlMs <= 0 || !outcome.ok) return;
+  private storeCachedOutcome(generation: number, key: string, ttlMs: number, outcome: DriverOutcome & { evidenceUsed?: Evidence[] }): void {
+    if (generation !== this.cacheGeneration || !outcome.ok) return;
     try {
       const cloned = structuredClone(outcome);
+      this.resultCache.delete(key);
       if (this.resultCache.size >= this.maxCacheEntries) {
         const oldest = this.resultCache.keys().next().value;
         if (oldest !== undefined) this.resultCache.delete(oldest);
@@ -238,11 +263,11 @@ export class DriverDispatcher {
     const binding = cap.binding;
     try {
       const input = unresolved.length ? args as Inputs : validateCapabilityInput(cap, args);
-      const ttlMs = !context.dryRun && !context.bypassCache && !unresolved.length && cap.safetyLevel === "read-only"
+      const canCache = this.maxCacheEntries > 0 && !context.dryRun && !context.bypassCache && !context.signal?.aborted;
+      const ttlMs = canCache && !unresolved.length && cap.safetyLevel === "read-only"
         ? (cap.cacheTtlMs ?? 0) : 0;
-      const cacheKey = ttlMs > 0
-        ? `${pkg.id}:${cap.id}:${sha256Hex(canonicalJson(cap))}:${sha256Hex(canonicalJson(input))}`
-        : undefined;
+      const generation = this.cacheGeneration;
+      const cacheKey = ttlMs > 0 ? this.resultCacheKey(pkg, cap, input, context) : undefined;
       if (cacheKey) {
         const cached = this.lookupCachedOutcome(cacheKey);
         if (cached) return cached;
@@ -250,7 +275,7 @@ export class DriverDispatcher {
 
       if (binding.type === "pipeline") {
         const pipeOut = await this.pipeline(pkg, cap, binding, input, context, unresolved);
-        if (cacheKey && pipeOut.ok) this.storeCachedOutcome(cacheKey, ttlMs, pipeOut);
+        if (cacheKey) this.storeCachedOutcome(generation, cacheKey, ttlMs, pipeOut);
         return pipeOut;
       }
 
@@ -294,7 +319,7 @@ export class DriverDispatcher {
         outcome = applyResponseProjection(outcome, cap);
       }
       const enriched = { ...outcome, evidenceUsed: outcome.ok && !context.dryRun ? cap.evidence : undefined };
-      if (cacheKey && enriched.ok) this.storeCachedOutcome(cacheKey, ttlMs, enriched);
+      if (cacheKey) this.storeCachedOutcome(generation, cacheKey, ttlMs, enriched);
       return enriched;
     } catch (error) {
       if (unresolved.length && binding.type !== "pipeline" && !context.signal?.aborted) {
