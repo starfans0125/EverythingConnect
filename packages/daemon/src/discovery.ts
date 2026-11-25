@@ -33,7 +33,11 @@ export async function readDiscovery(stateDir: string): Promise<DiscoveryRecord |
 
 export function processExists(pid: number): boolean {
   try { process.kill(pid, 0); return true; }
-  catch (error) { if (hasCode(error, "ESRCH")) return false; throw error; }
+  catch (error) {
+    if (hasCode(error, "ESRCH")) return false;
+    if (hasCode(error, "EPERM")) return true;
+    throw error;
+  }
 }
 
 export async function claimDiscovery(stateDir: string): Promise<{

@@ -410,7 +410,7 @@ export class DaemonClient {
   async close(): Promise<void> {
     this.stop.abort(new Error("Daemon client closed"));
     for (const socket of this.sockets) socket.terminate();
-    this.receiptStore.close();
-    await Promise.all([this.guard.close(), this.dispatcher.close()]);
+    try { await Promise.all([this.guard.close(), this.dispatcher.close()]); }
+    finally { this.receiptStore.close(); }
   }
 }

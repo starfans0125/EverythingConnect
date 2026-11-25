@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { processExists } from "./discovery.js";
 
 const require = createRequire(import.meta.url);
 
@@ -49,6 +50,36 @@ interface ReceiptRow {
 }
 
 const MAX_RESULT_JSON_BYTES = 512 * 1024;
+const inFlight = "state IN ('accepted', 'dispatched')";
+const interruptReceipt = `
+  UPDATE task_receipts SET state = 'unknown', error_kind = 'daemon_restarted',
+    error = 'Execution owner stopped before the outcome was recorded. Verify external state before retrying.',
+    updated_at = ?, owner_pid = NULL, owner_id = NULL
+  WHERE ${inFlight}`;
+
+function writeTransaction<T>(db: DatabaseSync, work: () => T): T {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = work();
+    db.exec("COMMIT");
+    return result;
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+function recoverStoppedOwners(db: DatabaseSync): void {
+  const owners = db.prepare(`
+    SELECT DISTINCT owner_pid, owner_id FROM task_receipts
+    WHERE ${inFlight} AND owner_pid IS NOT ?
+  `).all(process.pid) as Array<{ owner_pid: number | null; owner_id: string | null }>;
+  for (const { owner_pid, owner_id } of owners) {
+    if (owner_pid !== null && processExists(owner_pid)) continue;
+    db.prepare(interruptReceipt + " AND owner_pid IS ? AND owner_id IS ?")
+      .run(new Date().toISOString(), owner_pid, owner_id);
+  }
+}
 
 function parseCachedResult(raw: string | null): unknown {
   if (!raw) return undefined;
@@ -77,11 +108,11 @@ function rowToReceipt(row: ReceiptRow, includeResult = false): TaskReceipt {
 
 /**
  * Durable SQLite WAL Task Receipt store with Replay-Safe Idempotency Keys.
- * Never automatically replays interrupted calls: any in-flight `accepted` or `dispatched`
- * receipt found on startup is transitioned to `unknown` so Agents can inspect before retrying.
+ * Pending receipts belonging to departed writers become unknown. Live owners can share the store.
  */
 export class ReceiptStore {
   private db?: DatabaseSync;
+  private readonly ownerId = randomUUID();
   private memory = new Map<string, TaskReceipt>();
   private readonly maxMemoryEntries = 2048;
 
@@ -91,11 +122,22 @@ export class ReceiptStore {
       mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
     }
     const { DatabaseSync: SqliteDatabase } = require("node:sqlite") as typeof import("node:sqlite");
-    const db = new SqliteDatabase(dbPath);
+    const db = new SqliteDatabase(dbPath, { timeout: 3000 });
     if (dbPath !== ":memory:") {
       try { chmodSync(dbPath, 0o600); } catch { /* Best-effort POSIX permission tightening. */ }
     }
-    db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 3000;");
+    try {
+      db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+      writeTransaction(db, () => this.initializeSchema(db));
+      recoverStoppedOwners(db);
+      this.db = db;
+    } catch (error) {
+      db.close();
+      throw error;
+    }
+  }
+
+  private initializeSchema(db: DatabaseSync): void {
     db.exec(`
       CREATE TABLE IF NOT EXISTS task_receipts (
         id TEXT PRIMARY KEY,
@@ -107,6 +149,8 @@ export class ReceiptStore {
         idempotency_key TEXT,
         request_fingerprint TEXT,
         result_json TEXT,
+        owner_pid INTEGER,
+        owner_id TEXT,
         error_kind TEXT,
         error TEXT,
         duration_ms INTEGER,
@@ -122,6 +166,8 @@ export class ReceiptStore {
       ["idempotency_key", "TEXT"],
       ["request_fingerprint", "TEXT"],
       ["result_json", "TEXT"],
+      ["owner_pid", "INTEGER"],
+      ["owner_id", "TEXT"],
     ] as const) {
       if (!existingColumns.has(colName)) {
         db.exec(`ALTER TABLE task_receipts ADD COLUMN ${colName} ${colType};`);
@@ -131,21 +177,14 @@ export class ReceiptStore {
       CREATE UNIQUE INDEX IF NOT EXISTS idx_task_receipts_idempotency
       ON task_receipts(package_id, capability_id, idempotency_key)
       WHERE idempotency_key IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_task_receipts_inflight_owner
+      ON task_receipts(owner_pid, owner_id) WHERE ${inFlight};
     `);
-    const now = new Date().toISOString();
-    db.prepare(`
-      UPDATE task_receipts
-      SET state = 'unknown',
-          error_kind = 'daemon_restarted',
-          error = 'Daemon restarted while call was in flight; state is unknown and was NOT replayed automatically.',
-          updated_at = ?
-      WHERE state IN ('accepted', 'dispatched')
-    `).run(now);
-    this.db = db;
   }
 
   findByIdempotencyKey(packageId: string, capabilityId: string, idempotencyKey: string): TaskReceipt | undefined {
     if (this.db) {
+      recoverStoppedOwners(this.db);
       const row = this.db.prepare(`
         SELECT * FROM task_receipts
         WHERE package_id = ? AND capability_id = ? AND idempotency_key = ?
@@ -202,9 +241,9 @@ export class ReceiptStore {
       this.db.prepare(`
         INSERT INTO task_receipts (
           id, package_id, capability_id, protocol, dry_run, state,
-          idempotency_key, request_fingerprint, created_at, updated_at
+          idempotency_key, request_fingerprint, created_at, updated_at, owner_pid, owner_id
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         receipt.id,
         receipt.packageId,
@@ -216,6 +255,8 @@ export class ReceiptStore {
         receipt.requestFingerprint ?? null,
         receipt.createdAt,
         receipt.updatedAt,
+        process.pid,
+        this.ownerId,
       );
     } else {
       if (this.memory.size >= this.maxMemoryEntries) {
@@ -266,7 +307,8 @@ export class ReceiptStore {
     if (this.db) {
       this.db.prepare(`
         UPDATE task_receipts
-        SET state = ?, result_json = COALESCE(?, result_json), error_kind = ?, error = ?, duration_ms = ?, updated_at = ?
+        SET state = ?, result_json = COALESCE(?, result_json), error_kind = ?, error = ?, duration_ms = ?, updated_at = ?,
+            owner_pid = NULL, owner_id = NULL
         WHERE id = ?
       `).run(
         outcome.state,
@@ -296,6 +338,7 @@ export class ReceiptStore {
 
   get(id: string): TaskReceipt | undefined {
     if (this.db) {
+      recoverStoppedOwners(this.db);
       const row = this.db.prepare("SELECT * FROM task_receipts WHERE id = ?").get(id) as ReceiptRow | undefined;
       return row ? rowToReceipt(row, false) : undefined;
     }
@@ -309,6 +352,7 @@ export class ReceiptStore {
   list(limit = 50): TaskReceipt[] {
     const bounded = Math.max(1, Math.min(500, Math.trunc(limit)));
     if (this.db) {
+      recoverStoppedOwners(this.db);
       const rows = this.db.prepare("SELECT * FROM task_receipts ORDER BY updated_at DESC LIMIT ?").all(bounded) as unknown as ReceiptRow[];
       return rows.map(r => rowToReceipt(r, false));
     }
@@ -324,8 +368,13 @@ export class ReceiptStore {
 
   close(): void {
     if (this.db) {
-      try { this.db.close(); } catch { /* Ignore close errors. */ }
-      this.db = undefined;
+      try {
+        this.db.prepare(interruptReceipt + " AND owner_pid = ? AND owner_id = ?")
+          .run(new Date().toISOString(), process.pid, this.ownerId);
+      } finally {
+        this.db.close();
+        this.db = undefined;
+      }
     }
   }
 }

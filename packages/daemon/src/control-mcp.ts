@@ -1406,7 +1406,7 @@ export class EverythingConnectControlMcpServer {
     this.stopped = true;
     await Promise.allSettled([...this.listeners].map(listener => listener.close()));
     await Promise.allSettled([...this.servers].map(server => server.close()));
-    if (this.ownsReceiptStore) this.receiptStore.close();
     await Promise.allSettled([this.guard.close(), this.dispatcher.close()]);
+    if (this.ownsReceiptStore) this.receiptStore.close();
   }
 }

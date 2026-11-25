@@ -531,9 +531,11 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       ]);
       this.openapiUrl = undefined;
       await Promise.allSettled(this.jobs);
-      this.receiptStore.close();
       try { await Promise.all([this.dispatcher.close(), audit]); }
-      finally { await this.discovery?.close(); }
+      finally {
+        try { this.receiptStore.close(); }
+        finally { await this.discovery?.close(); }
+      }
     })();
   }
 
