@@ -45,6 +45,7 @@ export function DeconstructLabView({ studio, shortcut, inspect, embedded = false
   const [registering, setRegistering] = useState(false);
   const [probeError, setProbeError] = useState("");
   const [config, setConfig] = useState<string>();
+  const [controlConfig, setControlConfig] = useState<string>();
   const [configError, setConfigError] = useState("");
   const [kind, setKind] = useState<IngestRequest["kind"]>("cli");
   const [source, setSource] = useState("");
@@ -62,7 +63,7 @@ export function DeconstructLabView({ studio, shortcut, inspect, embedded = false
     if (!studio.ready) return;
     const controller = new AbortController();
     void api<ClientConfigs>("client-configs?all=true", { signal: controller.signal }).then(configs => {
-      setConfig(json(configs.deconstructor)); setConfigError("");
+      setConfig(json(configs.deconstructor)); setControlConfig(json(configs.controlMcp.stdio)); setConfigError("");
     }).catch(error => { if (!controller.signal.aborted) setConfigError(message(error)); });
     return () => controller.abort();
   }, [studio.ready]);
@@ -187,9 +188,11 @@ export function DeconstructLabView({ studio, shortcut, inspect, embedded = false
           <div className="row wrap"><button className="button text-button compact" type="button" onClick={() => applyPath(appPaths.notes)}>备忘录</button><button className="button text-button compact" type="button" onClick={() => applyPath(appPaths.finder)}>访达</button>{pid && <Badge>PID {pid}</Badge>}<button className="button text-button compact" type="button" onClick={() => setShowCdp(!showCdp)} aria-expanded={showCdp}>CDP 设置</button></div>
           {showCdp && <label className="field">本机 CDP 端口（选填）<input type="number" min={1} max={65535} value={cdp} onChange={event => setCdp(event.target.value)} /></label>}
           <div className="row wrap"><button className="button primary" disabled={probing || !path.trim() || !studio.ready}>{probing ? <LoaderCircle size={16} className="spin" /> : <ScanLine size={16} />}{probing ? "拆解进行中" : "开始四级拆解"}</button>
-            {config ? <CopyButton value={config} label="复制自举拆解 MCP 配置" /> : <button type="button" className="button" disabled title={configError || undefined}><Plug2 size={16} />复制自举拆解 MCP 配置</button>}
+            {controlConfig && <CopyButton value={controlConfig} label="复制主控转换 MCP 配置（ec mcp）" />}
+            {config ? <CopyButton value={config} label="复制只读拆解 MCP 配置" /> : <button type="button" className="button" disabled title={configError || undefined}><Plug2 size={16} />复制拆解 MCP 配置</button>}
           </div>
-          {config && <details className="details"><summary><img className="agent-icon" src="/agents/claude.svg" width={16} height={16} alt="" /><img className="agent-icon" src="/agents/cursor.svg" width={16} height={16} alt="" /><img className="agent-icon" src="/agents/antigravity.svg" width={16} height={16} alt="" />交由宿主 Agent 深度精修</summary><pre>{config}</pre></details>}
+          {controlConfig && <details className="details"><summary><img className="agent-icon" src="/agents/claude.svg" width={16} height={16} alt="" /><img className="agent-icon" src="/agents/cursor.svg" width={16} height={16} alt="" /><img className="agent-icon" src="/agents/antigravity.svg" width={16} height={16} alt="" />让外部 Agent 直接调用 ec 转换并原生操控其他软件（Control MCP）</summary><pre>{controlConfig}</pre></details>}
+          {config && <details className="details"><summary>只读底层拆解器 MCP 配置（ec deconstruct-mcp）</summary><pre>{config}</pre></details>}
           {probeError && <p className="error" role="alert">{probeError}</p>}
         </form>
       </section>

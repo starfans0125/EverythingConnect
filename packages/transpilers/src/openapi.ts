@@ -12,8 +12,155 @@ function obj(value: unknown, label: string): Obj {
 const string = (value: unknown) => typeof value === "string" ? value : undefined;
 const array = (value: unknown) => Array.isArray(value) ? value as unknown[] : [];
 const verbSet = new Set(["get", "put", "post", "delete", "options", "head", "patch", "trace"]);
-const mediaPreference = ["application/json", "application/x-www-form-urlencoded", "text/plain"];
+const mediaPreference = ["application/json", "application/x-www-form-urlencoded", "text/plain", "multipart/form-data", "application/octet-stream"];
 const draft2020 = "https://json-schema.org/draft/2020-12/schema";
+
+function rewriteSwagger2Refs(value: unknown, depth = 0): unknown {
+  if (depth > 100 || value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map(item => rewriteSwagger2Refs(item, depth + 1));
+  const out: Obj = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (key === "$ref" && typeof item === "string") {
+      out[key] = item
+        .replace(/^#\/definitions\//, "#/components/schemas/")
+        .replace(/^#\/parameters\//, "#/components/parameters/")
+        .replace(/^#\/responses\//, "#/components/responses/");
+    } else out[key] = rewriteSwagger2Refs(item, depth + 1);
+  }
+  return out;
+}
+
+/** Deterministically lift a Swagger 2.0 document into an OpenAPI 3.0.3 representation. */
+export function normalizeSwagger2ToOpenApi3(raw: Obj): Obj {
+  const doc = rewriteSwagger2Refs(raw) as Obj;
+  const schemes = array(doc.schemes).filter((s): s is string => typeof s === "string" && /^https?$/i.test(s));
+  const host = string(doc.host);
+  const basePath = string(doc.basePath) ?? "";
+  const servers: Obj[] = [];
+  if (host) {
+    const scheme = schemes.includes("https") ? "https" : (schemes[0] ?? "https");
+    servers.push({ url: scheme + "://" + host + (basePath.startsWith("/") ? basePath : basePath ? "/" + basePath : "") });
+  } else if (basePath) {
+    servers.push({ url: basePath.startsWith("/") ? basePath : "/" + basePath });
+  }
+
+  const securitySchemes: Obj = {};
+  for (const [name, def] of Object.entries(isObj(doc.securityDefinitions) ? doc.securityDefinitions : {})) {
+    if (!isObj(def)) continue;
+    if (def.type === "basic") securitySchemes[name] = { type: "http", scheme: "basic" };
+    else if (def.type === "apiKey") securitySchemes[name] = { type: "apiKey", name: def.name, in: def.in };
+    else securitySchemes[name] = def;
+  }
+
+  const globalConsumes = array(doc.consumes).filter((c): c is string => typeof c === "string");
+  const globalProduces = array(doc.produces).filter((p): p is string => typeof p === "string");
+
+  const convertParam = (param: Obj): Obj => {
+    const schema: Obj = {};
+    for (const k of ["type", "format", "items", "enum", "default", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
+      "minLength", "maxLength", "pattern", "minItems", "maxItems", "uniqueItems", "multipleOf"]) {
+      if (param[k] !== undefined) schema[k] = param[k];
+    }
+    return {
+      name: param.name, in: param.in,
+      ...(typeof param.description === "string" ? { description: param.description } : {}),
+      ...(typeof param.required === "boolean" ? { required: param.required } : {}),
+      schema: Object.keys(schema).length ? schema : { type: "string" },
+    };
+  };
+
+  const paths: Obj = {};
+  for (const [route, rawItem] of Object.entries(isObj(doc.paths) ? doc.paths : {})) {
+    if (route.startsWith("x-") || !isObj(rawItem)) { paths[route] = rawItem; continue; }
+    const pathItem: Obj = {};
+    const sharedParams = array(rawItem.parameters);
+    const convertedShared: unknown[] = [];
+    for (const entry of sharedParams) {
+      if (isObj(entry) && entry.$ref) convertedShared.push(entry);
+      else if (isObj(entry) && entry.in !== "body" && entry.in !== "formData") convertedShared.push(convertParam(entry));
+    }
+    if (convertedShared.length) pathItem.parameters = convertedShared;
+
+    for (const [verb, rawOp] of Object.entries(rawItem)) {
+      if (!verbSet.has(verb) || !isObj(rawOp)) continue;
+      const op: Obj = { ...rawOp };
+      const opConsumes = array(rawOp.consumes).filter((c): c is string => typeof c === "string");
+      const consumes = opConsumes.length ? opConsumes : (globalConsumes.length ? globalConsumes : ["application/json"]);
+      const opProduces = array(rawOp.produces).filter((p): p is string => typeof p === "string");
+      const produces = opProduces.length ? opProduces : (globalProduces.length ? globalProduces : ["application/json"]);
+
+      const params: unknown[] = [];
+      let bodyParam: Obj | undefined;
+      const formFields: Obj[] = [];
+      for (const entry of array(rawOp.parameters)) {
+        if (!isObj(entry)) continue;
+        if (entry.$ref) { params.push(entry); continue; }
+        if (entry.in === "body") bodyParam = entry;
+        else if (entry.in === "formData") formFields.push(entry);
+        else params.push(convertParam(entry));
+      }
+      if (params.length) op.parameters = params;
+      else delete op.parameters;
+
+      if (bodyParam) {
+        const mediaType = consumes[0] ?? "application/json";
+        op.requestBody = {
+          ...(typeof bodyParam.description === "string" ? { description: bodyParam.description } : {}),
+          ...(bodyParam.required === true ? { required: true } : {}),
+          content: { [mediaType]: { schema: isObj(bodyParam.schema) ? bodyParam.schema : {} } },
+        };
+      } else if (formFields.length) {
+        const properties: Obj = {};
+        const required: string[] = [];
+        for (const field of formFields) {
+          const fname = string(field.name);
+          if (!fname) continue;
+          const converted = convertParam(field);
+          const fschema = isObj(converted.schema) ? converted.schema : { type: "string" };
+          properties[fname] = fschema.type === "file" ? { type: "string", format: "binary" } : fschema;
+          if (field.required === true) required.push(fname);
+        }
+        const mediaType = consumes.includes("multipart/form-data") ? "multipart/form-data" : "application/x-www-form-urlencoded";
+        op.requestBody = {
+          required: required.length > 0,
+          content: { [mediaType]: { schema: { type: "object", properties, ...(required.length ? { required } : {}) } } },
+        };
+      }
+
+      if (isObj(rawOp.responses)) {
+        const responses: Obj = {};
+        for (const [code, rawRes] of Object.entries(rawOp.responses)) {
+          if (!isObj(rawRes) || rawRes.$ref) { responses[code] = rawRes; continue; }
+          const nextRes: Obj = { description: string(rawRes.description) ?? "" };
+          if (rawRes.schema !== undefined) {
+            const mediaType = produces[0] ?? "application/json";
+            nextRes.content = { [mediaType]: { schema: rawRes.schema } };
+          }
+          responses[code] = nextRes;
+        }
+        op.responses = responses;
+      }
+      delete op.consumes;
+      delete op.produces;
+      pathItem[verb] = op;
+    }
+    paths[route] = pathItem;
+  }
+
+  return {
+    openapi: "3.0.3",
+    info: doc.info ?? { title: "Swagger API", version: "0.0.0" },
+    ...(servers.length ? { servers } : {}),
+    ...(doc.security ? { security: doc.security } : {}),
+    paths,
+    components: {
+      ...(isObj(doc.definitions) ? { schemas: doc.definitions } : {}),
+      ...(isObj(doc.parameters) ? { parameters: Object.fromEntries(Object.entries(doc.parameters).map(([k, v]) => [k, isObj(v) ? convertParam(v) : v])) } : {}),
+      ...(isObj(doc.responses) ? { responses: doc.responses } : {}),
+      ...(Object.keys(securitySchemes).length ? { securitySchemes } : {}),
+    },
+  };
+}
 
 function pointer(document: Obj, ref: string): unknown {
   if (!ref.startsWith("#/")) throw new Error("Only local OpenAPI JSON Pointer references are supported: " + ref);
@@ -69,8 +216,13 @@ function schemaBundle(document: Obj, is30: boolean) {
       result[field] = array(schema[field]).map(item => rewrite(item, depth + 1));
     }
     if (is30) {
-      if (schema.nullable === true && typeof schema.type === "string") result.type = [schema.type, "null"];
-      delete result.nullable;
+      if (schema.nullable === true) {
+        delete result.nullable;
+        if (typeof schema.type === "string") result.type = [schema.type, "null"];
+        else if (result.$ref || result.allOf || result.oneOf || result.anyOf) {
+          return { anyOf: [result, { type: "null" }] };
+        }
+      } else delete result.nullable;
       for (const [bound, exclusive] of [["minimum", "exclusiveMinimum"], ["maximum", "exclusiveMaximum"]]) {
         if (typeof schema[exclusive] === "boolean") {
           if (schema[exclusive] && typeof schema[bound] === "number") {
@@ -93,18 +245,25 @@ function schemaBundle(document: Obj, is30: boolean) {
   };
 }
 
-function serverBase(spec: Obj, path: Obj, operation: Obj, override?: string): URL {
+function serverBase(spec: Obj, path: Obj, operation: Obj, override?: string, sourceUrl?: string): URL {
   let base = override;
   if (base === undefined) {
     const server = [operation, path, spec].map(value => array(value.servers)[0]).find(value => value !== undefined);
-    if (server === undefined) throw new Error("OpenAPI has no absolute server URL; provide baseUrl");
-    const entry = obj(server, "Server Object");
-    base = string(entry.url)?.replace(/\{([^{}]+)\}/g, (_, key: string) => {
-      const vars = obj(entry.variables, "server variables");
-      const value = string(obj(Object.hasOwn(vars, key) ? vars[key] : undefined, "server variable " + key).default);
-      if (value === undefined) throw new Error("OpenAPI server variable has no default: " + key);
-      return value;
-    });
+    if (server !== undefined) {
+      const entry = obj(server, "Server Object");
+      base = string(entry.url)?.replace(/\{([^{}]+)\}/g, (_, key: string) => {
+        const vars = obj(entry.variables, "server variables");
+        const value = string(obj(Object.hasOwn(vars, key) ? vars[key] : undefined, "server variable " + key).default);
+        if (value === undefined) throw new Error("OpenAPI server variable has no default: " + key);
+        return value;
+      });
+    }
+    if (base && !/^https?:\/\//i.test(base) && sourceUrl && /^https?:\/\//i.test(sourceUrl)) {
+      base = new URL(base, new URL(sourceUrl).origin).href;
+    } else if (!base && sourceUrl && /^https?:\/\//i.test(sourceUrl)) {
+      base = new URL(sourceUrl).origin;
+    }
+    if (base === undefined) throw new Error("OpenAPI has no absolute server URL; provide baseUrl");
   }
   if (!base || !/^https?:\/\//i.test(base)) throw new Error("OpenAPI server URL must be absolute HTTP(S); provide baseUrl for relative servers");
   const url = new URL(base);
@@ -112,7 +271,9 @@ function serverBase(spec: Obj, path: Obj, operation: Obj, override?: string): UR
   return url;
 }
 function media(content: Obj): string | undefined {
-  return mediaPreference.find(type => type in content) ?? Object.keys(content).find(type => /\+json$/.test(type));
+  return mediaPreference.find(type => type in content)
+    ?? Object.keys(content).find(type => /\+json$/.test(type))
+    ?? Object.keys(content).find(type => /^text\//.test(type) || type === "*/*" || type === "application/*");
 }
 function schemaOutput(document: Obj, responses: unknown, is30: boolean): JsonSchema | undefined {
   if (!isObj(responses)) return;
@@ -132,10 +293,13 @@ function schemaOutput(document: Obj, responses: unknown, is30: boolean): JsonSch
   }
 }
 
-export function ingestOpenApi(specOrObject: string | object, baseUrl?: string): ConnectPackage {
-  const document = obj(typeof specOrObject === "string" ? parseStructuredDocument(specOrObject) : specOrObject, "document");
+export function ingestOpenApi(specOrObject: string | object, baseUrl?: string, sourceUrl?: string): ConnectPackage {
+  let document = obj(typeof specOrObject === "string" ? parseStructuredDocument(specOrObject) : specOrObject, "document");
+  if (string(document.swagger) === "2.0") {
+    document = normalizeSwagger2ToOpenApi3(document);
+  }
   const version = string(document.openapi);
-  if (!version?.match(/^3\.\d+\.\d+(?:[-+].*)?$/)) throw new Error("Expected an OpenAPI 3.x document");
+  if (!version?.match(/^3\.\d+\.\d+(?:[-+].*)?$/)) throw new Error("Expected an OpenAPI 3.x or Swagger 2.0 document");
   const is30 = version.startsWith("3.0.");
   const info = obj(document.info, "info");
   const title = string(info.title) || "OpenAPI";
@@ -151,7 +315,7 @@ export function ingestOpenApi(specOrObject: string | object, baseUrl?: string): 
       if (!verbSet.has(verb)) continue;
       const operation = obj(operationEntry, "Operation");
       const opName = string(operation.operationId) ?? verb + " " + route;
-      const base = serverBase(document, path, operation, baseUrl);
+      const base = serverBase(document, path, operation, baseUrl, sourceUrl);
       const properties = Object.create(null) as Obj;
       const required = new Set<string>();
       const mapping = [];
@@ -210,23 +374,54 @@ export function ingestOpenApi(specOrObject: string | object, baseUrl?: string): 
         if (entry.encoding !== undefined && type === "application/x-www-form-urlencoded") {
           throw new Error("Custom form field encodings are not supported: " + opName);
         }
-        body = { key: unique("body"), mediaType: type };
-        properties[body.key] = bundle.rewrite(entry.schema ?? (type === "text/plain" ? { type: "string" } : {}));
+        const normalizedMedia = type === "*/*" || type === "application/*" ? "application/json" : type;
+        body = { key: unique("body"), mediaType: normalizedMedia };
+        properties[body.key] = bundle.rewrite(entry.schema ?? (normalizedMedia === "text/plain" ? { type: "string" } : {}));
         if (request.required === true) required.add(body.key);
       }
       const security = array(operation.security ?? document.security);
-      const bearerSchemes = isObj(document.components) && isObj(document.components.securitySchemes)
+      const schemes = isObj(document.components) && isObj(document.components.securitySchemes)
         ? document.components.securitySchemes : undefined;
-      const securityName = security.length === 1 && isObj(security[0]) && Object.keys(security[0]).length === 1
-        ? Object.keys(security[0])[0] : undefined;
-      const scheme = securityName && bearerSchemes && Object.hasOwn(bearerSchemes, securityName) ? bearerSchemes[securityName] : undefined;
+      const optionalAuth = security.some(req => isObj(req) && Object.keys(req).length === 0);
       let headers: Record<string, string> | undefined;
-      if (isObj(scheme) && scheme.type === "http" && string(scheme.scheme)?.toLowerCase() === "bearer" &&
-          !mapping.some(param => param.in === "header" && param.name.toLowerCase() === "authorization")) {
-        const key = unique("bearerToken");
-        properties[key] = { type: "string", pattern: "^[A-Za-z0-9._~+/-]+=*$", writeOnly: true };
-        required.add(key);
-        headers = { Authorization: "Bearer {{" + key + "}}" };
+      if (schemes && !optionalAuth) {
+        for (const requirement of security) {
+          if (!isObj(requirement)) continue;
+          const names = Object.keys(requirement);
+          if (names.length !== 1) continue;
+          const scheme = Object.hasOwn(schemes, names[0]) ? schemes[names[0]] : undefined;
+          if (!isObj(scheme)) continue;
+          if (scheme.type === "http" && string(scheme.scheme)?.toLowerCase() === "bearer" &&
+              !mapping.some(param => param.in === "header" && param.name.toLowerCase() === "authorization")) {
+            const key = unique("bearerToken");
+            properties[key] = { type: "string", pattern: "^[A-Za-z0-9._~+/-]+=*$", writeOnly: true };
+            required.add(key);
+            headers = { Authorization: "Bearer {{" + key + "}}" };
+            break;
+          }
+          if (scheme.type === "http" && string(scheme.scheme)?.toLowerCase() === "basic" &&
+              !mapping.some(param => param.in === "header" && param.name.toLowerCase() === "authorization")) {
+            const key = unique("basicCredentials");
+            properties[key] = { type: "string", pattern: "^[A-Za-z0-9+/=]+$", writeOnly: true,
+              description: "Base64-encoded username:password for HTTP Basic auth" };
+            required.add(key);
+            headers = { Authorization: "Basic {{" + key + "}}" };
+            break;
+          }
+          if (scheme.type === "apiKey") {
+            const paramName = string(scheme.name);
+            const paramIn = string(scheme.in) as HttpParameter["in"] | undefined;
+            if (paramName && paramIn && ["header", "query", "cookie"].includes(paramIn) &&
+                !mapping.some(param => param.in === paramIn && (paramIn === "header"
+                  ? param.name.toLowerCase() === paramName.toLowerCase() : param.name === paramName))) {
+              const key = unique(paramName);
+              properties[key] = { type: "string", minLength: 1, writeOnly: true, description: "API key (" + paramIn + ": " + paramName + ")" };
+              required.add(key);
+              mapping.push({ key, name: paramName, in: paramIn });
+              break;
+            }
+          }
+        }
       }
       const safety = operation["x-ec-safety-level"];
       const safetyLevel = safety === "read-only" || safety === "mutating" || safety === "destructive" ? safety :

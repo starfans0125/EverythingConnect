@@ -1,6 +1,7 @@
 import { DriverDispatcher } from "@everything-connect/drivers";
 import { errorMessage, isSafePathKey, resolvePipelinePackages, validateCapabilityInput, validateCapabilityOutput, validateConnectPackage,
   type Capability, type ConnectPackage, type Inputs, type JsonSchema, type SafetyLevel } from "@everything-connect/ir";
+import { synthesizeRegexSamples } from "./regex-synth.js";
 
 const maxChoices = 64;
 const maxCollection = 128;
@@ -121,6 +122,10 @@ export function synthesizeCapabilityInput(schema: JsonSchema): { ok: true; input
         } else if (type === "string") {
           const min = bound("minLength", Math.max, 0), max = bound("maxLength", Math.min, 4096);
           if (min > max) continue;
+          const patterns = group.flatMap(rule => typeof rule.pattern === "string" ? [rule.pattern] : []);
+          for (const pat of patterns) {
+            for (const witness of synthesizeRegexSamples(pat, min, max)) yield witness;
+          }
           const formats = group.flatMap(rule => typeof rule.format === "string" && Object.hasOwn(formatSamples, rule.format)
             ? [formatSamples[rule.format]] : []);
           yield* formats;

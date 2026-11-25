@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { constants, existsSync } from "node:fs";
 import { lstat, mkdir, open, readdir, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { errorMessage, parseConnectPackage, validateConnectPackage, validatePackageCatalog, type ConnectPackage } from "@everything-connect/ir";
 import { ZodError } from "zod";
@@ -12,6 +12,11 @@ export interface StateOptions { stateDir?: string; workspaceDir?: string }
 export type ProtocolExposure = Partial<ConnectPackage["exposedProtocols"]>;
 export interface RegisterOptions { createOnly?: boolean; replace?: boolean }
 export type RegistryChange = { action: "registered" | "updated" | "removed"; packageId: string; package?: ConnectPackage };
+export interface QuarantinedPackage {
+  filename: string;
+  reason: string;
+  quarantinedAt: string;
+}
 export interface RegistryOptions extends StateOptions {
   validateSnapshot?: (packages: readonly ConnectPackage[]) => void;
 }
@@ -72,6 +77,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
   readonly stateDir: string;
   readonly packagesDir: string;
   private packages = new Map<string, ConnectPackage>();
+  private quarantined = new Map<string, QuarantinedPackage>();
   private queue = Promise.resolve();
   private loaded = false;
 
@@ -100,13 +106,15 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     await checkStateDirectory(this.stateDir, true);
     await checkStateDirectory(this.packagesDir, true);
     const next = new Map<string, ConnectPackage>();
+    const nextQuarantined = new Map<string, QuarantinedPackage>();
     const filenames = new Set<string>();
-    const entries = await readdir(this.packagesDir, { withFileTypes: true }).catch(error => {
+    const entries = (await readdir(this.packagesDir, { withFileTypes: true }).catch(error => {
       if (hasCode(error, "ENOENT")) return [];
       throw error;
-    });
+    })).slice().sort((a, b) => a.name.localeCompare(b.name));
+
     for (const entry of entries) {
-      if (!entry.name.endsWith(".json")) continue;
+      if (!entry.name.endsWith(".json") || entry.name.startsWith(".")) continue;
       try {
         if (!entry.isFile()) throw new Error("Expected a regular file");
         const file = await open(join(this.packagesDir, entry.name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -121,13 +129,23 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
         if (filenames.has(pkg.id.toLowerCase())) {
           throw new Error("Duplicate package ID (case-insensitive): " + pkg.id);
         }
+        const candidate = new Map(next).set(pkg.id, pkg);
+        this.validateSnapshot(candidate);
         filenames.add(pkg.id.toLowerCase());
         next.set(pkg.id, pkg);
-      } catch (error) { throw new Error("Cannot load " + entry.name + ": " + errorMessage(error), { cause: error }); }
+      } catch (error) {
+        const existingQ = this.quarantined.get(entry.name);
+        nextQuarantined.set(entry.name, {
+          filename: entry.name,
+          reason: errorMessage(error),
+          quarantinedAt: existingQ?.quarantinedAt ?? new Date().toISOString(),
+        });
+      }
     }
-    this.validateSnapshot(next);
+
     const previous = this.loaded ? this.packages : undefined;
     this.packages = next;
+    this.quarantined = nextQuarantined;
     this.loaded = true;
     if (previous) {
       for (const [id, pkg] of next) {
@@ -150,7 +168,27 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     return [...this.packages.keys()].sort().map(id => structuredClone(this.packages.get(id)!));
   }
 
+  listQuarantined(): QuarantinedPackage[] {
+    return [...this.quarantined.values()].sort((a, b) => a.filename.localeCompare(b.filename)).map(item => ({ ...item }));
+  }
+
+  async removeQuarantined(filename: string): Promise<boolean> {
+    if (!filename || filename !== basename(filename) || !filename.endsWith(".json") || filename.startsWith(".")) {
+      throw new DaemonRequestError(400, "Invalid quarantined package filename");
+    }
+    return this.serialize(async () => {
+      if (!this.loaded) await this.read();
+      if (!this.quarantined.has(filename)) return false;
+      await checkStateDirectory(this.stateDir, true);
+      await checkStateDirectory(this.packagesDir, true);
+      await unlink(join(this.packagesDir, filename)).catch(error => { if (!hasCode(error, "ENOENT")) throw error; });
+      this.quarantined.delete(filename);
+      return true;
+    });
+  }
+
   get size(): number { return this.packages.size; }
+  get quarantinedCount(): number { return this.quarantined.size; }
 
   get(id: string): ConnectPackage | undefined {
     const pkg = this.packages.get(id);
@@ -165,7 +203,8 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     this.validateSnapshot(next);
     await ensureStateDirectory(this.stateDir);
     await ensureStateDirectory(this.packagesDir);
-    const file = join(this.packagesDir, pkg.id + ".json");
+    const filename = pkg.id + ".json";
+    const file = join(this.packagesDir, filename);
     const temporary = join(this.packagesDir, "." + randomUUID() + ".tmp");
     const data = JSON.stringify(pkg) + "\n";
     if (Buffer.byteLength(data) > 8 * 1024 * 1024) throw new DaemonRequestError(413, "Package exceeds 8 MiB");
@@ -175,6 +214,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     } finally {
       await unlink(temporary).catch(error => { if (!hasCode(error, "ENOENT")) throw error; });
     }
+    this.quarantined.delete(filename);
     const action = this.packages.has(pkg.id) ? "updated" : "registered";
     this.packages = next;
     this.emit("change", { action, packageId: pkg.id, package: structuredClone(pkg) }, invalidateApprovals);

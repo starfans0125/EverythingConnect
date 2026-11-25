@@ -61,3 +61,14 @@
   --dur-quick: 120ms; --dur-enter: 240ms;
   --focus-ring: 0 0 0 3px color-mix(in srgb, var(--tide-deep) 28%, transparent);
 }
+
+/* Component aliases for the card / drawer layer. They only point back at Mobius 2.0 values above. */
+:root, [data-theme='light'] {
+  --accent: var(--tide-deep);
+  --on-accent: var(--tide-ink);
+  --shadow-card: var(--shadow-sm);
+  --shadow-hover: 0 2px 4px #13222012, 0 12px 28px #13222017;
+}
+[data-theme='dark'] {
+  --shadow-hover: 0 0 0 1px #2c2c2c, 0 10px 26px #00000080;
+}

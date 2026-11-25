@@ -10,6 +10,7 @@
     "build:electron": "tsup electron/main.ts electron/preload.ts --format cjs --target node22 --out-dir dist-electron --external electron --clean",
     "build": "pnpm run build:renderer && pnpm run build:electron",
     "desktop:bundle": "node scripts/bundle-macos-app.mjs",
+    "desktop:bundle:win": "node scripts/bundle-windows-app.mjs",
     "install:macos": "node scripts/install-macos-app.mjs",
     "start": "pnpm run build && electron .",
     "typecheck": "tsc --noEmit"

@@ -1,18 +1,25 @@
-import { basename, resolve } from "node:path";
+import { basename, extname, resolve } from "node:path";
 import { realpath, stat } from "node:fs/promises";
 import { capabilityId, errorMessage, validateConnectPackage, type EvidenceLayer } from "@everything-connect/ir";
-import { isMachOFile } from "@everything-connect/drivers";
+import { isMachOFile, isPeFile } from "@everything-connect/drivers";
 import { L2ElectronProbe } from "./electron.js";
 import { L1SystemProbe, L3AxProbe, L4BinaryProbe } from "./system.js";
 import type { AppTarget, DeconstructOptions, DeconstructResult, ProbeReport } from "./model.js";
 
 export * from "./model.js";
 export * from "./system.js";
+export * from "./sdef.js";
+export * from "./appintents.js";
 export * from "./electron.js";
 export * from "./entitlements.js";
 export * from "./binary.js";
 export * from "./cdp-recorder.js";
 export * from "./verifier.js";
+export * from "./regex-synth.js";
+export * from "./fusion.js";
+export * from "./standalone-engine.js";
+export * from "./archive-unpacker.js";
+export * from "./utm.js";
 export { verifyPackageHealth, type PackageHealthReport, type PackageHealthOptions, type PackageHealthStatus,
   type CapabilityHealth, type PackageHealthCheck } from "./doctor.js";
 export { inspectSqliteDatabase, type SqliteColumn, type SqliteTable, type SqliteSchemaReport } from "@everything-connect/drivers";
@@ -36,11 +43,18 @@ export async function deconstructTarget(options: DeconstructOptions): Promise<De
   if (appPath !== resolve(options.appPath)) throw new Error("Symbolic deconstruction targets are not allowed");
   const metadata = await stat(appPath);
   const machO = metadata.isFile() && !/\.asar$/i.test(appPath) && process.platform === "darwin" && await isMachOFile(appPath);
-  if (!metadata.isDirectory() && !(metadata.isFile() && /\.asar$/i.test(appPath)) && !machO) {
-    throw new Error("Expected an .app, .asar, unpacked Electron directory, or Mach-O file");
+  const peExe = metadata.isFile() && !/\.asar$/i.test(appPath) && await isPeFile(appPath);
+  if (!metadata.isDirectory() && !(metadata.isFile() && /\.asar$/i.test(appPath)) && !machO && !peExe) {
+    throw new Error("Expected an .app, .asar, unpacked Electron directory, Mach-O file, or Windows PE (.exe/.dll) binary");
   }
-  const target: AppTarget = { appPath, name: basename(appPath).replace(/\.(app|asar)$/i, ""), pid: options.pid,
-    ...(machO ? { executablePath: appPath } : {}) };
+  const cleanName = basename(appPath).replace(/\.(app|asar|exe|dll)$/i, "");
+  const target: AppTarget = {
+    appPath,
+    name: cleanName || basename(appPath),
+    pid: options.pid,
+    ...(machO || peExe ? { executablePath: appPath } : {}),
+    ...(peExe ? { bundleId: cleanName || basename(appPath, extname(appPath)) } : {}),
+  };
   const run = async (layer: EvidenceLayer, job: () => Promise<ProbeReport>): Promise<ProbeReport> => {
     options.signal?.throwIfAborted();
     options.onProbeProgress?.(layer, "running");

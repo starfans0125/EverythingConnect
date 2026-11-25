@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type PointerEvent } from "react";
 import {
-  Activity, AlertCircle, Boxes, ChevronRight, FileJson2, FlaskConical, FolderOpen, GitBranch,
-  ListChecks, Monitor, Moon, RefreshCw, Search, ShieldAlert, ShieldCheck, Sparkles, Sun, Unplug,
+  Activity, AlertCircle, Boxes, ChevronRight, FlaskConical, FolderOpen, GitBranch,
+  ListChecks, Monitor, Moon, RefreshCw, Search, ShieldAlert, Sparkles, Sun,
 } from "lucide-react";
 import type { ConnectPackage } from "@everything-connect/ir";
 import { CommandMenu } from "./CommandMenu.js";
@@ -11,9 +11,10 @@ import { MobiusMark } from "./MobiusMark.js";
 import { PackageMatrixView, PackageOverlay, useMatrixActions, type PackageDialog } from "./PackageMatrixView.js";
 import { HostLinker } from "./Phase3PackageTools.js";
 import { ApprovalDecision, PlaygroundAuditView, type PlaySelection } from "./PlaygroundAuditView.js";
+import { StatusMenu } from "./StatusMenu.js";
 import { useTheme } from "./theme.js";
 import { TopologyMeshView } from "./TopologyMeshView.js";
-import { Badge } from "./ui.js";
+import { Badge, Disclosure } from "./ui.js";
 import { useStudio } from "./useStudio.js";
 
 const tabs = [
@@ -31,9 +32,11 @@ const themes = [
 ] as const;
 const commandShortcut = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘K" : "Ctrl+K";
 
+const spotCards = ".stepper-item, .method-card, .pick-card, .protocol-card, .agent-pick-card, .package-card, .hub-card, .probe-card, .connected-item, .hero-card, .mesh-node";
+
 function trackSpotlight(event: PointerEvent<HTMLElement>) {
   if (event.pointerType !== "mouse") return;
-  const card = (event.target as Element).closest<HTMLElement>(".package-card, .hub-card, .probe-card, .quick-hub-card, .protocol-card");
+  const card = (event.target as Element).closest<HTMLElement>(spotCards);
   if (!card) return;
   const { left, top } = card.getBoundingClientRect();
   card.style.setProperty("--spot-x", `${event.clientX - left}px`);
@@ -46,7 +49,6 @@ export default function App() {
   const [theme, setTheme] = useTheme();
   const [commandOpen, setCommandOpen] = useState(false);
   const [tab, setTab] = useState<Tab>("connect");
-  const [showFullLab, setShowFullLab] = useState(false);
   const [dialog, setDialog] = useState<PackageDialog>();
   const [draft, setDraft] = useState<ConnectPackage>();
   const [selection, select] = useState<PlaySelection>();
@@ -110,6 +112,7 @@ export default function App() {
             <span>工作台</span><ChevronRight size={13} /><currentTab.icon size={15} /><strong>{currentTab.title}</strong>
           </div>
           <div className="topbar-tools">
+            <StatusMenu studio={studio} />
             <button
               className="button quiet command-trigger"
               title={`搜索与命令 (${commandShortcut})`}
@@ -134,31 +137,8 @@ export default function App() {
               onClick={() => void studio.reloadApps()}
               disabled={studio.appsLoading}
             >
-              <RefreshCw size={15} />
+              <RefreshCw size={15} className={studio.appsLoading ? "spin" : ""} />
             </button>
-          </div>
-          <div className="status-indicators">
-            <Badge dot tone={studio.health && studio.ws === "online" ? "mint" : "amber"}>
-              {studio.health ? (studio.ws === "online" ? "网关实时在线" : "网关在线") : "守护进程未连接"}
-            </Badge>
-            {studio.running?.accessibilityTrusted === false && (
-              <Badge tone="amber"><ShieldCheck size={14} />辅助功能未授权（拆解 UI 控件需授权）</Badge>
-            )}
-            {studio.running?.accessibilityTrusted === true && (
-              <Badge tone="mint"><ShieldCheck size={14} />辅助功能已就绪</Badge>
-            )}
-            {studio.health?.mcpEndpoint && (
-              <Badge tone="violet">
-                <Unplug size={13} />
-                <span className="mcp-text" title={studio.health.mcpEndpoint}>MCP <code>{studio.health.mcpEndpoint.replace(/^https?:\/\//, "")}</code></span>
-              </Badge>
-            )}
-            {studio.health?.openapiEndpoint && (
-              <Badge tone="cyan">
-                <FileJson2 size={13} />
-                <span title={studio.health.openapiEndpoint + "/openapi.json"}>OpenAPI <code>{new URL(studio.health.openapiEndpoint).host}</code></span>
-              </Badge>
-            )}
           </div>
         </header>
 
@@ -178,7 +158,7 @@ export default function App() {
               </section>
             )}
 
-            <div hidden={tab !== "connect"}>
+            <div hidden={tab !== "connect"} className="view-enter">
               <ConnectHomeView
                 studio={studio}
                 shortcut={shortcut}
@@ -189,7 +169,7 @@ export default function App() {
               />
             </div>
 
-            <div hidden={tab !== "packages"}>
+            <div hidden={tab !== "packages"} className="view-enter">
               <PackageMatrixView
                 studio={studio}
                 matrix={matrix}
@@ -200,7 +180,7 @@ export default function App() {
               />
             </div>
 
-            <div hidden={tab !== "play"}>
+            <div hidden={tab !== "play"} className="view-enter">
               <PlaygroundAuditView
                 studio={studio}
                 selection={selection}
@@ -210,7 +190,7 @@ export default function App() {
               />
             </div>
 
-            <div hidden={tab !== "map"}>
+            <div hidden={tab !== "map"} className="view-enter">
               <TopologyMeshView
                 studio={studio}
                 inspect={inspect}
@@ -219,17 +199,14 @@ export default function App() {
                 mac={() => quick("mac")}
                 goMatrix={() => navigate("packages")}
               />
-              <section className="surface advanced-lab-drawer">
-                <details className="details" open={showFullLab || undefined} onToggle={event => setShowFullLab(event.currentTarget.open)}>
-                  <summary className="advanced-lab-summary">
-                    <span>展开完整高阶拆解实验室（四级探测诊断 · CDP 实时流量录制 · 自举拆解 MCP）</span>
-                    <Badge>专家工具</Badge>
-                  </summary>
-                  <div className="advanced-lab-body">
-                    <DeconstructLabView studio={studio} shortcut={shortcut} inspect={inspect} embedded />
-                  </div>
-                </details>
-              </section>
+              <Disclosure
+                className="advanced-lab-drawer"
+                icon={FlaskConical}
+                title="展开完整高阶拆解实验室"
+                hint="四级探测诊断 · CDP 实时流量录制 · 自举拆解 MCP · 专家工具"
+              >
+                <DeconstructLabView studio={studio} shortcut={shortcut} inspect={inspect} embedded />
+              </Disclosure>
             </div>
           </div>
         </main>

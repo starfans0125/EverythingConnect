@@ -22,10 +22,23 @@ function jsonBlock(data: unknown): string {
   return fence + "json\n" + body + "\n" + fence;
 }
 
+function buildAvailableCommands(commands: ReturnType<typeof gatewayCommands>): AvailableCommand[] {
+  return [
+    { name: "help", description: "List deterministic commands and input schemas" },
+    { name: "schema", description: "Show an input schema", input: { hint: "Optional command name" } },
+    ...[...commands.values()].map(({ name, capability }) => ({
+      name, description: capability.description || capability.name,
+      input: { hint: "JSON object or --key value --flag" },
+      _meta: { [ACP_INPUT_SCHEMA_META]: capability.inputSchema, [ACP_SAFETY_META]: capability.safetyLevel },
+    })),
+  ];
+}
+
 export class AcpGatewayAgent {
-  private readonly commands: ReturnType<typeof gatewayCommands>;
+  private commands: ReturnType<typeof gatewayCommands>;
   private readonly dispatcher = new DriverDispatcher();
   private readonly connections = new Set<AgentConnection>();
+  private readonly liveNotifiers = new Set<(availableCommands: AvailableCommand[]) => void>();
   private readonly cleanup = new Set<Promise<void>>();
   private stopped = false;
   constructor(packages: ConnectPackage | readonly ConnectPackage[], private readonly options: AcpGatewayOptions = {}) {
@@ -37,19 +50,19 @@ export class AcpGatewayAgent {
     }
   }
 
+  updatePackages(packages: ConnectPackage | readonly ConnectPackage[]): void {
+    if (this.stopped) throw new Error("ACP gateway is closed");
+    this.commands = gatewayCommands(packages, "acp");
+    const nextAvailable = buildAvailableCommands(this.commands);
+    for (const notify of this.liveNotifiers) {
+      notify(nextAvailable);
+    }
+  }
+
   start(stream?: Stream | ClientApp): AgentConnection {
     if (this.stopped) throw new Error("ACP gateway is closed");
-    const commands = this.commands, settings = this.options;
-    const availableCommands: AvailableCommand[] = [
-      { name: "help", description: "List deterministic commands and input schemas" },
-      { name: "schema", description: "Show an input schema", input: { hint: "Optional command name" } },
-      ...[...commands.values()].map(({ name, capability }) => ({
-        name, description: capability.description || capability.name,
-        input: { hint: "JSON object or --key value --flag" },
-        _meta: { [ACP_INPUT_SCHEMA_META]: capability.inputSchema, [ACP_SAFETY_META]: capability.safetyLevel },
-      })),
-    ];
-    type State = { cwd: string; pool: DriverSessionManager; active?: AbortController };
+    const settings = this.options;
+    type State = { cwd: string; pool: DriverSessionManager; active?: AbortController; notifyCommands: (cmds: AvailableCommand[]) => void };
     const sessions = new Map<string, State>();
     const cleanupTasks = new Set<Promise<void>>();
     const cleanup = (state: State) => {
@@ -59,10 +72,17 @@ export class AcpGatewayAgent {
       void task.finally(() => cleanupTasks.delete(task));
       return task;
     };
+    const broadcastToConnection = (availableCommands: AvailableCommand[]) => {
+      for (const state of sessions.values()) {
+        state.notifyCommands(availableCommands);
+      }
+    };
+    this.liveNotifiers.add(broadcastToConnection);
+
     const app = agent()
       .onRequest(AGENT_METHODS.initialize, () => ({
         protocolVersion: PROTOCOL_VERSION,
-        agentInfo: { name: "everything-connect", version: "0.1.0" },
+        agentInfo: { name: "everything-connect", version: "1.0.0" },
         agentCapabilities: { loadSession: false, sessionCapabilities: { close: {} } },
         authMethods: [],
       }))
@@ -71,13 +91,14 @@ export class AcpGatewayAgent {
         if (params.mcpServers.length) throw RequestError.invalidParams(undefined, "Additional MCP servers are not supported");
         if (sessions.size >= (settings.maxSessions ?? 64)) throw RequestError.invalidParams(undefined, "ACP session limit reached");
         const sessionId = randomUUID();
-        sessions.set(sessionId, { cwd: settings.context?.cwd ?? params.cwd, pool: new DriverSessionManager() });
-        // Announce after the session/new response has been queued.
-        setImmediate(() => {
+        const notifyCommands = (availableCommands: AvailableCommand[]) => {
           if (sessions.has(sessionId)) void client.notify(CLIENT_METHODS.session_update, {
             sessionId, update: { sessionUpdate: "available_commands_update", availableCommands },
           }).catch(() => undefined);
-        });
+        };
+        sessions.set(sessionId, { cwd: settings.context?.cwd ?? params.cwd, pool: new DriverSessionManager(), notifyCommands });
+        // Announce after the session/new response has been queued.
+        setImmediate(() => notifyCommands(buildAvailableCommands(this.commands)));
         return { sessionId };
       })
       .onRequest(AGENT_METHODS.session_close, async ({ params }) => {
@@ -104,7 +125,7 @@ export class AcpGatewayAgent {
           if (prompt.some(block => block.type !== "text")) throw new Error("The deterministic gateway accepts text commands only");
           const text = prompt.flatMap(block => block.type === "text" ? [block.text] : []).join("\n");
           if (Buffer.byteLength(text) > 256 * 1024) throw new Error("ACP prompt exceeds 256 KiB");
-          const parsed = parseAcpCommand(text, commands);
+          const parsed = parseAcpCommand(text, this.commands);
           if (parsed.kind === "info") { await message(parsed.data); return { stopReason: "end_turn" }; }
           const { pkg, capability, name } = parsed.command;
           const args = validateCapabilityInput(capability, parsed.args);
@@ -148,6 +169,7 @@ export class AcpGatewayAgent {
       "readable" in stream ? app.connect(stream) : app.connect(stream);
     this.connections.add(connection);
     const done = async () => {
+      this.liveNotifiers.delete(broadcastToConnection);
       this.connections.delete(connection);
       await Promise.allSettled([...sessions.values()].map(cleanup));
       sessions.clear();
@@ -161,6 +183,7 @@ export class AcpGatewayAgent {
 
   async close(): Promise<void> {
     this.stopped = true;
+    this.liveNotifiers.clear();
     const connections = [...this.connections];
     connections.forEach(connection => connection.close());
     await Promise.allSettled(connections.map(connection => connection.closed));

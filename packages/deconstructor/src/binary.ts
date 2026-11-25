@@ -1,11 +1,11 @@
 import { access, open, readdir, realpath } from "node:fs/promises";
 import { constants } from "node:fs";
 import { delimiter, join, resolve } from "node:path";
-import { isMachOFile, runFile, type DriverExecutionContext } from "@everything-connect/drivers";
+import { inspectPeBinary, isMachOFile, isPeFile, runFile, type DriverExecutionContext, type PeBinaryInfo } from "@everything-connect/drivers";
 import type { Evidence } from "@everything-connect/ir";
 import { evidence } from "./model.js";
 
-export { disassembleMachOSymbol, type MachOSymbolDisassembly } from "@everything-connect/drivers";
+export { disassembleMachOSymbol, inspectPeBinary, isPeFile, type MachOSymbolDisassembly, type PeBinaryInfo } from "@everything-connect/drivers";
 
 export interface ObjCMetadata { classes: string[]; selectors: string[]; evidence: Evidence[] }
 export interface BinaryFormatInfo {
@@ -20,11 +20,13 @@ const binaryScanLimit = 32 * 1024 * 1024;
 
 export async function inspectAutomationHints(executable: string, signal?: AbortSignal): Promise<string[]> {
   signal?.throwIfAborted();
-  if (!await isMachOFile(executable)) return [];
-  const handle = await open(executable, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const [machO, pe] = await Promise.all([isMachOFile(executable), isPeFile(executable)]);
+  if (!machO && !pe) return [];
+  const openFlags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+  const handle = await open(executable, openFlags);
   try {
     const stat = await handle.stat();
-    if (!stat.isFile()) throw new Error("Expected a regular Mach-O file");
+    if (!stat.isFile()) throw new Error("Expected a regular binary file");
     const buffer = Buffer.alloc(Math.min(stat.size, binaryScanLimit));
     let length = 0;
     while (length < buffer.length) {

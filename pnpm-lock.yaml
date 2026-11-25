@@ -132,6 +132,9 @@ importers:
       '@everything-connect/transpilers':
         specifier: workspace:*
         version: link:../transpilers
+      '@modelcontextprotocol/sdk':
+        specifier: ^1.32.2
+        version: 1.32.2(zod@4.6.7)
       ws:
         specifier: ^8.18.0
         version: 8.23.0

@@ -1,12 +1,17 @@
-import { errorMessage, evaluatePipelineCondition, resolvePipelinePackages, resolvePipelineStepArgs, resolvePipelineValue, validateCapabilityInput,
-  type Binding, type Capability, type ConnectPackage, type Evidence, type Inputs, type PipelinePreview } from "@everything-connect/ir";
+import {
+  canonicalJson, errorMessage, evaluatePipelineCondition, resolvePipelinePackages, resolvePipelineStepArgs, resolvePipelineValue,
+  selectPointer, sha256Hex, validateCapabilityInput,
+  type Binding, type Capability, type ConnectPackage, type Evidence, type Inputs, type PipelinePreview,
+} from "@everything-connect/ir";
 import { performance } from "node:perf_hooks";
+import { setTimeout as delay } from "node:timers/promises";
 import { deadline, DriverSessionManager, type DriverExecutionContext, type DriverExecutionResult, type DriverOutcome } from "./core.js";
 import { ExecDriver, OsAutomationDriver, ScriptHookDriver, L4HookDriver, L4PluginRegistry } from "./local.js";
 import { CdpDriver, HttpWsDriver } from "./network.js";
 import { AcpClientDriver, McpClientDriver } from "./protocol-clients.js";
 import { SqliteDriver } from "./sqlite.js";
 import { PlistDriver } from "./plist.js";
+import { JsonlProcessDriver, PtyTerminalDriver } from "./streaming.js";
 
 export * from "./core.js";
 export * from "./local.js";
@@ -16,6 +21,137 @@ export * from "./protocol-clients.js";
 export * from "./sqlite.js";
 export * from "./sqlite-schema.js";
 export * from "./plist.js";
+export * from "./streaming.js";
+
+function applyResponseProjection(outcome: DriverOutcome, cap: Capability): DriverOutcome {
+  const proj = cap.responseProjection;
+  if (!proj || outcome.output === null || outcome.output === undefined) return outcome;
+  if (proj.errorPointer) {
+    const errVal = selectPointer(outcome.output, proj.errorPointer);
+    if (errVal !== undefined && errVal !== null && errVal !== false && errVal !== "") {
+      const msg = typeof errVal === "string" ? errVal : JSON.stringify(errVal);
+      return { ...outcome, ok: false, errorKind: "driver_error", error: msg };
+    }
+  }
+  if (!outcome.ok) return outcome;
+  let projected = proj.resultPointer !== undefined ? selectPointer(outcome.output, proj.resultPointer) : outcome.output;
+  if (proj.resultPointer !== undefined && projected === undefined) {
+    return { ...outcome, ok: false, errorKind: "malformed_output", error: `Response pointer '${proj.resultPointer}' matched no value` };
+  }
+  if (proj.unwrapSingle && Array.isArray(projected) && projected.length === 1) {
+    projected = projected[0];
+  }
+  return { ...outcome, output: projected };
+}
+
+class PackageConcurrencyLimiter {
+  private readonly active = new Map<string, number>();
+  private readonly queues = new Map<string, Array<{ wake: () => void; cancel: (reason: unknown) => void }>>();
+
+  constructor(private readonly maxPerPackage = 16) {}
+
+  async run<T>(packageId: string, signal: AbortSignal | undefined, task: () => Promise<T>): Promise<T> {
+    signal?.throwIfAborted();
+    const current = this.active.get(packageId) ?? 0;
+    if (current >= this.maxPerPackage) {
+      await new Promise<void>((resolveWait, rejectWait) => {
+        const waiter = {
+          wake: () => {
+            signal?.removeEventListener("abort", onAbort);
+            resolveWait();
+          },
+          cancel: (reason: unknown) => {
+            rejectWait(reason);
+          },
+        };
+        const onAbort = () => {
+          const q = this.queues.get(packageId);
+          if (q) {
+            const idx = q.indexOf(waiter);
+            if (idx >= 0) q.splice(idx, 1);
+            if (!q.length) this.queues.delete(packageId);
+          }
+          waiter.cancel(signal!.reason);
+        };
+        const q = this.queues.get(packageId) ?? [];
+        q.push(waiter);
+        this.queues.set(packageId, q);
+        if (signal) {
+          if (signal.aborted) onAbort();
+          else signal.addEventListener("abort", onAbort, { once: true });
+        }
+      });
+    } else {
+      this.active.set(packageId, current + 1);
+    }
+
+    try {
+      signal?.throwIfAborted();
+      return await task();
+    } finally {
+      const q = this.queues.get(packageId);
+      const next = q?.shift();
+      if (q && !q.length) this.queues.delete(packageId);
+      if (next) {
+        next.wake();
+      } else {
+        const rem = (this.active.get(packageId) ?? 1) - 1;
+        if (rem <= 0) this.active.delete(packageId);
+        else this.active.set(packageId, rem);
+      }
+    }
+  }
+}
+
+interface CachedOutcomeEntry {
+  expiresAt: number;
+  outcome: DriverOutcome & { evidenceUsed?: Evidence[] };
+}
+
+function inferStepDependencies(
+  step: Binding<"pipeline">["steps"][number],
+  priorStepIds: readonly string[],
+): Set<string> {
+  const deps = new Set<string>();
+  const priorSet = new Set(priorStepIds);
+  for (const explicit of step.dependsOn ?? []) {
+    if (priorSet.has(explicit)) deps.add(explicit);
+  }
+  const matchStepId = (ref: string) => {
+    const trimmed = ref.trim();
+    if (!trimmed.startsWith("steps.")) return;
+    const parts = trimmed.split(".");
+    for (let i = parts.length; i >= 2; i--) {
+      const candidate = parts.slice(1, i).join(".");
+      if (priorSet.has(candidate)) {
+        deps.add(candidate);
+        return;
+      }
+    }
+  };
+  if (step.when?.path) matchStepId(step.when.path);
+  const scanTemplate = (node: unknown): void => {
+    if (typeof node === "string") {
+      for (const m of node.matchAll(/\{\{\??\s*([A-Za-z0-9_.-]+)/g)) matchStepId(m[1]);
+      return;
+    }
+    if (Array.isArray(node)) { node.forEach(scanTemplate); return; }
+    if (node && typeof node === "object") {
+      const rec = node as Record<string, unknown>;
+      if (typeof rec.$ec === "string") matchStepId(rec.$ec);
+      if (typeof rec.$ecOptional === "string") matchStepId(rec.$ecOptional);
+      if (typeof rec.$ecSpread === "string") matchStepId(rec.$ecSpread);
+      for (const val of Object.values(rec)) scanTemplate(val);
+    }
+  };
+  scanTemplate(step.argsTemplate);
+  return deps;
+}
+
+export interface DriverDispatcherOptions {
+  maxConcurrentPerPackage?: number;
+  maxResultCacheEntries?: number;
+}
 
 export class DriverDispatcher {
   private readonly exec = new ExecDriver();
@@ -24,14 +160,31 @@ export class DriverDispatcher {
   private readonly os = new OsAutomationDriver();
   private readonly mcp = new McpClientDriver();
   private readonly acp = new AcpClientDriver();
+  private readonly jsonl = new JsonlProcessDriver();
+  private readonly pty = new PtyTerminalDriver();
   private readonly script = new ScriptHookDriver();
   private readonly sqlite = new SqliteDriver();
   private readonly plist = new PlistDriver();
   private readonly hook: L4HookDriver;
   private readonly sessionPool = new DriverSessionManager();
+  private readonly bulkhead: PackageConcurrencyLimiter;
+  private readonly resultCache = new Map<string, CachedOutcomeEntry>();
+  private readonly maxCacheEntries: number;
 
-  constructor(readonly plugins = new L4PluginRegistry()) { this.hook = new L4HookDriver(plugins); }
-  async close(): Promise<void> { await this.sessionPool.close(); }
+  constructor(readonly plugins = new L4PluginRegistry(), options: DriverDispatcherOptions = {}) {
+    this.hook = new L4HookDriver(plugins);
+    this.bulkhead = new PackageConcurrencyLimiter(options.maxConcurrentPerPackage ?? 16);
+    this.maxCacheEntries = options.maxResultCacheEntries ?? 256;
+  }
+
+  clearResultCache(): void {
+    this.resultCache.clear();
+  }
+
+  async close(): Promise<void> {
+    this.resultCache.clear();
+    await this.sessionPool.close();
+  }
 
   async executeCapability(pkg: ConnectPackage, capabilityId: string, args: unknown = {},
     ctx: DriverExecutionContext = {}): Promise<DriverExecutionResult> {
@@ -51,51 +204,215 @@ export class DriverDispatcher {
       const result = await this.dispatch(pkg, cap, args, context);
       return { ...result, durationMs: performance.now() - start, dryRun: ctx.dryRun || undefined };
     } catch (error) {
-      return { ok: false, output: null, error: errorMessage(error), durationMs: performance.now() - start,
+      return { ok: false, output: null, errorKind: "driver_error", error: errorMessage(error), durationMs: performance.now() - start,
         dryRun: ctx.dryRun || undefined, evidenceUsed: undefined };
     }
   }
 
+  private lookupCachedOutcome(key: string): (DriverOutcome & { evidenceUsed?: Evidence[]; cacheHit: true }) | undefined {
+    const hit = this.resultCache.get(key);
+    if (!hit) return undefined;
+    if (Date.now() >= hit.expiresAt) {
+      this.resultCache.delete(key);
+      return undefined;
+    }
+    this.resultCache.delete(key);
+    this.resultCache.set(key, hit);
+    return { ...structuredClone(hit.outcome), cacheHit: true };
+  }
+
+  private storeCachedOutcome(key: string, ttlMs: number, outcome: DriverOutcome & { evidenceUsed?: Evidence[] }): void {
+    if (ttlMs <= 0 || !outcome.ok) return;
+    try {
+      const cloned = structuredClone(outcome);
+      if (this.resultCache.size >= this.maxCacheEntries) {
+        const oldest = this.resultCache.keys().next().value;
+        if (oldest !== undefined) this.resultCache.delete(oldest);
+      }
+      this.resultCache.set(key, { expiresAt: Date.now() + ttlMs, outcome: cloned });
+    } catch { /* Non-cloneable output is skipped safely. */ }
+  }
+
   private async dispatch(pkg: ConnectPackage, cap: Capability, args: unknown, context: DriverExecutionContext,
-    unresolved: readonly string[] = []): Promise<DriverOutcome & { evidenceUsed?: Evidence[] }> {
+    unresolved: readonly string[] = []): Promise<DriverOutcome & { evidenceUsed?: Evidence[]; cacheHit?: boolean }> {
     const binding = cap.binding;
     try {
       const input = unresolved.length ? args as Inputs : validateCapabilityInput(cap, args);
-      if (binding.type === "pipeline") return await this.pipeline(pkg, cap, binding, input, context, unresolved);
+      const ttlMs = !context.dryRun && !context.bypassCache && !unresolved.length && cap.safetyLevel === "read-only"
+        ? (cap.cacheTtlMs ?? 0) : 0;
+      const cacheKey = ttlMs > 0
+        ? `${pkg.id}:${cap.id}:${sha256Hex(canonicalJson(cap))}:${sha256Hex(canonicalJson(input))}`
+        : undefined;
+      if (cacheKey) {
+        const cached = this.lookupCachedOutcome(cacheKey);
+        if (cached) return cached;
+      }
+
+      if (binding.type === "pipeline") {
+        const pipeOut = await this.pipeline(pkg, cap, binding, input, context, unresolved);
+        if (cacheKey && pipeOut.ok) this.storeCachedOutcome(cacheKey, ttlMs, pipeOut);
+        return pipeOut;
+      }
+
       if (!context.dryRun && !context.sessionPool && pkg.sessionStrategy === "daemon-pooled") {
         context = { ...context, sessionPool: this.sessionPool };
       }
-      let outcome: DriverOutcome;
-      switch (binding.type) {
-        case "exec": outcome = await this.exec.execute(binding, input, context, cap.inputSchema); break;
-        case "http":
-        case "ws": outcome = await this.net.execute(binding, input, context, cap.inputSchema); break;
-        case "cdp": outcome = await this.cdp.execute(binding, input, context); break;
-        case "applescript":
-        case "os-ax": outcome = await this.os.execute(binding, input, context, cap.inputSchema); break;
-        case "mcp-client": outcome = await this.mcp.execute(binding, input, context); break;
-        case "acp-client": outcome = await this.acp.execute(binding, input, context); break;
-        case "script": outcome = await this.script.execute(binding, input, context); break;
-        case "sqlite":
-          if (cap.safetyLevel === "read-only" && binding.mode === "read-write") {
-            throw new Error("Read-only capabilities cannot open SQLite in read-write mode");
-          }
-          outcome = await this.sqlite.execute(binding, input, context); break;
-        case "plist":
-          if (cap.safetyLevel === "read-only" && (binding.mode === "read-write" || binding.operation === "set" || binding.operation === "delete")) {
-            return { ok: false, output: null, error: "Read-only capabilities cannot use a write-enabled plist binding" };
-          }
-          outcome = await this.plist.execute(binding, input, context); break;
-        case "l4-hook": outcome = await this.hook.execute(binding, input, context, cap); break;
-        default: throw new Error("Unknown driver type");
+
+      const runLeaf = async (): Promise<DriverOutcome> => {
+        switch (binding.type) {
+          case "exec": return this.exec.execute(binding, input, context, cap.inputSchema);
+          case "http":
+          case "ws": return this.net.execute(binding, input, context, cap.inputSchema);
+          case "cdp": return this.cdp.execute(binding, input, context);
+          case "applescript":
+          case "os-ax": return this.os.execute(binding, input, context, cap.inputSchema);
+          case "mcp-client": return this.mcp.execute(binding, input, context);
+          case "acp-client": return this.acp.execute(binding, input, context);
+          case "jsonl": return this.jsonl.execute(binding, input, context);
+          case "pty": return this.pty.execute(binding, input, context);
+          case "script": return this.script.execute(binding, input, context);
+          case "sqlite":
+            if (cap.safetyLevel === "read-only" && binding.mode === "read-write") {
+              throw new Error("Read-only capabilities cannot open SQLite in read-write mode");
+            }
+            return this.sqlite.execute(binding, input, context, cap.inputSchema);
+          case "plist":
+            if (cap.safetyLevel === "read-only" && (binding.mode === "read-write" || binding.operation === "set" || binding.operation === "delete")) {
+              return { ok: false, output: null, errorKind: "permission_denied", error: "Read-only capabilities cannot use a write-enabled plist binding" };
+            }
+            return this.plist.execute(binding, input, context);
+          case "l4-hook": return this.hook.execute(binding, input, context, cap);
+          default: throw new Error("Unknown driver type");
+        }
+      };
+
+      let outcome = context.dryRun
+        ? await runLeaf()
+        : await this.bulkhead.run(pkg.id, context.signal, runLeaf);
+
+      if (!context.dryRun && cap.responseProjection) {
+        outcome = applyResponseProjection(outcome, cap);
       }
-      return { ...outcome, evidenceUsed: outcome.ok && !context.dryRun ? cap.evidence : undefined };
+      const enriched = { ...outcome, evidenceUsed: outcome.ok && !context.dryRun ? cap.evidence : undefined };
+      if (cacheKey && enriched.ok) this.storeCachedOutcome(cacheKey, ttlMs, enriched);
+      return enriched;
     } catch (error) {
       if (unresolved.length && binding.type !== "pipeline" && !context.signal?.aborted) {
         return { ok: true, output: { driver: binding.type, deferred: true, unresolved, message: errorMessage(error) } };
       }
-      return { ok: false, output: null, error: errorMessage(error), evidenceUsed: undefined };
+      if (context.signal?.aborted) {
+        return { ok: false, output: null, errorKind: "cancelled", error: errorMessage(error), evidenceUsed: undefined };
+      }
+      return { ok: false, output: null, errorKind: "validation_error", error: errorMessage(error), evidenceUsed: undefined };
     }
+  }
+
+  private async executeSingleStep(
+    pkg: ConnectPackage,
+    step: Binding<"pipeline">["steps"][number],
+    input: Inputs,
+    stepsSnapshot: Readonly<Inputs>,
+    context: DriverExecutionContext,
+    inherited: readonly string[],
+    marker: (ref: string) => string,
+    previewFor: (unresolved: Set<string>) => PipelinePreview | undefined,
+  ): Promise<
+    | { kind: "completed"; output: unknown; evidenceUsed: Evidence[] }
+    | { kind: "skipped"; recovered?: { id: string; error: string; policy: "skip" } }
+    | { kind: "fallback"; output: unknown; recovered: { id: string; error: string; policy: "fallback" } }
+    | { kind: "failed"; errorKind: "cancelled" | "driver_error"; error: string }
+  > {
+    let failure: string;
+    try {
+      context.signal?.throwIfAborted();
+      const unresolved = new Set<string>();
+      if (step.when) {
+        const decision = evaluatePipelineCondition(step.when, input, stepsSnapshot, previewFor(unresolved));
+        if (decision === "skipped") return { kind: "skipped" };
+        if (decision === "deferred") unresolved.add(step.when.path);
+      }
+      const args = resolvePipelineStepArgs(step.argsTemplate, input, stepsSnapshot, previewFor(unresolved));
+      if (inherited.length) {
+        const rendered = JSON.stringify(args);
+        for (const reference of inherited) if (rendered.includes(marker(reference))) unresolved.add(reference);
+      }
+      const targetPackage = step.packageId === undefined || step.packageId === pkg.id ? pkg : context.resolvePackage?.(step.packageId);
+      if (!targetPackage) throw new Error("Missing pipeline package: " + step.packageId);
+      const target = targetPackage.capabilities.find(item => item.id === step.capabilityId)!;
+      await Promise.resolve();
+      context.signal?.throwIfAborted();
+      const maxAttempts = !context.dryRun && step.retry && target.safetyLevel === "read-only" ? step.retry.maxAttempts : 1;
+      const backoffMs = step.retry?.backoffMs ?? 150;
+      let result!: DriverOutcome & { evidenceUsed?: Evidence[] };
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        context.signal?.throwIfAborted();
+        result = await this.dispatch(targetPackage, target, args, context, [...unresolved]);
+        if (result.ok || attempt === maxAttempts || context.signal?.aborted) break;
+        if (backoffMs > 0) await delay(backoffMs, undefined, { signal: context.signal });
+      }
+      if (result.ok) {
+        return { kind: "completed", output: result.output, evidenceUsed: result.evidenceUsed ?? [] };
+      }
+      failure = result.error ?? "Capability failed";
+    } catch (error) {
+      if (context.signal?.aborted) {
+        return { kind: "failed", errorKind: "cancelled", error: errorMessage(error) };
+      }
+      failure = errorMessage(error);
+    }
+    if (step.onError === "skip") {
+      return { kind: "skipped", recovered: { id: step.id, error: failure, policy: "skip" } };
+    }
+    if (step.onError === "fallback") {
+      return { kind: "fallback", output: step.fallbackValue ?? null, recovered: { id: step.id, error: failure, policy: "fallback" } };
+    }
+    return { kind: "failed", errorKind: context.signal?.aborted ? "cancelled" : "driver_error", error: failure };
+  }
+
+  private buildExecutionWaves(pkg: ConnectPackage, binding: Binding<"pipeline">, context: DriverExecutionContext): Binding<"pipeline">["steps"][] {
+    if (!binding.parallel || binding.steps.length <= 1) {
+      return binding.steps.map(s => [s]);
+    }
+    const depsByStep = new Map<string, Set<string>>();
+    const priorIds: string[] = [];
+    let lastBarrierIds: string[] = [];
+
+    for (const step of binding.steps) {
+      const targetPkg = step.packageId === undefined || step.packageId === pkg.id ? pkg : context.resolvePackage?.(step.packageId);
+      const targetCap = targetPkg?.capabilities.find(c => c.id === step.capabilityId);
+      const isReadOnly = targetCap?.safetyLevel === "read-only";
+      const deps = inferStepDependencies(step, priorIds);
+
+      if (!isReadOnly) {
+        // Mutating / destructive steps act as full barriers: wait for all prior steps
+        for (const p of priorIds) deps.add(p);
+        lastBarrierIds = [step.id];
+      } else {
+        for (const barrier of lastBarrierIds) deps.add(barrier);
+      }
+
+      depsByStep.set(step.id, deps);
+      priorIds.push(step.id);
+    }
+
+    const waves: Binding<"pipeline">["steps"][] = [];
+    const scheduled = new Set<string>();
+    const remaining = [...binding.steps];
+    while (remaining.length > 0) {
+      const wave = remaining.filter(step => {
+        const deps = depsByStep.get(step.id)!;
+        for (const dep of deps) if (!scheduled.has(dep)) return false;
+        return true;
+      });
+      // Safety fallback (graph is guaranteed acyclic because deps only reference priorIds)
+      const batch = wave.length > 0 ? wave : [remaining[0]];
+      waves.push(batch);
+      for (const s of batch) {
+        scheduled.add(s.id);
+        remaining.splice(remaining.indexOf(s), 1);
+      }
+    }
+    return waves;
   }
 
   private async pipeline(pkg: ConnectPackage, cap: Capability, binding: Binding<"pipeline">, input: Inputs,
@@ -103,6 +420,7 @@ export class DriverDispatcher {
     const steps: Inputs = Object.create(null);
     const completedSteps: string[] = [];
     const skippedSteps: string[] = [];
+    const recoveredSteps: { id: string; error: string; policy: "skip" | "fallback" }[] = [];
     const evidence = new Map<string, Evidence>();
     const collect = (items: readonly Evidence[]) => {
       for (const item of items) {
@@ -118,49 +436,79 @@ export class DriverDispatcher {
       stepOutput(reference) { unresolved.add(reference); return marker(reference); },
       isPlaceholder(value) { return typeof value === "string" && inheritedMarkers.has(value); },
     } : undefined;
-    for (const step of binding.steps) {
-      let failure: string;
-      try {
-        context.signal?.throwIfAborted();
-        const unresolved = new Set<string>();
-        if (step.when) {
-          const decision = evaluatePipelineCondition(step.when, input, steps, previewFor(unresolved));
-          if (decision === "skipped") { skippedSteps.push(step.id); continue; }
-          if (decision === "deferred") unresolved.add(step.when.path);
-        }
-        const args = resolvePipelineStepArgs(step.argsTemplate, input, steps, previewFor(unresolved));
-        if (inherited.length) {
-          const rendered = JSON.stringify(args);
-          for (const reference of inherited) if (rendered.includes(marker(reference))) unresolved.add(reference);
-        }
-        const targetPackage = step.packageId === undefined || step.packageId === pkg.id ? pkg : context.resolvePackage?.(step.packageId);
-        if (!targetPackage) throw new Error("Missing pipeline package: " + step.packageId);
-        const target = targetPackage.capabilities.find(item => item.id === step.capabilityId)!;
-        // Yield before descending so a long, valid DAG does not grow the JS call stack.
-        await Promise.resolve();
-        context.signal?.throwIfAborted();
-        const result = await this.dispatch(targetPackage, target, args, context, [...unresolved]);
-        if (result.ok) {
-          lastOutput = steps[step.id] = result.output;
+
+    const waves = this.buildExecutionWaves(pkg, binding, context);
+    for (const wave of waves) {
+      if (wave.length === 1) {
+        const step = wave[0];
+        const res = await this.executeSingleStep(pkg, step, input, steps, context, inherited, marker, previewFor);
+        if (res.kind === "completed") {
+          lastOutput = steps[step.id] = res.output;
           completedSteps.push(step.id);
-          collect(result.evidenceUsed ?? []);
-          continue;
+          collect(res.evidenceUsed);
+        } else if (res.kind === "skipped") {
+          skippedSteps.push(step.id);
+          if (res.recovered) recoveredSteps.push(res.recovered);
+        } else if (res.kind === "fallback") {
+          lastOutput = steps[step.id] = res.output;
+          completedSteps.push(step.id);
+          recoveredSteps.push(res.recovered);
+        } else {
+          return {
+            ok: false,
+            errorKind: res.errorKind,
+            error: "Pipeline failed at step '" + step.id + "': " + res.error,
+            output: { completedSteps, failedStep: step.id },
+          };
         }
-        failure = result.error ?? "Capability failed";
-      } catch (error) { failure = errorMessage(error); }
-      return { ok: false, error: "Pipeline failed at step '" + step.id + "': " + failure,
-        output: { completedSteps, failedStep: step.id } };
+        continue;
+      }
+
+      // Multi-step parallel wave (all steps in wave are independent read-only steps)
+      const waveAbort = new AbortController();
+      const waveSignal = context.signal ? AbortSignal.any([context.signal, waveAbort.signal]) : waveAbort.signal;
+      const waveCtx: DriverExecutionContext = { ...context, signal: waveSignal };
+      const waveResults = await Promise.all(wave.map(async step => {
+        const res = await this.executeSingleStep(pkg, step, input, steps, waveCtx, inherited, marker, previewFor);
+        if (res.kind === "failed") waveAbort.abort(new Error(res.error));
+        return { step, res };
+      }));
+
+      for (const { step, res } of waveResults) {
+        if (res.kind === "completed") {
+          lastOutput = steps[step.id] = res.output;
+          completedSteps.push(step.id);
+          collect(res.evidenceUsed);
+        } else if (res.kind === "skipped") {
+          skippedSteps.push(step.id);
+          if (res.recovered) recoveredSteps.push(res.recovered);
+        } else if (res.kind === "fallback") {
+          lastOutput = steps[step.id] = res.output;
+          completedSteps.push(step.id);
+          recoveredSteps.push(res.recovered);
+        } else {
+          const errorKind = context.signal?.aborted ? "cancelled" : "driver_error";
+          return {
+            ok: false,
+            errorKind,
+            error: "Pipeline failed at step '" + step.id + "': " + res.error,
+            output: { completedSteps, failedStep: step.id },
+          };
+        }
+      }
     }
+
     const skipped = skippedSteps.length ? { skippedSteps } : {};
+    const recovered = recoveredSteps.length ? { recoveredSteps } : {};
     if (binding.outputTemplate !== undefined) {
       try {
         const projected = resolvePipelineValue(binding.outputTemplate, input, steps, previewFor(new Set()));
-        return { ok: true, output: { steps, ...skipped, lastOutput: projected, projected }, evidenceUsed: [...evidence.values()] };
+        return { ok: true, output: { steps, ...skipped, ...recovered, lastOutput: projected, projected }, evidenceUsed: [...evidence.values()] };
       } catch (error) {
-        return { ok: false, error: "Pipeline output projection failed: " + errorMessage(error), output: { completedSteps, ...skipped } };
+        return { ok: false, errorKind: "validation_error", error: "Pipeline output projection failed: " + errorMessage(error), output: { completedSteps, ...skipped, ...recovered } };
       }
     }
-    return { ok: true, output: { steps, ...skipped, lastOutput }, evidenceUsed: [...evidence.values()] };
+    return { ok: true, output: { steps, ...skipped, ...recovered, lastOutput }, evidenceUsed: [...evidence.values()] };
   }
 }
 

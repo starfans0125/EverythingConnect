@@ -13,6 +13,11 @@ export interface DeconstructOptions extends Pick<DriverExecutionContext, "axProb
   sqlitePaths?: string[];
   plistPaths?: string[];
   l4Plugins?: readonly L4ProbePlugin[];
+  includeZeroArgBridgeMethods?: boolean;
+  includeDirectIpcCapabilities?: boolean;
+  includeGenericAxTools?: boolean;
+  includeMenuCapabilities?: boolean;
+  autoDiscoverStorage?: boolean;
 }
 export type ProbeStatus = "ok" | "partial" | "skipped" | "error" | "permission-denied" | "not-running";
 export interface ProbeReport<Data = unknown> {
@@ -22,7 +27,7 @@ export interface ProbeReport<Data = unknown> {
   data: Data;
   capabilities: Capability[];
 }
-export interface AppTarget { appPath: string; bundleId?: string; executablePath?: string; name: string; version?: string; pid?: number }
+export interface AppTarget { appPath: string; bundleId?: string; executablePath?: string; name: string; version?: string; pid?: number; listeningPorts?: number[] }
 export interface DeconstructReport { target: AppTarget; probes: ProbeReport[]; capabilityCount: number }
 export interface DeconstructResult { report: DeconstructReport; draftPackage: ConnectPackage }
 export interface L4ProbePlugin {

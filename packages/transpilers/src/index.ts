@@ -7,4 +7,7 @@ export * from "./mcp-bridge.js";
 export * from "./acp-gateway.js";
 export * from "./exporters.js";
 export * from "./hub.js";
+export * from "./converters.js";
+export * from "./builtin-tools.js";
 export * from "./host-linker.js";
+export * from "./protocol-compilers.js";

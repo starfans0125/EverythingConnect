@@ -1,8 +1,9 @@
 import type { ApplyHostLinksRequest, AuditFilter, AuditSnapshot, CdpPreviewRequest, CdpTrafficPreview,
-  DaemonClient, DeconstructRequest, DoctorReport, HostLinksRequest, HubInstallRequest, PackageVerificationReport, VerifyReport } from "@everything-connect/daemon";
+  ConvertRequest, ConvertResult, DaemonClient, DeconstructRequest, DoctorReport, EnableToolkitRequest, HostLinksRequest, HubInstallRequest,
+  NativeControlRequest, NativeControlResponse, PackageVerificationReport, RunBuiltinToolRequest, UnpackRequest, UnpackResult, VerifyReport } from "@everything-connect/daemon";
 import type { DeconstructResult, PackageHealthReport } from "@everything-connect/deconstructor";
 import type { ConnectPackage } from "@everything-connect/ir";
-import type { HostProjectLinkPlan, HostProjectLinkResult, HubTemplate } from "@everything-connect/transpilers";
+import type { HostProjectLinkPlan, HostProjectLinkResult, HubTemplate, LocalToolchainReport } from "@everything-connect/transpilers";
 import type { DesktopBridge } from "../electron/bridge.js";
 
 declare global { interface Window { ecDesktop?: DesktopBridge } }
@@ -36,6 +37,18 @@ export const installHubTemplate = (body: HubInstallRequest, signal?: AbortSignal
   api<ConnectPackage>("hub/install", { method: "POST", body, signal });
 export const deconstruct = (body: DeconstructRequest, signal?: AbortSignal) =>
   api<DeconstructResult>("deconstruct", { method: "POST", body, signal });
+export const convertTarget = (body: ConvertRequest, signal?: AbortSignal) =>
+  api<ConvertResult>("convert", { method: "POST", body, signal });
+export const unpackTarget = (body: UnpackRequest, signal?: AbortSignal) =>
+  api<UnpackResult>("unpack", { method: "POST", body, signal });
+export const nativeControl = (body: NativeControlRequest, signal?: AbortSignal) =>
+  api<NativeControlResponse>("native-control", { method: "POST", body, signal });
+export const toolkitCatalog = (signal?: AbortSignal) =>
+  api<LocalToolchainReport>("tools/catalog", { signal });
+export const enableToolkit = (body: EnableToolkitRequest, signal?: AbortSignal) =>
+  api<ConnectPackage>("tools/enable", { method: "POST", body, signal });
+export const runBuiltinTool = (body: RunBuiltinToolRequest, signal?: AbortSignal) =>
+  api<unknown>("tools/run", { method: "POST", body, signal });
 export const synthesizeCdpTraffic = (body: CdpPreviewRequest, signal?: AbortSignal) =>
   api<CdpTrafficPreview>("cdp/synthesize", { method: "POST", body, signal });
 export const updatePackage = (id: string, body: unknown) =>

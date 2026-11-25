@@ -92,13 +92,25 @@ export function parseFlagArguments(tokens: readonly string[], schema: JsonSchema
       throw new Error("Invalid flag syntax: " + arg);
     }
     const flag = match[1];
-    const key = aliases.get(flag) ?? flag.replace(/^-+/, "");
+    const rawKey = flag.replace(/^-+/, "");
+    const negatedKey = flag.startsWith("--no-") && !aliases.has(flag) && !Object.hasOwn(properties, rawKey)
+      && Object.hasOwn(properties, rawKey.slice(3)) && isObject(properties[rawKey.slice(3)])
+      && (properties[rawKey.slice(3)] as Inputs).type === "boolean" ? rawKey.slice(3) : undefined;
+    const key = negatedKey ?? aliases.get(flag) ?? rawKey;
     const rule = lookup(key);
     const array = rule.type === "array";
     const valueRule = array && isObject(rule.items) ? rule.items : rule;
     const next = tokens[i + 1];
-    const nextIsFlag = next === "--" || /^--?[A-Za-z]/.test(next ?? "");
+    const expectsNumber = valueRule.type === "number" || valueRule.type === "integer" ||
+      (Array.isArray(valueRule.type) && (valueRule.type.includes("number") || valueRule.type.includes("integer")));
+    const nextIsNegativeNum = expectsNumber && next !== undefined && /^-(?:\d+(?:\.\d+)?|\.\d+)$/.test(next);
+    const nextIsFlag = !nextIsNegativeNum && (next === "--" || /^--?[A-Za-z]/.test(next ?? ""));
     let value = match[2];
+    if (negatedKey && value === undefined) {
+      if (values.has(key)) throw new Error("Duplicate flag: " + flag);
+      values.set(key, false);
+      continue;
+    }
     if (value === undefined && valueRule.type === "boolean" && ["true", "false"].includes(next)) value = tokens[++i];
     else if (value === undefined && valueRule.type !== "boolean" && next !== undefined && !nextIsFlag) value = tokens[++i];
     if (!array && values.has(key)) throw new Error("Duplicate flag: " + flag);

@@ -6,7 +6,7 @@
   "type": "module",
   "packageManager": "pnpm@10.0.0",
   "scripts": {
-    "build:native": "TMPDIR=\"${ECONNECT_SWIFT_TMPDIR:-${TMPDIR:-/tmp}}\" swift build -c release --package-path native/macos-ax-probe",
+    "build:native": "node scripts/build-native.mjs",
     "build:packages": "pnpm -r --filter './packages/*' --filter './apps/cli' run build",
     "build:desktop": "pnpm --filter @everything-connect/desktop run build",
     "build": "pnpm run build:native && pnpm run build:packages && pnpm run build:desktop",
@@ -14,6 +14,7 @@
     "test": "vitest run",
     "desktop:start": "pnpm --filter @everything-connect/desktop run start",
     "desktop:bundle": "pnpm --filter @everything-connect/desktop run desktop:bundle",
+    "desktop:bundle:win": "pnpm --filter @everything-connect/desktop run desktop:bundle:win",
     "desktop:install": "node apps/desktop/scripts/install-macos-app.mjs",
     "ec": "node apps/cli/dist/index.js"
   },

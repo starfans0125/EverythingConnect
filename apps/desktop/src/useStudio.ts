@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { DaemonEvent, DaemonHealth, HubInstallRequest, RunningAppsResult } from "@everything-connect/daemon";
 import type { ConnectPackage } from "@everything-connect/ir";
-import { api, ApiError, deconstruct, doctor, doctorPackage, getAudit, installHubTemplate as installTemplate,
-  listHubTemplates, message, route, synthesizeCdpTraffic, updatePackage, verify, verifyPackage, type AuditFilter, type AuditSnapshot } from "./api.js";
+import { api, ApiError, convertTarget, deconstruct, doctor, doctorPackage, enableToolkit, getAudit, installHubTemplate as installTemplate,
+  listHubTemplates, message, nativeControl, route, runBuiltinTool, synthesizeCdpTraffic, toolkitCatalog, unpackTarget, updatePackage, verify, verifyPackage, type AuditFilter, type AuditSnapshot } from "./api.js";
 
 type Pending = { id: string; packageId: string; capabilityId: string; createdAt: string; args?: Record<string, unknown> };
 export type CallEvent = Extract<DaemonEvent, { type: "call:started" | "call:finished" }>;
@@ -155,5 +155,5 @@ export function useStudio() {
   }, [reloadAudit, reloadHealth, reloadPackages]);
   return { health, packages, ready, problem, ws, running, appsLoading, appsError, audit, auditFilter, auditError, auditLoading,
     pending, liveCalls, lastCall, probes, changeAuditFilter, reloadApps, reloadAudit, reloadPackages, savePackage,
-    doctor, doctorPackage, verify, verifyPackage, deconstruct, listHubTemplates, installHubTemplate, synthesizeCdpTraffic, decide };
+    doctor, doctorPackage, verify, verifyPackage, deconstruct, convertTarget, unpackTarget, nativeControl, toolkitCatalog, enableToolkit, runBuiltinTool, listHubTemplates, installHubTemplate, synthesizeCdpTraffic, decide };
 }

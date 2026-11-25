@@ -13,11 +13,7 @@
 .spin { animation: spin .9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
-@media (hover: hover) and (prefers-reduced-motion: no-preference) {
-  :is(.package-card, .hub-card, .probe-card):hover {
-    background-image: radial-gradient(210px circle at var(--spot-x, 50%) var(--spot-y, 0), color-mix(in srgb, var(--text-strong) 5%, transparent), transparent 72%);
-  }
-}
+/* Pointer spotlight lives in interactions.css. */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0s !important; transition-duration: 0s !important; scroll-behavior: auto !important; }
   .flow, .call-pulse { display: none; }

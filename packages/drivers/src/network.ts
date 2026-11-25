@@ -1,7 +1,10 @@
 import WebSocket from "ws";
 import { randomUUID } from "node:crypto";
-import { inputValue, interpolateString, interpolateValue, scalarText,
-  type Binding, type Inputs, type JsonSchema } from "@everything-connect/ir";
+import { setTimeout as delay } from "node:timers/promises";
+import {
+  errorMessage, interpolateString, interpolateValue, scalarText, selectPointer,
+  type Binding, type HttpJobPolling, type Inputs, type JsonSchema,
+} from "@everything-connect/ir";
 import { deadline, MAX_OUTPUT_BYTES, parseOutput, responseText, withSession,
   type DriverExecutionContext, type DriverOutcome, type DriverSession } from "./core.js";
 
@@ -80,7 +83,7 @@ export function prepareHttp(binding: Binding<"http">, input: Inputs, schema?: Js
   const headers = new Headers(Object.entries(binding.headers ?? {}).map(([k, v]) => [k, interpolateString(v, input)]));
   const cookies: string[] = [];
   for (const param of mapping?.parameters ?? []) {
-    if (!Object.hasOwn(input, param.key) || param.in === "path") continue;
+    if (!Object.hasOwn(input, param.key) || input[param.key] === undefined || param.in === "path") continue;
     const value = input[param.key];
     if (param.in === "query") for (const [k, v] of queryPairs(param, value)) url.searchParams.append(k, v);
     if (param.in === "cookie") for (const [k, v] of queryPairs(param, value)) cookies.push(percent(k) + "=" + percent(v));
@@ -105,13 +108,155 @@ export function prepareHttp(binding: Binding<"http">, input: Inputs, schema?: Js
     if (mediaType === "application/x-www-form-urlencoded") {
       const fields = entries(value);
       if (!fields) throw new Error("Form request body must be an object");
-      body = new URLSearchParams(fields.flatMap(([key, item]) =>
+      body = new URLSearchParams(fields.filter(([, v]) => v !== undefined).flatMap(([key, item]) =>
         queryPairs({ key, name: key, in: "query" }, item))).toString();
     } else if (mediaType.split(";")[0] === "application/json" || /\+json(?:;|$)/.test(mediaType)) {
       body = JSON.stringify(value);
     } else body = scalarText(value);
   }
   return { url, method, headers, body };
+}
+
+async function fetchControlled(
+  initialUrl: URL,
+  init: { method: string; headers: Headers; body?: string },
+  followMode: Binding<"http">["followRedirects"],
+  signal: AbortSignal,
+): Promise<Response> {
+  const mode = followMode ?? "none";
+  if (mode === "none") {
+    return fetch(initialUrl, { ...init, signal, redirect: "error" });
+  }
+  let currentUrl = initialUrl;
+  let currentMethod = init.method;
+  let currentBody = init.body;
+  const currentHeaders = new Headers(init.headers);
+  for (let hop = 0; hop <= 5; hop++) {
+    const res = await fetch(currentUrl, { method: currentMethod, headers: currentHeaders, body: currentBody, signal, redirect: "manual" });
+    if (![301, 302, 303, 307, 308].includes(res.status)) return res;
+    const location = res.headers.get("location");
+    await res.body?.cancel().catch(() => undefined);
+    if (!location || hop === 5) throw new Error(`HTTP redirect limit reached or missing Location (${res.status})`);
+    const nextUrl = new URL(location, currentUrl);
+    if (nextUrl.username || nextUrl.password) throw new Error("Redirect target contains credentials");
+    if (mode === "same-origin" && nextUrl.origin !== initialUrl.origin) {
+      throw new Error(`Blocked cross-origin redirect from ${initialUrl.origin} to ${nextUrl.origin}`);
+    }
+    if (mode === "https" && nextUrl.protocol !== "https:" && nextUrl.origin !== initialUrl.origin) {
+      throw new Error("Cross-origin redirect requires https://");
+    }
+    if (nextUrl.origin !== currentUrl.origin) {
+      currentHeaders.delete("authorization");
+      currentHeaders.delete("cookie");
+    }
+    if (res.status === 303 || ((res.status === 301 || res.status === 302) && currentMethod === "POST")) {
+      currentMethod = "GET";
+      currentBody = undefined;
+      currentHeaders.delete("content-type");
+    }
+    currentUrl = nextUrl;
+  }
+  throw new Error("HTTP redirect loop");
+}
+
+function classifyJobStatus(payload: unknown, job: HttpJobPolling):
+  | { state: "terminal"; output: unknown }
+  | { state: "failed"; error: string }
+  | { state: "pending" } {
+  const stateVal = selectPointer(payload, job.statePointer);
+  const stateStr = typeof stateVal === "string" || typeof stateVal === "number" ? String(stateVal) : undefined;
+  if (stateStr !== undefined) {
+    if (job.failureStates?.includes(stateStr)) {
+      const errDetail = job.errorPointer ? selectPointer(payload, job.errorPointer) : undefined;
+      return { state: "failed", error: typeof errDetail === "string" ? errDetail : `Async job failed with state '${stateStr}'` };
+    }
+    if (job.terminalStates.includes(stateStr)) {
+      const result = job.resultPointer ? selectPointer(payload, job.resultPointer) : payload;
+      return { state: "terminal", output: result === undefined ? payload : result };
+    }
+  }
+  return { state: "pending" };
+}
+
+async function pollHttpJob(
+  initialJson: unknown,
+  input: Inputs,
+  baseHeaders: Headers,
+  followMode: Binding<"http">["followRedirects"],
+  job: HttpJobPolling,
+  signal: AbortSignal,
+): Promise<DriverOutcome> {
+  const initialCheck = classifyJobStatus(initialJson, job);
+  if (initialCheck.state === "terminal") {
+    return { ok: true, output: initialCheck.output, rawText: JSON.stringify(initialCheck.output) };
+  }
+  if (initialCheck.state === "failed") {
+    return { ok: false, output: initialJson, errorKind: "job_failed", error: initialCheck.error };
+  }
+
+  const handle = job.handlePointer ? selectPointer(initialJson, job.handlePointer) : undefined;
+  if (job.handlePointer) {
+    if (handle === undefined || handle === null || (typeof handle === "string" && (!handle.trim() || handle === "." || handle === ".."))) {
+      return { ok: false, output: initialJson, errorKind: "malformed_output", error: "Async HTTP job response did not contain a valid job handle" };
+    }
+  }
+  const pollParams: Inputs = {
+    ...input,
+    ...(handle !== undefined ? { jobId: handle, handle } : {}),
+    ...(initialJson && typeof initialJson === "object" && !Array.isArray(initialJson) ? { response: initialJson } : {}),
+  };
+  const pollUrl = urlFor(job.statusUrlTemplate, pollParams, ["http:", "https:"]);
+  const pollMethod = job.method ?? "GET";
+  const pollHeaders = new Headers();
+  const auth = baseHeaders.get("authorization");
+  if (auth && pollUrl.origin === new URL(pollUrl.origin).origin) pollHeaders.set("authorization", auth);
+  pollHeaders.set("accept", "application/json");
+
+  const maxPolls = job.maxPolls ?? 60;
+  const intervalMs = job.pollIntervalMs ?? 250;
+  let transientFailures = 0;
+  let lastPayload: unknown = initialJson;
+
+  for (let attempt = 0; attempt < maxPolls; attempt++) {
+    await delay(intervalMs, undefined, { signal });
+    let res: Response;
+    try {
+      res = await fetchControlled(pollUrl, { method: pollMethod, headers: pollHeaders }, followMode, signal);
+    } catch (err) {
+      if (signal.aborted) throw err;
+      // Only status reads may retry at most twice on transient failure; never resubmit the original write.
+      if (++transientFailures <= 2) continue;
+      return {
+        ok: false, output: lastPayload, errorKind: "job_unknown",
+        error: "Async job status became unreachable (submission was NOT replayed): " + errorMessage(err),
+      };
+    }
+    const rawText = await responseText(res);
+    if (!res.ok) {
+      if (res.status >= 500 && ++transientFailures <= 2) continue;
+      return {
+        ok: false, output: rawText ? parseOutput(rawText) : lastPayload, rawText,
+        errorKind: "job_unknown",
+        error: `Async job status polling returned HTTP ${res.status} (submission was NOT replayed)`,
+      };
+    }
+    if (!rawText.trim() && res.status === 202) continue;
+    lastPayload = parseOutput(rawText);
+    const check = classifyJobStatus(lastPayload, job);
+    if (check.state === "terminal") {
+      return { ok: true, output: check.output, rawText };
+    }
+    if (check.state === "failed") {
+      return { ok: false, output: lastPayload, rawText, errorKind: "job_failed", error: check.error };
+    }
+  }
+
+  return {
+    ok: false,
+    output: lastPayload,
+    errorKind: "job_unknown",
+    error: `Async job did not reach a terminal state within ${maxPolls} polls (submission was NOT replayed)`,
+  };
 }
 
 class SocketSession implements DriverSession {
@@ -166,18 +311,38 @@ export class HttpWsDriver {
     schema?: JsonSchema): Promise<DriverOutcome> {
     if (binding.type === "http") {
       const request = prepareHttp(binding, input, schema);
-      if (ctx.dryRun) return { ok: true, output: { method: request.method, url: request.url.origin + request.url.pathname } };
-      const response = await fetch(request.url, { ...request, signal: deadline(ctx), redirect: "error" });
+      if (ctx.dryRun) return {
+        ok: true,
+        output: {
+          method: request.method,
+          url: request.url.origin + request.url.pathname,
+          ...(binding.job ? { asyncJobStatusUrl: binding.job.statusUrlTemplate } : {}),
+        },
+      };
+      const sig = deadline(ctx);
+      const response = await fetchControlled(request.url, request, binding.followRedirects, sig);
       const rawText = await responseText(response);
-      return { ok: response.ok, output: rawText ? parseOutput(rawText) : null, rawText,
-        error: response.ok ? undefined : "HTTP " + response.status };
+      const parsed = rawText ? parseOutput(rawText) : null;
+      if (!response.ok) {
+        return { ok: false, output: parsed, rawText, errorKind: "http_error", error: "HTTP " + response.status };
+      }
+      if (binding.job) {
+        return pollHttpJob(parsed, input, request.headers, binding.followRedirects, binding.job, sig);
+      }
+      return { ok: true, output: parsed, rawText };
     }
     const url = urlFor(binding.url, input, ["ws:", "wss:"]);
     const message = interpolateValue(binding.messageTemplate, input);
     if (ctx.dryRun) return { ok: true, output: { transport: "ws", endpoint: url.origin + url.pathname } };
     const signal = deadline(ctx);
+    const matchFn = binding.matchPointer
+      ? (val: unknown) => {
+          const hit = selectPointer(val, binding.matchPointer!);
+          return binding.matchEquals === undefined ? hit !== undefined : JSON.stringify(hit) === JSON.stringify(binding.matchEquals);
+        }
+      : () => true;
     return withSession(ctx, "ws:" + url.href, () => openSocket(url, signal), async session => ({
-      ok: true, ...await exchange(session.socket, typeof message === "string" ? message : JSON.stringify(message), signal),
+      ok: true, ...await exchange(session.socket, typeof message === "string" ? message : JSON.stringify(message), signal, matchFn),
     }), signal);
   }
 }
@@ -237,10 +402,20 @@ export class CdpDriver {
   async execute(binding: Binding<"cdp">, args: Inputs, ctx: DriverExecutionContext): Promise<DriverOutcome> {
     const port = binding.targetPort ?? 9222;
     const expression = javascriptWithInputs(binding.expressionTemplate, args, true);
-    if (ctx.dryRun) return { ok: true, output: { transport: "cdp", port, method: "Runtime.evaluate" } };
+    if (ctx.dryRun) return { ok: true, output: { transport: "cdp", port, method: "Runtime.evaluate",
+      ...(binding.targetUrlPattern ? { targetUrlPattern: binding.targetUrlPattern } : {}),
+      ...(binding.targetTitlePattern ? { targetTitlePattern: binding.targetTitlePattern } : {}) } };
     const signal = deadline(ctx);
-    const pages = (await discoverCdpTargets(port, signal)).filter(t => t.type === "page" || t.type === "webview");
-    if (pages.length !== 1) throw new Error("CDP requires exactly one page or webview; found " + pages.length);
+    let pages = (await discoverCdpTargets(port, signal)).filter(t => t.type === "page" || t.type === "webview");
+    if (binding.targetUrlPattern) {
+      const needle = binding.targetUrlPattern.toLowerCase();
+      pages = pages.filter(t => (t.url ?? "").toLowerCase().includes(needle));
+    }
+    if (binding.targetTitlePattern) {
+      const needle = binding.targetTitlePattern.toLowerCase();
+      pages = pages.filter(t => (t.title ?? "").toLowerCase().includes(needle));
+    }
+    if (pages.length !== 1) throw new Error("CDP requires exactly one matching page or webview; found " + pages.length);
     return { ok: true, output: await this.evaluate(pages[0], port, expression, ctx, signal, binding.awaitPromise ?? true) };
   }
 }

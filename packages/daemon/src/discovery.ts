@@ -48,7 +48,14 @@ export async function claimDiscovery(stateDir: string): Promise<{
   try {
     for (;;) {
       try { await link(temporary, path); break; }
-      catch (error) { if (!hasCode(error, "EEXIST")) throw error; }
+      catch (error) {
+        if (process.platform === "win32" && hasCode(error, "EPERM", "ENOTSUP", "EXDEV")) {
+          try { await writeFile(path, JSON.stringify(record) + "\n", { flag: "wx", mode: 0o600 }); break; }
+          catch (wxErr) { if (!hasCode(wxErr, "EEXIST")) throw wxErr; }
+        } else if (!hasCode(error, "EEXIST")) {
+          throw error;
+        }
+      }
       const before = await lstat(path).catch(error => {
         if (hasCode(error, "ENOENT")) return undefined;
         throw error;
@@ -70,7 +77,15 @@ export async function claimDiscovery(stateDir: string): Promise<{
     async publish(port, socket) {
       try {
         await write({ ...record, port, socket });
-        await rename(temporary, path);
+        try {
+          await rename(temporary, path);
+        } catch (err) {
+          if (process.platform === "win32" && hasCode(err, "EPERM", "EACCES")) {
+            await writeFile(path, JSON.stringify({ ...record, port, socket }) + "\n", { mode: 0o600 });
+          } else {
+            throw err;
+          }
+        }
       } finally { await clean(temporary); }
     },
     async close() {

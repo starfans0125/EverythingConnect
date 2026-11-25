@@ -10,6 +10,9 @@ const record = (value: unknown): Record<string, unknown> => value !== null && ty
   ? value as Record<string, unknown> : {};
 const uuid = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
 const uuidPattern = new RegExp("^" + uuid + "$");
+const objectIdPattern = /^[0-9a-fA-F]{24}$/;
+const ulidPattern = /^[0-9A-HJKMNP-TV-Z]{26}$/;
+const prefixedIdPattern = /^(?:usr|org|proj|doc|msg|item|order|task|file|chat|chn|repo|run|job|inv|cus|sub|evt|id)_[A-Za-z0-9]{6,32}$/;
 const sensitive = /(?:auth|cookie|token|secret|passw|api[-_]?key|session|credential|signature|^sig$|^jwt$|csrf|xsrf|private[-_]?key)/i;
 const safeKey = (key: string) => /^[A-Za-z_][A-Za-z0-9_.-]{0,79}$/.test(key) &&
   !sensitive.test(key) && !["__proto__", "constructor", "prototype"].includes(key);
@@ -20,6 +23,8 @@ const methods: ReadonlyMap<string, SafetyLevel> = new Map([
 const loopback = (url: URL) => ["127.0.0.1", "[::1]", "localhost"].includes(url.hostname);
 const jsonMediaType = (value: string) => /^(?:application\/json|[\w.+-]+\/[\w.+-]+\+json)(?:\s*;|$)/i.test(value);
 
+export type PathParamKind = "numeric" | "uuid" | "objectid" | "ulid" | "prefixed" | "slug";
+
 export interface HttpTrace {
   method: string;
   url: string;
@@ -29,16 +34,24 @@ export interface HttpTrace {
   responseBody?: unknown;
 }
 
+export interface CapturedRpcShape {
+  protocol: "graphql" | "jsonrpc";
+  operation: string;
+  operationType?: "query" | "mutation";
+  paramsSchema?: JsonSchema;
+}
+
 export interface CapturedHttpTrace {
   kind: "cdp-http-shape";
   method: string;
   origin: string;
   route: string;
-  pathParams: { key: string; kind: "numeric" | "uuid" }[];
+  pathParams: { key: string; kind: PathParamKind }[];
   query: { name: string; types: ("integer" | "boolean" | "string")[]; multiple: boolean }[];
   requestSchema?: JsonSchema;
   responseStatus?: number;
   responseSchema?: JsonSchema;
+  rpc?: CapturedRpcShape;
 }
 
 export interface HttpTraceSynthesisOptions { id?: string; name?: string; allowedOrigins?: readonly string[] }
@@ -97,6 +110,43 @@ function cleanShape(value: unknown, depth = 0, budget = { nodes: 1024 }): JsonSc
   return { type: types[0] };
 }
 
+function detectRpcShape(method: string, body: unknown): CapturedRpcShape | undefined {
+  if (method !== "POST" || !body || typeof body !== "object" || Array.isArray(body)) return undefined;
+  const obj = body as Record<string, unknown>;
+  // JSON-RPC 2.0 detection (never retains parameter values)
+  if (obj.jsonrpc === "2.0" && typeof obj.method === "string" && /^[A-Za-z0-9_.:/-]{1,80}$/.test(obj.method)) {
+    return {
+      protocol: "jsonrpc",
+      operation: obj.method,
+      paramsSchema: obj.params !== undefined ? schemaShape(obj.params) : undefined,
+    };
+  }
+  // GraphQL detection (never retains query string literals or variable values)
+  if (typeof obj.query === "string" && obj.query.length <= 64 * 1024) {
+    const header = /^\s*(query|mutation)\s+([A-Za-z_][A-Za-z0-9_]{0,63})?/.exec(obj.query);
+    const opName = typeof obj.operationName === "string" && /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(obj.operationName)
+      ? obj.operationName : header?.[2];
+    if (opName && (header || /\b(?:query|mutation)\b/.test(obj.query))) {
+      return {
+        protocol: "graphql",
+        operation: opName,
+        operationType: header?.[1] === "mutation" ? "mutation" : "query",
+        paramsSchema: obj.variables !== undefined && typeof obj.variables === "object" ? schemaShape(obj.variables) : undefined,
+      };
+    }
+  }
+  return undefined;
+}
+
+function classifyPathParam(part: string): PathParamKind | undefined {
+  if (/^\d{1,30}$/.test(part)) return "numeric";
+  if (uuidPattern.test(part)) return "uuid";
+  if (objectIdPattern.test(part)) return "objectid";
+  if (ulidPattern.test(part)) return "ulid";
+  if (prefixedIdPattern.test(part)) return "prefixed";
+  return undefined;
+}
+
 function shapeTrace(trace: HttpTrace): CapturedHttpTrace | undefined {
   const url = httpUrl(trace.url);
   const method = trace.method.toUpperCase();
@@ -104,7 +154,7 @@ function shapeTrace(trace: HttpTrace): CapturedHttpTrace | undefined {
   const pathParams: CapturedHttpTrace["pathParams"] = [];
   const parts: string[] = [];
   for (const part of url.pathname.split("/")) {
-    const kind = /^\d{1,30}$/.test(part) ? "numeric" : uuidPattern.test(part) ? "uuid" : undefined;
+    const kind = classifyPathParam(part);
     if (kind) {
       const key = pathParams.length ? "id" + (pathParams.length + 1) : "id";
       pathParams.push({ key, kind });
@@ -123,11 +173,74 @@ function shapeTrace(trace: HttpTrace): CapturedHttpTrace | undefined {
     if (prior) { if (!prior.types.includes(type)) prior.types.push(type); prior.multiple = true; }
     else if (query.size < 32) query.set(name, { name, types: [type], multiple: false });
   }
+  const rpc = detectRpcShape(method, trace.requestBody);
   return { kind: "cdp-http-shape", method, origin: url.origin, route: parts.join("/"), pathParams,
     query: [...query.values()], responseStatus: trace.responseStatus,
     requestSchema: trace.requestBody === undefined ? undefined : schemaShape(trace.requestBody),
-    responseSchema: trace.responseBody === undefined ? undefined : schemaShape(trace.responseBody) };
+    responseSchema: trace.responseBody === undefined ? undefined : schemaShape(trace.responseBody),
+    ...(rpc ? { rpc } : {}) };
 }
+
+function patternForKinds(kinds: Set<PathParamKind>): string {
+  const parts: string[] = [];
+  if (kinds.has("numeric")) parts.push("[0-9]{1,30}");
+  if (kinds.has("uuid")) parts.push(uuid);
+  if (kinds.has("objectid")) parts.push("[0-9a-fA-F]{24}");
+  if (kinds.has("ulid")) parts.push("[0-9A-HJKMNP-TV-Z]{26}");
+  if (kinds.has("prefixed")) parts.push("[a-z]{2,5}_[A-Za-z0-9]{6,32}");
+  if (kinds.has("slug")) parts.push("[A-Za-z0-9_~.-]{1,64}");
+  return parts.length === 1 ? "^" + parts[0] + "$" : "^(?:" + parts.join("|") + ")$";
+}
+
+/** Generalize repeated static segments across >= 3 sibling routes sharing identical surrounding segments. */
+function clusterParametricRoutes(items: CapturedHttpTrace[]): CapturedHttpTrace[] {
+  const buckets = new Map<string, number[]>();
+  const splitRoutes = items.map(item => item.route.split("/"));
+  for (let idx = 0; idx < items.length; idx++) {
+    const item = items[idx];
+    if (item.rpc) continue;
+    const key = item.method + "\0" + item.origin + "\0" + splitRoutes[idx].length;
+    const list = buckets.get(key) ?? [];
+    list.push(idx);
+    buckets.set(key, list);
+  }
+  const next = items.map(item => ({ ...item, pathParams: item.pathParams.map(p => ({ ...p })) }));
+  const versionOrStatic = /^(?:v\d+|api|rpc|graphql|health|status|auth|login|logout)$/i;
+  for (const indices of buckets.values()) {
+    if (indices.length < 3) continue;
+    const segLen = splitRoutes[indices[0]].length;
+    for (let pos = 1; pos < segLen; pos++) {
+      // Group traces whose segments are identical at every position EXCEPT `pos`.
+      const templates = new Map<string, { indices: number[]; values: Set<string> }>();
+      for (const idx of indices) {
+        const segs = splitRoutes[idx];
+        const seg = segs[pos];
+        if (!seg || seg.startsWith("{{") || versionOrStatic.test(seg)) continue;
+        const skeleton = segs.map((s, i) => i === pos ? "*" : s).join("/");
+        let entry = templates.get(skeleton);
+        if (!entry) { entry = { indices: [], values: new Set() }; templates.set(skeleton, entry); }
+        entry.indices.push(idx);
+        entry.values.add(seg);
+      }
+      for (const entry of templates.values()) {
+        if (entry.values.size < 3) continue;
+        for (const idx of entry.indices) {
+          const segs = next[idx].route.split("/");
+          if (segs[pos]?.startsWith("{{")) continue;
+          const usedKeys = new Set(next[idx].pathParams.map(p => p.key));
+          let paramKey = usedKeys.has("id") ? "id" + (next[idx].pathParams.length + 1) : "id";
+          for (let n = 2; usedKeys.has(paramKey); n++) paramKey = "id" + n;
+          segs[pos] = "{{" + paramKey + "}}";
+          next[idx].route = segs.join("/");
+          next[idx].pathParams.push({ key: paramKey, kind: "slug" });
+        }
+      }
+    }
+  }
+  return next;
+}
+
+const validPathParamKinds = new Set<string>(["numeric", "uuid", "objectid", "ulid", "prefixed", "slug"]);
 
 export function synthesizeCapabilitiesFromHttpTraces(traces: readonly (HttpTrace | CapturedHttpTrace)[],
   options: HttpTraceSynthesisOptions = {}): ConnectPackage {
@@ -137,10 +250,12 @@ export function synthesizeCapabilitiesFromHttpTraces(traces: readonly (HttpTrace
     if (!url || (url.href !== url.origin + "/")) throw new Error("Expected an HTTP(S) origin without a path, query or credentials");
     return url.origin;
   }));
-  const groups = new Map<string, CapturedHttpTrace[]>();
+  const validShaped: CapturedHttpTrace[] = [];
   for (const trace of traces) {
     const shaped = "kind" in trace ? { ...trace,
-      requestSchema: trace.requestSchema && cleanShape(trace.requestSchema) } : shapeTrace(trace);
+      requestSchema: trace.requestSchema && cleanShape(trace.requestSchema),
+      rpc: trace.rpc ? { ...trace.rpc, paramsSchema: trace.rpc.paramsSchema && cleanShape(trace.rpc.paramsSchema) } : undefined,
+    } : shapeTrace(trace);
     if (!shaped || (shaped.responseStatus !== undefined && !(shaped.responseStatus >= 200 && shaped.responseStatus < 300))) continue;
     const origin = httpUrl(shaped.origin);
     if (!origin || origin.origin !== shaped.origin || !(options.allowedOrigins ? allowed.has(shaped.origin) : loopback(origin))) continue;
@@ -148,28 +263,88 @@ export function synthesizeCapabilitiesFromHttpTraces(traces: readonly (HttpTrace
         shaped.route.split("/").some(part => part === "." || part === ".." || /[A-Za-z0-9]{24,}/.test(part))) continue;
     const placeholders = new Set([...shaped.route.matchAll(/\{\{(id\d*)\}\}/g)].map(match => match[1]));
     if (shaped.pathParams.length !== placeholders.size || !shaped.pathParams.every(param => placeholders.delete(param.key) &&
-        (param.kind === "numeric" || param.kind === "uuid"))) continue;
-    const key = shaped.method + " " + shaped.origin + shaped.route;
+        validPathParamKinds.has(param.kind))) continue;
+    validShaped.push(shaped);
+  }
+
+  const clustered = clusterParametricRoutes(validShaped);
+  const groups = new Map<string, CapturedHttpTrace[]>();
+  for (const shaped of clustered) {
+    const rpcSuffix = shaped.rpc ? " [" + shaped.rpc.protocol + ":" + shaped.rpc.operation + "]" : "";
+    const key = shaped.method + " " + shaped.origin + shaped.route + rpcSuffix;
     const group = groups.get(key);
     if (group) group.push(shaped);
     else groups.set(key, [shaped]);
   }
 
-  const capabilities: Capability[] = [...groups].sort(([a], [b]) => a.localeCompare(b)).map(([key, group]) => {
-    const { method, origin, route, pathParams } = group[0];
+  const capabilities: Capability[] = [...groups].sort(([a], [b]) => a.localeCompare(b)).map(([key, group]): Capability => {
+    const { method, origin, route, pathParams, rpc } = group[0];
+    if (rpc?.protocol === "jsonrpc") {
+      const mergedParams = mergeShapes(group.flatMap(t => t.rpc?.paramsSchema ? [t.rpc.paramsSchema] : []));
+      const hasParams = Object.keys(mergedParams).length > 0;
+      const id = capabilityId("rpc-" + rpc.operation).slice(0, 88) + "-" + createHash("sha256").update(key).digest("hex").slice(0, 12);
+      const rpcProps: Record<string, JsonSchema> = hasParams ? { params: mergedParams } : {};
+      return {
+        id, name: "JSON-RPC " + rpc.operation,
+        description: "Draft JSON-RPC 2.0 method '" + rpc.operation + "' inferred from " + group.length + " observation(s).",
+        safetyLevel: "mutating" as const,
+        inputSchema: {
+          type: "object",
+          properties: rpcProps,
+          ...(hasParams ? { required: ["params"] } : {}),
+          additionalProperties: false,
+        },
+        binding: {
+          type: "http" as const, method: "POST", urlTemplate: origin + route,
+          bodyTemplate: hasParams
+            ? { jsonrpc: "2.0", id: 1, method: rpc.operation, params: "{{params}}" }
+            : { jsonrpc: "2.0", id: 1, method: rpc.operation },
+        },
+        evidence: [evidence("L2-ELECTRON", origin, "POST " + route + " jsonrpc:" + rpc.operation, 0.85,
+          "Observed JSON-RPC 2.0 method shape only. No credentials or values are included.")],
+      };
+    }
+    if (rpc?.protocol === "graphql") {
+      const mergedVars = mergeShapes(group.flatMap(t => t.rpc?.paramsSchema ? [t.rpc.paramsSchema] : []));
+      const hasVars = Object.keys(mergedVars).length > 0;
+      const id = capabilityId("graphql-" + rpc.operation).slice(0, 88) + "-" + createHash("sha256").update(key).digest("hex").slice(0, 12);
+      const gqlProps: Record<string, JsonSchema> = {
+        query: { type: "string", minLength: 1, description: "GraphQL operation document" },
+        ...(hasVars ? { variables: mergedVars } : {}),
+      };
+      return {
+        id, name: "GraphQL " + rpc.operation,
+        description: "Draft GraphQL " + (rpc.operationType ?? "query") + " '" + rpc.operation + "' inferred from " + group.length + " observation(s). Provide the GraphQL query document before enabling.",
+        safetyLevel: (rpc.operationType === "mutation" ? "mutating" : "read-only") as SafetyLevel,
+        inputSchema: {
+          type: "object",
+          properties: gqlProps,
+          required: hasVars ? ["query", "variables"] : ["query"],
+          additionalProperties: false,
+        },
+        binding: {
+          type: "http" as const, method: "POST", urlTemplate: origin + route,
+          bodyTemplate: hasVars
+            ? { operationName: rpc.operation, query: "{{query}}", variables: "{{variables}}" }
+            : { operationName: rpc.operation, query: "{{query}}" },
+        },
+        evidence: [evidence("L2-ELECTRON", origin, "POST " + route + " graphql:" + rpc.operation, 0.85,
+          "Observed GraphQL operation shape only. No credentials, query literals, or variable values are included.")],
+      };
+    }
+
     const hasBody = method !== "GET" && method !== "HEAD" && group.some(trace => trace.requestSchema);
     const keys = new Set(hasBody ? ["body"] : []);
     const properties: Record<string, JsonSchema> = Object.create(null);
     const required: string[] = [];
     const parameters: HttpParameter[] = [];
-    for (const { key, kind } of pathParams) {
-      if (!/^id\d*$/.test(key) || !route.includes("{{" + key + "}}") || keys.has(key)) continue;
-      keys.add(key);
-      required.push(key);
-      const kinds = new Set(group.flatMap(sample => sample.pathParams.filter(param => param.key === key).map(param => param.kind)));
-      const pattern = kinds.size > 1 ? "^(?:[0-9]{1,30}|" + uuid + ")$" : kind === "numeric" ? "^[0-9]{1,30}$" : "^" + uuid + "$";
-      properties[key] = { type: "string", pattern };
-      parameters.push({ key, name: key, in: "path" });
+    for (const { key: paramKey } of pathParams) {
+      if (!/^id\d*$/.test(paramKey) || !route.includes("{{" + paramKey + "}}") || keys.has(paramKey)) continue;
+      keys.add(paramKey);
+      required.push(paramKey);
+      const kinds = new Set(group.flatMap(sample => sample.pathParams.filter(param => param.key === paramKey).map(param => param.kind)));
+      properties[paramKey] = { type: "string", pattern: patternForKinds(kinds) };
+      parameters.push({ key: paramKey, name: paramKey, in: "path" });
     }
     const query = new Map<string, { types: Set<JsonType>; multiple: boolean }>();
     for (const sample of group) for (const item of sample.query) {
@@ -184,13 +359,13 @@ export function synthesizeCapabilitiesFromHttpTraces(traces: readonly (HttpTrace
       rule.multiple ||= item.multiple;
     }
     for (const [name, rule] of [...query].sort(([a], [b]) => a.localeCompare(b))) {
-      let key = name;
-      for (let index = 1; keys.has(key); index++) key = "q" + index + "_" + name;
-      keys.add(key);
+      let qkey = name;
+      for (let index = 1; keys.has(qkey); index++) qkey = "q" + index + "_" + name;
+      keys.add(qkey);
       const types = [...rule.types].sort();
       const scalar = { type: types.length > 1 ? types : types[0] ?? "string" };
-      properties[key] = rule.multiple ? { type: "array", items: scalar, maxItems: 64 } : scalar;
-      parameters.push({ key, name, in: "query" });
+      properties[qkey] = rule.multiple ? { type: "array", items: scalar, maxItems: 64 } : scalar;
+      parameters.push({ key: qkey, name, in: "query" });
     }
     if (hasBody) {
       properties.body = mergeShapes(group.flatMap(trace => trace.requestSchema ? [trace.requestSchema] : []));

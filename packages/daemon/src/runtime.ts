@@ -1,16 +1,24 @@
 import { createHash, randomUUID } from "node:crypto";
-import { readFile, stat } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, readFile, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { z } from "zod";
 import { exportStandalonePackage } from "@everything-connect/codegen";
 import { captureCdpHttpTraces, deconstructTarget, verifyPackageContracts, verifyPackageHealth, type DeconstructOptions, type DeconstructResult,
   type PackageHealthOptions, type PackageHealthReport, type PackageHealthStatus, type PackageVerificationReport, type ProbeStatus } from "@everything-connect/deconstructor";
-import { DriverDispatcher, responseText, runAxProbe, type DriverExecutionContext, type DriverExecutionResult, type RunningApp } from "@everything-connect/drivers";
-import { errorMessage, resolvePipelinePackages, type Capability, type ConnectPackage, type EvidenceLayer, type Inputs } from "@everything-connect/ir";
+import {
+  DriverDispatcher, resolveAxProbe, resolveVisionOcr, responseText, runAxProbe,
+  type DriverExecutionContext, type DriverExecutionResult, type RunningApp,
+} from "@everything-connect/drivers";
+import {
+  canonicalJson, errorMessage, getSchemaCacheStats, resolvePipelinePackages, sha256Hex,
+  type Capability, type ConnectPackage, type EvidenceLayer, type Inputs, type SchemaCacheStats,
+} from "@everything-connect/ir";
 import { applyHostProjectLinks, gatewayCommands, getHubTemplate, ingestAcp, ingestCli, ingestMcp, ingestOpenApi,
   materializeHubTemplate, planHostProjectLinks, type HostProjectLinkPlan } from "@everything-connect/transpilers";
 import type { ClientConfigOptions } from "./client-configs.js";
-import { assertPackageId, checkPackage, DaemonRequestError, PackageRegistry } from "./registry.js";
+import type { ReceiptStore } from "./receipt-store.js";
+import { assertPackageId, checkPackage, DaemonRequestError, PackageRegistry, type QuarantinedPackage } from "./registry.js";
 import { SafetyGuard } from "./safety-guard.js";
 
 const text = z.string().min(1);
@@ -34,6 +42,8 @@ export const callSchema = z.strictObject({
   dryRun: z.boolean().optional(), approveDestructive: z.boolean().optional(),
   protocol: z.enum(["cli", "mcp", "acp", "openapi", "http", "studio"]).optional(),
   expectedCapability: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  idempotencyKey: z.string().min(1).max(256).regex(/^[A-Za-z0-9_.:-]+$/).optional(),
+  forceRetryUnknown: z.boolean().optional(),
 });
 export const exposureSchema = z.strictObject({ cli: z.boolean().optional(), mcp: z.boolean().optional(), acp: z.boolean().optional(), openapi: z.boolean().optional() });
 export const hubInstallSchema = z.strictObject({
@@ -57,7 +67,10 @@ export const auditFilterSchema = z.strictObject({
   limit: z.preprocess(value => typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value,
     z.number().int().min(1).max(10_256)).optional(),
 });
-export const hostLinkTargets = ["mcp-json", "cursor", "zed", "skills"] as const;
+export const hostLinkTargets = [
+  "mcp-json", "cursor", "zed", "skills",
+  "antigravity", "claude-desktop", "codex", "tool-schemas",
+] as const;
 export const hostLinksSchema = z.strictObject({
   targetDir: filePath, targets: z.array(z.enum(hostLinkTargets)).min(1).max(hostLinkTargets.length),
   packageIds: z.array(text.max(128)).max(1000).optional(),
@@ -91,6 +104,66 @@ export interface RunningAppsResult {
   apps: RunningApp[];
   accessibilityTrusted: boolean | null;
   errors: string[];
+}
+
+export interface KernelStatus {
+  ok: boolean;
+  nodeVersion: string;
+  platform: string;
+  supportedIrVersions: readonly ["1.0", "2.0"];
+  schemaCache: SchemaCacheStats;
+  probes: {
+    axProbe: { path: string; available: boolean };
+    visionOcr: { path: string; available: boolean };
+  };
+  registry: {
+    stateDir: string;
+    packageCount: number;
+    v1Count: number;
+    v2Count: number;
+    quarantinedCount: number;
+    quarantined: QuarantinedPackage[];
+  };
+}
+
+export async function getKernelStatus(registry: PackageRegistry, context: DriverExecutionContext = {}): Promise<KernelStatus> {
+  await registry.loadAll();
+  const packages = registry.list();
+  const safeResolve = (fn: () => string) => {
+    try { return fn(); } catch { return ""; }
+  };
+  const axPath = safeResolve(() => resolveAxProbe(context));
+  const ocrPath = safeResolve(() => resolveVisionOcr(context));
+  const checkExec = async (p: string) => {
+    if (!p) return false;
+    try {
+      const info = await stat(p);
+      if (!info.isFile()) return false;
+      if (process.platform !== "win32") await access(p, constants.X_OK);
+      return true;
+    } catch { return false; }
+  };
+  const [axOk, ocrOk] = await Promise.all([checkExec(axPath), checkExec(ocrPath)]);
+  const quarantined = registry.listQuarantined();
+  return {
+    ok: quarantined.length === 0 && (process.platform !== "darwin" || axOk) && (process.platform !== "win32" || axOk),
+    nodeVersion: process.version,
+    platform: process.platform,
+    supportedIrVersions: ["1.0", "2.0"],
+    schemaCache: getSchemaCacheStats(),
+    probes: {
+      axProbe: { path: axPath, available: axOk },
+      visionOcr: { path: ocrPath, available: ocrOk },
+    },
+    registry: {
+      stateDir: registry.stateDir,
+      packageCount: packages.length,
+      v1Count: packages.filter(p => p.irVersion === "1.0").length,
+      v2Count: packages.filter(p => p.irVersion === "2.0").length,
+      quarantinedCount: quarantined.length,
+      quarantined,
+    },
+  };
 }
 
 export function parseRequest<T>(schema: z.ZodType<T>, data: unknown): T {
@@ -193,13 +266,30 @@ export function fingerprintCapability(capability: Capability, pkg?: ConnectPacka
     ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value)).digest("hex");
 }
 
+export function findCapabilityOrThrow(pkg: ConnectPackage, capabilityId: string): Capability {
+  const exact = pkg.capabilities.find(item => item.id === capabilityId);
+  if (exact) return exact;
+  const targetTokens = capabilityId.toLowerCase().split(/[-_.\s]+/).filter(Boolean);
+  const scored = pkg.capabilities
+    .map(cap => {
+      const idLower = cap.id.toLowerCase();
+      const hits = targetTokens.reduce((acc, tok) => acc + (idLower.includes(tok) ? 1 : 0), 0);
+      return { id: cap.id, score: hits + (idLower.includes(capabilityId.toLowerCase()) ? 3 : 0) };
+    })
+    .filter(item => item.score > 0)
+    .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id))
+    .slice(0, 5)
+    .map(item => item.id);
+  const hint = scored.length ? ` (Did you mean: ${scored.join(", ")}?)` : "";
+  throw new DaemonRequestError(404, "Unknown capability: " + capabilityId + hint);
+}
+
 export async function callCapability(registry: PackageRegistry, dispatcher: DriverDispatcher, guard: SafetyGuard,
-  request: CallRequest, context: DriverExecutionContext = {}): Promise<DriverExecutionResult> {
+  request: CallRequest, context: DriverExecutionContext = {}, receiptStore?: ReceiptStore): Promise<DriverExecutionResult & { receiptId?: string; deduplicated?: boolean }> {
   request = parseRequest(callSchema, request);
   const protocol = request.protocol ?? "http";
   const pkg = requirePackage(registry, request.packageId);
-  const capability = pkg.capabilities.find(item => item.id === request.capabilityId);
-  if (!capability) throw new DaemonRequestError(404, "Unknown capability: " + request.capabilityId);
+  const capability = findCapabilityOrThrow(pkg, request.capabilityId);
   const resolvePackage = (id: string) => registry.get(id);
   const fingerprint = fingerprintCapability(capability, pkg, resolvePackage);
   if (request.expectedCapability && request.expectedCapability !== fingerprint) {
@@ -208,20 +298,84 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
   const exposed = (value: ConnectPackage) =>
     protocol === "http" || protocol === "studio" || Boolean(value.exposedProtocols[protocol]);
   if (!exposed(pkg)) throw new DaemonRequestError(403, protocol.toUpperCase() + " exposure is disabled for " + pkg.id);
+
+  let requestFingerprint: string | undefined;
+  if (request.idempotencyKey && receiptStore) {
+    requestFingerprint = sha256Hex(canonicalJson({
+      fingerprint,
+      dryRun: Boolean(request.dryRun),
+      args: request.args ?? {},
+    }));
+    const prior = receiptStore.findByIdempotencyKey(pkg.id, capability.id, request.idempotencyKey);
+    if (prior) {
+      if (prior.requestFingerprint && prior.requestFingerprint !== requestFingerprint) {
+        throw new DaemonRequestError(409, "Idempotency key '" + request.idempotencyKey + "' was already used with different arguments or capability definition");
+      }
+      if (prior.state === "completed" && prior.cachedResult && typeof prior.cachedResult === "object") {
+        return { ...(prior.cachedResult as DriverExecutionResult), receiptId: prior.id, deduplicated: true };
+      }
+      if (prior.state === "accepted" || prior.state === "dispatched") {
+        throw new DaemonRequestError(409, "A call with idempotencyKey '" + request.idempotencyKey + "' is already in flight (receipt " + prior.id + ")");
+      }
+      if (prior.state === "unknown" && !request.forceRetryUnknown) {
+        throw new DaemonRequestError(409,
+          "Previous call with idempotencyKey '" + request.idempotencyKey + "' ended in 'unknown' state (receipt " + prior.id +
+          "); verify external state first or pass forceRetryUnknown: true");
+      }
+      // Allow explicit retry of failed/cancelled, or unknown when forceRetryUnknown=true
+      receiptStore.releaseIdempotencyKey(prior.id);
+    }
+  }
+
   const currentPackage = () => {
     const current = registry.get(pkg.id);
     const target = current?.capabilities.find(cap => cap.id === capability.id);
     return current && target && exposed(current) &&
       fingerprintCapability(target, current, resolvePackage) === fingerprint ? current : undefined;
   };
-  return guard.execute({
-    packageId: pkg.id, capability, args: request.args ?? {}, protocol, dryRun: request.dryRun,
-    approveOnce: request.approveDestructive, signal: context.signal, isCurrent: () => !!currentPackage(),
-  }, async args => {
-    const current = currentPackage();
-    if (!current) throw new Error("Capability changed while the call was pending; retry against the current package");
-    return dispatcher.executeCapability(current, capability.id, args, { ...context, resolvePackage, dryRun: request.dryRun });
+  const receipt = receiptStore?.create({
+    packageId: pkg.id,
+    capabilityId: capability.id,
+    protocol,
+    dryRun: request.dryRun,
+    idempotencyKey: request.idempotencyKey,
+    requestFingerprint,
   });
+  try {
+    const result = await guard.execute({
+      packageId: pkg.id, capability, args: request.args ?? {}, protocol, dryRun: request.dryRun,
+      approveOnce: request.approveDestructive, signal: context.signal, isCurrent: () => !!currentPackage(),
+    }, async args => {
+      const current = currentPackage();
+      if (!current) throw new Error("Capability changed while the call was pending; retry against the current package");
+      if (receipt) receiptStore?.markDispatched(receipt.id);
+      return dispatcher.executeCapability(current, capability.id, args, { ...context, resolvePackage, dryRun: request.dryRun });
+    });
+    if (receipt) {
+      const state = result.ok ? "completed"
+        : result.errorKind === "job_unknown" ? "unknown"
+        : result.errorKind === "cancelled" ? "cancelled"
+        : "failed";
+      receiptStore?.finish(receipt.id, {
+        state,
+        errorKind: result.errorKind,
+        error: result.error,
+        durationMs: result.durationMs,
+        ...(state === "completed" && request.idempotencyKey ? { cachedResult: result } : {}),
+      });
+    }
+    return receipt ? { ...result, receiptId: receipt.id } : result;
+  } catch (error) {
+    if (receipt) {
+      const cancelled = Boolean(context.signal?.aborted);
+      receiptStore?.finish(receipt.id, {
+        state: cancelled ? "cancelled" : "failed",
+        errorKind: cancelled ? "cancelled" : "execution_failed",
+        error: errorMessage(error),
+      });
+    }
+    throw error;
+  }
 }
 
 const specLimit = 8 * 1024 * 1024;
@@ -256,7 +410,7 @@ export async function ingestPackage(registry: PackageRegistry, value: IngestRequ
       case "acp": pkg = await ingestAcp({ ...common, command: job.command, args: job.args }); break;
       case "openapi": {
         const source = await openApiSource(job.fileOrUrl, common.cwd, signal);
-        pkg = ingestOpenApi(source, job.baseUrl);
+        pkg = ingestOpenApi(source, job.baseUrl, /^https?:\/\//i.test(job.fileOrUrl) ? job.fileOrUrl : undefined);
         if (job.id !== undefined) pkg = { ...pkg, id: job.id };
         break;
       }
@@ -299,7 +453,7 @@ export async function installHubTemplate(registry: PackageRegistry, request: Hub
   const template = getHubTemplate(templateId);
   if (!template) throw new DaemonRequestError(404, "Unknown ConnectHub template: " + templateId);
   if (template.platform && template.platform !== process.platform) {
-    throw new DaemonRequestError(422, "This ConnectHub template requires macOS");
+    throw new DaemonRequestError(422, `This ConnectHub template requires ${template.platform === "darwin" ? "macOS" : "Windows"}`);
   }
   if (id !== undefined) assertPackageId(id);
   const directory = resolve(context.cwd ?? process.cwd(), cwd ?? ".");

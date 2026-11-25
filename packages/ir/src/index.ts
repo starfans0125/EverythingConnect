@@ -3,7 +3,14 @@ import { Ajv as Ajv7, type AnySchema, type ValidateFunction } from "ajv";
 import Ajv2020Import from "ajv/dist/2020.js";
 import addFormatsImport from "ajv-formats";
 import { parseStructuredDocument, stringifyStructuredDocument } from "./document.js";
+import {
+  canonicalJson, evaluateTemplateExpr, interpolateTemplateString, jsonPointerSchema, renderStructuredValue,
+  resolveInputPath, sha256Hex, validateJsonStructure,
+} from "./syntax.js";
+
 export { parseStructuredDocument } from "./document.js";
+export * from "./syntax.js";
+export * from "./migrate.js";
 
 export const SafetyLevelSchema = z.enum(["read-only", "mutating", "destructive"]);
 export const EvidenceLayerSchema = z.enum([
@@ -18,56 +25,98 @@ export function isSafePathKey(key: string): boolean {
 }
 
 export function assertSafeJsonKeys(value: unknown): void {
-  const pending = [value];
-  const seen = new WeakSet<object>();
-  while (pending.length) {
-    const current = pending.pop();
-    if (current === null || typeof current !== "object" || seen.has(current)) continue;
-    seen.add(current);
-    for (const key of Object.keys(current)) {
-      if (forbiddenPathKeys.has(key)) throw new Error("Unsafe JSON key: " + key);
-      pending.push(Object.getOwnPropertyDescriptor(current, key)?.value);
-    }
-  }
+  if (value !== undefined) validateJsonStructure(value);
 }
+
 export const EvidenceSchema = z.strictObject({
   layer: EvidenceLayerSchema, source: text, locator: text,
   confidence: z.number().min(0).max(1), verifiedAt: z.iso.datetime({ offset: true }).optional(),
   notes: z.string().optional(),
 });
 
+export const ResponseProjectionSchema = z.strictObject({
+  resultPointer: jsonPointerSchema.optional(),
+  errorPointer: jsonPointerSchema.optional(),
+  unwrapSingle: z.boolean().optional(),
+});
+export type ResponseProjection = z.infer<typeof ResponseProjectionSchema>;
+
+export const HttpJobPollingSchema = z.strictObject({
+  statusUrlTemplate: text.max(2048),
+  method: z.enum(["GET", "POST"]).optional(),
+  handlePointer: jsonPointerSchema.optional(),
+  statePointer: jsonPointerSchema,
+  terminalStates: z.array(text.max(128)).min(1).max(16),
+  failureStates: z.array(text.max(128)).max(16).optional(),
+  resultPointer: jsonPointerSchema.optional(),
+  errorPointer: jsonPointerSchema.optional(),
+  pollIntervalMs: z.number().int().min(20).max(30_000).optional(),
+  maxPolls: z.number().int().min(1).max(600).optional(),
+});
+export type HttpJobPolling = z.infer<typeof HttpJobPollingSchema>;
+
 export const PipelineConditionSchema = z.strictObject({
   path: text.max(512),
-  exists: z.boolean().optional(), equals: z.json().optional(), notEquals: z.json().optional(),
-  gt: z.number().finite().optional(), lt: z.number().finite().optional(), in: z.array(z.json()).max(100).optional(),
+  exists: z.boolean().optional(),
+  equals: z.json().optional(),
+  notEquals: z.json().optional(),
+  gt: z.number().finite().optional(),
+  lt: z.number().finite().optional(),
+  in: z.array(z.json()).max(100).optional(),
+  contains: z.string().max(512).optional(),
+  matchesRegex: z.string().min(1).max(256).optional(),
 }).superRefine((cond, ctx) => {
   if (cond.path.split(".").some(part => !isSafePathKey(part))) {
     ctx.addIssue({ code: "custom", path: ["path"], message: "Unsafe pipeline condition path" });
   }
+  if (cond.matchesRegex !== undefined) {
+    try { new RegExp(cond.matchesRegex); }
+    catch { ctx.addIssue({ code: "custom", path: ["matchesRegex"], message: "Invalid regular expression in pipeline condition" }); }
+  }
   if (cond.exists === undefined && cond.equals === undefined && cond.notEquals === undefined &&
-      cond.gt === undefined && cond.lt === undefined && cond.in === undefined) {
+      cond.gt === undefined && cond.lt === undefined && cond.in === undefined &&
+      cond.contains === undefined && cond.matchesRegex === undefined) {
     ctx.addIssue({ code: "custom", path: [], message: "Pipeline step condition requires at least one operator" });
   }
 });
 export type PipelineCondition = z.infer<typeof PipelineConditionSchema>;
+
+export const PipelineRetrySchema = z.strictObject({
+  maxAttempts: z.number().int().min(1).max(5),
+  backoffMs: z.number().int().min(0).max(10_000).optional(),
+});
+export type PipelineRetry = z.infer<typeof PipelineRetrySchema>;
 
 export const DriverBindingSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("exec"), binary: text, argsTemplate: z.array(z.string()),
     cwd: text.optional(), env: strings.optional(), stdinParam: text.optional(),
     jsonOutputPrefix: text.optional(), tempDirUrlParam: identifier.optional() }),
   z.strictObject({ type: z.literal("http"), method: text, urlTemplate: text,
-    headers: strings.optional(), bodyTemplate: z.json().optional() }),
-  z.strictObject({ type: z.literal("ws"), url: text, messageTemplate: z.json() }),
+    headers: strings.optional(), bodyTemplate: z.json().optional(),
+    followRedirects: z.enum(["none", "same-origin", "https"]).optional(),
+    job: HttpJobPollingSchema.optional() }),
+  z.strictObject({ type: z.literal("ws"), url: text, messageTemplate: z.json(),
+    matchPointer: jsonPointerSchema.optional(), matchEquals: z.json().optional() }),
   z.strictObject({ type: z.literal("cdp"), targetPort: z.number().int().min(1).max(65535).optional(),
+    targetUrlPattern: text.max(512).optional(), targetTitlePattern: text.max(512).optional(),
     expressionTemplate: text, awaitPromise: z.boolean().optional() }),
   z.strictObject({ type: z.literal("applescript"), scriptTemplate: text,
     language: z.enum(["applescript", "jxa"]) }),
   z.strictObject({ type: z.literal("os-ax"), bundleId: text, selectorPath: text,
-    action: text, valueParam: text.optional() }),
+    action: text, valueParam: text.optional(), staticValue: text.optional(),
+    queryParam: text.optional(), timeoutParam: text.optional(), langParam: text.optional() }),
   z.strictObject({ type: z.literal("mcp-client"), transport: z.enum(["stdio", "http"]),
     endpoint: text, args: z.array(z.string()).optional(), env: strings.optional(), toolName: text }),
   z.strictObject({ type: z.literal("acp-client"), command: text, args: z.array(z.string()).optional(),
     cwd: text.optional(), mode: z.enum(["slash-command", "prompt"]), commandName: text.optional() }),
+  z.strictObject({ type: z.literal("jsonl"), command: text, args: z.array(z.string()).optional(),
+    cwd: text.optional(), env: strings.optional(), requestTemplate: z.json(),
+    settledPointer: jsonPointerSchema, settledEquals: z.json().optional(),
+    textPointer: jsonPointerSchema.optional(), resultPointer: jsonPointerSchema.optional(),
+    errorPointer: jsonPointerSchema.optional() }),
+  z.strictObject({ type: z.literal("pty"), command: text, args: z.array(z.string()).optional(),
+    cwd: text.optional(), env: strings.optional(), inputTemplate: text,
+    readyMarker: text.max(256).optional(), doneMarker: text.max(256) }),
   z.strictObject({ type: z.literal("script"), entryFile: text, exportFunction: text.optional() }),
   z.strictObject({ type: z.literal("sqlite"), dbPath: text, sql: text.max(65_536),
     params: z.array(text).max(999).optional(), mode: z.enum(["read-only", "read-write"]).default("read-only").optional() }),
@@ -77,10 +126,14 @@ export const DriverBindingSchema = z.discriminatedUnion("type", [
     mode: z.enum(["read-only", "read-write"]).optional() }),
   z.strictObject({ type: z.literal("l4-hook"), pluginId: text, symbolOrOffset: text,
     signature: z.record(z.string(), z.json()).optional() }),
-  z.strictObject({ type: z.literal("pipeline"), steps: z.array(z.strictObject({
+  z.strictObject({ type: z.literal("pipeline"), parallel: z.boolean().optional(), steps: z.array(z.strictObject({
     id: identifier, packageId: identifier.optional(), capabilityId: identifier, argsTemplate: z.record(z.string(), z.json()).optional(),
+    dependsOn: z.array(identifier).max(32).optional(),
     when: PipelineConditionSchema.optional(),
-  })).min(1).max(16), outputTemplate: z.json().optional() }),
+    onError: z.enum(["abort", "skip", "fallback"]).optional(),
+    fallbackValue: z.json().optional(),
+    retry: PipelineRetrySchema.optional(),
+  })).min(1).max(32), outputTemplate: z.json().optional() }),
 ]);
 
 const safetyRank = { "read-only": 0, mutating: 1, destructive: 2 } as const;
@@ -89,8 +142,15 @@ export const JsonSchemaObjectSchema = z.record(z.string(), z.json());
 export const CapabilitySchema = z.strictObject({
   id: identifier, name: text, description: z.string(), safetyLevel: SafetyLevelSchema,
   inputSchema: JsonSchemaObjectSchema, outputSchema: JsonSchemaObjectSchema.optional(),
+  responseProjection: ResponseProjectionSchema.optional(),
+  cacheTtlMs: z.number().int().min(0).max(3_600_000).optional(),
+  examples: z.array(z.record(z.string(), z.json())).max(8).optional(),
   binding: DriverBindingSchema, evidence: z.array(EvidenceSchema),
 }).superRefine((cap, ctx) => {
+  if (cap.cacheTtlMs !== undefined && cap.cacheTtlMs > 0 && cap.safetyLevel !== "read-only") {
+    ctx.addIssue({ code: "custom", path: ["cacheTtlMs"],
+      message: "Response TTL caching (cacheTtlMs) is restricted to read-only capabilities" });
+  }
   if (cap.safetyLevel === "read-only" && cap.binding.type === "sqlite" && cap.binding.mode === "read-write") {
     ctx.addIssue({ code: "custom", path: ["binding", "mode"],
       message: "Read-only capabilities cannot open SQLite in read-write mode" });
@@ -110,12 +170,19 @@ export const CapabilitySchema = z.strictObject({
     if (binding.operation === "set" && !binding.valueParam) issue("valueParam", "Setting a plist value requires valueParam");
   }
 });
+
+export const SourceTypeSchema = z.enum([
+  "cli", "mcp", "acp", "deconstructed-app", "openapi", "graphql", "protobuf", "asyncapi", "archive", "project", "vm", "custom",
+]);
+
 export const ConnectPackageSchema = z.strictObject({
-  irVersion: z.literal("1.0"), id: identifier, name: text, version: text, description: z.string(),
-  sourceType: z.enum(["cli", "mcp", "acp", "deconstructed-app", "openapi", "custom"]),
+  irVersion: z.enum(["1.0", "2.0"]), id: identifier, name: text, version: text, description: z.string(),
+  sourceType: SourceTypeSchema,
   targetApp: z.strictObject({ appPath: text.optional(), bundleId: text.optional(),
     executablePath: text.optional() }).optional(),
   sessionStrategy: z.enum(["stateless", "daemon-pooled"]),
+  pinned: z.boolean().optional(),
+  metadata: z.record(z.string(), z.json()).optional(),
   exposedProtocols: z.strictObject({ cli: z.boolean(), mcp: z.boolean(), acp: z.boolean(), openapi: z.boolean().optional() }),
   capabilities: z.array(CapabilitySchema),
 }).superRefine((pkg, ctx) => {
@@ -142,6 +209,17 @@ export const ConnectPackageSchema = z.strictObject({
       if (step.id.split(".").some(key => !key || forbiddenPathKeys.has(key))) {
         ctx.addIssue({ code: "custom", path: [...path, "id"], message: "Unsafe pipeline step ID" });
       }
+      if (step.onError === "fallback" && step.fallbackValue === undefined) {
+        ctx.addIssue({ code: "custom", path: [...path, "fallbackValue"], message: "onError='fallback' requires fallbackValue" });
+      }
+      if (step.dependsOn) {
+        for (const dep of step.dependsOn) {
+          if (!stepIds.has(dep)) {
+            ctx.addIssue({ code: "custom", path: [...path, "dependsOn"],
+              message: "Pipeline step '" + step.id + "' dependsOn unknown or forward step '" + dep + "'" });
+          }
+        }
+      }
       stepIds.add(step.id);
       if (step.packageId !== undefined && step.packageId !== pkg.id) continue;
       const target = byId.get(step.capabilityId);
@@ -154,6 +232,12 @@ export const ConnectPackageSchema = z.strictObject({
       if (safetyRank[target.safetyLevel] > safetyRank[cap.safetyLevel]) ctx.addIssue({
         code: "custom", path: targetPath, message: "Pipeline safety level must be at least " + target.safetyLevel + " to invoke " + target.id,
       });
+      if (step.retry && step.retry.maxAttempts > 1 && target.safetyLevel !== "read-only") {
+        ctx.addIssue({
+          code: "custom", path: [...path, "retry"],
+          message: "Automatic step retry is restricted to read-only capabilities to prevent duplicate external mutations",
+        });
+      }
       if (target.binding.type === "pipeline") targets.push({ target: target.id, path: targetPath });
     }
   }
@@ -183,6 +267,7 @@ export type Evidence = z.infer<typeof EvidenceSchema>;
 export type DriverBinding = z.infer<typeof DriverBindingSchema>;
 export type Binding<T extends DriverBinding["type"]> = Extract<DriverBinding, { type: T }>;
 export type Capability = z.infer<typeof CapabilitySchema>;
+export type SourceType = z.infer<typeof SourceTypeSchema>;
 export type ConnectPackage = z.infer<typeof ConnectPackageSchema>;
 export type ConnectIR = ConnectPackage;
 export type JsonSchema = z.infer<typeof JsonSchemaObjectSchema>;
@@ -230,9 +315,11 @@ function walkPipelineGraph(roots: Iterable<PipelineLocation>, resolvePackage: (i
       const location = { packageId: step.packageId ?? entry.packageId, capabilityId: step.capabilityId };
       const targetKey = pipelineKey(location);
       const target = get(location);
-      // Checking every edge also enforces the safety ordering along every path.
       if (safetyRank[target.safetyLevel] > safetyRank[entry.cap.safetyLevel]) {
         throw new Error("Pipeline safety level of " + entry.key + " must be at least " + target.safetyLevel + " to invoke " + targetKey);
+      }
+      if (step.retry && step.retry.maxAttempts > 1 && target.safetyLevel !== "read-only") {
+        throw new Error("Automatic step retry is restricted to read-only capabilities: " + targetKey);
       }
       if (visiting.has(targetKey)) {
         const cycle = stack.slice(stack.findIndex(item => item.key === targetKey)).map(item => item.key);
@@ -277,16 +364,63 @@ const addFormats = addFormatsImport as unknown as typeof import("ajv-formats").d
 addFormats(ajv7);
 addFormats(ajv2020);
 const validators = new WeakMap<JsonSchema, ValidateFunction>();
+const validatorHashCache = new Map<string, ValidateFunction>();
+const MAX_SCHEMA_HASH_CACHE = 512;
+let schemaL1Hits = 0;
+let schemaL2Hits = 0;
+let schemaCompiles = 0;
+
+export interface SchemaCacheStats {
+  l1Hits: number;
+  l2Hits: number;
+  compiles: number;
+  size: number;
+}
+
+export function getSchemaCacheStats(): SchemaCacheStats {
+  return { l1Hits: schemaL1Hits, l2Hits: schemaL2Hits, compiles: schemaCompiles, size: validatorHashCache.size };
+}
+
+export function resetSchemaCacheStats(): void {
+  schemaL1Hits = 0;
+  schemaL2Hits = 0;
+  schemaCompiles = 0;
+  validatorHashCache.clear();
+}
 
 function validator(schema: JsonSchema): ValidateFunction {
   const cached = validators.get(schema);
-  if (cached) return cached;
+  if (cached) {
+    schemaL1Hits++;
+    return cached;
+  }
   const dialect = schema.$schema;
-  const engine = dialect === undefined || (typeof dialect === "string" && /draft-07/.test(dialect))
-    ? ajv7 : ajv2020;
+  const isDraft7 = dialect === undefined || (typeof dialect === "string" && /draft-07/.test(dialect));
+  let hashKey: string | undefined;
+  try {
+    hashKey = (isDraft7 ? "7:" : "2020:") + sha256Hex(canonicalJson(schema));
+    const byHash = validatorHashCache.get(hashKey);
+    if (byHash) {
+      schemaL2Hits++;
+      // Refresh LRU insertion order and bind to WeakMap for zero-hash L1 hits on the same object
+      validatorHashCache.delete(hashKey);
+      validatorHashCache.set(hashKey, byHash);
+      validators.set(schema, byHash);
+      return byHash;
+    }
+  } catch { /* Fall through to direct Ajv compilation so malformed schema errors match Ajv diagnostics. */ }
+  const engine = isDraft7 ? ajv7 : ajv2020;
   const compiled = engine.compile(schema as AnySchema);
   if ("$async" in compiled && compiled.$async) throw new Error("Asynchronous JSON Schema validators are not supported");
+  schemaCompiles++;
   validators.set(schema, compiled);
+  if (hashKey) {
+    if (validatorHashCache.size >= MAX_SCHEMA_HASH_CACHE) {
+      const oldest = validatorHashCache.keys().next().value;
+      if (oldest !== undefined) validatorHashCache.delete(oldest);
+    }
+    validatorHashCache.set(hashKey, compiled);
+  }
   return compiled;
 }
 
@@ -337,14 +471,16 @@ export function errorMessage(error: unknown): string {
 }
 
 const token = /\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g;
-const wholeToken = /^\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}$/;
-const optionalArgToken = /^\{\{\?([A-Za-z0-9_.-]+)\}\}$/;
+const wholeToken = /^\{\{\s*([A-Za-z0-9_.-]+(?:\s*\?\?\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s{}]+))?)\s*\}\}$/;
+const optionalArgToken = /^\{\{\?\s*([A-Za-z0-9_.-]+)\s*\}\}$/;
+const conditionalFlagSwitchToken = /^\{\{\?\s*([A-Za-z0-9_.-]+)\s*:\s*(--[A-Za-z0-9][A-Za-z0-9_.-]*|-[A-Za-z0-9][A-Za-z0-9_.-]*)\s*\}\}$/;
+const conditionalFlagValueToken = /^\{\{\?\s*([A-Za-z0-9_.-]+)\s*:\s*(--[A-Za-z0-9][A-Za-z0-9_.-]*|-[A-Za-z0-9][A-Za-z0-9_.-]*)([=:])\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}\s*\}\}$/;
+const spreadArgToken = /^\{\{\.\.\.([A-Za-z0-9_.-]+)\}\}$/;
+
 export function inputValue(input: Inputs, key: string): unknown {
-  if (forbiddenPathKeys.has(key)) throw new Error("Unsafe template parameter: " + key);
-  const value = Object.getOwnPropertyDescriptor(input, key)?.value;
-  if (value === undefined) throw new Error("Missing template parameter: " + key);
-  return value;
+  return evaluateTemplateExpr(input, key);
 }
+
 export function scalarText(value: unknown): string {
   if (typeof value === "string" || typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))) {
     return String(value);
@@ -354,19 +490,11 @@ export function scalarText(value: unknown): string {
 
 export function interpolateString(template: string, params: Inputs,
   encode: (value: unknown, key: string) => string = scalarText): string {
-  return template.replace(token, (_, key: string) => encode(inputValue(params, key), key));
+  return interpolateTemplateString(template, params, encode);
 }
 
 export function interpolateValue(template: unknown, params: Inputs): unknown {
-  if (typeof template === "string") {
-    const match = wholeToken.exec(template);
-    return match ? inputValue(params, match[1]) : interpolateString(template, params);
-  }
-  if (Array.isArray(template)) return template.map(x => interpolateValue(x, params));
-  if (template !== null && typeof template === "object") {
-    return Object.fromEntries(Object.entries(template).map(([key, value]) => [key, interpolateValue(value, params)]));
-  }
-  return template;
+  return renderStructuredValue(template, params, scalarText);
 }
 
 export interface PipelinePreview {
@@ -381,12 +509,18 @@ function lookupPipelinePath(reference: string, input: Inputs, stepOutputs: Reado
   const path = reference.split(".");
   if (path.some(key => !isSafePathKey(key))) throw new Error("Unsafe pipeline template path: " + reference);
   if (path[0] === "steps" && path.length > 1) {
-    // Prefer the longest known step ID, since IDs can contain dots.
+    // 1) Prefer explicit `steps.<id>.output...` so step IDs containing dots remain unambiguous.
     for (let i = path.length - 1; i > 1; i--) {
       if (path[i] !== "output") continue;
       const id = path.slice(1, i).join(".");
       if (!Object.hasOwn(stepOutputs, id)) continue;
       return preview ? preview.stepOutput(reference) : path.slice(i + 1).reduce<unknown>(own, own(stepOutputs, id));
+    }
+    // 2) ConnectIR v2.0 shorthand: `steps.<id>` or `steps.<id>.<field>...`
+    for (let i = path.length; i >= 2; i--) {
+      const id = path.slice(1, i).join(".");
+      if (!Object.hasOwn(stepOutputs, id)) continue;
+      return preview ? preview.stepOutput(reference) : path.slice(i).reduce<unknown>(own, own(stepOutputs, id));
     }
     return undefined;
   }
@@ -405,14 +539,53 @@ export function resolvePipelineValue(template: unknown, input: Inputs, stepOutpu
   };
   const render = (value: unknown): unknown => {
     if (typeof value === "string") {
+      const opt = optionalArgToken.exec(value);
+      if (opt) {
+        const val = lookupPipelinePath(opt[1], input, stepOutputs, preview);
+        if (val !== undefined) assertSafeJsonKeys(val);
+        return val;
+      }
       const match = wholeToken.exec(value);
-      return match ? lookup(match[1]) : value.replace(token, (_, key: string) => scalarText(lookup(key)));
+      if (match && !match[1].includes("??")) return lookup(match[1]);
+      if (match && match[1].includes("??")) {
+        const [ref, fb] = match[1].split("??").map(s => s.trim());
+        const val = lookupPipelinePath(ref, input, stepOutputs, preview);
+        return val !== undefined ? val : evaluateTemplateExpr({}, `missing ?? ${fb}`);
+      }
+      return value.replace(token, (_, key: string) => scalarText(lookup(key)));
     }
-    if (Array.isArray(value)) return value.map(render);
-    if (value !== null && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, child]) => {
-      if (forbiddenPathKeys.has(key)) throw new Error("Unsafe pipeline template key: " + key);
-      return [key, render(child)];
-    }));
+    if (Array.isArray(value)) return value.map(render).filter(item => item !== undefined);
+    if (value !== null && typeof value === "object") {
+      const rec = value as Record<string, unknown>;
+      if (typeof rec.$ec === "string" && Object.keys(rec).every(k => k === "$ec" || k === "default")) {
+        const val = lookupPipelinePath(rec.$ec, input, stepOutputs, preview);
+        if (val !== undefined) { assertSafeJsonKeys(val); return val; }
+        if (Object.hasOwn(rec, "default")) return rec.default;
+        throw new Error("Missing pipeline template parameter: " + rec.$ec);
+      }
+      if (typeof rec.$ecOptional === "string" && Object.keys(rec).length === 1) {
+        const val = lookupPipelinePath(rec.$ecOptional, input, stepOutputs, preview);
+        if (val !== undefined) assertSafeJsonKeys(val);
+        return val;
+      }
+      const out: Record<string, unknown> = {};
+      for (const [rawKey, child] of Object.entries(rec)) {
+        const isOpt = rawKey.startsWith("?") && rawKey.length > 1;
+        const cleanKey = isOpt ? rawKey.slice(1) : rawKey;
+        if (forbiddenPathKeys.has(cleanKey)) throw new Error("Unsafe pipeline template key: " + cleanKey);
+        if (isOpt && typeof child === "string" && wholeToken.test(child)) {
+          const ref = wholeToken.exec(child)![1].split("??")[0].trim();
+          const val = lookupPipelinePath(ref, input, stepOutputs, preview);
+          if (val === undefined) continue;
+          assertSafeJsonKeys(val);
+          out[cleanKey] = val;
+          continue;
+        }
+        const rendered = render(child);
+        if (rendered !== undefined) out[cleanKey] = rendered;
+      }
+      return out;
+    }
     return value;
   };
   return render(template);
@@ -440,15 +613,21 @@ export function evaluatePipelineCondition(condition: PipelineCondition, input: I
   });
   if (deferred || preview?.isPlaceholder(value)) return "deferred";
   const finite = typeof value === "number" && Number.isFinite(value);
+  const strVal = typeof value === "string" ? value : undefined;
+  const containsOk = condition.contains === undefined ||
+    (strVal !== undefined ? strVal.includes(condition.contains) : Array.isArray(value) && value.some(item => jsonEquals(item, condition.contains)));
+  const regexOk = condition.matchesRegex === undefined ||
+    (strVal !== undefined && new RegExp(condition.matchesRegex).test(strVal));
   return ((condition.exists === undefined || condition.exists === (value !== undefined)) &&
     (condition.equals === undefined || jsonEquals(value, condition.equals)) &&
     (condition.notEquals === undefined || !jsonEquals(value, condition.notEquals)) &&
     (condition.gt === undefined || (finite && value > condition.gt)) &&
     (condition.lt === undefined || (finite && value < condition.lt)) &&
-    (condition.in === undefined || condition.in.some(item => jsonEquals(value, item)))) ? "matched" : "skipped";
+    (condition.in === undefined || condition.in.some(item => jsonEquals(value, item))) &&
+    containsOk && regexOk) ? "matched" : "skipped";
 }
 
-const flagPattern = /^(?:--[A-Za-z0-9][A-Za-z0-9_.-]*|-[A-Za-z0-9])$/;
+const flagPattern = /^(?:--[A-Za-z0-9][A-Za-z0-9_.-]*|-[A-Za-z0-9][A-Za-z0-9_.-]*)$/;
 function pushFlagValue(args: string[], flag: string, value: unknown): void {
   const str = typeof value === "object" && value !== null ? JSON.stringify(value) : scalarText(value);
   if (str.startsWith("-")) {
@@ -463,10 +642,35 @@ export function interpolateArgs(templates: readonly string[], params: Inputs, sc
   const properties = schema?.properties as Record<string, { "x-ec-flag"?: string; "x-ec-boolean-value"?: boolean }> | undefined;
   const operands = schema?.["x-ec-operands"] as string[] | undefined;
   for (const [index, template] of templates.entries()) {
+    const condSwitch = conditionalFlagSwitchToken.exec(template);
+    if (condSwitch) {
+      if (operandsOnly) throw new Error("Conditional flags cannot appear after --");
+      const [, key, flag] = condSwitch;
+      const resolved = resolveInputPath(params, key);
+      if (!resolved.found || resolved.value === null || resolved.value === false || resolved.value === "") continue;
+      if (resolved.value === true) args.push(flag);
+      else for (const item of Array.isArray(resolved.value) ? resolved.value : [resolved.value]) pushFlagValue(args, flag, item);
+      continue;
+    }
+    const condVal = conditionalFlagValueToken.exec(template);
+    if (condVal) {
+      if (operandsOnly) throw new Error("Conditional flags cannot appear after --");
+      const [, guardKey, flag, sep, valKey] = condVal;
+      const guardRes = resolveInputPath(params, guardKey);
+      if (!guardRes.found || guardRes.value === null || guardRes.value === false) continue;
+      const valRes = resolveInputPath(params, valKey);
+      if (!valRes.found || valRes.value === null) continue;
+      for (const item of Array.isArray(valRes.value) ? valRes.value : [valRes.value]) {
+        if (sep === "=" && flag.startsWith("--")) args.push(flag + "=" + scalarText(item));
+        else pushFlagValue(args, flag, item);
+      }
+      continue;
+    }
     const optional = optionalArgToken.exec(template);
     if (optional) {
-      if (!Object.hasOwn(params, optional[1])) continue;
-      const value = scalarText(inputValue(params, optional[1]));
+      const resolved = resolveInputPath(params, optional[1]);
+      if (!resolved.found || resolved.value === null) continue;
+      const value = scalarText(resolved.value);
       if (!operandsOnly && value.startsWith("-")) throw new Error("Dash-prefixed positional values require a literal -- delimiter");
       args.push(value);
       continue;
@@ -475,7 +679,7 @@ export function interpolateArgs(templates: readonly string[], params: Inputs, sc
       const values: string[] = [];
       let gap = false;
       for (const key of operands ?? []) {
-        if (!Object.hasOwn(params, key)) { gap = true; continue; }
+        if (!Object.hasOwn(params, key) || params[key] === undefined) { gap = true; continue; }
         if (gap) throw new Error("Cannot provide positional operand " + key + " after an omitted operand");
         const value = params[key];
         for (const item of Array.isArray(value) ? value : [value]) values.push(scalarText(item));
@@ -494,6 +698,20 @@ export function interpolateArgs(templates: readonly string[], params: Inputs, sc
         if (typeof value === "boolean" && !option?.["x-ec-boolean-value"]) {
           if (value) args.push(flag);
         } else for (const item of Array.isArray(value) ? value : [value]) pushFlagValue(args, flag, item);
+      }
+      continue;
+    }
+    const spreadMatch = spreadArgToken.exec(template);
+    if (spreadMatch) {
+      const resolved = resolveInputPath(params, spreadMatch[1]);
+      if (!resolved.found || resolved.value === null) continue;
+      const list = Array.isArray(resolved.value) ? resolved.value : [resolved.value];
+      for (const item of list) {
+        const str = scalarText(item);
+        if (index === 0 && !operandsOnly && str.startsWith("-")) {
+          throw new Error("Dash-prefixed positional values require a literal -- delimiter");
+        }
+        args.push(str);
       }
       continue;
     }

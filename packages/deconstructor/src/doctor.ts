@@ -1,12 +1,12 @@
 import { constants } from "node:fs";
 import { access, lstat, open, readdir, realpath, stat } from "node:fs/promises";
 import { basename, delimiter, extname, isAbsolute, join, resolve } from "node:path";
-import { inspectPlistFile, inspectPlistKeys, isMachOFile, isValidAxSelector, openSqlite, resolveAxProbe,
+import { inspectPlistFile, inspectPlistKeys, isMachOFile, isValidAxSelector, openSqlite, resolveAxProbe, resolveVisionOcr,
   runFile, verifySqliteBindingSql } from "@everything-connect/drivers";
 import { errorMessage, type ConnectPackage, type Evidence } from "@everything-connect/ir";
 import { inspectAutomationHints } from "./binary.js";
 import { inspectAsarMembers } from "./electron.js";
-import { bundleUrlSchemes, parseSdef, readAppInfoPlist } from "./system.js";
+import { bundleDocumentExtensions, bundleUrlSchemes, parseSdefDictionary, readAppInfoPlist } from "./system.js";
 
 export type PackageHealthStatus = "healthy" | "degraded" | "broken";
 export interface PackageHealthCheck { target: string; ok: boolean; message: string }
@@ -22,7 +22,12 @@ export interface PackageHealthReport {
   summary: Record<PackageHealthStatus, number>;
   capabilities: CapabilityHealth[];
 }
-export interface PackageHealthOptions { cwd?: string; axProbeBinaryPath?: string; packages?: readonly ConnectPackage[] }
+export interface PackageHealthOptions {
+  cwd?: string;
+  axProbeBinaryPath?: string;
+  visionOcrBinaryPath?: string;
+  packages?: readonly ConnectPackage[];
+}
 
 const rank = { healthy: 0, degraded: 1, broken: 2 } as const;
 const staticTools = { timeoutMs: 5000, maxBuffer: 4 * 1024 * 1024 };
@@ -44,7 +49,7 @@ async function readSdef(path: string) {
       length += bytesRead;
     }
     if (length !== info.size) throw new Error("SDEF changed while being read");
-    return parseSdef(buffer.toString("utf8", 0, length));
+    return parseSdefDictionary(buffer.toString("utf8", 0, length));
   } finally { await file.close(); }
 }
 
@@ -113,12 +118,20 @@ export async function verifyPackageHealthWithPolicy(pkg: ConnectPackage, options
   };
   const exec = async (binary: string, workDir: string, searchPath?: string) => {
     const dir = resolve(cwd, workDir);
-    const candidates = binary.includes("/") || isAbsolute(binary) ? [resolve(dir, binary)] :
-      (searchPath ?? process.env.PATH ?? "/usr/bin:/bin").split(delimiter).map(entry => resolve(dir, entry, binary));
+    const baseCandidates = binary.includes("/") || binary.includes("\\") || isAbsolute(binary)
+      ? [resolve(dir, binary)]
+      : (searchPath ?? process.env.PATH ?? "/usr/bin:/bin").split(delimiter).filter(Boolean).map(entry => resolve(dir, entry, binary));
+    const winExts = process.platform === "win32" && !extname(binary)
+      ? (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD;.PS1").split(";").filter(Boolean)
+      : [""];
+    const candidates = baseCandidates.flatMap(base => winExts.map(ext => ext && !base.toLowerCase().endsWith(ext.toLowerCase()) ? base + ext : base));
     for (const path of candidates) {
       try {
         const actual = await checked(path);
-        if ((await stat(actual)).isFile()) { await access(actual, constants.X_OK); return "Executable is available"; }
+        if ((await stat(actual)).isFile()) {
+          await access(actual, process.platform === "win32" ? constants.R_OK : constants.X_OK);
+          return "Executable is available";
+        }
       } catch (error) {
         if (candidates.length === 1) throw error;
       }
@@ -148,13 +161,31 @@ export async function verifyPackageHealthWithPolicy(pkg: ConnectPackage, options
       if (!bundleUrlSchemes(await plist(path)).includes(scheme)) throw new Error("URL scheme is no longer declared: " + scheme);
       return "URL scheme remains declared";
     };
+    if (layer === "L1-SYSTEM" && locator === "CFBundleDocumentTypes") return async () => {
+      const path = /\.app$/i.test(source) ? join(source, "Contents", "Info.plist") : source;
+      if (!bundleDocumentExtensions(await plist(path)).length) throw new Error("Document types are no longer declared");
+      return "Document types remain declared";
+    };
+    if (layer === "L1-SYSTEM" && locator === "Info.plist:CFBundleIdentifier") return async () => {
+      const path = /\.app$/i.test(source) ? join(source, "Contents", "Info.plist") : source;
+      if (typeof (await plist(path)).CFBundleIdentifier !== "string") throw new Error("CFBundleIdentifier is no longer declared");
+      return "Bundle identifier remains declared";
+    };
     if (layer === "L1-SYSTEM" && locator.startsWith("sdef:")) return async () => {
-      const commands = await sdef(source);
+      const { commands } = await sdef(source);
       if (!commands.some(command => {
         const name = command.suite + "/" + command.name;
         return locator === "sdef:" + name || (!!command.code && locator === "sdef:" + name + ":" + command.code);
       })) throw new Error("SDEF command is no longer declared at this coordinate");
       return "SDEF command remains declared";
+    };
+    if (layer === "L1-SYSTEM" && locator.startsWith("sdef-class:")) return async () => {
+      const { classes } = await sdef(source);
+      const target = locator.slice("sdef-class:".length);
+      if (!classes.some(cls => cls.suite + "/" + cls.name === target)) {
+        throw new Error("SDEF class is no longer declared at this coordinate");
+      }
+      return "SDEF class remains declared";
     };
     const table = layer === "L1-SYSTEM" && /^sqlite_master:(.+) \/ PRAGMA table_info$/.exec(locator);
     if (table) return async () => {
@@ -236,6 +267,10 @@ export async function verifyPackageHealthWithPolicy(pkg: ConnectPackage, options
     const binding = cap.binding;
     if (binding.type === "exec") await check(report, "exec:" + binding.binary, "broken", () =>
       exec(binding.binary, binding.cwd ?? cwd, binding.env?.PATH));
+    if (binding.type === "jsonl") await check(report, "jsonl:" + binding.command, "broken", () =>
+      exec(binding.command, binding.cwd ?? cwd, binding.env?.PATH));
+    if (binding.type === "pty") await check(report, "pty:" + binding.command, "broken", () =>
+      exec(binding.command, binding.cwd ?? cwd, binding.env?.PATH));
     if (binding.type === "sqlite") await check(report, "sqlite:" + binding.dbPath, "broken", async () => {
       if (cap.safetyLevel === "read-only" && binding.mode === "read-write") throw new Error("Read-only capability uses a read-write SQLite binding");
       verifySqliteBindingSql(binding.dbPath === ":memory:" ? binding.dbPath : await dbFile(binding.dbPath), binding);
@@ -257,10 +292,15 @@ export async function verifyPackageHealthWithPolicy(pkg: ConnectPackage, options
       return "Plist parses without executing the binding";
     });
     if (binding.type === "os-ax") await check(report, "os-ax:" + binding.selectorPath, "broken", async () => {
-      if (!isValidAxSelector(binding.selectorPath)) throw new Error("Invalid AX selector syntax");
+      if (binding.selectorPath !== "{{selector}}" && !isValidAxSelector(binding.selectorPath)) throw new Error("Invalid AX selector syntax");
       const probe = await checked(resolveAxProbe({ cwd, axProbeBinaryPath: options.axProbeBinaryPath }));
       if (!(await stat(probe)).isFile()) throw new Error("AX probe is not a regular executable");
-      await access(probe, constants.X_OK);
+      await access(probe, process.platform === "win32" || probe.toLowerCase().endsWith(".ps1") ? constants.R_OK : constants.X_OK);
+      if (binding.action.startsWith("OCR")) {
+        const ocr = await checked(resolveVisionOcr({ cwd, visionOcrBinaryPath: options.visionOcrBinaryPath }));
+        if (!(await stat(ocr)).isFile()) throw new Error("Vision OCR probe is not a regular executable");
+        await access(ocr, process.platform === "win32" || ocr.toLowerCase().endsWith(".ps1") ? constants.R_OK : constants.X_OK);
+      }
       return "AX probe is executable and selector syntax is valid; live UI not checked";
     });
     for (const item of cap.evidence) {

@@ -1,0 +1,101 @@
+/*
+ * Card light & motion layer (Mobius 2.0 palette).
+ * App.tsx writes --spot-x / --spot-y on the hovered card; a soft Tide light follows the pointer (::before, behind
+ * content) and a thin Tide rim traces the border near the pointer (::after). Clickable cards also lift and press.
+ */
+:root, [data-theme='light'] {
+  --spot-light: color-mix(in srgb, var(--tide) 22%, transparent);
+  --spot-rim: color-mix(in srgb, var(--tide-deep) 55%, transparent);
+  --lift: translateY(-2px);
+}
+[data-theme='dark'] {
+  --spot-light: color-mix(in srgb, var(--tide) 10%, transparent);
+  --spot-rim: color-mix(in srgb, var(--tide) 65%, transparent);
+}
+
+:is(.stepper-item, .method-card, .pick-card, .protocol-card, .agent-pick-card, .package-card, .hub-card, .probe-card, .connected-item, .hero-card) {
+  position: relative; isolation: isolate;
+}
+.mesh-node { isolation: isolate; }
+:is(.stepper-item, .method-card, .pick-card, .protocol-card, .agent-pick-card, .package-card, .hub-card, .probe-card, .connected-item, .hero-card, .mesh-node)::before {
+  content: ''; position: absolute; inset: 0; z-index: -1; border-radius: inherit; pointer-events: none;
+  background: radial-gradient(240px circle at var(--spot-x, 50%) var(--spot-y, 0%), var(--spot-light), transparent 70%);
+  opacity: 0; transition: opacity 280ms var(--ease-tide);
+}
+.hero-card::before { background: radial-gradient(520px circle at var(--spot-x, 50%) var(--spot-y, 0%), color-mix(in srgb, var(--tide) 12%, transparent), transparent 70%); }
+:is(.stepper-item, .method-card, .pick-card, .protocol-card, .agent-pick-card, .package-card, .hub-card, .probe-card, .mesh-node)::after {
+  content: ''; position: absolute; inset: -1px; z-index: 1; border-radius: inherit; pointer-events: none; padding: 1px;
+  background: radial-gradient(170px circle at var(--spot-x, 50%) var(--spot-y, 0%), var(--spot-rim), transparent 72%);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor; mask-composite: exclude;
+  opacity: 0; transition: opacity 280ms var(--ease-tide);
+}
+@media (hover: hover) {
+  :is(.stepper-item, .method-card, .pick-card, .protocol-card, .agent-pick-card, .package-card, .hub-card, .probe-card, .connected-item, .hero-card, .mesh-node):hover::before,
+  :is(.stepper-item, .method-card, .pick-card, .protocol-card, .agent-pick-card, .package-card, .hub-card, .probe-card, .mesh-node):hover::after { opacity: 1; }
+}
+
+/* Lift & press for clickable cards (mesh nodes keep their own positioning transform). */
+:is(.stepper-item, .method-card, .pick-card, .protocol-card, .agent-pick-card, .package-card, .hub-card) {
+  transition: transform 320ms var(--ease-tide), box-shadow 320ms var(--ease-tide), border-color var(--dur-quick), background var(--dur-quick);
+}
+@media (hover: hover) {
+  :is(.method-card, .pick-card, .protocol-card, .agent-pick-card, .package-card, .hub-card):hover { transform: var(--lift); box-shadow: var(--shadow-hover); }
+  .stepper-item:not(.active):hover { transform: translateY(-1px); box-shadow: var(--shadow-sm); }
+}
+:is(.stepper-item, .method-card, .protocol-card, .agent-pick-card):active { transform: translateY(0) scale(.985); transition-duration: 90ms; }
+:is(.stepper-item, .method-card, .protocol-card, .agent-pick-card):has(:focus-visible),
+:is(.stepper-item, .method-card, .agent-pick-card):focus-visible { outline: none; border-color: var(--tide-deep); box-shadow: var(--focus-ring); }
+.package-card:is(:focus-within, :has([aria-expanded='true'])) { z-index: 5; }
+
+/* Icon micro-motion inside cards */
+:is(.method-icon, .node-icon, .agent-pick-icon, .hero-icon, .stepper-num) { transition: transform 320ms var(--ease-tide), box-shadow 320ms var(--ease-tide), background var(--dur-enter), color var(--dur-enter); }
+@media (hover: hover) {
+  :is(.method-card, .pick-card, .protocol-card, .package-card, .connected-item):hover :is(.method-icon, .node-icon) { transform: scale(1.06) rotate(-3deg); }
+  .agent-pick-card:hover .agent-pick-icon { transform: translateY(-1px) scale(1.06); box-shadow: var(--shadow-sm); }
+  .stepper-item:hover .stepper-num { transform: scale(1.05); }
+}
+
+/* Toggle / selection feedback */
+.protocol-card.enabled { animation: card-pop 380ms var(--ease-tide); }
+.protocol-card.enabled .node-icon { box-shadow: 0 0 0 3px color-mix(in srgb, var(--tide) 28%, transparent); }
+.proto-chip.on, .agent-pick-card.selected .agent-pick-icon { animation: chip-pop 320ms var(--ease-tide); }
+.stepper-item.active .stepper-num { animation: chip-pop 360ms var(--ease-tide); }
+@keyframes card-pop { 40% { transform: var(--lift) scale(1.015); } }
+@keyframes chip-pop { 45% { transform: scale(1.08); } }
+
+/* Staggered entrance for card grids */
+:is(.method-grid, .pick-grid, .protocol-card-grid, .agent-picker-grid, .matrix-grid, .connected-list, .wizard-stepper) > * {
+  animation: rise-in 420ms var(--ease-tide) backwards;
+}
+:is(.method-grid, .pick-grid, .protocol-card-grid, .agent-picker-grid, .matrix-grid, .connected-list, .wizard-stepper) > :nth-child(2) { animation-delay: 40ms; }
+:is(.method-grid, .pick-grid, .protocol-card-grid, .agent-picker-grid, .matrix-grid, .connected-list, .wizard-stepper) > :nth-child(3) { animation-delay: 80ms; }
+:is(.method-grid, .pick-grid, .protocol-card-grid, .agent-picker-grid, .matrix-grid, .connected-list) > :nth-child(4) { animation-delay: 120ms; }
+:is(.method-grid, .pick-grid, .protocol-card-grid, .agent-picker-grid, .matrix-grid, .connected-list) > :nth-child(5) { animation-delay: 150ms; }
+:is(.method-grid, .pick-grid, .protocol-card-grid, .agent-picker-grid, .matrix-grid, .connected-list) > :nth-child(n+6) { animation-delay: 180ms; }
+
+/* Navigation */
+.nav-item > svg { transition: transform 320ms var(--ease-tide), color var(--dur-quick); }
+.nav-item:hover > svg { transform: scale(1.08); }
+.nav-item:active { transform: scale(.985); }
+
+/* Primary actions get a quiet sheen sweep on hover */
+.button.primary { position: relative; overflow: hidden; isolation: isolate; }
+.button.primary::after {
+  content: ''; position: absolute; inset: 0; z-index: -1; pointer-events: none;
+  background: linear-gradient(110deg, transparent 30%, color-mix(in srgb, #fff 34%, transparent) 50%, transparent 70%);
+  transform: translateX(-120%);
+}
+@media (hover: hover) {
+  .button.primary:hover:not(:disabled)::after { transform: translateX(120%); transition: transform 700ms var(--ease-tide); }
+}
+.button svg:last-child:not(:first-child) { transition: transform 260ms var(--ease-tide); }
+.button:hover:not(:disabled) > .lucide-arrow-right:last-child { transform: translateX(2px); }
+
+/* Smart input glows softly while focused */
+.smart-input:focus-within { box-shadow: var(--focus-ring), 0 8px 26px color-mix(in srgb, var(--tide) 22%, transparent); }
+
+@media (prefers-reduced-motion: reduce) {
+  :is(.stepper-item, .method-card, .pick-card, .protocol-card, .agent-pick-card, .package-card, .hub-card):hover { transform: none; }
+  .button.primary::after { display: none; }
+}

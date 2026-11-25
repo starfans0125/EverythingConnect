@@ -1,21 +1,21 @@
 import { useEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
 import {
-  AppWindow, ArrowRight, AudioLines, Binary, Box, Boxes, Cable, Check, CheckCircle2, ChevronDown, ChevronRight,
+  AppWindow, ArrowLeft, ArrowRight, AudioLines, Binary, Box, Boxes, Cable, Check, CheckCircle2, ChevronDown, ChevronRight,
   Clipboard, Compass, Database, FileJson2, FileText, FlaskConical, Folder, FolderOpen, GitBranch, Layers3,
-  Link2, LoaderCircle, NotebookPen, Plug2, RefreshCw, ScanLine, SlidersHorizontal, Sparkles, Terminal, Upload,
+  Link2, LoaderCircle, NotebookPen, Plug2, RefreshCw, ScanLine, Search, SlidersHorizontal, Sparkles, Terminal, Upload, X,
 } from "lucide-react";
-import type { ClientConfigs, DeconstructRequest, IngestRequest, RunningAppsResult } from "@everything-connect/daemon";
+import type { ClientConfigs, ConvertRequest, ConvertResult, DeconstructRequest, IngestRequest, NativeControlRequest, NativeControlResponse, RunningAppsResult } from "@everything-connect/daemon";
 import type { DeconstructResult } from "@everything-connect/deconstructor";
 import type { ConnectPackage } from "@everything-connect/ir";
-import type { HubTemplate, HubTemplateId } from "@everything-connect/transpilers";
+import type { HubTemplate, HubTemplateId, LocalToolchainReport } from "@everything-connect/transpilers";
 import { api, json, message, route } from "./api.js";
 import type { LabShortcut } from "./DeconstructLabView.js";
 import type { PackageDialog } from "./PackageMatrixView.js";
-import { Badge, CopyButton, DriverBadge, protocols, safetyLabels, safetyTone, sourceMeta } from "./ui.js";
+import { Badge, CopyButton, Disclosure, protocols, safetyLabels, safetyTone, sourceMeta } from "./ui.js";
 import type { Studio } from "./useStudio.js";
 
 type WizardStep = 1 | 2 | 3;
-type SourceMode = "hub" | "app" | "protocol";
+type SourceMode = "auto" | "tools" | "hub" | "app" | "protocol";
 type AgentTarget = "antigravity" | "claudeDesktop" | "cursor" | "zed" | "cli" | "openapi";
 type RunningApp = RunningAppsResult["apps"][number];
 
@@ -131,15 +131,45 @@ export function ConnectHomeView({
   goPackages: () => void;
 }) {
   const [step, setStep] = useState<WizardStep>(1);
-  const [sourceMode, setSourceMode] = useState<SourceMode>("hub");
+  const [sourceMode, setSourceMode] = useState<SourceMode>("auto");
   const [selectedPkgId, setSelectedPkgId] = useState<string>("");
   const [notice, setNotice] = useState<string>("");
+
+  // Universal auto-convert state (works standalone with zero AI)
+  const [autoTarget, setAutoTarget] = useState("");
+  const [autoProfile, setAutoProfile] = useState<NonNullable<ConvertRequest["profile"]>>("all");
+  const [autoGoal, setAutoGoal] = useState("");
+  const [autoLaunch, setAutoLaunch] = useState(false);
+  const [autoVerifyNative, setAutoVerifyNative] = useState(true);
+  const [autoConverting, setAutoConverting] = useState(false);
+  const [autoError, setAutoError] = useState("");
+  const [autoResult, setAutoResult] = useState<ConvertResult>();
+  const [savingAuto, setSavingAuto] = useState(false);
+
+  // Zero-AI Native Control Deck state
+  const [ncGoal, setNcGoal] = useState("");
+  const [ncClickText, setNcClickText] = useState("");
+  const [ncFillQuery, setNcFillQuery] = useState("");
+  const [ncFillValue, setNcFillValue] = useState("");
+  const [ncShortcut, setNcShortcut] = useState("");
+  const [ncMenus, setNcMenus] = useState<Array<{ path: string; title: string; enabled: boolean; shortcut?: string }>>([]);
+  const [ncBusy, setNcBusy] = useState(false);
+  const [ncResult, setNcResult] = useState<NativeControlResponse>();
+  const [ncError, setNcError] = useState("");
+
+  // Built-in Toolkit state
+  const [toolkit, setToolkit] = useState<LocalToolchainReport>();
+  const [enablingPack, setEnablingPack] = useState("");
+  const [curlSnippet, setCurlSnippet] = useState("");
+  const [compilingCurl, setCompilingCurl] = useState(false);
+  const [toolkitError, setToolkitError] = useState("");
 
   // Hub state
   const [templates, setTemplates] = useState<HubTemplate[]>();
   const [hubError, setHubError] = useState("");
   const [hubPaths, setHubPaths] = useState<Record<string, string>>({});
   const [installingId, setInstallingId] = useState<string>("");
+  const [hubExpanded, setHubExpanded] = useState("");
 
   // App deconstruct state
   const [appPath, setAppPath] = useState("");
@@ -180,15 +210,41 @@ export function ConnectHomeView({
   const activePkg = studio.packages.find(pkg => pkg.id === selectedPkgId) ?? studio.packages[0];
   const progressEvents = studio.probes.filter(event => event.id === jobId);
 
-  // Load curated ConnectHub templates
+  // Load curated ConnectHub templates & Built-in Toolchain catalog
   useEffect(() => {
     if (!studio.ready) return;
     const controller = new AbortController();
     void studio.listHubTemplates(controller.signal)
       .then(items => { if (!controller.signal.aborted) { setTemplates(items); setHubError(""); } })
       .catch(error => { if (!controller.signal.aborted) setHubError(message(error)); });
+    void studio.toolkitCatalog(controller.signal)
+      .then(report => { if (!controller.signal.aborted) setToolkit(report); })
+      .catch(() => undefined);
     return () => controller.abort();
-  }, [studio.ready, studio.listHubTemplates]);
+  }, [studio.ready, studio.listHubTemplates, studio.toolkitCatalog]);
+
+  // Bring each new step or panel into view from the top
+  useEffect(() => {
+    document.querySelector(".workspace-scroll")?.scrollTo({ top: 0, behavior: "smooth" });
+  }, [step, sourceMode]);
+
+  // Esc steps back from a method panel to the overview (unless a dialog or popover is handling it)
+  useEffect(() => {
+    if (step !== 1 || sourceMode === "auto") return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || document.querySelector("dialog[open], [aria-expanded='true']")) return;
+      setSourceMode("auto");
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [step, sourceMode]);
+
+  // Success notices fade on their own so the flow stays uncluttered
+  useEffect(() => {
+    if (!notice) return;
+    const timer = setTimeout(() => setNotice(""), 8_000);
+    return () => clearTimeout(timer);
+  }, [notice]);
 
   // Keep selectedPkgId valid when packages load
   useEffect(() => {
@@ -286,6 +342,67 @@ export function ConnectHomeView({
     }
   }
 
+  async function runAutoConvert(event: FormEvent) {
+    event.preventDefault();
+    const target = autoTarget.trim();
+    if (!target || autoConverting || !studio.ready) return;
+    const requestId = crypto.randomUUID();
+    const body: ConvertRequest = {
+      target, requestId, verify: true, inferSafety: true,
+      profile: autoProfile,
+      ...(autoGoal.trim() ? { goal: autoGoal.trim() } : {}),
+      launchIfNeeded: autoLaunch,
+      verifyNative: autoVerifyNative,
+    };
+    setJobId(requestId);
+    setAutoResult(undefined);
+    setAutoError("");
+    setAutoConverting(true);
+    try {
+      setAutoResult(await studio.convertTarget(body));
+    } catch (error) {
+      setAutoError(message(error));
+    } finally {
+      setAutoConverting(false);
+    }
+  }
+
+  async function runDeckAction(action: NativeControlRequest["action"], extra: Partial<NativeControlRequest> = {}) {
+    if (!activePkg || ncBusy) return;
+    setNcBusy(true);
+    setNcError("");
+    try {
+      const res = await studio.nativeControl({ packageId: activePkg.id, action, ...extra });
+      setNcResult(res);
+      if (action === "menus" && res.ok && res.data && typeof res.data === "object" && "items" in res.data) {
+        const items = (res.data as { items?: typeof ncMenus }).items;
+        if (Array.isArray(items)) setNcMenus(items);
+      }
+      if (!res.ok) setNcError(res.error ?? "原生控制操作未成功");
+    } catch (error) {
+      setNcError(message(error));
+    } finally {
+      setNcBusy(false);
+    }
+  }
+
+  async function saveAutoResultAndContinue() {
+    if (!autoResult || savingAuto) return;
+    setSavingAuto(true);
+    setAutoError("");
+    try {
+      const saved = await api<ConnectPackage>("packages?replace=true", { method: "POST", body: autoResult.package });
+      await studio.reloadPackages();
+      setSelectedPkgId(saved.id);
+      setNotice(`已完成「${saved.name}」万能转换（融合 ${saved.capabilities.length} 项能力，就绪度 ${autoResult.fusion.readinessScore}/100），现在可按需开关协议。`);
+      setStep(2);
+    } catch (error) {
+      setAutoError(message(error));
+    } finally {
+      setSavingAuto(false);
+    }
+  }
+
   async function runDeconstruct(event: FormEvent) {
     event.preventDefault();
     const target = appPath.trim();
@@ -296,7 +413,7 @@ export function ConnectHomeView({
     const body: DeconstructRequest = {
       appPath: target,
       pid: appPid,
-      cdpPort: showAdvanced && cdpPort ? Number(cdpPort) : undefined,
+      cdpPort: cdpPort ? Number(cdpPort) : undefined,
       sqlitePaths: sqlitePaths.length ? sqlitePaths : undefined,
       plistPaths: plistPaths.length ? plistPaths : undefined,
       requestId,
@@ -414,8 +531,28 @@ export function ConnectHomeView({
       done: false,
     },
   ];
-
   const totalCaps = studio.packages.reduce((sum, pkg) => sum + pkg.capabilities.length, 0);
+
+  const methods: Array<{ id: Exclude<SourceMode, "auto">; icon: typeof Boxes; title: string; summary: string; tone: string }> = [
+    { id: "hub", icon: Boxes, title: "常用精选", summary: "备忘录、访达、Safari、Git 等，点一下即接入", tone: "cyan" },
+    { id: "app", icon: AppWindow, title: "拆解 macOS 应用", summary: "拖入任意 .app，自动提取可调用能力", tone: "amber" },
+    { id: "protocol", icon: Plug2, title: "导入已有协议", summary: "CLI 命令、MCP 服务、ACP 智能体或 OpenAPI", tone: "mint" },
+    { id: "tools", icon: SlidersHorizontal, title: "内置工具箱", summary: "内置工具包、cURL 粘贴直转与本机工具链", tone: "violet" },
+  ];
+  const activeMethod = methods.find(item => item.id === sourceMode);
+  const protocolLabel = (protocol: (typeof protocols)[number]) => protocol === "openapi" ? "OpenAPI" : protocol.toUpperCase();
+
+  function acceptAutoDrop(event: DragEvent) {
+    event.preventDefault();
+    setDragging(false);
+    try {
+      const file = event.dataTransfer.files[0];
+      const value = file ? window.ecDesktop?.getDroppedFilePath(file) : event.dataTransfer.getData("text/plain").trim();
+      if (!value) throw new Error("浏览器模式无法读取拖入文件的绝对路径，请粘贴路径、应用名、命令或 URL。");
+      setAutoTarget(value);
+      setAutoError("");
+    } catch (error) { setAutoError(message(error)); }
+  }
 
   return (
     <div className="connect-home">
@@ -456,38 +593,198 @@ export function ConnectHomeView({
         <div className="wizard-notice" role="status">
           <CheckCircle2 size={17} />
           <span>{notice}</span>
-          <button type="button" className="button quiet compact" onClick={() => setNotice("")}>知道了</button>
+          <button type="button" className="icon-button quiet" aria-label="关闭提示" title="关闭" onClick={() => setNotice("")}><X size={15} /></button>
         </div>
       )}
 
       {/* ==================== STEP 1: CHOOSE SOURCE ==================== */}
-      {step === 1 && (
-        <section className="surface wizard-stage" aria-label="第一步：选择软件或工具">
-          <header className="stage-head">
-            <div>
-              <h2>第一步：你想把什么交给 Agent 操控？</h2>
-              <p className="muted">推荐先从「常用精选」点一下体验，或直接拖入任意 macOS `.app` 闭源软件进行能力拆解。</p>
+      {step === 1 && sourceMode === "auto" && (
+        <section className="stage" aria-label="第一步：选择软件或工具">
+          <div className="surface hero-card">
+            <div className="hero-card-head">
+              <span className="hero-icon"><Sparkles size={20} /></span>
+              <div>
+                <h2>第一步：你想把什么交给 Agent 操控？</h2>
+                <p className="muted">输入或拖入应用名、<code>.app</code>、命令、接口地址或文件，自动识别并转换成四种标准协议，全程无需 AI。</p>
+              </div>
             </div>
-            <div className="segments" role="tablist" aria-label="接入方式">
-              <button type="button" role="tab" aria-selected={sourceMode === "hub"} className={sourceMode === "hub" ? "selected" : ""} onClick={() => setSourceMode("hub")}>
-                <Sparkles size={15} />常用精选
+
+            <form
+              className={`smart-input ${dragging ? "dragging" : ""}`}
+              onSubmit={event => void runAutoConvert(event)}
+              onDragOver={event => { event.preventDefault(); setDragging(true); }}
+              onDragLeave={() => setDragging(false)}
+              onDrop={acceptAutoDrop}
+            >
+              <Search size={18} className="smart-input-icon" />
+              <input
+                value={autoTarget}
+                onChange={event => setAutoTarget(event.target.value)}
+                placeholder={window.ecDesktop ? "拖入文件，或输入 Notes、git、/Applications/Obsidian.app…" : "输入 Notes、git、/Applications/Obsidian.app、http://…/openapi.json"}
+                aria-label="要转换的应用、命令、文件或地址"
+                spellCheck={false}
+                required
+              />
+              {window.ecDesktop && (
+                <button
+                  type="button"
+                  className="icon-button quiet"
+                  title="从本机选择文件或应用"
+                  aria-label="从本机选择文件或应用"
+                  onClick={() => void window.ecDesktop?.pickAppOrFile().then(v => { if (v) { setAutoTarget(v); setAutoError(""); } })}
+                >
+                  <FolderOpen size={17} />
+                </button>
+              )}
+              <button className="button primary large" disabled={autoConverting || !autoTarget.trim() || !studio.ready}>
+                {autoConverting ? <LoaderCircle size={16} className="spin" /> : <Sparkles size={16} />}
+                {autoConverting ? "识别中…" : "一键转换"}
               </button>
-              <button type="button" role="tab" aria-selected={sourceMode === "app"} className={sourceMode === "app" ? "selected" : ""} onClick={() => setSourceMode("app")}>
-                <AppWindow size={15} />拆解任意 App
-              </button>
-              <button type="button" role="tab" aria-selected={sourceMode === "protocol"} className={sourceMode === "protocol" ? "selected" : ""} onClick={() => setSourceMode("protocol")}>
-                <Plug2 size={15} />导入已有协议
-              </button>
+            </form>
+
+            <div className="sample-row">
+              <span>试试</span>
+              {["Notes", "Safari", "git", "sw_vers"].map(sample => (
+                <button key={sample} type="button" className="chip" onClick={() => { setAutoTarget(sample); setAutoError(""); }}>{sample}</button>
+              ))}
+            </div>
+
+            <Disclosure plain icon={SlidersHorizontal} title="转换选项" hint={autoGoal.trim() ? "已设置工作流需求" : "可选"}>
+              <div className="option-grid">
+                <label className="field">
+                  能力范围
+                  <select value={autoProfile} onChange={event => setAutoProfile(event.target.value as typeof autoProfile)}>
+                    <option value="all">全部融合能力</option>
+                    <option value="native-ui">原生界面与菜单控制</option>
+                    <option value="menu-commands">仅原生菜单栏命令</option>
+                    <option value="data-read">仅只读数据与状态</option>
+                    <option value="automation">自动化与脚本接口</option>
+                    <option value="cli-only">仅命令行（CLI）</option>
+                  </select>
+                </label>
+                <label className="field">
+                  自动编排工作流（选填）
+                  <input value={autoGoal} onChange={event => setAutoGoal(event.target.value)} placeholder="例如：点击菜单 File > New 然后 读取窗口文本" spellCheck={false} />
+                </label>
+              </div>
+              <div className="row wrap option-checks">
+                <label className="check-row"><input type="checkbox" checked={autoLaunch} onChange={event => setAutoLaunch(event.target.checked)} />应用未运行时自动启动并抓取菜单与界面</label>
+                <label className="check-row"><input type="checkbox" checked={autoVerifyNative} onChange={event => setAutoVerifyNative(event.target.checked)} />实测原生控制连通性（只读）</label>
+              </div>
+            </Disclosure>
+
+            {autoError && <p className="error" role="alert">{autoError}</p>}
+
+            {autoResult && (
+              <div className="result-card">
+                <div className="result-head">
+                  <span className={`result-icon ${autoResult.fusion.readinessScore >= 80 ? "mint" : "amber"}`}><CheckCircle2 size={20} /></span>
+                  <div className="result-copy">
+                    <strong>{autoResult.package.name}</strong>
+                    <small>识别为 {autoResult.detectedKind} · {autoResult.package.capabilities.length} 项能力 · 就绪度 {autoResult.fusion.readinessScore}/100</small>
+                  </div>
+                  <button type="button" className="button primary" disabled={savingAuto} onClick={() => void saveAutoResultAndContinue()}>
+                    {savingAuto ? <LoaderCircle size={15} className="spin" /> : <ArrowRight size={15} />}
+                    {savingAuto ? "保存中…" : "保存并继续"}
+                  </button>
+                </div>
+                <div className="row wrap">
+                  <Badge tone="mint">只读 {autoResult.fusion.bySafety["read-only"]}</Badge>
+                  <Badge tone="amber">变更 {autoResult.fusion.bySafety.mutating}</Badge>
+                  {autoResult.fusion.bySafety.destructive > 0 && <Badge tone="red">高危 {autoResult.fusion.bySafety.destructive}</Badge>}
+                  {autoResult.verification && (
+                    <Badge tone={autoResult.verification.status === "passed" ? "mint" : autoResult.verification.status === "failed" ? "red" : "amber"}>
+                      契约验证 {autoResult.verification.summary.verified}/{autoResult.package.capabilities.length}
+                    </Badge>
+                  )}
+                  {autoResult.nativeControl && (
+                    <Badge tone={autoResult.nativeControl.guaranteedNativeControl ? "mint" : "amber"}>
+                      {autoResult.nativeControl.guaranteedNativeControl
+                        ? `原生实控已验证 · 菜单 ${autoResult.nativeControl.menuCommandCount} · 控件 ${autoResult.nativeControl.interactiveElementCount}`
+                        : "原生实控待应用运行"}
+                    </Badge>
+                  )}
+                </div>
+                <Disclosure plain title="查看转换详情">
+                  <p className="muted">识别策略：{autoResult.strategies.join(" · ")}</p>
+                  {autoResult.goalPlan?.pipelineCapability && (
+                    <p className="muted">
+                      已编译工作流 <code>{autoResult.goalPlan.pipelineCapability.id}</code>（{autoResult.goalPlan.steps.length} 步：{autoResult.goalPlan.steps.map(s => s.summary).join(" → ")}）
+                    </p>
+                  )}
+                  {autoResult.fusion.recommendations.length > 0 && (
+                    <ul className="muted tip-list">{autoResult.fusion.recommendations.map((tip, i) => <li key={i}>{tip}</li>)}</ul>
+                  )}
+                </Disclosure>
+              </div>
+            )}
+          </div>
+
+          <div className="method-section">
+            <header className="section-title"><SlidersHorizontal size={17} /><h2>或者按方式接入</h2></header>
+            <div className="method-grid">
+              {methods.map(item => {
+                const Icon = item.icon;
+                return (
+                  <button key={item.id} type="button" className="method-card" onClick={() => setSourceMode(item.id)}>
+                    <span className={`method-icon ${item.tone}`}><Icon size={19} /></span>
+                    <span className="method-copy"><strong>{item.title}</strong><small>{item.summary}</small></span>
+                    <ChevronRight size={16} className="method-arrow" />
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {studio.packages.length > 0 && (
+            <div className="method-section">
+              <div className="row spread">
+                <header className="section-title"><Boxes size={17} /><h2>已连接的应用（{studio.packages.length}）</h2></header>
+                <button type="button" className="button quiet compact" onClick={goPackages}>全部管理 <ArrowRight size={14} /></button>
+              </div>
+              <div className="connected-list">
+                {studio.packages.slice(0, 4).map(pkg => {
+                  const meta = sourceMeta[pkg.sourceType];
+                  const Icon = meta.icon;
+                  const enabledProtocols = protocols.filter(p => Boolean(pkg.exposedProtocols[p]));
+                  return (
+                    <article className="connected-item" key={pkg.id}>
+                      <span className={`node-icon ${meta.tone}`}><Icon size={16} /></span>
+                      <div className="connected-copy">
+                        <strong>{pkg.name}</strong>
+                        <small>{pkg.capabilities.length} 项能力 · {enabledProtocols.length ? enabledProtocols.map(protocolLabel).join(" / ") : "未开启协议"}</small>
+                      </div>
+                      <div className="connected-actions">
+                        <button type="button" className="button quiet compact" onClick={() => { setSelectedPkgId(pkg.id); setStep(2); }}>协议</button>
+                        <button type="button" className="button compact" onClick={() => { setSelectedPkgId(pkg.id); setConfigScope("package"); setStep(3); }}><Link2 size={14} />接入 Agent</button>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {step === 1 && activeMethod && (
+        <section className="surface stage-card" aria-label={`第一步：${activeMethod.title}`}>
+          <header className="stage-card-head">
+            <button type="button" className="icon-button quiet" aria-label="返回" title="返回" onClick={() => setSourceMode("auto")}><ArrowLeft size={17} /></button>
+            <span className={`method-icon ${activeMethod.tone}`}><activeMethod.icon size={18} /></span>
+            <div className="stage-card-title">
+              <h2>{activeMethod.title}</h2>
+              <p className="muted">{activeMethod.summary}</p>
             </div>
           </header>
 
           {sourceMode === "hub" && (
-            <div className="stage-body">
+            <div className="stage-card-body">
               {hubError && <p className="error" role="alert">{hubError}</p>}
               {!templates ? (
-                <p className="muted" role="status">{studio.ready ? "正在读取内置精选模板…" : "等待守护进程就绪…"}</p>
+                <p className="row muted" role="status"><LoaderCircle size={15} className="spin" />{studio.ready ? "正在读取精选模板…" : "等待守护进程就绪…"}</p>
               ) : (
-                <div className="quick-hub-grid">
+                <div className="pick-grid">
                   {templates.map(template => {
                     const meta = templateMeta[template.id];
                     const Icon = meta.icon;
@@ -495,30 +792,37 @@ export function ConnectHomeView({
                     const paramKey = (Object.keys(templateFields) as (keyof typeof templateFields)[]).find(key => template.parameters.includes(key));
                     const busy = installingId === template.id;
                     const pathValue = hubPaths[template.id] ?? "";
+                    const expanded = hubExpanded === template.id;
                     return (
-                      <article className={`quick-hub-card ${existing ? "installed" : ""}`} key={template.id}>
-                        <div className="row spread">
-                          <div className="row">
-                            <span className="node-icon cyan"><Icon size={17} /></span>
+                      <article className={`pick-card ${existing ? "installed" : ""}`} key={template.id}>
+                        <div className="pick-card-head">
+                          <span className="node-icon cyan"><Icon size={17} /></span>
+                          <div className="pick-card-copy">
                             <strong>{meta.name}</strong>
+                            <small>{meta.summary}</small>
                           </div>
-                          <Badge tone={existing ? "mint" : ""}>{existing ? "已连接" : meta.tag}</Badge>
                         </div>
-                        <p className="muted">{meta.summary}</p>
-                        {paramKey && !existing && (
-                          <input
-                            className="compact-input"
-                            aria-label={`${meta.name} ${templateFields[paramKey].label}`}
-                            placeholder={templateFields[paramKey].placeholder}
-                            value={pathValue}
-                            spellCheck={false}
-                            onChange={event => setHubPaths(prev => ({ ...prev, [template.id]: event.target.value }))}
-                          />
+                        {paramKey && !existing && expanded && (
+                          <form className="pick-card-param" onSubmit={event => { event.preventDefault(); void installTemplate(template); }}>
+                            <input
+                              className="compact-input"
+                              aria-label={`${meta.name} ${templateFields[paramKey].label}`}
+                              placeholder={templateFields[paramKey].placeholder}
+                              value={pathValue}
+                              spellCheck={false}
+                              autoFocus
+                              onChange={event => setHubPaths(prev => ({ ...prev, [template.id]: event.target.value }))}
+                            />
+                          </form>
                         )}
-                        <div className="row spread">
+                        <div className="pick-card-foot">
                           {existing ? (
                             <button type="button" className="button compact" onClick={() => { setSelectedPkgId(existing.id); setStep(2); }}>
-                              配置协议与 Agent <ArrowRight size={14} />
+                              继续配置 <ArrowRight size={14} />
+                            </button>
+                          ) : paramKey && !expanded ? (
+                            <button type="button" className="button compact" onClick={() => setHubExpanded(template.id)}>
+                              <FolderOpen size={14} />填写路径后接入
                             </button>
                           ) : (
                             <button
@@ -531,6 +835,7 @@ export function ConnectHomeView({
                               {busy ? "接入中…" : "一键接入"}
                             </button>
                           )}
+                          {existing ? <Badge tone="mint" dot>已连接</Badge> : <small className="muted">{meta.tag}</small>}
                         </div>
                       </article>
                     );
@@ -540,8 +845,108 @@ export function ConnectHomeView({
             </div>
           )}
 
+          {sourceMode === "tools" && (
+            <div className="stage-card-body">
+              {toolkitError && <p className="error" role="alert">{toolkitError}</p>}
+              {!toolkit && <p className="row muted" role="status"><LoaderCircle size={15} className="spin" />正在读取内置工具包…</p>}
+              <div className="pick-grid">
+                {(toolkit?.builtinPacks ?? []).map(pack => {
+                  const existing = studio.packages.find(p => p.id === pack.id);
+                  const busy = enablingPack === pack.id;
+                  return (
+                    <article className={`pick-card ${existing ? "installed" : ""}`} key={pack.id}>
+                      <div className="pick-card-head">
+                        <span className="node-icon violet"><SlidersHorizontal size={16} /></span>
+                        <div className="pick-card-copy">
+                          <strong>{pack.name}</strong>
+                          <small>{pack.description}</small>
+                        </div>
+                      </div>
+                      <div className="pick-card-foot">
+                        {existing ? (
+                          <button type="button" className="button compact" onClick={() => { setSelectedPkgId(existing.id); setStep(2); }}>
+                            继续配置 <ArrowRight size={14} />
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="button primary compact"
+                            disabled={busy || !studio.ready}
+                            onClick={async () => {
+                              setEnablingPack(pack.id);
+                              setToolkitError("");
+                              try {
+                                const pkg = await studio.enableToolkit({ packId: pack.id, replace: true });
+                                await studio.reloadPackages();
+                                setSelectedPkgId(pkg.id);
+                                setNotice(`已启用内置工具包「${pkg.name}」（${pkg.capabilities.length} 项能力）。`);
+                                setStep(2);
+                              } catch (err) { setToolkitError(message(err)); }
+                              finally { setEnablingPack(""); }
+                            }}
+                          >
+                            {busy ? <LoaderCircle size={14} className="spin" /> : <Sparkles size={14} />}
+                            {busy ? "启用中…" : "一键启用"}
+                          </button>
+                        )}
+                        {existing ? <Badge tone="mint" dot>已启用</Badge> : <small className="muted">{pack.category}</small>}
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+
+              <Disclosure icon={Terminal} title="cURL 粘贴直转" hint="从浏览器 DevTools 复制 cURL，秒变协议工具">
+                <textarea
+                  className="compact-input code-input"
+                  rows={3}
+                  value={curlSnippet}
+                  onChange={e => setCurlSnippet(e.target.value)}
+                  placeholder={"curl -X POST https://api.example.com/v1/tasks -H 'Content-Type: application/json' -d '{\"title\":\"demo\"}'"}
+                  spellCheck={false}
+                />
+                <div className="row wrap">
+                  <button
+                    type="button"
+                    className="button primary compact"
+                    disabled={compilingCurl || !curlSnippet.trim() || !studio.ready}
+                    onClick={async () => {
+                      setCompilingCurl(true);
+                      setToolkitError("");
+                      try {
+                        const saved = await studio.runBuiltinTool({ tool: "compile-curl", input: curlSnippet.trim(), register: true, replace: true }) as ConnectPackage;
+                        await studio.reloadPackages();
+                        setSelectedPkgId(saved.id);
+                        setCurlSnippet("");
+                        setNotice(`已生成并注册「${saved.name}」（${saved.capabilities.length} 项 HTTP 接口，已自动剥离敏感凭据）。`);
+                        setStep(2);
+                      } catch (err) { setToolkitError(message(err)); }
+                      finally { setCompilingCurl(false); }
+                    }}
+                  >
+                    {compilingCurl ? <LoaderCircle size={14} className="spin" /> : <Terminal size={14} />}
+                    {compilingCurl ? "编译中…" : "编译并注册"}
+                  </button>
+                  <small className="muted">也可以把 .har、Postman .json、脚本文件直接拖进首页输入框。</small>
+                </div>
+              </Disclosure>
+
+              {toolkit && (
+                <Disclosure icon={Layers3} title="本机工具链" hint={`${toolkit.bundled.length + toolkit.system.filter(t => t.available).length} 个可用`}>
+                  <div className="row wrap">
+                    {[...toolkit.bundled, ...toolkit.system.filter(t => t.available)].map(t => (
+                      <Badge key={t.name} tone={t.category === "native-bundled" ? "mint" : "cyan"}>
+                        {t.name}{t.category === "native-bundled" ? " · 内置" : ""}
+                      </Badge>
+                    ))}
+                  </div>
+                </Disclosure>
+              )}
+            </div>
+          )}
+
           {sourceMode === "app" && (
-            <div className="stage-body form">
+            <div className="stage-card-body">
               <form className="form" onSubmit={event => void runDeconstruct(event)}>
                 <div
                   className={`dropzone friendly-dropzone ${dragging ? "dragging" : ""}`}
@@ -549,26 +954,26 @@ export function ConnectHomeView({
                   onDragLeave={() => setDragging(false)}
                   onDrop={handleDrop}
                 >
-                  <span className="drop-icon"><Upload size={22} /></span>
-                  <strong>{window.ecDesktop ? "把任意 macOS 应用（.app）拖到这里" : "输入或挑选本机 macOS 应用"}</strong>
-                  <p className="muted">无需源码，自动识别 AppleScript、URL Scheme、Electron 桥接、原生无障碍控件与本地配置。</p>
-                  <div className="row wrap">
+                  <span className="drop-icon"><Upload size={20} /></span>
+                  <strong>{window.ecDesktop ? "把 macOS 应用（.app）拖到这里" : "输入或挑选本机 macOS 应用"}</strong>
+                  <small className="muted">无需源码，自动识别 AppleScript、URL Scheme、Electron 桥接与原生控件。</small>
+                  <div className="row wrap drop-actions">
                     {window.ecDesktop && (
-                      <button type="button" className="button" onClick={() => void pickLocalFile(false)}>
-                        <FolderOpen size={15} />选择本机应用
+                      <button type="button" className="button compact" onClick={() => void pickLocalFile(false)}>
+                        <FolderOpen size={14} />选择应用
                       </button>
                     )}
                     <button
                       type="button"
-                      className="button"
+                      className="button compact"
                       aria-expanded={showRunning}
                       onClick={() => { if (!showRunning) void studio.reloadApps(); setShowRunning(open => !open); }}
                     >
-                      <AppWindow size={15} />从正在运行的应用里挑
+                      <AppWindow size={14} />从运行中挑选
                     </button>
                     {quickApps.map(item => (
-                      <button key={item.path} type="button" className="button quiet compact" onClick={() => { setAppPath(item.path); setAppPid(undefined); setProbeError(""); }}>
-                        试试：{item.label}
+                      <button key={item.path} type="button" className="chip" onClick={() => { setAppPath(item.path); setAppPid(undefined); setProbeError(""); }}>
+                        {item.label}
                       </button>
                     ))}
                   </div>
@@ -577,8 +982,8 @@ export function ConnectHomeView({
                 {showRunning && (
                   <div className="app-picker surface-inset">
                     <div className="row spread">
-                      <strong>本机正在运行的应用</strong>
-                      <button type="button" className="icon-button" title="刷新列表" aria-label="刷新列表" onClick={() => void studio.reloadApps()} disabled={studio.appsLoading}>
+                      <strong>正在运行的应用</strong>
+                      <button type="button" className="icon-button quiet" title="刷新列表" aria-label="刷新列表" onClick={() => void studio.reloadApps()} disabled={studio.appsLoading}>
                         <RefreshCw size={15} className={studio.appsLoading ? "spin" : ""} />
                       </button>
                     </div>
@@ -600,7 +1005,7 @@ export function ConnectHomeView({
 
                 <div className="app-path-row">
                   <label className="field">
-                    目标应用路径
+                    应用路径
                     <input
                       value={appPath}
                       onChange={event => { setAppPath(event.target.value); setAppPid(undefined); }}
@@ -611,24 +1016,23 @@ export function ConnectHomeView({
                   </label>
                   <button className="button primary" disabled={probing || !appPath.trim() || !studio.ready}>
                     {probing ? <LoaderCircle size={16} className="spin" /> : <ScanLine size={16} />}
-                    {probing ? "正在拆解能力…" : "分析应用能力"}
+                    {probing ? "正在拆解…" : "开始分析"}
                   </button>
                 </div>
 
-                <details className="details" open={showAdvanced || undefined} onToggle={event => setShowAdvanced(event.currentTarget.open)}>
-                  <summary><SlidersHorizontal size={14} />高级选项（选填：附加 SQLite 数据库、Plist 配置文件或 CDP 端口）</summary>
-                  <div className="form advanced-fields">
+                <Disclosure plain icon={SlidersHorizontal} title="高级选项" hint="附加 SQLite、Plist 或 CDP 端口" defaultOpen={showAdvanced}>
+                  <div className="form">
                     <label className="field">附加 SQLite 数据库路径（每行一个）<textarea rows={2} value={sqlite} onChange={event => setSqlite(event.target.value)} placeholder="/path/to/data.sqlite" spellCheck={false} /></label>
                     <label className="field">附加 Plist 配置文件路径（每行一个）<textarea rows={2} value={plist} onChange={event => setPlist(event.target.value)} placeholder="/path/to/settings.plist" spellCheck={false} /></label>
                     <label className="field">Electron / Chromium 本机 CDP 端口<input type="number" min={1} max={65535} value={cdpPort} onChange={event => setCdpPort(event.target.value)} placeholder="9222" /></label>
                   </div>
-                </details>
+                </Disclosure>
 
                 {probeError && <p className="error" role="alert">{probeError}</p>}
               </form>
 
               {(probing || probeResult) && (
-                <div className="probe-summary-box">
+                <div className="result-card">
                   <div className="probe-strip">
                     {probeLayers.map(({ id, label, detail, icon: Icon }) => {
                       const report = probeResult?.report.probes.find(item => item.layer === id);
@@ -636,27 +1040,26 @@ export function ConnectHomeView({
                       const state = report?.status ?? (live?.stage === "probe" ? live.status : undefined);
                       const count = report?.capabilities.length ?? (live?.stage === "probe" ? live.summary?.count : undefined);
                       return (
-                        <div className="probe-pill" key={id}>
-                          <div className="row spread">
-                            <span className="row"><Icon size={15} /><strong>{label}</strong></span>
-                            <Badge tone={state === "ok" ? "mint" : state === "running" ? "cyan" : state === "error" ? "red" : ""}>
-                              {state ? probeStatuses[state] : "排队中"}
-                            </Badge>
-                          </div>
-                          <small className="muted">{count !== undefined ? `发现 ${count} 项能力` : detail}</small>
+                        <div className={`probe-pill ${state ?? "queued"}`} key={id}>
+                          <span className="row"><Icon size={15} /><strong>{label}</strong></span>
+                          <small className="muted">
+                            {state === "running" ? <LoaderCircle size={12} className="spin" /> : null}
+                            {state ? probeStatuses[state] : "排队中"}{count !== undefined ? ` · ${count} 项` : ` · ${detail}`}
+                          </small>
                         </div>
                       );
                     })}
                   </div>
                   {probeResult && (
-                    <div className="row spread wrap probe-cta">
-                      <div>
+                    <div className="result-head">
+                      <span className="result-icon mint"><CheckCircle2 size={20} /></span>
+                      <div className="result-copy">
                         <strong>{probeResult.report.target.name}</strong>
-                        <p className="muted">共提取 {probeResult.draftPackage.capabilities.length} 项可调用能力，保存后即可自由转换成 MCP / CLI / ACP / OpenAPI。</p>
+                        <small>共提取 {probeResult.draftPackage.capabilities.length} 项可调用能力</small>
                       </div>
                       <button type="button" className="button primary" disabled={savingDraft} onClick={() => void saveDraftAndContinue()}>
                         {savingDraft ? <LoaderCircle size={15} className="spin" /> : <ArrowRight size={15} />}
-                        {savingDraft ? "正在保存…" : "保存并进入第 2 步"}
+                        {savingDraft ? "保存中…" : "保存并继续"}
                       </button>
                     </div>
                   )}
@@ -666,7 +1069,7 @@ export function ConnectHomeView({
           )}
 
           {sourceMode === "protocol" && (
-            <div className="stage-body">
+            <div className="stage-card-body">
               <form className="form ingest-compact-form" onSubmit={submitIngest}>
                 <div className="segments" aria-label="来源协议类型">
                   {importKinds.map(item => (
@@ -682,7 +1085,7 @@ export function ConnectHomeView({
                   ))}
                 </div>
                 {ingestKind === "mcp" && (
-                  <div className="segments narrow" aria-label="MCP 传输方式">
+                  <div className="segments" aria-label="MCP 传输方式">
                     {(["stdio", "http"] as const).map(item => (
                       <button key={item} type="button" className={ingestTransport === item ? "selected" : ""} aria-pressed={ingestTransport === item} onClick={() => setIngestTransport(item)}>
                         {item === "stdio" ? "stdio 命令" : "HTTP 端点"}
@@ -701,7 +1104,7 @@ export function ConnectHomeView({
                   />
                 </label>
                 {ingestKind === "openapi" && (
-                  <div className="row wrap">
+                  <div className="row wrap align-end">
                     <label className="field flex-1">覆盖接口基础 URL（选填）<input type="url" value={ingestBaseUrl} onChange={event => setIngestBaseUrl(event.target.value)} placeholder="https://api.example.com" /></label>
                     {window.ecDesktop && <button type="button" className="button" onClick={() => void pickLocalFile(true)}><FolderOpen size={15} />选择规范文件</button>}
                   </div>
@@ -712,11 +1115,11 @@ export function ConnectHomeView({
                 <div className="row wrap">
                   <button className="button primary" disabled={importing || !ingestSource.trim() || !studio.ready}>
                     {importing ? <LoaderCircle size={16} className="spin" /> : <ArrowRight size={16} />}
-                    {importing ? "正在解析导入…" : "导入并进入第 2 步"}
+                    {importing ? "正在导入…" : "导入并继续"}
                   </button>
                   {ingestKind === "cli" && (
-                    <button type="button" className="button" disabled={importing || !studio.ready} onClick={() => void runIngest({ kind: "cli", binary: "git", discoverSubcommands: false })}>
-                      <Terminal size={15} />快速试试：导入本机 Git CLI
+                    <button type="button" className="button quiet" disabled={importing || !studio.ready} onClick={() => void runIngest({ kind: "cli", binary: "git", discoverSubcommands: false })}>
+                      <Terminal size={15} />试试导入 Git
                     </button>
                   )}
                 </div>
@@ -729,15 +1132,14 @@ export function ConnectHomeView({
 
       {/* ==================== STEP 2: CONVERT PROTOCOLS ==================== */}
       {step === 2 && (
-        <section className="surface wizard-stage" aria-label="第二步：自由转换协议">
-          <header className="stage-head">
-            <div>
+        <section className="surface stage-card" aria-label="第二步：开启协议">
+          <header className="stage-card-head">
+            <div className="stage-card-title">
               <h2>第二步：按需开启要转换的协议出口</h2>
               <p className="muted">打开哪个开关，这个应用的所有能力就会实时暴露为对应的标准协议，可同时多开。</p>
             </div>
             {studio.packages.length > 0 && (
               <label className="inline-select">
-                <span className="muted">当前应用</span>
                 <select value={activePkg?.id ?? ""} onChange={event => setSelectedPkgId(event.target.value)} aria-label="选择要转换的应用">
                   {studio.packages.map(pkg => <option key={pkg.id} value={pkg.id}>{pkg.name}（{pkg.capabilities.length} 项能力）</option>)}
                 </select>
@@ -746,27 +1148,21 @@ export function ConnectHomeView({
           </header>
 
           {!activePkg ? (
-            <div className="stage-body empty-stage">
-              <p className="muted">你还没有接入任何应用。先去第 1 步选一个常用软件，或拖入任意 `.app` 吧。</p>
-              <button type="button" className="button primary" onClick={() => setStep(1)}>返回第 1 步选择应用</button>
+            <div className="stage-card-body empty-stage">
+              <p className="muted">还没有接入任何应用，先在第 1 步选一个吧。</p>
+              <button type="button" className="button primary" onClick={() => setStep(1)}>去选择应用</button>
             </div>
           ) : (
-            <div className="stage-body form">
+            <div className="stage-card-body">
               <div className="protocol-card-grid">
                 {protocolCards.map(card => {
                   const Icon = card.icon;
                   const on = Boolean(activePkg.exposedProtocols[card.id]);
                   const busy = toggling === `${activePkg.id}:${card.id}`;
                   return (
-                    <label key={card.id} className={`protocol-card ${on ? "enabled" : ""}`}>
-                      <div className="row spread">
-                        <div className="row">
-                          <span className={`node-icon ${card.tone}`}><Icon size={18} /></span>
-                          <div>
-                            <strong>{card.title}</strong>
-                            <Badge tone={on ? "mint" : ""}>{on ? "已开启" : card.badge}</Badge>
-                          </div>
-                        </div>
+                    <label key={card.id} className={`protocol-card ${on ? "enabled" : ""} ${busy ? "busy" : ""}`} title={card.summary}>
+                      <div className="protocol-card-top">
+                        <span className={`node-icon ${card.tone}`}><Icon size={17} /></span>
                         <input
                           type="checkbox"
                           role="switch"
@@ -777,7 +1173,8 @@ export function ConnectHomeView({
                           onChange={() => void toggleProtocol(activePkg, card.id)}
                         />
                       </div>
-                      <p className="muted">{card.summary}</p>
+                      <strong>{card.title}</strong>
+                      <small>{on ? "已开启" : card.badge}</small>
                     </label>
                   );
                 })}
@@ -787,43 +1184,83 @@ export function ConnectHomeView({
 
               <div className="cap-preview-box">
                 <div className="row spread wrap">
-                  <div>
-                    <strong>已识别的可调用能力（{activePkg.capabilities.length} 项）</strong>
-                    <small className="muted block">Agent 接入后即可自由调用以下每一项能力，也可以现在直接试跑。</small>
-                  </div>
-                  <div className="row wrap">
-                    <button type="button" className="button compact" onClick={() => openPackage({ packageId: activePkg.id, kind: "inspect" })}>查看全部能力</button>
-                    <button type="button" className="button compact" onClick={() => openPackage({ packageId: activePkg.id, kind: "edit" })}>精修 / 编排流水线</button>
+                  <strong>可调用能力 · {activePkg.capabilities.length}</strong>
+                  <div className="row">
+                    <button type="button" className="button quiet compact" onClick={() => openPackage({ packageId: activePkg.id, kind: "inspect" })}>查看全部</button>
+                    <button type="button" className="button quiet compact" onClick={() => openPackage({ packageId: activePkg.id, kind: "edit" })}>精修 / 编排</button>
                   </div>
                 </div>
                 <div className="cap-preview-list">
-                  {activePkg.capabilities.slice(0, 6).map(cap => (
+                  {activePkg.capabilities.slice(0, 5).map(cap => (
                     <div className="cap-preview-row" key={cap.id}>
                       <div className="cap-preview-info">
                         <strong>{cap.name}</strong>
                         <small className="muted">{cap.description || cap.id}</small>
                       </div>
-                      <div className="row">
-                        <Badge tone={safetyTone[cap.safetyLevel]}>{safetyLabels[cap.safetyLevel]}</Badge>
-                        <DriverBadge driver={cap.binding.type} />
-                        <button type="button" className="button compact" onClick={() => play(activePkg.id, cap.id)}>
-                          <FlaskConical size={13} />试运行
-                        </button>
-                      </div>
+                      <Badge tone={safetyTone[cap.safetyLevel]}>{safetyLabels[cap.safetyLevel]}</Badge>
+                      <button type="button" className="button quiet compact" title="在线试运行" onClick={() => play(activePkg.id, cap.id)}>
+                        <FlaskConical size={13} />试运行
+                      </button>
                     </div>
                   ))}
-                  {activePkg.capabilities.length > 6 && (
-                    <button type="button" className="button quiet compact" onClick={() => openPackage({ packageId: activePkg.id, kind: "inspect" })}>
-                      展开其余 {activePkg.capabilities.length - 6} 项能力 <ChevronDown size={14} />
+                  {activePkg.capabilities.length > 5 && (
+                    <button type="button" className="button quiet compact more-link" onClick={() => openPackage({ packageId: activePkg.id, kind: "inspect" })}>
+                      还有 {activePkg.capabilities.length - 5} 项能力 <ChevronDown size={14} />
                     </button>
                   )}
                 </div>
               </div>
 
+              {(activePkg.targetApp?.bundleId || activePkg.capabilities.some(c => c.binding.type === "os-ax")) && (
+                <Disclosure icon={ScanLine} title="原生实时操控台" hint={`无需 AI，直接控制「${activePkg.name}」`}>
+                  <div className="row wrap">
+                    <button type="button" className="button compact" disabled={ncBusy} onClick={() => void runDeckAction("verify")}>验证实控</button>
+                    <button type="button" className="button compact" disabled={ncBusy} onClick={() => void runDeckAction("menus")}>读取菜单栏</button>
+                    <button type="button" className="button compact" disabled={ncBusy} onClick={() => void runDeckAction("read")}>读取窗口文本</button>
+                    <button type="button" className="button compact" disabled={ncBusy} onClick={() => void runDeckAction("ui")}>扫描界面控件</button>
+                    {ncBusy && <LoaderCircle size={15} className="spin" />}
+                  </div>
+                  <div className="row wrap">
+                    <input className="compact-input flex-1" value={ncGoal} onChange={e => setNcGoal(e.target.value)}
+                      placeholder="本地指令，如：点击 Save 然后 点击菜单 File > New 然后 读取窗口文本" spellCheck={false} />
+                    <button type="button" className="button primary compact" disabled={ncBusy || !ncGoal.trim()} onClick={() => void runDeckAction("run", { goal: ncGoal.trim() })}>
+                      执行
+                    </button>
+                  </div>
+                  <div className="deck-grid">
+                    <div className="row">
+                      <input className="compact-input" value={ncClickText} onChange={e => setNcClickText(e.target.value)} placeholder="按文本点按钮（如 Save）" spellCheck={false} />
+                      <button type="button" className="button compact" disabled={ncBusy || !ncClickText.trim()} onClick={() => void runDeckAction("click", { query: ncClickText.trim() })}>点击</button>
+                    </div>
+                    <div className="row">
+                      <input className="compact-input" value={ncShortcut} onChange={e => setNcShortcut(e.target.value)} placeholder="快捷键（如 cmd+n）" spellCheck={false} />
+                      <button type="button" className="button compact" disabled={ncBusy || !ncShortcut.trim()} onClick={() => void runDeckAction("key", { value: ncShortcut.trim() })}>发送</button>
+                    </div>
+                    <div className="row">
+                      <input className="compact-input" value={ncFillQuery} onChange={e => setNcFillQuery(e.target.value)} placeholder="输入框标签/ID" spellCheck={false} />
+                      <input className="compact-input" value={ncFillValue} onChange={e => setNcFillValue(e.target.value)} placeholder="输入内容" spellCheck={false} />
+                      <button type="button" className="button compact" disabled={ncBusy || !ncFillQuery.trim() || !ncFillValue} onClick={() => void runDeckAction("fill", { query: ncFillQuery.trim(), value: ncFillValue })}>填写</button>
+                    </div>
+                  </div>
+                  {ncMenus.length > 0 && (
+                    <div className="row wrap">
+                      {ncMenus.filter(m => m.enabled).slice(0, 24).map(m => (
+                        <button key={m.path} type="button" className="chip" disabled={ncBusy}
+                          onClick={() => void runDeckAction("menu", { value: m.path })} title={m.shortcut ? `${m.path} (${m.shortcut})` : m.path}>
+                          {m.path}{m.shortcut ? ` · ${m.shortcut}` : ""}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {ncError && <p className="error" role="alert">{ncError}</p>}
+                  {ncResult && <pre className="code-preview">{json(ncResult.data)}</pre>}
+                </Disclosure>
+              )}
+
               <div className="stage-footer">
-                <button type="button" className="button" onClick={() => setStep(1)}>← 继续添加其他应用</button>
+                <button type="button" className="button quiet" onClick={() => setStep(1)}><ArrowLeft size={15} />添加其他应用</button>
                 <button type="button" className="button primary" onClick={() => setStep(3)}>
-                  下一步：接入到我的 Agent <ArrowRight size={16} />
+                  下一步：接入 Agent <ArrowRight size={16} />
                 </button>
               </div>
             </div>
@@ -833,15 +1270,15 @@ export function ConnectHomeView({
 
       {/* ==================== STEP 3: CONNECT AGENT ==================== */}
       {step === 3 && (
-        <section className="surface wizard-stage" aria-label="第三步：接入你的 Agent">
-          <header className="stage-head">
-            <div>
+        <section className="surface stage-card" aria-label="第三步：接入你的 Agent">
+          <header className="stage-card-head">
+            <div className="stage-card-title">
               <h2>第三步：选择你的 Agent，一键复制或写入配置</h2>
               <p className="muted">点选你平时使用的智能体客户端，复制下方配置即可让它自由调用已连接应用的所有能力。</p>
             </div>
-            <div className="segments narrow" aria-label="接入范围">
+            <div className="segments" aria-label="接入范围">
               <button type="button" className={configScope === "all" ? "selected" : ""} aria-pressed={configScope === "all"} onClick={() => setConfigScope("all")}>
-                全部已连应用（推荐）
+                全部应用
               </button>
               <button type="button" className={configScope === "package" ? "selected" : ""} aria-pressed={configScope === "package"} disabled={!activePkg} onClick={() => setConfigScope("package")}>
                 仅 {activePkg?.name ?? "当前应用"}
@@ -850,12 +1287,12 @@ export function ConnectHomeView({
           </header>
 
           {!studio.packages.length ? (
-            <div className="stage-body empty-stage">
-              <p className="muted">还没有已连接的应用，先去第 1 步接入至少一个软件吧。</p>
-              <button type="button" className="button primary" onClick={() => setStep(1)}>前往第 1 步</button>
+            <div className="stage-card-body empty-stage">
+              <p className="muted">还没有已连接的应用，先在第 1 步接入一个吧。</p>
+              <button type="button" className="button primary" onClick={() => setStep(1)}>去选择应用</button>
             </div>
           ) : (
-            <div className="stage-body form">
+            <div className="stage-card-body">
               <div className="agent-picker-grid" role="group" aria-label="选择目标 Agent">
                 {agentTargets.map(item => (
                   <button
@@ -866,100 +1303,74 @@ export function ConnectHomeView({
                     onClick={() => setAgent(item.id)}
                   >
                     <span className="agent-pick-icon"><img className="agent-icon" src={`/agents/${item.icon}.svg`} width={20} height={20} alt="" /></span>
-                    <span>
-                      <strong>{item.label}</strong>
-                      <small>{item.protocol === "openapi" ? "OpenAPI" : item.protocol.toUpperCase()}</small>
-                    </span>
+                    <strong>{item.label}</strong>
+                    <small>{protocolLabel(item.protocol)}</small>
                   </button>
                 ))}
               </div>
 
-              <div className="agent-guide-bar">
-                <p className="muted"><strong>怎么用：</strong>{activeAgent.guide}</p>
-                {isMcpAgent && (
-                  <div className="segments narrow" aria-label="MCP 连接方式">
-                    <button type="button" className={mcpTransport === "stdio" ? "selected" : ""} aria-pressed={mcpTransport === "stdio"} onClick={() => setMcpTransport("stdio")}>stdio（即插即用）</button>
-                    <button type="button" className={mcpTransport === "http" ? "selected" : ""} aria-pressed={mcpTransport === "http"} onClick={() => setMcpTransport("http")}>HTTP 实时网关</button>
+              <div className="config-output-box">
+                <div className="config-output-head">
+                  <p><strong>怎么用：</strong>{activeAgent.guide}</p>
+                  {isMcpAgent && (
+                    <div className="segments" aria-label="MCP 连接方式">
+                      <button type="button" className={mcpTransport === "stdio" ? "selected" : ""} aria-pressed={mcpTransport === "stdio"} onClick={() => setMcpTransport("stdio")}>stdio</button>
+                      <button type="button" className={mcpTransport === "http" ? "selected" : ""} aria-pressed={mcpTransport === "http"} onClick={() => setMcpTransport("http")}>HTTP</button>
+                    </div>
+                  )}
+                </div>
+
+                {configError && <p className="error" role="alert">{configError}</p>}
+
+                {!configs && !configError ? (
+                  <p className="row muted"><LoaderCircle size={15} className="spin" />正在生成接入配置…</p>
+                ) : agentConfigText ? (
+                  <div className="code-card">
+                    <div className="code-card-head">
+                      <span className="mono">{activeAgent.label} · {configScope === "all" ? `${studio.packages.length} 个应用` : activePkg?.name}</span>
+                      <CopyButton key={`${agent}:${mcpTransport}:${configScope}:${activePkg?.id}`} value={agentConfigText} label="复制配置" className="button primary compact" />
+                    </div>
+                    <pre className="code-preview">{agentConfigText}</pre>
+                  </div>
+                ) : (
+                  <div className="wizard-warning-box">
+                    <p>当前应用尚未开启 <strong>{protocolLabel(activeAgent.protocol)}</strong> 协议。</p>
+                    {activePkg && (
+                      <button type="button" className="button primary compact" onClick={() => void toggleProtocol(activePkg, activeAgent.protocol)}>
+                        一键开启 {protocolLabel(activeAgent.protocol)}
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
 
-              {configError && <p className="error" role="alert">{configError}</p>}
-
-              {!configs && !configError ? (
-                <p className="row muted"><LoaderCircle size={15} className="spin" />正在生成接入配置…</p>
-              ) : agentConfigText ? (
-                <div className="config-output-box">
-                  <div className="row spread wrap">
-                    <span className="muted mono">{activeAgent.label} · {configScope === "all" ? `聚合网关（${studio.packages.length} 个应用）` : activePkg?.name}</span>
-                    <CopyButton key={`${agent}:${mcpTransport}:${configScope}:${activePkg?.id}`} value={agentConfigText} label="一键复制配置" />
+              {configs?.controlMcp && (
+                <Disclosure icon={Plug2} title="主控 MCP 配置" hint="让 Agent 自主发现、转换并操控任意软件">
+                  <div className="code-card">
+                    <div className="code-card-head">
+                      <span className="mono">ec mcp · stdio</span>
+                      <CopyButton value={json(configs.controlMcp.stdio)} label="复制" className="button compact" />
+                    </div>
+                    <pre className="code-preview">{json(configs.controlMcp.stdio)}</pre>
                   </div>
-                  <pre className="code-preview">{agentConfigText}</pre>
-                </div>
-              ) : (
-                <div className="wizard-warning-box">
-                  <p className="warning">
-                    当前应用尚未开启 <strong>{activeAgent.protocol === "openapi" ? "OpenAPI" : activeAgent.protocol.toUpperCase()}</strong> 协议出口。
-                  </p>
-                  {activePkg && (
-                    <button
-                      type="button"
-                      className="button primary compact"
-                      onClick={() => void toggleProtocol(activePkg, activeAgent.protocol)}
-                    >
-                      立即为「{activePkg.name}」开启 {activeAgent.protocol === "openapi" ? "OpenAPI" : activeAgent.protocol.toUpperCase()}
-                    </button>
-                  )}
-                </div>
+                </Disclosure>
               )}
 
               <div className="stage-footer">
                 <div className="row wrap">
                   <button type="button" className="button" onClick={openHostLinker}>
-                    <FolderOpen size={15} />自动写入到项目宿主目录（Antigravity / Cursor / Claude / Zed）
+                    <FolderOpen size={15} />写入项目配置
                   </button>
                   {activePkg?.capabilities[0] && (
-                    <button type="button" className="button" onClick={() => play(activePkg.id, activePkg.capabilities[0].id)}>
-                      <FlaskConical size={15} />在线试调一个能力
+                    <button type="button" className="button quiet" onClick={() => play(activePkg.id, activePkg.capabilities[0].id)}>
+                      <FlaskConical size={15} />试调一个能力
                     </button>
                   )}
                 </div>
-                <button type="button" className="button quiet" onClick={goPackages}>管理全部连接包 →</button>
+                <button type="button" className="button quiet" onClick={goPackages}>管理全部连接 <ArrowRight size={15} /></button>
               </div>
             </div>
           )}
-        </section>
-      )}
-
-      {/* ==================== CONNECTED APPS STRIP ==================== */}
-      {studio.packages.length > 0 && (
-        <section className="connected-strip" aria-label="已连接应用速览">
-          <header className="row spread wrap">
-            <div className="section-title"><Boxes size={17} /><h2>已连接的应用（{studio.packages.length}）</h2></div>
-            <button type="button" className="button quiet compact" onClick={goPackages}>查看全部与高级工具 <ArrowRight size={14} /></button>
-          </header>
-          <div className="connected-row-list">
-            {studio.packages.slice(0, 6).map(pkg => {
-              const meta = sourceMeta[pkg.sourceType];
-              const Icon = meta.icon;
-              const enabledProtocols = protocols.filter(p => Boolean(pkg.exposedProtocols[p]));
-              return (
-                <article className={`surface connected-item ${selectedPkgId === pkg.id ? "focused" : ""}`} key={pkg.id}>
-                  <div className="row">
-                    <span className={`node-icon ${meta.tone}`}><Icon size={17} /></span>
-                    <div className="connected-copy">
-                      <strong>{pkg.name}</strong>
-                      <small className="muted">{pkg.capabilities.length} 项能力 · {enabledProtocols.length ? enabledProtocols.map(p => p === "openapi" ? "OpenAPI" : p.toUpperCase()).join(" / ") : "尚未开启协议"}</small>
-                    </div>
-                  </div>
-                  <div className="row wrap">
-                    <button type="button" className="button compact" onClick={() => { setSelectedPkgId(pkg.id); setStep(2); }}>转换协议</button>
-                    <button type="button" className="button primary compact" onClick={() => { setSelectedPkgId(pkg.id); setConfigScope("package"); setStep(3); }}><Link2 size={14} />接入 Agent</button>
-                  </div>
-                </article>
-              );
-            })}
-          </div>
         </section>
       )}
     </div>

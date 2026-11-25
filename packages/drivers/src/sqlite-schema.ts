@@ -40,9 +40,11 @@ export function inspectSqliteDatabase(dbPath: string): SqliteSchemaReport {
 }
 
 export const sqlitePageInput: JsonSchema = {
-  type: "object", properties: { limit: { type: "integer", minimum: 1, maximum: 500 },
-    offset: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER } },
-  required: ["limit", "offset"], additionalProperties: false,
+  type: "object", properties: {
+    limit: { type: "integer", minimum: 1, maximum: 500, default: 50 },
+    offset: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER, default: 0 },
+  },
+  required: [], additionalProperties: false,
 };
 
 export function sqliteTableCapabilities(schema: SqliteSchemaReport, reservedIds: readonly string[] = []): Capability[] {

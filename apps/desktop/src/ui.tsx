@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { AppWindow, Binary, Boxes, Cable, Check, Copy, Database, FileJson2, Fingerprint, Plug2, Terminal, Workflow, X, type LucideIcon } from "lucide-react";
+import { AppWindow, Binary, Boxes, Cable, Check, ChevronDown, Copy, Database, FileJson2, Fingerprint, LoaderCircle, Plug2, Terminal, Workflow, X, type LucideIcon } from "lucide-react";
 import type { PackageHealthStatus } from "@everything-connect/deconstructor";
 import type { ConnectPackage, DriverBinding, Evidence, SafetyLevel } from "@everything-connect/ir";
 import { copyText, message } from "./api.js";
@@ -10,6 +10,12 @@ export const sourceMeta: Record<ConnectPackage["sourceType"], { label: string; i
   acp: { label: "ACP 智能体", icon: Cable, tone: "violet" },
   "deconstructed-app": { label: "macOS 应用", icon: AppWindow, tone: "amber" },
   openapi: { label: "OpenAPI 规范", icon: FileJson2, tone: "cyan" },
+  graphql: { label: "GraphQL 规范", icon: FileJson2, tone: "violet" },
+  protobuf: { label: "Protobuf RPC", icon: Binary, tone: "cyan" },
+  asyncapi: { label: "AsyncAPI / RPC", icon: Cable, tone: "mint" },
+  archive: { label: "归档解包目标", icon: Boxes, tone: "amber" },
+  project: { label: "源码工程目录", icon: Workflow, tone: "cyan" },
+  vm: { label: "虚拟机 (UTM)", icon: Boxes, tone: "violet" },
   custom: { label: "自定义连接包", icon: Boxes, tone: "violet" },
 };
 export const protocols = ["cli", "mcp", "acp", "openapi"] as const;
@@ -24,6 +30,8 @@ export function Badge({ children, tone = "", dot = false }: { children: ReactNod
 export function DriverBadge({ driver }: { driver: DriverBinding["type"] }) {
   if (driver === "sqlite") return <Badge tone="mint"><Database size={13} />SQLite</Badge>;
   if (driver === "plist") return <Badge tone="cyan">Plist</Badge>;
+  if (driver === "jsonl") return <Badge tone="cyan">JSONL</Badge>;
+  if (driver === "pty") return <Badge tone="amber">PTY</Badge>;
   if (driver === "l4-hook") return <Badge tone="amber"><Binary size={13} />L4 Hook</Badge>;
   if (driver === "pipeline") return <Badge tone="violet"><Workflow size={13} />流水线</Badge>;
   return <Badge>{driver}</Badge>;
@@ -49,6 +57,16 @@ export function VerifyBadge({ status }: { status: "passed" | "partial" | "failed
 
 export function PageHead({ index, title, eyebrow, actions }: { index: string; title: string; eyebrow: string; actions?: ReactNode }) {
   return <div className="page-head"><div><div className="eyebrow"><span>{index}</span><i />{eyebrow}</div><h1>{title}</h1></div>{actions && <div className="head-actions">{actions}</div>}</div>;
+}
+
+/** Collapsible secondary content; closed by default so each view only shows what is needed now. */
+export function Disclosure({ title, hint, icon: Icon, children, defaultOpen = false, plain = false, className = "" }: {
+  title: ReactNode; hint?: ReactNode; icon?: LucideIcon; children: ReactNode; defaultOpen?: boolean; plain?: boolean; className?: string;
+}) {
+  return <details className={`disclosure ${plain ? "plain" : ""} ${className}`} open={defaultOpen || undefined}>
+    <summary>{Icon && <Icon size={15} />}<span>{title}</span>{hint && <small>{hint}</small>}<ChevronDown size={15} className="disclosure-chevron" /></summary>
+    <div className="disclosure-body">{children}</div>
+  </details>;
 }
 
 export function Empty({ icon: Icon = Boxes, title, children }: { icon?: LucideIcon; title: string; children?: ReactNode }) {
@@ -89,4 +107,33 @@ export function EvidenceList({ evidence }: { evidence: readonly Evidence[] }) {
     <dl><dt>来源</dt><dd>{item.source}</dd><dt>定位</dt><dd>{item.locator}</dd>{item.verifiedAt && <><dt>核验时间</dt><dd>{item.verifiedAt}</dd></>}</dl>
     {item.notes && <p className="muted">{item.notes}</p>}
   </li>)}</ul>;
+}
+
+export type MenuItem = { id: string; label: ReactNode; icon?: LucideIcon; hint?: ReactNode; disabled?: boolean; busy?: boolean; onSelect: () => void };
+
+/** Compact overflow menu: rarely used actions stay out of sight until asked for. */
+export function PopoverMenu({ label, icon: Icon, items, align = "end", className = "button compact quiet", title }: {
+  label?: ReactNode; icon?: LucideIcon; items: readonly MenuItem[]; align?: "start" | "end"; className?: string; title?: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onPointer = (event: PointerEvent) => { if (!root.current?.contains(event.target as Node)) setOpen(false); };
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") setOpen(false); };
+    document.addEventListener("pointerdown", onPointer);
+    document.addEventListener("keydown", onKey);
+    return () => { document.removeEventListener("pointerdown", onPointer); document.removeEventListener("keydown", onKey); };
+  }, [open]);
+  return <div className="popover-menu" ref={root}>
+    <button type="button" className={className} aria-haspopup="menu" aria-expanded={open} title={title} aria-label={title}
+      onClick={() => setOpen(value => !value)}>{Icon && <Icon size={15} />}{label}</button>
+    {open && <div className={`popover-menu-list ${align}`} role="menu">
+      {items.map(({ id, label: itemLabel, icon: ItemIcon, hint, disabled, busy, onSelect }) =>
+        <button type="button" role="menuitem" key={id} disabled={disabled || busy} onClick={() => { setOpen(false); onSelect(); }}>
+          {busy ? <LoaderCircle size={15} className="spin" /> : ItemIcon ? <ItemIcon size={15} /> : <span />}
+          <span>{itemLabel}{hint && <small>{hint}</small>}</span>
+        </button>)}
+    </div>}
+  </div>;
 }

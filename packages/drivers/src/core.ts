@@ -1,23 +1,42 @@
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { errorMessage, type ConnectPackage, type Evidence } from "@everything-connect/ir";
 
 export interface DriverExecutionContext {
   dryRun?: boolean;
   cwd?: string;
   axProbeBinaryPath?: string;
+  visionOcrBinaryPath?: string;
   sessionPool?: DriverSessionManager;
   timeoutMs?: number;
   signal?: AbortSignal;
   resolvePackage?: (packageId: string) => ConnectPackage | undefined;
+  bypassCache?: boolean;
 }
+
+export type DriverErrorKind =
+  | "validation_error"
+  | "timeout"
+  | "cancelled"
+  | "permission_denied"
+  | "spawn_error"
+  | "exit_nonzero"
+  | "output_limit"
+  | "malformed_output"
+  | "http_error"
+  | "job_failed"
+  | "job_unknown"
+  | "target_unreachable"
+  | "driver_error";
 
 export interface DriverExecutionResult {
   ok: boolean;
   output: unknown;
   rawText?: string;
   exitCode?: number;
+  errorKind?: DriverErrorKind;
   durationMs: number;
   dryRun?: boolean;
+  cacheHit?: boolean;
   evidenceUsed?: Evidence[];
   error?: string;
 }
@@ -45,39 +64,154 @@ export function parseOutput(text: string): unknown {
   try { return JSON.parse(text); } catch { return text; }
 }
 
+const secretTokenPattern = /(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi;
+export function redactDiagnostic(text: string, maxChars = 2000): string {
+  return text.replace(secretTokenPattern, "$1[REDACTED]").trim().slice(0, maxChars);
+}
+
+export function killProcessGroupSafe(pid: number | undefined, sig: NodeJS.Signals = "SIGKILL"): void {
+  if (!pid || pid <= 1) return;
+  if (process.platform === "win32") {
+    try {
+      const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+        shell: false,
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      killer.once("error", () => undefined);
+      killer.unref();
+    } catch { /* Fall back to direct PID kill below. */ }
+    try { process.kill(pid, sig); } catch { /* Already exited. */ }
+    return;
+  }
+  try { process.kill(-pid, sig); return; } catch { /* Fall back to direct PID kill if not group leader. */ }
+  try { process.kill(pid, sig); } catch { /* Already exited. */ }
+}
+
 export function runFile(binary: string, args: readonly string[], options: DriverExecutionContext & {
   env?: NodeJS.ProcessEnv; maxBuffer?: number; includeStderr?: boolean; stdin?: string;
 } = {}): Promise<DriverOutcome> {
-  const signal = deadline(options);
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT;
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
   signal.throwIfAborted();
+
+  const maxBytes = options.maxBuffer ?? MAX_OUTPUT_BYTES;
+  const useProcessGroup = process.platform !== "win32";
+
   return new Promise(resolve => {
     let stdinError: string | undefined;
-    const abort = () => {
-      child.kill("SIGKILL");
+    let overflowError: string | undefined;
+    let spawnErr: Error | undefined;
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+    let outBytes = 0;
+    let errBytes = 0;
+    let settled = false;
+
+    const child = spawn(binary, [...args], {
+      shell: false,
+      cwd: options.cwd,
+      env: options.env,
+      detached: useProcessGroup,
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
+
+    const terminate = () => {
+      killProcessGroupSafe(child.pid, "SIGKILL");
+      try { child.kill("SIGKILL"); } catch { /* Ignore */ }
       child.stdout?.destroy();
       child.stderr?.destroy();
     };
-    const child = execFile(binary, [...args], {
-      shell: false, cwd: options.cwd, env: options.env, encoding: "utf8",
-      killSignal: "SIGKILL", maxBuffer: options.maxBuffer ?? MAX_OUTPUT_BYTES, windowsHide: true,
-    }, (error, stdout, stderr) => {
-      signal.removeEventListener("abort", abort);
+
+    const finish = (outcome: DriverOutcome) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", onAbort);
+      resolve(outcome);
+    };
+
+    const onAbort = () => {
+      terminate();
+      const stdout = Buffer.concat(outChunks, outBytes).toString("utf8");
+      const stderr = Buffer.concat(errChunks, errBytes).toString("utf8");
+      const rawText = options.includeStderr ? [stdout, stderr].filter(Boolean).join("\n") : stdout;
+      const isTimeout = timeoutSignal.aborted && !options.signal?.aborted;
+      finish({
+        ok: false,
+        output: parseOutput(rawText),
+        rawText,
+        errorKind: isTimeout ? "timeout" : "cancelled",
+        error: errorMessage(signal.reason),
+      });
+    };
+
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (outBytes + chunk.length > maxBytes) {
+        overflowError = `Subprocess output exceeded ${maxBytes} bytes`;
+        terminate();
+        return;
+      }
+      outChunks.push(chunk);
+      outBytes += chunk.length;
+    });
+
+    child.stderr?.on("data", (chunk: Buffer) => {
+      const limit = options.includeStderr ? maxBytes : Math.min(maxBytes, 64 * 1024);
+      if (errBytes + chunk.length <= limit) {
+        errChunks.push(chunk);
+        errBytes += chunk.length;
+      } else if (options.includeStderr) {
+        overflowError = `Subprocess stderr exceeded ${maxBytes} bytes`;
+        terminate();
+      }
+    });
+
+    child.once("error", error => {
+      spawnErr = error;
+    });
+
+    child.once("close", code => {
+      const stdout = Buffer.concat(outChunks, outBytes).toString("utf8");
+      const stderr = Buffer.concat(errChunks, errBytes).toString("utf8");
       const rawText = options.includeStderr ? [stdout, stderr].filter(Boolean).join("\n") : stdout;
       const output = parseOutput(rawText);
-      if (signal.aborted || stdinError) return resolve({ ok: false, output, rawText,
-        error: signal.aborted ? errorMessage(signal.reason) : stdinError });
-      if (!error) return resolve({ ok: true, output, rawText, exitCode: 0 });
-      const code = error.code;
-      resolve({ ok: false, output, rawText,
-        exitCode: typeof code === "number" ? code : undefined,
-        error: stderr.trim().slice(0, 2000) || (code ? binary + " failed (" + code + ")" : binary + " failed"),
-      });
+
+      if (overflowError) {
+        finish({ ok: false, output, rawText, errorKind: "output_limit", error: overflowError });
+        return;
+      }
+      if (signal.aborted) {
+        const isTimeout = timeoutSignal.aborted && !options.signal?.aborted;
+        finish({ ok: false, output, rawText, errorKind: isTimeout ? "timeout" : "cancelled", error: errorMessage(signal.reason) });
+        return;
+      }
+      if (stdinError) {
+        finish({ ok: false, output, rawText, errorKind: "driver_error", error: stdinError });
+        return;
+      }
+      if (spawnErr) {
+        finish({ ok: false, output: null, rawText, errorKind: "spawn_error", error: errorMessage(spawnErr) });
+        return;
+      }
+      if (code === 0) {
+        finish({ ok: true, output, rawText, exitCode: 0 });
+        return;
+      }
+      const diag = redactDiagnostic(stderr) || (code !== null ? `${binary} failed (${code})` : `${binary} failed`);
+      const errorKind: DriverErrorKind = /PERMISSION_DENIED|AX_SECURE_FIELD_BLOCKED|SCREEN_CAPTURE_DENIED/i.test(diag)
+        ? "permission_denied" : "exit_nonzero";
+      finish({ ok: false, output, rawText, exitCode: code ?? undefined, errorKind, error: diag });
     });
-    // Wait for child exit before callers remove resources used by the subprocess.
-    signal.addEventListener("abort", abort, { once: true });
+
     if (options.stdin !== undefined) {
       child.stdin?.on("error", error => { stdinError = "Could not write subprocess input: " + errorMessage(error); });
       child.stdin?.end(options.stdin);
+    } else {
+      child.stdin?.end();
     }
   });
 }
@@ -156,7 +290,7 @@ export async function withSession<T extends DriverSession, R>(
 export async function responseText(response: Response, limit = MAX_OUTPUT_BYTES): Promise<string> {
   const reader = response.body?.getReader();
   if (!reader) return "";
-  const decoder = new TextDecoder();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
   let bytes = 0;
   let text = "";
   try {

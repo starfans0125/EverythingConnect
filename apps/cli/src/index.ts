@@ -3,12 +3,14 @@ import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { delimiter, isAbsolute, resolve } from "node:path";
 import { Argument, Command, InvalidArgumentError, Option } from "commander";
+import { verifyStandaloneToolkit } from "@everything-connect/codegen";
 import {
-  DaemonClient, EverythingConnectDaemon, fingerprintCapability, hostLinkTargets, type DestructivePolicy, type ExportRequest,
-  type HostLinksRequest, type IngestRequest, type ProtocolExposure,
+  conversionProfiles, DaemonClient, EverythingConnectControlMcpServer, EverythingConnectDaemon, fingerprintCapability,
+  hostLinkTargets, type ControlToolMode, type DestructivePolicy, type ExportRequest, type HostLinksRequest, type IngestRequest,
+  type NativeControlRequest, type ProtocolExposure,
 } from "@everything-connect/daemon";
 import { startSelfHostMcpServer } from "@everything-connect/deconstructor/self-host-mcp";
-import { errorMessage, parseConnectPackage, type ConnectPackage } from "@everything-connect/ir";
+import { compileConnectPackage, errorMessage, parseConnectPackage, serializeConnectPackage, type ConnectPackage } from "@everything-connect/ir";
 import { AcpGatewayAgent, McpGatewayServer, OpenApiGatewayServer, parseFlagArguments, parseJsonObject, startMcpStdioBridge } from "@everything-connect/transpilers";
 import { completionScript, completionShells, type CompletionShell } from "./completion.js";
 
@@ -18,6 +20,10 @@ const bundledLauncher = process.versions.electron && process.env.ECONNECT_BUNDLE
 const cliLaunch = bundledLauncher && isAbsolute(bundledLauncher)
   ? { command: bundledLauncher } : { command: process.execPath, args: [resolve(process.argv[1])] };
 const output = (value: string) => { process.stdout.write(value.endsWith("\n") ? value : value + "\n"); };
+process.stdout.on("error", (err: NodeJS.ErrnoException) => {
+  if (err?.code === "EPIPE") process.exit(0);
+  throw err;
+});
 const json = (value: unknown) => output(JSON.stringify(value, null, 2) ?? "null");
 const formatProtocols = (pkg: ConnectPackage) =>
   (["cli", "mcp", "acp", ...(pkg.exposedProtocols.openapi === undefined ? [] : ["openapi"] as const)] as const)
@@ -88,6 +94,255 @@ ingest.command("openapi <fileOrUrl>").description("Convert an OpenAPI JSON or YA
   .option("--base-url <url>", "Override the API server base URL").addOption(idOption()).addOption(saveOption())
   .action((source: string, options: { baseUrl?: string; id?: string; save?: boolean }) =>
     ingestResult({ kind: "openapi", fileOrUrl: fileOrUrl(source), baseUrl: options.baseUrl, id: options.id, register: options.save, cwd }));
+
+program.command("convert <target>").description("Auto-detect and convert any software (.app, CLI, OpenAPI/Swagger, MCP, SQLite, Plist, ASAR) into ConnectIR — works standalone with zero AI")
+  .addOption(idOption())
+  .option("--name <name>", "Override the package display name")
+  .option("--base-url <url>", "Override base URL for OpenAPI/Swagger targets")
+  .option("--cdp-port <port>", "Probe a running Electron/Chromium CDP port", integer("CDP port", 1, 65535))
+  .option("--pid <pid>", "Select a running process", integer("PID", 1, 2 ** 31 - 1))
+  .option("--sqlite <dbPaths...>", "Attach additional SQLite databases")
+  .option("--plist <plistPaths...>", "Attach additional property lists")
+  .option("--protocols <list>", "Comma-separated protocols to enable (cli,mcp,acp,openapi)")
+  .addOption(new Option("--profile <profile>", "Filter capabilities for a target requirement profile").choices([...conversionProfiles]))
+  .option("--goal <instruction>", "Deterministic requirement/goal (CN/EN) to prioritize matching capabilities and compile a native multi-step workflow without AI")
+  .option("--launch", "Launch the target macOS .app if not running so live menus and UI controls are captured")
+  .option("--attach-cdp", "When launching an Electron .app, attach a local loopback CDP debugging port")
+  .option("--verify-native", "Run live read-only native OS control readiness verification")
+  .option("--export-out <dir>", "Also export a standalone runnable bundle to this directory")
+  .addOption(new Option("--export-target <target>", "Standalone export target").choices(["cli", "mcp", "acp", "openapi", "all"]))
+  .option("--no-infer-safety", "Keep conservative destructive safety level on discovered CLI commands")
+  .option("--no-verify", "Skip dry-run contract verification")
+  .addOption(saveOption())
+  .option("--replace", "Replace an existing package when saving")
+  .option("--json", "Print full conversion report as JSON")
+  .action((target: string, options: {
+    id?: string; name?: string; baseUrl?: string; cdpPort?: number; pid?: number; sqlite?: string[]; plist?: string[];
+    protocols?: string; profile?: (typeof conversionProfiles)[number]; goal?: string; launch?: boolean; attachCdp?: boolean;
+    verifyNative?: boolean; exportOut?: string; exportTarget?: ExportRequest["target"];
+    inferSafety: boolean; verify: boolean; save?: boolean; replace?: boolean; json?: boolean;
+  }) => useClient(async client => {
+    let exposeProtocols: ProtocolExposure | undefined;
+    if (options.protocols !== undefined) {
+      const enabled = new Set(options.protocols.split(",").map(s => s.trim().toLowerCase()).filter(Boolean));
+      for (const item of enabled) {
+        if (!["cli", "mcp", "acp", "openapi"].includes(item)) throw new InvalidArgumentError("Unknown protocol: " + item);
+      }
+      exposeProtocols = { cli: enabled.has("cli"), mcp: enabled.has("mcp"), acp: enabled.has("acp"), openapi: enabled.has("openapi") };
+    }
+    const result = await client.convert({
+      target, id: options.id, name: options.name, baseUrl: options.baseUrl, cdpPort: options.cdpPort, pid: options.pid,
+      sqlitePaths: options.sqlite?.map(p => resolve(p)), plistPaths: options.plist?.map(p => resolve(p)),
+      exposeProtocols, profile: options.profile, goal: options.goal, launchIfNeeded: options.launch, attachCdp: options.attachCdp,
+      verifyNative: options.verifyNative, exportOutDir: options.exportOut && resolve(options.exportOut), exportTarget: options.exportTarget,
+      inferSafety: options.inferSafety, verify: options.verify,
+      register: options.save, replace: options.replace, cwd,
+    });
+    if (options.json) { json(result); return; }
+    output(result.package.name + " [" + result.detectedKind + "]  readiness " + result.fusion.readinessScore + "/100");
+    output("Strategies: " + result.strategies.join(", "));
+    output("Capabilities: " + result.package.capabilities.length + " (" +
+      Object.entries(result.fusion.byDriver).map(([k, v]) => k + ":" + v).join(", ") + ")");
+    if (result.verification) {
+      const { verified, skipped, failed } = result.verification.summary;
+      output("Contracts: " + result.verification.status + " (" + verified + " verified, " + skipped + " skipped, " + failed + " failed)");
+    }
+    if (result.nativeControl) {
+      const nc = result.nativeControl;
+      output("Native control: " + (nc.guaranteedNativeControl ? "VERIFIED" : "NOT READY") +
+        " (menus:" + nc.menuCommandCount + ", ui:" + nc.interactiveElementCount + ", windows:" + nc.windowCount + ")");
+      for (const diag of nc.diagnostics) output("  Note: " + diag);
+    }
+    if (result.goalPlan?.pipelineCapability) {
+      output("Goal workflow: " + result.goalPlan.pipelineCapability.id + " (" + result.goalPlan.steps.length + " deterministic step(s))");
+    }
+    if (result.exported) {
+      output("Exported: " + result.exported.files.length + " files to " + result.exported.outDir);
+    }
+    for (const rec of result.fusion.recommendations) output("  Tip: " + rec);
+    output((options.save ? "Registered " : "Converted ") + result.package.id + "  " + formatProtocols(result.package));
+  }));
+
+program.command("unpack <target>").description("Zero-AI full unpack & conversion workspace: extracts ASAR sources, menus, ConnectIR, SKILL.md, OpenAPI & standalone bundle")
+  .requiredOption("--out <dir>", "Output directory for unpacked artifacts")
+  .addOption(idOption())
+  .option("--name <name>", "Override the package display name")
+  .addOption(new Option("--profile <profile>", "Filter capabilities for a requirement profile").choices([...conversionProfiles]))
+  .option("--goal <instruction>", "Deterministic requirement/goal (CN/EN) to compile into a native workflow")
+  .option("--launch", "Launch target macOS .app if not running to capture live menus and UI controls")
+  .option("--attach-cdp", "When launching an Electron .app, attach loopback CDP debugging")
+  .option("--no-asar", "Skip extracting Electron .asar files to disk")
+  .option("--asar-filter <text>", "Only unpack ASAR members matching substring")
+  .option("--no-standalone", "Skip generating standalone executable bundle")
+  .addOption(new Option("--export-target <target>", "Standalone export target").choices(["cli", "mcp", "acp", "openapi", "all"]).default("all"))
+  .option("--no-save", "Do not register the converted package in EverythingConnect")
+  .option("--json", "Print full unpack result as JSON")
+  .action((target: string, options: {
+    out: string; id?: string; name?: string; profile?: (typeof conversionProfiles)[number]; goal?: string;
+    launch?: boolean; attachCdp?: boolean; asar: boolean; asarFilter?: string; standalone: boolean;
+    exportTarget: ExportRequest["target"]; save: boolean; json?: boolean;
+  }) => useClient(async client => {
+    const result = await client.unpack({
+      target, outDir: resolve(options.out), id: options.id, name: options.name, profile: options.profile,
+      goal: options.goal, launchIfNeeded: options.launch, attachCdp: options.attachCdp,
+      extractAsar: options.asar, asarFilter: options.asarFilter, exportStandalone: options.standalone,
+      exportTarget: options.exportTarget, register: options.save, verifyNative: true, cwd,
+    });
+    if (options.json) { json(result); return; }
+    output("Unpacked " + result.conversion.package.name + " -> " + result.outDir);
+    output("Package: " + result.conversion.package.id + " (" + result.conversion.package.capabilities.length + " capabilities)");
+    if (result.unpackedAsars.length) {
+      const files = result.unpackedAsars.reduce((sum, a) => sum + a.extracted.length, 0);
+      output("ASAR extracted: " + files + " file(s) from " + result.unpackedAsars.length + " archive(s)");
+    }
+    if (result.conversion.nativeControl) {
+      const nc = result.conversion.nativeControl;
+      output("Native control: " + (nc.guaranteedNativeControl ? "VERIFIED" : "NOT READY") +
+        " (menus:" + nc.menuCommandCount + ", ui:" + nc.interactiveElementCount + ", windows:" + nc.windowCount + ")");
+    }
+    if (result.standaloneExport) output("Standalone bundle: " + result.standaloneExport.outDir);
+  }));
+
+const controlCmd = program.command("control").description("Zero-AI native macOS app control (menus, buttons, text fields, shortcuts, window text & deterministic workflows)");
+function runNativeControlCli(
+  target: string,
+  action: NativeControlRequest["action"],
+  extra: Partial<NativeControlRequest>,
+  opts: { launch?: boolean; dryRun?: boolean; yes?: boolean; json?: boolean },
+) {
+  return useClient(async client => {
+    const res = await client.nativeControl({
+      target, action, ...extra, launchIfNeeded: opts.launch, dryRun: opts.dryRun, approveDestructive: opts.yes, cwd,
+    });
+    if (opts.json) json(res);
+    else if (!res.ok) process.stderr.write((res.error ?? "Native control failed") + "\n");
+    else json(res.data);
+    if (!res.ok) process.exitCode = 1;
+  });
+}
+const controlOpts = (cmd: Command) => cmd
+  .option("--launch", "Launch the target macOS .app if not running")
+  .option("--dry-run", "Preview without side effects")
+  .option("--yes", "Approve destructive actions")
+  .option("--json", "Print full response JSON");
+
+controlOpts(controlCmd.command("status <target>").description("Verify live native OS control readiness on the target app"))
+  .action((target: string, opts) => runNativeControlCli(target, "verify", {}, opts));
+controlOpts(controlCmd.command("verify <target>").description("Verify live native OS control readiness on the target app"))
+  .action((target: string, opts) => runNativeControlCli(target, "verify", {}, opts));
+controlOpts(controlCmd.command("menus <target>").description("List all live native macOS Menu Bar commands and shortcuts"))
+  .action((target: string, opts) => runNativeControlCli(target, "menus", {}, opts));
+controlOpts(controlCmd.command("ui <target> [query]").description("Snapshot or search live UI controls"))
+  .action((target: string, query: string | undefined, opts) => runNativeControlCli(target, "ui", { query }, opts));
+controlOpts(controlCmd.command("read <target>").description("Read visible text from the active window (excludes password fields)"))
+  .action((target: string, opts) => runNativeControlCli(target, "read", {}, opts));
+controlOpts(controlCmd.command("menu <target> <menuPath>").description("Click a native macOS menu bar item (e.g. 'File > New')"))
+  .action((target: string, menuPath: string, opts) => runNativeControlCli(target, "menu", { value: menuPath }, opts));
+controlOpts(controlCmd.command("click <target> <textOrSelector>").description("Click a UI button/control by visible text, label, id, or AX selector"))
+  .action((target: string, query: string, opts) => runNativeControlCli(target, "click", { query }, opts));
+controlOpts(controlCmd.command("fill <target> <fieldQuery> <text>").description("Focus and fill a non-secure field by label, id, or AX selector"))
+  .action((target: string, query: string, value: string, opts) => runNativeControlCli(target, "fill", { query, value }, opts));
+controlOpts(controlCmd.command("key <target> <combo>").description("Send a native keyboard shortcut (e.g. 'cmd+k', 'return')"))
+  .action((target: string, value: string, opts) => runNativeControlCli(target, "key", { value }, opts));
+controlOpts(controlCmd.command("wait <target> <query>").option("--timeout <ms>", "Wait timeout in ms", integer("Timeout", 100, 30_000), 5000).description("Wait until a UI element or text appears"))
+  .action((target: string, query: string, opts) => runNativeControlCli(target, "wait", { query, timeoutMs: opts.timeout }, opts));
+controlOpts(controlCmd.command("window <target> <operation>").description("List, focus, raise, minimize, or close windows"))
+  .action((target: string, value: string, opts) => runNativeControlCli(target, "window", { value }, opts));
+controlOpts(controlCmd.command("run <target> <instruction>").description("Compile and execute a deterministic CN/EN multi-step native workflow without AI"))
+  .action((target: string, goal: string, opts) => runNativeControlCli(target, "run", { goal }, opts));
+
+const printToolsCatalog = (asJson?: boolean) => useClient(async client => {
+  const catalog = await client.toolkitCatalog();
+  if (asJson) { json(catalog); return; }
+  output("Bundled native tools:");
+  for (const t of catalog.bundled) output("  " + (t.available ? "[OK] " : "[--] ") + t.name + "  " + t.description + (t.path ? " (" + t.path + ")" : ""));
+  output("\nBuilt-in one-click tool packs (enable via `ec tool enable <packId>`):");
+  for (const p of catalog.builtinPacks) output("  " + p.id + "  " + p.name + " — " + p.description);
+  output("\nDetected local compilation & conversion tools:");
+  for (const t of catalog.system) output("  " + (t.available ? "[OK] " : "[--] ") + t.name.padEnd(14) + " " + t.description + (t.path ? " (" + t.path + ")" : ""));
+});
+
+program.command("tools").description("Inspect bundled native binaries, detected local tools, and built-in tool packs")
+  .option("--json", "Print JSON")
+  .action((options: { json?: boolean }) => printToolsCatalog(options.json));
+
+const toolCmd = program.command("tool").description("Built-in ready-to-use compilation, conversion, formatting, and Apple Vision OCR tools");
+toolCmd.command("list").description("List bundled tools, local toolchain, and built-in tool packs")
+  .option("--json", "Print JSON")
+  .action((options: { json?: boolean }) => printToolsCatalog(options.json));
+
+toolCmd.command("enable <packId>").description("Enable and register a built-in tool pack (e.g. macos-vision-ocr, macos-media-converter, macos-dev-binary, macos-system-utils, ec-compiler-suite)")
+  .addOption(idOption()).option("--name <name>", "Override display name").option("--json", "Print JSON")
+  .action((packId: string, options: { id?: string; name?: string; json?: boolean }) => useClient(async client => {
+    const pkg = await client.enableToolkit({ packId, id: options.id, name: options.name, replace: true });
+    if (options.json) json(pkg);
+    else output("Enabled built-in toolkit " + pkg.id + " (" + pkg.capabilities.length + " capabilities)  " + formatProtocols(pkg));
+  }));
+
+toolCmd.command("curl <commandOrFile>").description("Compile cURL command(s) or a .curl file into ConnectIR")
+  .addOption(idOption()).option("--name <name>", "Override display name").addOption(saveOption()).option("--json", "Print JSON")
+  .action((input: string, options: { id?: string; name?: string; save?: boolean; json?: boolean }) => useClient(async client => {
+    const res = await client.runBuiltinTool({ tool: "compile-curl", input, id: options.id, name: options.name, register: options.save, cwd });
+    json(res);
+  }));
+
+toolCmd.command("har <harFile>").description("Compile a browser/Charles/Proxyman .har archive into a secret-stripped ConnectIR package")
+  .addOption(idOption()).option("--name <name>", "Override display name").addOption(saveOption()).option("--json", "Print JSON")
+  .action((file: string, options: { id?: string; name?: string; save?: boolean; json?: boolean }) => useClient(async client => {
+    const res = await client.runBuiltinTool({ tool: "compile-har", file: resolve(file), id: options.id, name: options.name, register: options.save, cwd });
+    json(res);
+  }));
+
+toolCmd.command("postman <collectionJson>").description("Compile a Postman Collection v2.0/v2.1 JSON into ConnectIR")
+  .addOption(idOption()).option("--name <name>", "Override display name").addOption(saveOption()).option("--json", "Print JSON")
+  .action((file: string, options: { id?: string; name?: string; save?: boolean; json?: boolean }) => useClient(async client => {
+    const res = await client.runBuiltinTool({ tool: "compile-postman", file: resolve(file), id: options.id, name: options.name, register: options.save, cwd });
+    json(res);
+  }));
+
+toolCmd.command("script <scriptFile>").description("Compile a local .sh/.py/.mjs/.js/.applescript/.jxa script into ConnectIR")
+  .addOption(idOption()).option("--name <name>", "Override display name").addOption(saveOption()).option("--json", "Print JSON")
+  .action((file: string, options: { id?: string; name?: string; save?: boolean; json?: boolean }) => useClient(async client => {
+    const res = await client.runBuiltinTool({ tool: "compile-script", file: resolve(file), id: options.id, name: options.name, register: options.save, cwd });
+    json(res);
+  }));
+
+toolCmd.command("format-js <jsFile>").description("Structurally format / deminify a compressed JS file (e.g. unpacked Electron ASAR chunk)")
+  .option("--out <file>", "Write formatted JS to file instead of stdout")
+  .action((file: string, options: { out?: string }) => useClient(async client => {
+    const res = await client.runBuiltinTool({ tool: "format-js", file: resolve(file), outFile: options.out && resolve(options.out), cwd }) as { content?: string };
+    if (options.out) json(res);
+    else output(res.content ?? "");
+  }));
+
+toolCmd.command("convert-spec <file>").description("Convert between ConnectIR JSON, ConnectIR YAML, OpenAPI 3.1, and SKILL.md")
+  .addOption(new Option("--to <format>", "Target format").choices(["json", "yaml", "openapi", "skill"]).makeOptionMandatory())
+  .action((file: string, options: { to: "json" | "yaml" | "openapi" | "skill" }) => useClient(async client => {
+    const res = await client.runBuiltinTool({ tool: "convert-spec", file: resolve(file), to: options.to, cwd }) as { content: string };
+    output(res.content);
+  }));
+
+toolCmd.command("ocr-image <imageFile>").description("Run built-in Apple Silicon Vision OCR (CN+EN) on a local image file")
+  .option("--lang <langs>", "Comma-separated languages", "zh-Hans,zh-Hant,en-US")
+  .action((file: string, options: { lang?: string }) => useClient(async client => {
+    json(await client.runBuiltinTool({ tool: "ocr-image", file: resolve(file), lang: options.lang, cwd }));
+  }));
+
+toolCmd.command("ocr-window <bundleId>").description("Run built-in Apple Silicon Vision OCR on a live macOS app window")
+  .option("--lang <langs>", "Comma-separated languages", "zh-Hans,zh-Hant,en-US")
+  .action((bundleId: string, options: { lang?: string }) => useClient(async client => {
+    json(await client.runBuiltinTool({ tool: "ocr-window", bundleId, lang: options.lang }));
+  }));
+
+toolCmd.command("find-text <target> <query>").description("Locate visible text coordinates in an image path or running app bundleId via Vision OCR")
+  .option("--lang <langs>", "Comma-separated languages", "zh-Hans,zh-Hant,en-US")
+  .action((target: string, query: string, options: { lang?: string }) => useClient(async client => {
+    const isFile = target.includes("/") || /\.(?:png|jpe?g|tiff?|webp|heic|bmp|gif)$/i.test(target);
+    json(await client.runBuiltinTool({
+      tool: "find-text", query, lang: options.lang, cwd,
+      ...(isFile ? { file: resolve(target) } : { bundleId: target }),
+    }));
+  }));
 
 program.command("deconstruct <appPath>").description("Inspect a macOS app or Electron target and produce an IR draft")
   .option("--cdp-port <port>", "Probe a running Electron CDP port", integer("CDP port", 1, 65535))
@@ -211,11 +466,13 @@ program.command("link").description("Preview or install registered packages in a
   .option("--json", "Print JSON")
   .action((options: { dir: string; targets?: string[]; pkg?: string[]; apply?: boolean; overwrite?: boolean; json?: boolean }) =>
     useClient(async client => {
-      const targets = options.targets?.flatMap(group => group.split(",")).map(value => {
+      const defaultLinkTargets = ["mcp-json", "cursor", "zed", "skills"] as const;
+      const targets = options.targets?.flatMap(group => group.split(",")).flatMap(value => {
+        if (value === "all") return [...hostLinkTargets];
         const target = hostLinkTargets.find(item => item === value);
         if (!target) throw new InvalidArgumentError("Unknown host link target: " + value);
-        return target;
-      }) ?? [...hostLinkTargets];
+        return [target];
+      }) ?? [...defaultLinkTargets];
       const request: HostLinksRequest = { targetDir: resolve(options.dir), targets: [...new Set(targets)], packageIds: options.pkg };
       if (!options.apply) {
         const plan = await client.planHostLinks(request);
@@ -241,11 +498,13 @@ program.command("list").description("List registered packages").option("--json",
   }));
 
 program.command("inspect <pkgId>").description("Inspect a package, capability bindings and their evidence")
-  .addOption(new Option("--skill", "Print SKILL.md").conflicts(["openapi", "json"]))
-  .addOption(new Option("--openapi", "Print the OpenAPI document").conflicts(["skill", "json"]))
+  .addOption(new Option("--skill", "Print SKILL.md").conflicts(["tools", "openapi", "json"]))
+  .addOption(new Option("--tools", "Print TOOLS.md protocol invocation manual").conflicts(["skill", "openapi", "json"]))
+  .addOption(new Option("--openapi", "Print the OpenAPI document").conflicts(["skill", "tools", "json"]))
   .option("--json", "Print JSON")
-  .action((id: string, options: { skill?: boolean; openapi?: boolean; json?: boolean }) => useClient(async client => {
+  .action((id: string, options: { skill?: boolean; tools?: boolean; openapi?: boolean; json?: boolean }) => useClient(async client => {
     if (options.skill) { output(await client.skill(id)); return; }
+    if (options.tools) { output(await client.toolsManual(id)); return; }
     if (options.openapi) { json(await client.openApi(id)); return; }
     const pkg = await getPackage(client, id);
     if (options.json) { json(pkg); return; }
@@ -347,12 +606,16 @@ function daemonOptions(command: Command): Command {
 }
 
 function openBrowser(url: string): void {
-  if (process.platform !== "darwin" && process.platform !== "linux") {
+  if (process.platform !== "darwin" && process.platform !== "linux" && process.platform !== "win32") {
     process.stderr.write("Automatic Studio launch is unavailable on this platform.\n");
     return;
   }
-  const child = spawn(process.platform === "darwin" ? "/usr/bin/open" : "xdg-open", [url], {
-    stdio: "ignore", detached: true,
+  const cmd = process.platform === "darwin" ? "/usr/bin/open"
+    : process.platform === "win32" ? "rundll32.exe"
+    : "xdg-open";
+  const args = process.platform === "win32" ? ["url.dll,FileProtocolHandler", url] : [url];
+  const child = spawn(cmd, args, {
+    stdio: "ignore", detached: process.platform !== "win32", windowsHide: true,
   });
   child.once("error", error => process.stderr.write("Could not open Studio: " + errorMessage(error) + "\n"));
   child.once("exit", code => { if (code) process.stderr.write("Could not open Studio in the default browser.\n"); });
@@ -396,6 +659,56 @@ async function selectPackages(client: DaemonClient, protocol: "mcp" | "acp" | "o
   if (!pkg.exposedProtocols[protocol]) throw new Error(protocol.toUpperCase() + " exposure is disabled for " + id);
   return { selected: [pkg], resolvePackage };
 }
+
+interface ControlMcpCliOptions {
+  httpPort?: number;
+  stateDir?: string;
+  allowDestructive?: boolean;
+  exposeConverted: boolean;
+  toolMode?: ControlToolMode;
+  maxFlatTools?: number;
+  readOnly?: boolean;
+}
+
+function addControlMcpOptions(cmd: Command): Command {
+  return cmd
+    .option("--http-port <port>", "Expose Control MCP over loopback Streamable HTTP instead of stdio", port)
+    .option("--state-dir <dir>", "Registry state directory (defaults to ECONNECT_HOME)")
+    .option("--allow-destructive", "Permit destructive converted capabilities without per-call approval")
+    .option("--no-expose-converted", "Only expose ec_* control tools without merging MCP-enabled packages")
+    .addOption(new Option("--tool-mode <mode>", "Tool exposure strategy for converted packages").choices(["hybrid", "router", "flat"]).default("hybrid"))
+    .option("--max-flat-tools <count>", "Max flattened tools in hybrid mode before collapsing unpinned packages", integer("Max flat tools", 1, 512), 64)
+    .option("--read-only", "Restrict Control MCP to read-only discovery, inspection, and verification");
+}
+
+function runControlMcp(options: ControlMcpCliOptions) {
+  const control = new EverythingConnectControlMcpServer({
+    stateDir: options.stateDir,
+    cliLaunch,
+    allowDestructive: options.allowDestructive,
+    exposeConvertedTools: options.exposeConverted,
+    toolMode: options.toolMode,
+    maxFlatTools: options.maxFlatTools,
+    readOnly: options.readOnly,
+  });
+  return holdServer(async stop => {
+    if (options.httpPort !== undefined) {
+      output((await control.listen({ port: options.httpPort })).url);
+    } else {
+      const server = await control.connect();
+      const close = server.onclose;
+      server.onclose = () => { close?.(); stop(); };
+    }
+  }, () => control.close(), options.httpPort === undefined);
+}
+
+addControlMcpOptions(
+  program.command("mcp").description("Expose EverythingConnect itself as an agent-callable Control MCP server (discover, unpack, convert & natively control apps)"),
+).action((options: ControlMcpCliOptions) => runControlMcp(options));
+
+addControlMcpOptions(
+  serve.command("control-mcp").description("Serve EverythingConnect's self-exposed Control MCP server (discover, unpack, convert & natively control apps)"),
+).action((options: ControlMcpCliOptions) => runControlMcp(options));
 
 serve.command("mcp [pkgId]").description("Serve registered capabilities over MCP")
   .option("--all", "Expose all MCP-enabled packages (the default without a package ID)")
@@ -467,12 +780,99 @@ serve.command("openapi [pkgId]").description("Serve registered capabilities as a
     }, () => gateway.close());
   }));
 
-program.command("export <pkgId>").description("Export a standalone protocol package")
+program.command("export <pkgId>").description("Export a zero-install standalone protocol toolkit")
   .requiredOption("--out <dir>", "New or empty output directory")
   .addOption(new Option("--target <protocol>", "Export target").choices(["cli", "mcp", "acp", "openapi", "all"]).default("all"))
-  .action((packageId: string, options: { out: string; target: ExportRequest["target"] }) => useClient(async client => {
+  .option("--json", "Print JSON")
+  .action((packageId: string, options: { out: string; target: ExportRequest["target"]; json?: boolean }) => useClient(async client => {
     const result = await client.export({ packageId, outDir: resolve(options.out), target: options.target });
-    output("Exported " + result.files.length + " files to " + result.outDir);
+    if (options.json) json(result);
+    else output("Exported " + result.files.length + " files to " + result.outDir);
+  }));
+
+program.command("toolkit <targetOrPkgId>").description("Convert or select a package and generate a verified zero-install protocol script & AI documentation bundle")
+  .requiredOption("--out <dir>", "New or empty output directory")
+  .addOption(new Option("--target <protocol>", "Export target").choices(["cli", "mcp", "acp", "openapi", "all"]).default("all"))
+  .option("--no-save", "Do not register when converting a raw target")
+  .option("--json", "Print JSON")
+  .action((targetOrPkgId: string, options: { out: string; target: ExportRequest["target"]; save: boolean; json?: boolean }) => useClient(async client => {
+    const outDir = resolve(options.out);
+    const existing = await client.getPackage(targetOrPkgId);
+    const pkgId = existing ? existing.id : (await client.convert({
+      target: targetOrPkgId, register: options.save, replace: true, cwd,
+    })).package.id;
+    const exported = await client.export({ packageId: pkgId, outDir, target: options.target });
+    const integrity = await verifyStandaloneToolkit(exported.outDir);
+    if (options.json) {
+      json({ ...exported, packageId: pkgId, integrity });
+    } else {
+      output("Generated zero-install toolkit for " + pkgId + " -> " + exported.outDir);
+      output("Verified " + integrity.filesChecked + " files (fingerprint=" + integrity.configFingerprint.slice(0, 16) + "...)");
+      output("Manual: " + resolve(exported.outDir, "TOOLS.md"));
+    }
+  }));
+
+program.command("compile <irFile>").description("Validate, migrate (1.0 -> 2.0), and canonically compile a ConnectIR JSON/YAML file offline")
+  .option("--out <file>", "Write canonical ConnectIR v2.0 output to a file")
+  .option("--yaml", "Emit YAML instead of JSON when writing --out or --raw")
+  .option("--json", "Print compiler metadata and canonical package as JSON")
+  .action(async (irFile: string, options: { out?: string; yaml?: boolean; json?: boolean }) => {
+    const raw = await readFile(resolve(irFile), "utf8");
+    const compiled = compileConnectPackage(parseConnectPackage(raw));
+    const serialized = serializeConnectPackage(compiled.package, options.yaml ? "yaml" : "json");
+    if (options.out) {
+      const { writeFile } = await import("node:fs/promises");
+      await writeFile(resolve(options.out), serialized, { encoding: "utf8", mode: 0o600 });
+    }
+    if (options.json) {
+      json(compiled);
+    } else if (options.out) {
+      output(`Compiled ${compiled.package.id} (irVersion=${compiled.package.irVersion}, migratedFrom=${compiled.migratedFrom}, sha256=${compiled.configFingerprint}) -> ${resolve(options.out)}`);
+    } else {
+      output(serialized);
+    }
+  });
+
+program.command("check-package <dir>").description("Verify SHA-256 integrity, executable bits, and ConnectIR fingerprint of an exported standalone toolkit")
+  .option("--json", "Print JSON")
+  .action(async (dir: string, options: { json?: boolean }) => {
+    const result = await verifyStandaloneToolkit(resolve(dir));
+    if (options.json) json(result);
+    else output(`OK ${result.packageId} (irVersion=${result.irVersion}, files=${result.filesChecked}, sha256=${result.configFingerprint})`);
+  });
+
+program.command("kernel").description("Inspect ConnectIR kernel runtime, native AX/OCR probes, and registry quarantine health")
+  .option("--json", "Print JSON")
+  .action((options: { json?: boolean }) => useClient(async client => {
+    const status = await client.kernelStatus();
+    if (!status.ok) process.exitCode = 1;
+    if (options.json) { json(status); return; }
+    output(`Kernel: ${status.ok ? "HEALTHY" : "DEGRADED"}  Node ${status.nodeVersion} (${status.platform})  IR [${status.supportedIrVersions.join(", ")}]`);
+    output(`AX Probe: ${status.probes.axProbe.available ? "OK" : "MISSING"} (${status.probes.axProbe.path})`);
+    output(`Vision OCR: ${status.probes.visionOcr.available ? "OK" : "MISSING"} (${status.probes.visionOcr.path})`);
+    output(`Registry: ${status.registry.packageCount} active (v1:${status.registry.v1Count}, v2:${status.registry.v2Count}), ${status.registry.quarantinedCount} quarantined`);
+    for (const q of status.registry.quarantined) {
+      output(`  Quarantined ${q.filename}: ${q.reason}`);
+    }
+  }));
+
+program.command("receipt [receiptId]").description("Inspect a Task Receipt by ID or list recent Task Receipts")
+  .option("--limit <count>", "Max receipts to list", integer("Limit", 1, 200), 20)
+  .option("--json", "Print JSON")
+  .action((receiptId: string | undefined, options: { limit: number; json?: boolean }) => useClient(async client => {
+    if (receiptId) {
+      const receipt = await client.getReceipt(receiptId);
+      if (!receipt) throw new Error("Unknown receipt ID: " + receiptId);
+      if (options.json) json(receipt);
+      else output(`${receipt.id}  ${receipt.state}  ${receipt.packageId}:${receipt.capabilityId} [${receipt.protocol}]${receipt.error ? "  " + receipt.error : ""}`);
+      return;
+    }
+    const list = await client.listReceipts(options.limit);
+    if (options.json) { json(list); return; }
+    if (!list.length) { output("No task receipts recorded."); return; }
+    for (const r of list) {
+      output(`${r.id}  ${r.state.padEnd(10)}  ${r.packageId}:${r.capabilityId} [${r.protocol}]  ${r.updatedAt}`);
+    }
   }));
 
 program.command("apps").description("List running macOS GUI apps and Accessibility permission")

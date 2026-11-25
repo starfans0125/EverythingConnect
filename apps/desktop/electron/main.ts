@@ -28,9 +28,19 @@ function frame(event: IpcMainInvokeEvent): BrowserWindow {
 
 ipcMain.handle(channels.pickAppOrFile, async event => {
   const result = await dialog.showOpenDialog(frame(event), {
-    title: "选择应用、ASAR、Plist 或 OpenAPI 文件",
+    title: "选择应用、安装包归档、ASAR、协议规范、脚本、Plist 或 SQLite 文件",
     properties: ["openFile", "dontAddToRecent"], // Omitting treatPackageAsDirectory makes .app selectable on macOS.
-    filters: [{ name: "应用与协议文件", extensions: ["app", "asar", "plist", "json", "yaml", "yml"] }, { name: "所有文件", extensions: ["*"] }],
+    filters: [
+      {
+        name: "应用、归档与协议规范",
+        extensions: [
+          "app", "exe", "utm", "zip", "tgz", "tar", "pkg", "dmg", "asar", "plist", "json", "yaml", "yml",
+          "graphql", "gql", "proto", "har", "curl", "sh", "ps1", "bat", "cmd", "py", "mjs", "js",
+          "applescript", "scpt", "jxa", "sqlite", "sqlite3", "db",
+        ],
+      },
+      { name: "所有文件", extensions: ["*"] },
+    ],
   });
   return result.canceled ? null : result.filePaths[0] ?? null;
 });
@@ -129,6 +139,10 @@ async function launch(): Promise<void> {
   const appRoot = app.getAppPath();
   const workspace = join(appRoot, "../..");
   const resources = app.isPackaged ? process.resourcesPath : undefined;
+  const isWin = process.platform === "win32";
+  if (resources && !process.env.EC_VISION_OCR_PATH) {
+    process.env.EC_VISION_OCR_PATH = join(resources, "bin", isWin ? "ec-win-probe.ps1" : "ec-vision-ocr");
+  }
   const stateDir = resolveStateDir(resources
     ? { stateDir: process.env.ECONNECT_HOME || join(app.getPath("home"), ".econnect") }
     : { workspaceDir: workspace });
@@ -139,8 +153,11 @@ async function launch(): Promise<void> {
     const embedded = new EverythingConnectDaemon({
       stateDir, port: 0, studioDistDir: resources ? join(resources, "app", "dist") : join(appRoot, "dist"),
       mcp: { port: 0 }, openapi: { port: 0 }, interactive: true,
-      driverContext: resources ? { axProbeBinaryPath: join(resources, "bin", "ec-ax-probe") } : undefined,
-      cliLaunch: resources ? { command: join(resources, "bin", "ec") } :
+      driverContext: resources ? {
+        axProbeBinaryPath: join(resources, "bin", isWin ? "ec-win-probe.ps1" : "ec-ax-probe"),
+        visionOcrBinaryPath: join(resources, "bin", isWin ? "ec-win-probe.ps1" : "ec-vision-ocr"),
+      } : undefined,
+      cliLaunch: resources ? { command: join(resources, "bin", isWin ? "ec.cmd" : "ec") } :
         node && isAbsolute(node) && existsSync(cli) ? { command: node, args: [cli] } : undefined,
     });
     try { ownedDaemon = await embedded.start(); }

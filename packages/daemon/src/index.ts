@@ -1,12 +1,13 @@
 export { DaemonClient, DaemonUnavailableError, type DaemonClientOptions } from "./client.js";
 export { generateClientConfigs, type ClientConfigs, type ClientConfigOptions } from "./client-configs.js";
+export { ReceiptStore, type TaskReceipt, type TaskReceiptState } from "./receipt-store.js";
 export {
-  DaemonRequestError, PackageRegistry, resolveStateDir, type ProtocolExposure, type RegisterOptions, type RegistryChange, type RegistryOptions,
-  type StateOptions,
+  DaemonRequestError, PackageRegistry, resolveStateDir, type ProtocolExposure, type QuarantinedPackage, type RegisterOptions,
+  type RegistryChange, type RegistryOptions, type StateOptions,
 } from "./registry.js";
 export {
-  fingerprintCapability, hostLinkTargets,
-  type ApplyHostLinksRequest, type DoctorReport, type HostLinksRequest,
+  callCapability, fingerprintCapability, getKernelStatus, hostLinkTargets,
+  type ApplyHostLinksRequest, type DoctorReport, type HostLinksRequest, type KernelStatus,
   type CallRequest, type CdpPreviewRequest, type CdpTrafficPreview, type DeconstructProgress, type DeconstructRequest,
   type ExportRequest, type HubInstallRequest, type IngestRequest,
   type RunningAppsResult, type VerifyReport, type VerifyRequest,
@@ -16,4 +17,14 @@ export {
   SafetyGuard, type ApprovalSummary, type AuditEntry, type AuditFilter, type AuditSnapshot, type CallProtocol, type DestructivePolicy,
   type PendingApproval, type SafetyGuardOptions,
 } from "./safety-guard.js";
+export { conversionProfiles, convertSoftware, type ConvertRequest, type ConvertResult, type DetectedTargetKind } from "./convert.js";
+export {
+  executeNativeControl, unpackSoftware,
+  type NativeControlRequest, type NativeControlResponse, type UnpackRequest, type UnpackResult,
+} from "./unpack.js";
+export {
+  enableBuiltinToolkit, getToolkitCatalog, runBuiltinTool,
+  type EnableToolkitRequest, type RunBuiltinToolRequest,
+} from "./toolkit.js";
+export { EverythingConnectControlMcpServer, type ControlMcpOptions, type ControlToolMode } from "./control-mcp.js";
 export { EverythingConnectDaemon, type DaemonEvent, type DaemonHealth, type DaemonOptions } from "./server.js";

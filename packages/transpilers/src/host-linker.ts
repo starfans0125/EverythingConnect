@@ -4,9 +4,20 @@ import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstat
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { errorMessage, validateConnectPackage, type ConnectPackage } from "@everything-connect/ir";
-import { exportSkillMarkdown } from "./exporters.js";
+import {
+  exportAnthropicTools, exportGeminiTools, exportOpenAiTools, exportSkillMarkdown, exportToolsManualMarkdown,
+} from "./exporters.js";
 
-export type HostProjectTarget = "mcp-json" | "cursor" | "zed" | "skills";
+export type HostProjectTarget =
+  | "mcp-json"
+  | "cursor"
+  | "zed"
+  | "skills"
+  | "antigravity"
+  | "claude-desktop"
+  | "codex"
+  | "tool-schemas";
+
 export interface HostProjectLinkOptions {
   targetDir: string;
   targets: readonly HostProjectTarget[];
@@ -27,8 +38,17 @@ export interface HostProjectLinkPlan {
 }
 export interface HostProjectLinkResult { written: string[]; unchanged: string[]; warnings: string[] }
 
-const configPaths = { "mcp-json": ".mcp.json", cursor: ".cursor/mcp.json", zed: ".zed/settings.json" } as const;
-const order = ["mcp-json", "cursor", "zed", "skills"] as const;
+const configPaths = {
+  "mcp-json": ".mcp.json",
+  cursor: ".cursor/mcp.json",
+  zed: ".zed/settings.json",
+  antigravity: ".agent/mcp_config.json",
+  "claude-desktop": "claude_desktop_config.json",
+  codex: ".codex/config.toml",
+} as const;
+const order: readonly HostProjectTarget[] = [
+  "mcp-json", "cursor", "zed", "skills", "antigravity", "claude-desktop", "codex", "tool-schemas",
+];
 const limit = 4 * 1024 * 1024;
 const idPattern = /^[A-Za-z0-9_.-]+$/;
 const reserved = new Set([".", "..", "__proto__", "constructor", "prototype"]);
@@ -115,6 +135,56 @@ function mergeConfig(path: string, previous: Current | undefined, key: string, e
   return { action, content } as const;
 }
 
+const MANAGED_TOML_BEGIN = "# >>> everything-connect managed mcp_servers >>>";
+const MANAGED_TOML_END = "# <<< everything-connect managed mcp_servers <<<";
+
+function renderCodexTomlBlock(
+  mcpPkgs: readonly ConnectPackage[],
+  cliCommand: string,
+  prefix: readonly string[],
+  stateDir: string | undefined,
+  httpUrl: string | undefined,
+): string {
+  if (!mcpPkgs.length) return "";
+  const lines = [MANAGED_TOML_BEGIN];
+  if (httpUrl) {
+    const id = mcpPkgs.length === 1 ? mcpPkgs[0].id : "everything-connect";
+    lines.push(`[mcp_servers.${JSON.stringify(id)}]`, `url = ${JSON.stringify(httpUrl)}`, "");
+  } else {
+    for (const pkg of mcpPkgs) {
+      const args = [...prefix, "serve", "mcp", "--", pkg.id];
+      lines.push(
+        `[mcp_servers.${JSON.stringify(pkg.id)}]`,
+        `command = ${JSON.stringify(cliCommand)}`,
+        `args = ${JSON.stringify(args)}`,
+      );
+      if (stateDir !== undefined) {
+        lines.push(`[mcp_servers.${JSON.stringify(pkg.id)}.env]`, `ECONNECT_HOME = ${JSON.stringify(stateDir)}`);
+      }
+      lines.push("");
+    }
+  }
+  lines.push(MANAGED_TOML_END);
+  return lines.join("\n") + "\n";
+}
+
+function mergeCodexToml(previous: Current | undefined, managedBlock: string) {
+  if (!previous) {
+    return { action: "create" as const, content: managedBlock };
+  }
+  const prevText = previous.text;
+  const startIdx = prevText.indexOf(MANAGED_TOML_BEGIN);
+  const endIdx = prevText.indexOf(MANAGED_TOML_END);
+  if (startIdx >= 0 && endIdx > startIdx) {
+    const before = prevText.slice(0, startIdx);
+    const after = prevText.slice(endIdx + MANAGED_TOML_END.length).replace(/^\r?\n/, "");
+    const next = (before + managedBlock + (after ? "\n" + after : "")).replace(/\n{3,}/g, "\n\n");
+    return { action: next === prevText ? "merge" as const : "update" as const, content: next };
+  }
+  const sep = prevText.endsWith("\n") ? "\n" : "\n\n";
+  return { action: "merge" as const, content: prevText + (prevText.trim() ? sep : "") + managedBlock };
+}
+
 export function planHostProjectLinks(packages: readonly ConnectPackage[], options: HostProjectLinkOptions): HostProjectLinkPlan {
   const root = resolve(options.targetDir);
   if (!lstatSync(root).isDirectory()) throw new Error("Expected an existing workspace directory, not a symbolic link");
@@ -158,27 +228,69 @@ export function planHostProjectLinks(packages: readonly ConnectPackage[], option
     if (Buffer.byteLength(file.content) > limit) throw new Error("Rendered config exceeds 4 MiB: " + absolute);
     files.push(Object.freeze(file));
   };
+
+  const renderSkillUsage = (pkg: ConnectPackage) => {
+    const shell = (value: string) => "'" + value.replaceAll("'", "'\"'\"'") + "'";
+    const command = [...(stateDir === undefined ? [] : ["ECONNECT_HOME=" + shell(stateDir)]),
+      ...[options.cliCommand, ...prefix, "call", pkg.id].map(shell)].join(" ");
+    return [
+      ...(pkg.exposedProtocols.cli ? ["Run the registered workspace package with the CLI:",
+        "", "~~~sh", command + " <capability-id> --dry-run --json", "~~~", ""] : []),
+      ...(pkg.exposedProtocols.mcp ? ["Use the configured workspace MCP server for this package.", ""] : []),
+      ...(pkg.exposedProtocols.acp ? ["Use the configured workspace ACP agent for this package.", ""] : []),
+    ];
+  };
+
   for (const target of order) {
     if (!targets.has(target)) continue;
     if (target === "skills") {
-      for (const pkg of pkgs) add(target, "skills/" + pkg.id + "/SKILL.md", previous => {
-        const shell = (value: string) => "'" + value.replaceAll("'", "'\"'\"'") + "'";
-        const command = [...(stateDir === undefined ? [] : ["ECONNECT_HOME=" + shell(stateDir)]),
-          ...[options.cliCommand, ...prefix, "call", pkg.id].map(shell)].join(" ");
-        const usage = [
-          ...(pkg.exposedProtocols.cli ? ["Run the registered workspace package with the CLI:",
-            "", "~~~sh", command + " <capability-id> --dry-run --json", "~~~", ""] : []),
-          ...(pkg.exposedProtocols.mcp ? ["Use the configured workspace MCP server for this package.", ""] : []),
-          ...(pkg.exposedProtocols.acp ? ["Use the configured workspace ACP agent for this package.", ""] : []),
-        ];
-        return { action: previous ? "update" : "create", content: exportSkillMarkdown(pkg, { usage }) };
-      });
+      for (const pkg of pkgs) add(target, "skills/" + pkg.id + "/SKILL.md", previous => ({
+        action: previous ? "update" : "create",
+        content: exportSkillMarkdown(pkg, { usage: renderSkillUsage(pkg) }),
+      }));
+      continue;
+    }
+    if (target === "antigravity") {
+      const entries = httpUrl && mcp.length
+        ? [[mcp.length === 1 ? mcp[0].id : "everything-connect", { serverUrl: httpUrl }] as const]
+        : mcp.map(pkg => [pkg.id, stdio("mcp", pkg.id)] as const);
+      add(target, configPaths.antigravity, previous => mergeConfig(configPaths.antigravity, previous, "mcpServers", Object.fromEntries<unknown>(entries)));
+      for (const pkg of pkgs) {
+        add(target, ".agent/skills/" + pkg.id + "/SKILL.md", previous => ({
+          action: previous ? "update" : "create",
+          content: exportSkillMarkdown(pkg, { usage: renderSkillUsage(pkg) }),
+        }));
+      }
+      continue;
+    }
+    if (target === "codex") {
+      const block = renderCodexTomlBlock(mcp, options.cliCommand, prefix, stateDir, httpUrl);
+      add(target, configPaths.codex, previous => mergeCodexToml(previous, block));
+      continue;
+    }
+    if (target === "tool-schemas") {
+      for (const pkg of pkgs) {
+        add(target, `schemas/${pkg.id}.openai.tools.json`, prev => ({
+          action: prev ? "update" : "create", content: JSON.stringify(exportOpenAiTools(pkg), null, 2) + "\n",
+        }));
+        add(target, `schemas/${pkg.id}.anthropic.tools.json`, prev => ({
+          action: prev ? "update" : "create", content: JSON.stringify(exportAnthropicTools(pkg), null, 2) + "\n",
+        }));
+        add(target, `schemas/${pkg.id}.gemini.tools.json`, prev => ({
+          action: prev ? "update" : "create", content: JSON.stringify(exportGeminiTools(pkg), null, 2) + "\n",
+        }));
+        add(target, `schemas/${pkg.id}.TOOLS.md`, prev => ({
+          action: prev ? "update" : "create", content: exportToolsManualMarkdown(pkg),
+        }));
+      }
       continue;
     }
     const path = configPaths[target];
     const entries = target === "zed" ? acp.map(pkg => [pkg.id, { type: "custom", ...stdio("acp", pkg.id) }] as const) :
       httpUrl && mcp.length ? [[mcp.length === 1 ? mcp[0].id : "everything-connect",
-        target === "mcp-json" ? { type: "http", url: httpUrl } : { url: httpUrl }] as const] :
+        target === "mcp-json" ? { type: "http", url: httpUrl } :
+        target === "claude-desktop" ? { command: options.cliCommand, args: [...prefix, "serve", "mcp", "--upstream", httpUrl], ...(env && { env }) } :
+        { url: httpUrl }] as const] :
         mcp.map(pkg => [pkg.id, target === "mcp-json" ? { type: "stdio", ...stdio("mcp", pkg.id) } : stdio("mcp", pkg.id)] as const);
     add(target, path, previous => mergeConfig(path, previous, target === "zed" ? "agent_servers" : "mcpServers",
       Object.fromEntries<unknown>(entries)));
@@ -249,7 +361,7 @@ export function applyHostProjectLinks(plan: HostProjectLinkPlan, { overwrite = f
         checkParents(root, rootId, file.path, undefined, parents);
         assertCurrent(file);
         renameSync(temp, file.path);
-      } else linkSync(temp, file.path); // Publish without clobbering a concurrent creator.
+      } else linkSync(temp, file.path);
       entry.committed = true;
       result.written.push(file.path);
     }

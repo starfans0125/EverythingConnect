@@ -1,5 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import { EventEmitter } from "node:events";
+import { watch, type FSWatcher } from "node:fs";
 import { lstat, unlink } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createConnection } from "node:net";
@@ -8,19 +9,27 @@ import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { WebSocket, WebSocketServer } from "ws";
 import { z } from "zod";
+import { synthesizeCapabilityInput } from "@everything-connect/deconstructor";
 import { DriverDispatcher, type DriverExecutionContext, type DriverExecutionResult } from "@everything-connect/drivers";
 import { errorMessage } from "@everything-connect/ir";
-import { exportOpenApiSpec, exportSkillMarkdown, listHubTemplates, McpGatewayServer, OpenApiGatewayServer } from "@everything-connect/transpilers";
+import {
+  exportOpenApiSpec, exportSkillMarkdown, exportToolsManualMarkdown,
+  listHubTemplates, McpGatewayServer, OpenApiGatewayServer,
+} from "@everything-connect/transpilers";
 import { generateClientConfigs, type ClientConfigOptions } from "./client-configs.js";
 import { claimDiscovery, newToken, socketPath } from "./discovery.js";
 import { closeServer, listen, requestJson, resolveStudioRoot, respond, serveStatic } from "./http.js";
+import { ReceiptStore } from "./receipt-store.js";
 import { DaemonRequestError, hasCode, PackageRegistry, type RegistryChange, type StateOptions } from "./registry.js";
 import {
   applyHostLinks, applyHostLinksSchema, auditFilterSchema, callCapability, callSchema, cdpPreviewSchema, deconstructPackage,
-  deconstructSchema, doctorPackage, doctorPackages, exportPackage, exportSchema, exposureSchema, hostLinksSchema, planHostLinks,
+  deconstructSchema, doctorPackage, doctorPackages, exportPackage, exportSchema, exposureSchema, getKernelStatus, hostLinksSchema, planHostLinks,
   fingerprintCapability, getRunningApps, hubInstallSchema, ingestPackage, ingestSchema, installHubTemplate, parseRequest,
   previewCdpTraffic, requirePackage, validateExposures, verifyPackage, verifyPackages, verifyRequestSchema, type CallRequest, type DeconstructProgress,
 } from "./runtime.js";
+import { convertSchema, convertSoftware } from "./convert.js";
+import { executeNativeControl, nativeControlSchema, unpackSchema, unpackSoftware } from "./unpack.js";
+import { enableBuiltinToolkit, enableToolkitSchema, getToolkitCatalog, runBuiltinTool, runBuiltinToolSchema } from "./toolkit.js";
 import { SafetyGuard, type SafetyEvents, type SafetyGuardOptions } from "./safety-guard.js";
 
 export interface DaemonOptions extends StateOptions, SafetyGuardOptions {
@@ -30,13 +39,14 @@ export interface DaemonOptions extends StateOptions, SafetyGuardOptions {
   openapi?: boolean | { port?: number; bearerToken?: string };
   studioDistDir?: string;
   cliLaunch?: ClientConfigOptions["cliLaunch"];
-  driverContext?: Pick<DriverExecutionContext, "axProbeBinaryPath" | "cwd" | "timeoutMs">;
+  driverContext?: Pick<DriverExecutionContext, "axProbeBinaryPath" | "visionOcrBinaryPath" | "cwd" | "timeoutMs">;
 }
 export interface DaemonHealth {
   ok: true;
   pid: number;
   uptimeMs: number;
   packageCount: number;
+  quarantinedCount: number;
   activeApprovals: number;
   mcpEndpoint?: string;
   openapiEndpoint?: string;
@@ -94,6 +104,7 @@ async function removeStaleSocket(path: string): Promise<void> {
 export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent] }> {
   readonly registry: PackageRegistry;
   readonly safetyGuard: SafetyGuard;
+  readonly receiptStore = new ReceiptStore();
   readonly dispatcher = new DriverDispatcher();
   private readonly stop = new AbortController();
   private readonly sockets = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024, perMessageDeflate: false });
@@ -110,6 +121,8 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
   private closing?: Promise<void>;
   private stopped?: Promise<void>;
   private heartbeat?: ReturnType<typeof setInterval>;
+  private packagesWatcher?: FSWatcher;
+  private reloadTimer?: ReturnType<typeof setTimeout>;
   private startedAt = performance.now();
   private boundPort?: number;
   private endpoint?: string;
@@ -156,7 +169,8 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
   health(): DaemonHealth {
     return {
       ok: true, pid: process.pid, uptimeMs: Math.floor(performance.now() - this.startedAt),
-      packageCount: this.registry.size, activeApprovals: this.safetyGuard.activeApprovals,
+      packageCount: this.registry.size, quarantinedCount: this.registry.quarantinedCount,
+      activeApprovals: this.safetyGuard.activeApprovals,
       ...(this.endpoint ? { mcpEndpoint: this.endpoint } : {}),
       ...(this.openapiEndpoint ? { openapiEndpoint: this.openapiEndpoint } : {}),
     };
@@ -169,8 +183,8 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
     };
   }
 
-  call(request: CallRequest, signal?: AbortSignal): Promise<DriverExecutionResult> {
-    return callCapability(this.registry, this.dispatcher, this.safetyGuard, request, this.context(signal));
+  call(request: CallRequest, signal?: AbortSignal): Promise<DriverExecutionResult & { receiptId?: string }> {
+    return callCapability(this.registry, this.dispatcher, this.safetyGuard, request, this.context(signal), this.receiptStore);
   }
 
   private broadcast(event: DaemonEvent): void {
@@ -260,7 +274,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
         return;
       }
     }
-    const parts = /^\/api\/(packages|skills|openapi|approvals|client-configs|doctor|verify)\/([^/]+)(\/protocols)?$/.exec(path);
+    const parts = /^\/api\/(packages|skills|tools-manual|openapi|approvals|client-configs|doctor|verify|receipts|quarantine)\/([^/]+)(\/protocols)?$/.exec(path);
     if (parts) {
       const [, collection, encoded, protocols] = parts;
       const id = decodeURIComponent(encoded);
@@ -279,6 +293,10 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
           respond(res, 200, pkg); return;
         }
       }
+      if (!protocols && collection === "quarantine" && method === "DELETE") {
+        if (!await this.registry.removeQuarantined(id)) throw new DaemonRequestError(404, "Unknown quarantined file: " + id);
+        respond(res, 200, { removed: true }); return;
+      }
       if (!protocols && collection === "approvals" && method === "POST") {
         const { approve } = parseRequest(approvalSchema, await requestJson(req));
         if (!this.safetyGuard.resolveApproval(id, approve)) throw new DaemonRequestError(404, "Unknown pending approval");
@@ -291,12 +309,34 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       if (!protocols && method === "GET") {
         if (collection === "doctor") { respond(res, 200, await doctorPackage(this.registry, id, context)); return; }
         if (collection === "skills") { respond(res, 200, exportSkillMarkdown(requirePackage(this.registry, id)), "text/markdown"); return; }
+        if (collection === "tools-manual") {
+          respond(res, 200, exportToolsManualMarkdown(requirePackage(this.registry, id), {
+            sampleSynthesizer: schema => {
+              const s = synthesizeCapabilityInput(schema);
+              return s.ok ? s.input : undefined;
+            },
+          }), "text/markdown");
+          return;
+        }
         if (collection === "openapi") { respond(res, 200, exportOpenApiSpec(requirePackage(this.registry, id))); return; }
         if (collection === "client-configs") { respond(res, 200, this.configs(url.searchParams.get("all") === "true" ? undefined : id)); return; }
+        if (collection === "receipts") {
+          const receipt = this.receiptStore.get(id);
+          if (!receipt) throw new DaemonRequestError(404, "Unknown receipt: " + id);
+          respond(res, 200, receipt); return;
+        }
       }
     }
     if (method === "GET") {
+      if (path === "/api/kernel") { respond(res, 200, await getKernelStatus(this.registry, context)); return; }
+      if (path === "/api/quarantine") { respond(res, 200, this.registry.listQuarantined()); return; }
+      if (path === "/api/receipts") {
+        const rawLimit = url.searchParams.get("limit");
+        const limit = rawLimit && /^\d+$/.test(rawLimit) ? Number(rawLimit) : 50;
+        respond(res, 200, this.receiptStore.list(limit)); return;
+      }
       if (path === "/api/hub/templates") { respond(res, 200, listHubTemplates()); return; }
+      if (path === "/api/tools/catalog") { respond(res, 200, getToolkitCatalog(context)); return; }
       if (path === "/api/system/running-apps") { respond(res, 200, await getRunningApps(context)); return; }
       if (path === "/api/audit") {
         respond(res, 200, this.safetyGuard.auditSnapshot(parseRequest(auditFilterSchema, Object.fromEntries(url.searchParams)))); return;
@@ -332,6 +372,29 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
         respond(res, 200, await this.call({ ...request, protocol: request.protocol ?? (auth === "studio" ? "studio" : "http") }, context.signal)); return;
       }
       if (path === "/api/ingest") { respond(res, 200, await ingestPackage(this.registry, parseRequest(ingestSchema, await requestJson(req)), context)); return; }
+      if (path === "/api/convert") {
+        const result = await convertSoftware(this.registry, parseRequest(convertSchema, await requestJson(req)), context,
+          event => this.broadcast({ type: "deconstruct:progress", timestamp: new Date().toISOString(), ...event }));
+        respond(res, 200, result); return;
+      }
+      if (path === "/api/unpack") {
+        const result = await unpackSoftware(this.registry, parseRequest(unpackSchema, await requestJson(req)), context,
+          event => this.broadcast({ type: "deconstruct:progress", timestamp: new Date().toISOString(), ...event }));
+        respond(res, 200, result); return;
+      }
+      if (path === "/api/native-control") {
+        const request = parseRequest(nativeControlSchema, await requestJson(req));
+        if (auth === "studio" && request.approveDestructive) {
+          throw new DaemonRequestError(403, "Studio must resolve a pending approval to confirm a destructive call");
+        }
+        respond(res, 200, await executeNativeControl(this.registry, this.dispatcher, this.safetyGuard, request, context, this.receiptStore)); return;
+      }
+      if (path === "/api/tools/enable") {
+        respond(res, 201, await enableBuiltinToolkit(this.registry, parseRequest(enableToolkitSchema, await requestJson(req)), this.options.cliLaunch)); return;
+      }
+      if (path === "/api/tools/run") {
+        respond(res, 200, await runBuiltinTool(this.registry, parseRequest(runBuiltinToolSchema, await requestJson(req)), context)); return;
+      }
       if (path === "/api/deconstruct") {
         const result = await deconstructPackage(this.registry, parseRequest(deconstructSchema, await requestJson(req)), context,
           event => this.broadcast({ type: "deconstruct:progress", timestamp: new Date().toISOString(), ...event }));
@@ -353,6 +416,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
     this.discovery = await claimDiscovery(this.stateDir);
     await this.registry.loadAll();
     this.safetyGuard.openAudit(this.options.auditDbPath ?? join(this.stateDir, "audit.sqlite"));
+    this.receiptStore.open(join(this.stateDir, "receipts.sqlite"));
     this.studioRoot = await findStudio(this.options);
     this.tcp = this.controlServer(false);
     await listen(this.tcp, { host: "127.0.0.1", port: this.options.port ?? 43900 });
@@ -412,8 +476,38 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       this.openapiUrl = (await this.openapiGateway.listen(options)).url;
     }
     this.startedAt = performance.now();
+    this.startPackageWatcher();
     await this.discovery.publish(address.port, !!this.unix);
     return this;
+  }
+
+  private startPackageWatcher(): void {
+    const attach = () => {
+      if (this.stop.signal.aborted || this.packagesWatcher) return;
+      try {
+        const watcher = watch(this.registry.packagesDir, { persistent: false }, (_event, filename) => {
+          if (this.stop.signal.aborted) return;
+          if (filename && (!filename.endsWith(".json") || filename.startsWith("."))) return;
+          if (this.reloadTimer) clearTimeout(this.reloadTimer);
+          this.reloadTimer = setTimeout(() => {
+            this.reloadTimer = undefined;
+            if (!this.stop.signal.aborted) void this.registry.loadAll().catch(() => undefined);
+          }, 120);
+          this.reloadTimer.unref();
+        });
+        watcher.on("error", () => {
+          watcher.close();
+          if (this.packagesWatcher === watcher) this.packagesWatcher = undefined;
+        });
+        this.packagesWatcher = watcher;
+      } catch {
+        // packagesDir may not exist yet before the first registration.
+      }
+    };
+    attach();
+    if (!this.packagesWatcher) {
+      this.registry.once("change", () => attach());
+    }
   }
 
   start(): Promise<this> {
@@ -426,6 +520,10 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       this.stop.abort(new Error("Daemon is shutting down"));
       const audit = this.safetyGuard.close();
       clearInterval(this.heartbeat);
+      if (this.reloadTimer) clearTimeout(this.reloadTimer);
+      this.reloadTimer = undefined;
+      this.packagesWatcher?.close();
+      this.packagesWatcher = undefined;
       for (const client of this.sockets.clients) client.terminate();
       await Promise.allSettled([
         closeServer(this.tcp), closeServer(this.unix), this.gateway?.close(), this.openapiGateway?.close(),
@@ -433,6 +531,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       ]);
       this.openapiUrl = undefined;
       await Promise.allSettled(this.jobs);
+      this.receiptStore.close();
       try { await Promise.all([this.dispatcher.close(), audit]); }
       finally { await this.discovery?.close(); }
     })();

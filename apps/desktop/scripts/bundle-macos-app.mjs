@@ -78,9 +78,16 @@ async function stageModules(appRoot) {
 
 const launcher = [
   "#!/bin/sh",
-  'bin=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 1',
+  'src="$0"',
+  'while [ -L "$src" ]; do',
+  '  dir=$(CDPATH= cd -- "$(dirname -- "$src")" && pwd) || exit 1',
+  '  target=$(readlink "$src") || exit 1',
+  '  case "$target" in /*) src="$target" ;; *) src="$dir/$target" ;; esac',
+  "done",
+  'bin=$(CDPATH= cd -- "$(dirname -- "$src")" && pwd -P) || exit 1',
   'export ECONNECT_HOME="${ECONNECT_HOME:-$HOME/.econnect}"',
   'export EC_AX_PROBE_PATH="${EC_AX_PROBE_PATH:-$bin/ec-ax-probe}"',
+  'export EC_VISION_OCR_PATH="${EC_VISION_OCR_PATH:-$bin/ec-vision-ocr}"',
   'export ECONNECT_BUNDLED_CLI="$bin/ec"',
   'export ELECTRON_RUN_AS_NODE=1',
   'exec "$bin/../../MacOS/EverythingConnect" "$bin/../app/cli/index.js" "$@"',
@@ -148,10 +155,15 @@ async function build() {
     const probe = join(bin, "ec-ax-probe");
     await cp(join(workspace, "native/macos-ax-probe/.build/release/ec-ax-probe"), probe);
     await chmod(probe, 0o755);
+    const visionOcr = join(bin, "ec-vision-ocr");
+    await cp(join(workspace, "native/macos-vision-ocr/.build/release/ec-vision-ocr"), visionOcr);
+    await chmod(visionOcr, 0o755);
+    await cp(join(workspace, "native/windows-uia-probe/ec-win-probe.ps1"), join(bin, "ec-win-probe.ps1"));
     await writeFile(join(bin, "ec"), launcher, { mode: 0o755 });
     await rm(join(resources, "default_app.asar"), { force: true });
 
     run("/usr/bin/codesign", ["--force", "--sign", "-", probe]);
+    run("/usr/bin/codesign", ["--force", "--sign", "-", visionOcr]);
     run("/usr/bin/codesign", ["--force", "--deep", "--sign", "-", candidate]);
     run("/usr/bin/codesign", ["--verify", "--deep", "--strict", candidate]);
     if (await statIfPresent(bundle)) {

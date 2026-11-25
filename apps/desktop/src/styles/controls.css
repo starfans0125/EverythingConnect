@@ -115,3 +115,44 @@ input:is([type='checkbox'], [type='radio']) { accent-color: var(--tide-deep); }
 .seal-kicker { display: flex; align-items: center; gap: 6px; color: var(--amber-strong); font-size: var(--fs-sm); font-weight: 600; }
 .approval-prompt pre { border-color: var(--warning-border); background: var(--bg); }
 .approval-actions { align-items: center; }
+
+/* —— Card / drawer components (Mobius 2.0 language) —— */
+.button.large { min-height: 40px; padding: 8px 16px; font-size: var(--fs-md); }
+.quiet:hover:not(:disabled) { color: var(--text-strong); }
+.chip {
+  display: inline-flex; align-items: center; gap: 5px; min-height: 27px; padding: 3px 10px;
+  border-radius: 999px; border: 1px solid var(--border); background: var(--bg);
+  color: var(--text-muted); font-size: var(--fs-xs);
+  transition: border-color var(--dur-quick), color var(--dur-quick), background var(--dur-quick);
+}
+.chip:hover:not(:disabled) { border-color: var(--tide-deep); color: var(--text-strong); background: var(--tide-wash); }
+.check-row { display: inline-flex; align-items: center; gap: var(--s-2); font-size: var(--fs-sm); color: var(--text); cursor: pointer; }
+.compact-input, .inline-select select {
+  width: 100%; min-width: 0; min-height: 34px; padding: 6px var(--s-2);
+  background: var(--bg); color: var(--text-strong); border: 1px solid var(--border-strong); border-radius: var(--radius-control);
+}
+.compact-input::placeholder { color: var(--text-faint); }
+:is(.compact-input, .inline-select select):focus-visible { border-color: var(--tide-deep); outline: none; box-shadow: var(--focus-ring); }
+.dialog[open] { animation: rise-in 240ms var(--ease-tide); }
+
+/* Drawer: secondary content stays folded until it is needed. */
+.disclosure { min-width: 0; border: 1px solid var(--border); border-radius: var(--radius-card); background: var(--bg-panel); }
+.disclosure > summary {
+  display: flex; align-items: center; gap: var(--s-2); list-style: none; padding: 10px var(--s-4);
+  color: var(--text-strong); font-size: var(--fs-sm); font-weight: 600; border-radius: inherit; user-select: none;
+  transition: background var(--dur-quick);
+}
+.disclosure > summary::-webkit-details-marker { display: none; }
+.disclosure > summary > svg:first-child { color: var(--text-faint); }
+.disclosure > summary small { color: var(--text-muted); font-weight: 400; }
+.disclosure > summary .disclosure-chevron { margin-left: auto; color: var(--text-faint); transition: transform var(--dur-enter) var(--ease-tide); }
+.disclosure[open] > summary .disclosure-chevron { transform: rotate(180deg); color: var(--tide-deep); }
+.disclosure > summary:hover { background: color-mix(in srgb, var(--bg-elevated) 70%, var(--bg-panel)); }
+.disclosure > summary:hover > svg:first-child { color: var(--tide-deep); }
+.disclosure[open] > summary { border-bottom: 1px solid var(--border); border-radius: var(--radius-card) var(--radius-card) 0 0; }
+.disclosure-body { display: grid; gap: var(--s-3); padding: var(--s-4); min-width: 0; animation: rise-in 260ms var(--ease-tide); }
+.disclosure.plain { border: 0; background: transparent; }
+.disclosure.plain > summary { padding: 4px 0; color: var(--text-muted); font-weight: 500; }
+.disclosure.plain > summary:hover { background: transparent; color: var(--text-strong); }
+.disclosure.plain[open] > summary { border-bottom: 0; }
+.disclosure.plain > .disclosure-body { padding: var(--s-2) 0 0; }

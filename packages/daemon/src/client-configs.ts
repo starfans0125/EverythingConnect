@@ -54,6 +54,11 @@ export function generateClientConfigs({ stateDir, package: pkg, mcpEndpoint, ope
       start: openapiEndpoint ? null : command("serve", "openapi", "--port", "43902", ...selection),
     } : null,
     deconstructor: { mcpServers: { "everything-connect-deconstructor": { command: launch.command, args: [...prefix, "deconstruct-mcp"], env } } },
+    controlMcp: {
+      stdio: { mcpServers: { "everything-connect": { command: launch.command, args: [...prefix, "mcp"], env } } },
+      httpStart: command("mcp", "--http-port", "43905"),
+      httpEndpoint: "http://127.0.0.1:43905/mcp",
+    },
     toml,
     notes,
   };

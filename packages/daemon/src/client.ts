@@ -1,20 +1,34 @@
 import { request as httpRequest } from "node:http";
+import { join } from "node:path";
 import { WebSocket } from "ws";
-import type { PackageHealthReport, PackageVerificationReport } from "@everything-connect/deconstructor";
+import { synthesizeCapabilityInput, type PackageHealthReport, type PackageVerificationReport } from "@everything-connect/deconstructor";
 import { DriverDispatcher, type DriverExecutionContext, type DriverExecutionResult } from "@everything-connect/drivers";
 import type { ConnectPackage } from "@everything-connect/ir";
-import { exportOpenApiSpec, exportSkillMarkdown, listHubTemplates, type HostProjectLinkPlan, type HostProjectLinkResult, type HubTemplate } from "@everything-connect/transpilers";
+import {
+  exportOpenApiSpec, exportSkillMarkdown, exportToolsManualMarkdown, listHubTemplates,
+  type HostProjectLinkPlan, type HostProjectLinkResult, type HubTemplate,
+} from "@everything-connect/transpilers";
 import { generateClientConfigs, type ClientConfigOptions } from "./client-configs.js";
 import { processExists, readDiscovery, socketPath, type DiscoveryRecord } from "./discovery.js";
 import { maxRequestBytes } from "./http.js";
-import { DaemonRequestError, hasCode, PackageRegistry, type ProtocolExposure, type StateOptions } from "./registry.js";
+import { ReceiptStore, type TaskReceipt } from "./receipt-store.js";
+import { DaemonRequestError, hasCode, PackageRegistry, type ProtocolExposure, type QuarantinedPackage, type StateOptions } from "./registry.js";
 import {
   applyHostLinks, auditFilterSchema, callCapability, deconstructPackage, doctorPackage, doctorPackages, exportPackage,
-  getRunningApps, ingestPackage, parseRequest, planHostLinks, requirePackage, validateExposures, verifyPackage, verifyPackages,
-  type ApplyHostLinksRequest, type DoctorReport, type HostLinksRequest,
+  getKernelStatus, getRunningApps, ingestPackage, parseRequest, planHostLinks, requirePackage, validateExposures, verifyPackage, verifyPackages,
+  type ApplyHostLinksRequest, type DoctorReport, type HostLinksRequest, type KernelStatus,
   type CallRequest, type CdpPreviewRequest, type CdpTrafficPreview, type DeconstructRequest, type ExportRequest,
   type HubInstallRequest, type IngestRequest, type VerifyReport, type VerifyRequest,
 } from "./runtime.js";
+import { convertSoftware, type ConvertRequest, type ConvertResult } from "./convert.js";
+import {
+  executeNativeControl, unpackSoftware,
+  type NativeControlRequest, type NativeControlResponse, type UnpackRequest, type UnpackResult,
+} from "./unpack.js";
+import {
+  enableBuiltinToolkit, getToolkitCatalog, runBuiltinTool,
+  type EnableToolkitRequest, type RunBuiltinToolRequest,
+} from "./toolkit.js";
 import { SafetyGuard, type AuditFilter, type AuditSnapshot, type DestructivePolicy } from "./safety-guard.js";
 import type { DaemonEvent, DaemonHealth } from "./server.js";
 
@@ -24,7 +38,7 @@ export interface DaemonClientOptions extends StateOptions {
   requestTimeoutMs?: number;
   destructivePolicy?: DestructivePolicy;
   cliLaunch?: ClientConfigOptions["cliLaunch"];
-  driverContext?: Pick<DriverExecutionContext, "axProbeBinaryPath" | "cwd" | "timeoutMs">;
+  driverContext?: Pick<DriverExecutionContext, "axProbeBinaryPath" | "visionOcrBinaryPath" | "cwd" | "timeoutMs">;
 }
 
 export class DaemonUnavailableError extends Error {
@@ -42,6 +56,7 @@ const idPath = (section: string, id: string) => "/api/" + section + "/" + encode
 export class DaemonClient {
   readonly registry: PackageRegistry;
   private readonly guard: SafetyGuard;
+  private readonly receiptStore = new ReceiptStore();
   private readonly dispatcher = new DriverDispatcher();
   private readonly stop = new AbortController();
   private readonly sockets = new Set<WebSocket>();
@@ -58,6 +73,12 @@ export class DaemonClient {
 
   private getSignal(signal?: AbortSignal): AbortSignal {
     return AbortSignal.any([this.stop.signal, ...(signal ? [signal] : [])]);
+  }
+
+  private ensureLocalReceiptStore(): ReceiptStore {
+    try { this.receiptStore.open(join(this.stateDir, "receipts.sqlite")); }
+    catch { /* Keep in-memory fallback if directory cannot be opened. */ }
+    return this.receiptStore;
   }
 
   private async connection(): Promise<DiscoveryRecord & { port: number }> {
@@ -116,7 +137,6 @@ export class DaemonClient {
         else socket.once("connect", () => { connected = true; });
       });
       request.on("error", error => {
-        // Never retry a request once the daemon could have received it.
         reject(!connected && hasCode(error, "ECONNREFUSED", "ENOENT") ? new DaemonUnavailableError(error) : error);
       });
       request.end(body);
@@ -148,6 +168,45 @@ export class DaemonClient {
   async createStudioLaunchUrl(): Promise<string> {
     const { url } = await this.request<{ url: string }>("/api/studio/launch", { method: "POST" });
     return url;
+  }
+
+  kernelStatus(signal?: AbortSignal): Promise<KernelStatus> {
+    return this.apply("/api/kernel", { signal }, () =>
+      getKernelStatus(this.registry, { ...this.options.driverContext, signal: this.getSignal(signal) }));
+  }
+
+  quarantinedPackages(): Promise<QuarantinedPackage[]> {
+    return this.apply("/api/quarantine", {}, () => this.registry.listQuarantined());
+  }
+
+  async removeQuarantined(filename: string): Promise<boolean> {
+    try {
+      const res = await this.apply(idPath("quarantine", filename), { method: "DELETE" }, async () => ({
+        removed: await this.registry.removeQuarantined(filename),
+      }));
+      return res.removed;
+    } catch (error) {
+      if (error instanceof DaemonRequestError && error.status === 404) return false;
+      throw error;
+    }
+  }
+
+  listReceipts(limit = 50): Promise<TaskReceipt[]> {
+    return this.apply("/api/receipts?limit=" + Math.max(1, Math.trunc(limit)), {}, () =>
+      this.ensureLocalReceiptStore().list(limit));
+  }
+
+  async getReceipt(id: string): Promise<TaskReceipt | undefined> {
+    try {
+      return await this.apply(idPath("receipts", id), {}, () => {
+        const hit = this.ensureLocalReceiptStore().get(id);
+        if (!hit) throw new DaemonRequestError(404, "Unknown receipt: " + id);
+        return hit;
+      });
+    } catch (error) {
+      if (error instanceof DaemonRequestError && error.status === 404) return undefined;
+      throw error;
+    }
   }
 
   listPackages(): Promise<ConnectPackage[]> {
@@ -214,9 +273,13 @@ export class DaemonClient {
     }
   }
 
-  call(body: CallRequest, signal?: AbortSignal): Promise<DriverExecutionResult> {
+  call(body: CallRequest, signal?: AbortSignal): Promise<DriverExecutionResult & { receiptId?: string }> {
     return this.apply("/api/call", { method: "POST", body, signal }, () =>
-      callCapability(this.registry, this.dispatcher, this.guard, body, { ...this.options.driverContext, signal: this.getSignal(signal) }));
+      callCapability(
+        this.registry, this.dispatcher, this.guard, body,
+        { ...this.options.driverContext, signal: this.getSignal(signal) },
+        this.ensureLocalReceiptStore(),
+      ));
   }
 
   ingest(body: IngestRequest, signal?: AbortSignal) {
@@ -227,6 +290,40 @@ export class DaemonClient {
   deconstruct(body: DeconstructRequest, signal?: AbortSignal) {
     return this.apply("/api/deconstruct", { method: "POST", body, signal }, () =>
       deconstructPackage(this.registry, body, { ...this.options.driverContext, signal: this.getSignal(signal) }));
+  }
+
+  convert(body: ConvertRequest, signal?: AbortSignal): Promise<ConvertResult> {
+    return this.apply("/api/convert", { method: "POST", body, signal }, () =>
+      convertSoftware(this.registry, body, { ...this.options.driverContext, signal: this.getSignal(signal) }));
+  }
+
+  unpack(body: UnpackRequest, signal?: AbortSignal): Promise<UnpackResult> {
+    return this.apply("/api/unpack", { method: "POST", body, signal }, () =>
+      unpackSoftware(this.registry, body, { ...this.options.driverContext, signal: this.getSignal(signal) }));
+  }
+
+  nativeControl(body: NativeControlRequest, signal?: AbortSignal): Promise<NativeControlResponse> {
+    return this.apply("/api/native-control", { method: "POST", body, signal }, () =>
+      executeNativeControl(
+        this.registry, this.dispatcher, this.guard, body,
+        { ...this.options.driverContext, signal: this.getSignal(signal) },
+        this.ensureLocalReceiptStore(),
+      ));
+  }
+
+  toolkitCatalog(signal?: AbortSignal) {
+    return this.apply("/api/tools/catalog", { signal }, () =>
+      getToolkitCatalog({ ...this.options.driverContext, signal: this.getSignal(signal) }));
+  }
+
+  enableToolkit(body: EnableToolkitRequest, signal?: AbortSignal): Promise<ConnectPackage> {
+    return this.apply("/api/tools/enable", { method: "POST", body, signal }, () =>
+      enableBuiltinToolkit(this.registry, body, this.options.cliLaunch));
+  }
+
+  runBuiltinTool(body: RunBuiltinToolRequest, signal?: AbortSignal): Promise<unknown> {
+    return this.apply("/api/tools/run", { method: "POST", body, signal }, () =>
+      runBuiltinTool(this.registry, body, { ...this.options.driverContext, signal: this.getSignal(signal) }));
   }
 
   async listHubTemplates(signal?: AbortSignal): Promise<HubTemplate[]> {
@@ -256,6 +353,16 @@ export class DaemonClient {
 
   skill(id: string): Promise<string> {
     return this.apply(idPath("skills", id), { text: true }, () => exportSkillMarkdown(requirePackage(this.registry, id)));
+  }
+
+  toolsManual(id: string): Promise<string> {
+    return this.apply(idPath("tools-manual", id), { text: true }, () =>
+      exportToolsManualMarkdown(requirePackage(this.registry, id), {
+        sampleSynthesizer: schema => {
+          const s = synthesizeCapabilityInput(schema);
+          return s.ok ? s.input : undefined;
+        },
+      }));
   }
 
   openApi(id: string) {
@@ -303,6 +410,7 @@ export class DaemonClient {
   async close(): Promise<void> {
     this.stop.abort(new Error("Daemon client closed"));
     for (const socket of this.sockets) socket.terminate();
+    this.receiptStore.close();
     await Promise.all([this.guard.close(), this.dispatcher.close()]);
   }
 }

@@ -210,16 +210,20 @@ export function IrEditor({ pkg, allPackages, save, close }: {
 }
 
 const hostTargets: { id: HostProjectTarget; label: string; path: string; icon: string }[] = [
+  { id: "antigravity", label: "Antigravity", path: ".agent/mcp_config.json", icon: "antigravity" },
   { id: "mcp-json", label: "Claude Code", path: ".mcp.json", icon: "claude" },
+  { id: "claude-desktop", label: "Claude Desktop", path: "claude_desktop_config.json", icon: "claude" },
   { id: "cursor", label: "Cursor", path: ".cursor/mcp.json", icon: "cursor" },
+  { id: "codex", label: "Codex TOML", path: ".codex/config.toml", icon: "cli" },
   { id: "zed", label: "Zed ACP", path: ".zed/settings.json", icon: "zed" },
   { id: "skills", label: "Skills", path: "skills/<id>/SKILL.md", icon: "skills" },
+  { id: "tool-schemas", label: "Schemas & TOOLS.md", path: "schemas/*.{json,TOOLS.md}", icon: "openapi" },
 ];
 const actions = { create: "新建", merge: "合并", update: "替换" } as const;
 
 export function HostLinker({ packages, close }: { packages: ConnectPackage[]; close: () => void }) {
   const [directory, setDirectory] = useState("");
-  const [targets, setTargets] = useState(hostTargets.map(target => target.id));
+  const [targets, setTargets] = useState<HostProjectTarget[]>(["mcp-json", "cursor", "zed", "skills"]);
   const [packageId, setPackageId] = useState("");
   const [overwrite, setOverwrite] = useState(false);
   const [preview, setPreview] = useState<{ plan: HostProjectLinkPlan; request: HostLinksRequest; digest: string }>();
@@ -227,7 +231,9 @@ export function HostLinker({ packages, close }: { packages: ConnectPackage[]; cl
   const [busy, setBusy] = useState<"plan" | "apply">();
   const [problem, setProblem] = useState("");
   const reset = () => { setPreview(undefined); setResult(undefined); setProblem(""); };
-  const valid = directory.trim().startsWith("/") && targets.length > 0;
+  const trimmedDir = directory.trim();
+  const isAbsDir = trimmedDir.startsWith("/") || /^[A-Za-z]:[\\/]/.test(trimmedDir) || /^\\\\[^\\]+\\[^\\]+/.test(trimmedDir);
+  const valid = isAbsDir && targets.length > 0;
 
   async function previewFiles(event: FormEvent) {
     event.preventDefault(); reset(); setBusy("plan");
@@ -249,7 +255,7 @@ export function HostLinker({ packages, close }: { packages: ConnectPackage[]; cl
   return <DialogSurface title="项目宿主配置" close={() => { if (!busy) close(); }} drawer>
     <div className="form">
       <form className="form" onSubmit={event => void previewFiles(event)}>
-        <label className="field">目标项目目录<input required spellCheck={false} value={directory} placeholder="/本机路径/项目" disabled={!!busy}
+        <label className="field">目标项目目录<input required spellCheck={false} value={directory} placeholder="/本机路径/项目 或 C:\Projects\App" disabled={!!busy}
           onChange={event => { setDirectory(event.target.value); reset(); }} /></label>
         <label className="field">连接包<select value={packageId} disabled={!!busy} onChange={event => { setPackageId(event.target.value); reset(); }}>
           <option value="">全部已注册连接包</option>{packages.map(pkg => <option key={pkg.id} value={pkg.id}>{pkg.name} · {pkg.id}</option>)}
@@ -268,7 +274,7 @@ export function HostLinker({ packages, close }: { packages: ConnectPackage[]; cl
         <div className="row wrap"><h3>变更预览</h3><Badge tone="cyan">{preview.plan.files.length} 个文件</Badge></div>
         <code className="muted break-text">{preview.plan.targetDir}</code>
         {preview.plan.files.map(file => <details className="details phase3-details" key={file.path}><summary>
-          <Badge tone={file.action === "update" ? "amber" : "cyan"}>{actions[file.action]}</Badge>{" "}<code>{file.path.slice(preview.plan.targetDir.replace(/\/$/, "").length + 1)}</code>
+          <Badge tone={file.action === "update" ? "amber" : "cyan"}>{actions[file.action]}</Badge>{" "}<code>{file.path.slice(preview.plan.targetDir.replace(/[/\\]$/, "").length + 1)}</code>
         </summary><pre>{file.content}</pre></details>)}
         <div className="row spread wrap"><label className="protocol-toggle"><input type="checkbox" checked={overwrite} disabled={!!busy || !!result}
           onChange={event => setOverwrite(event.target.checked)} />允许替换已有托管内容</label>

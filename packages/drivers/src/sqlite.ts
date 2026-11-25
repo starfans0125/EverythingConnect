@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
 import { createRequire } from "node:module";
 import type { DatabaseSync, SQLInputValue, SQLOutputValue } from "node:sqlite";
-import { inputValue, type Binding, type Inputs } from "@everything-connect/ir";
+import { inputValue, type Binding, type Inputs, type JsonSchema } from "@everything-connect/ir";
 import { deadline, MAX_OUTPUT_BYTES, type DriverExecutionContext, type DriverOutcome } from "./core.js";
 
 type Authorizer = (action: number, first: string | null, second: string | null) => number;
@@ -77,8 +77,17 @@ function jsonValue(value: SQLOutputValue): string | number | null | { encoding: 
   return value;
 }
 
+function lookupSqliteParam(input: Inputs, key: string, schema?: JsonSchema): unknown {
+  if (Object.hasOwn(input, key) && input[key] !== undefined) return input[key];
+  const props = schema?.properties && typeof schema.properties === "object" && !Array.isArray(schema.properties)
+    ? schema.properties as Record<string, { default?: unknown }> : undefined;
+  const def = props && Object.hasOwn(props, key) ? props[key]?.default : undefined;
+  if (def !== undefined) return def;
+  return inputValue(input, key);
+}
+
 // Recognize placeholders only outside SQLite string/identifier literals and comments.
-function bindings(sql: string, params: string[] | undefined, input: Inputs): {
+function bindings(sql: string, params: string[] | undefined, input: Inputs, schema?: JsonSchema): {
   display: unknown[] | Record<string, unknown>; positional: SQLInputValue[]; named?: Record<string, SQLInputValue>;
 } {
   let positionalCount = 0;
@@ -92,12 +101,12 @@ function bindings(sql: string, params: string[] | undefined, input: Inputs): {
   if (names.size && positionalCount) throw new Error("Use either positional or named SQLite parameters, not both");
   if (names.size) {
     if (params && params.length !== names.size) throw new Error("SQLite params do not match named placeholders");
-    const values = [...names].map((name, index) => [name, inputValue(input, params?.[index] ?? name.slice(1))] as const);
+    const values = [...names].map((name, index) => [name, lookupSqliteParam(input, params?.[index] ?? name.slice(1), schema)] as const);
     return { display: Object.fromEntries(values.map(([name, value]) => [name.slice(1), value])), positional: [],
       named: Object.fromEntries(values.map(([name, value]) => [name, bindValue(value)])) };
   }
   if ((params?.length ?? 0) !== positionalCount) throw new Error("SQLite params do not match positional placeholders");
-  const values = (params ?? []).map(key => inputValue(input, key));
+  const values = (params ?? []).map(key => lookupSqliteParam(input, key, schema));
   return { display: values, positional: values.map(bindValue) };
 }
 
@@ -107,14 +116,14 @@ export function quoteSqliteIdentifier(name: string): string {
 }
 
 export class SqliteDriver {
-  async execute(binding: Binding<"sqlite">, input: Inputs, ctx: DriverExecutionContext = {}): Promise<DriverOutcome> {
+  async execute(binding: Binding<"sqlite">, input: Inputs, ctx: DriverExecutionContext = {}, schema?: JsonSchema): Promise<DriverOutcome> {
     const signal = deadline(ctx);
     signal.throwIfAborted();
     const { sql } = binding;
     if (sql.includes("\0")) throw new Error("SQLite statements cannot contain NUL");
     const dbPath = binding.dbPath === ":memory:" ? binding.dbPath : resolve(ctx.cwd ?? process.cwd(), binding.dbPath);
     const readOnly = binding.mode !== "read-write";
-    const { display: boundParams, positional, named } = bindings(sql, binding.params, input);
+    const { display: boundParams, positional, named } = bindings(sql, binding.params, input, schema);
     if (ctx.dryRun) return { ok: true, output: { dbPath, sql, boundParams, readOnly } };
     const db = openSqlite(dbPath, readOnly, Math.min(1000, ctx.timeoutMs ?? 1000));
     try {

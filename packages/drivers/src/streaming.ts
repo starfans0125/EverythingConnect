@@ -1,0 +1,445 @@
+import { spawn } from "node:child_process";
+import { accessSync, constants } from "node:fs";
+import { resolve } from "node:path";
+import {
+  errorMessage, interpolateString, interpolateValue, selectPointer, validateJsonStructure,
+  type Binding, type Inputs,
+} from "@everything-connect/ir";
+import {
+  deadline, killProcessGroupSafe, MAX_OUTPUT_BYTES, redactDiagnostic,
+  type DriverExecutionContext, type DriverOutcome,
+} from "./core.js";
+
+/**
+ * Stateful terminal control sequence stripper modeled on EverythingACP's `terminal-text` contract:
+ * strips CSI (`ESC [...`), OSC (`ESC ] ... BEL/ST`), and DCS/PM/APC (`ESC P/^/_ ... ST`) across read chunks,
+ * and normalizes CRLF to LF without guessing screen redraws.
+ */
+export class TerminalTextProjection {
+  private state: "normal" | "esc" | "csi" | "osc" | "osc_esc" | "st_str" | "st_esc" = "normal";
+  private pendingCr = false;
+
+  push(chunk: string): string {
+    let out = "";
+    for (let i = 0; i < chunk.length; i++) {
+      const ch = chunk[i];
+      const code = ch.charCodeAt(0);
+      if (this.pendingCr) {
+        this.pendingCr = false;
+        if (ch === "\n") { out += "\n"; continue; }
+        out += "\n";
+      }
+      switch (this.state) {
+        case "normal":
+          if (ch === "\x1b") { this.state = "esc"; break; }
+          if (ch === "\r") { this.pendingCr = true; break; }
+          if (code >= 0x20 || ch === "\n" || ch === "\t") out += ch;
+          break;
+        case "esc":
+          if (ch === "[") this.state = "csi";
+          else if (ch === "]") this.state = "osc";
+          else if (ch === "P" || ch === "^" || ch === "_" || ch === "X") this.state = "st_str";
+          else this.state = "normal";
+          break;
+        case "csi":
+          if (code >= 0x40 && code <= 0x7e) this.state = "normal";
+          break;
+        case "osc":
+          if (ch === "\x07") this.state = "normal";
+          else if (ch === "\x1b") this.state = "osc_esc";
+          break;
+        case "osc_esc":
+          this.state = ch === "\\" ? "normal" : "osc";
+          break;
+        case "st_str":
+          if (ch === "\x1b") this.state = "st_esc";
+          break;
+        case "st_esc":
+          this.state = ch === "\\" ? "normal" : "st_str";
+          break;
+      }
+    }
+    return out;
+  }
+
+  flush(): string {
+    if (this.state !== "normal") {
+      throw new Error("Unterminated ANSI/terminal control sequence at stream end");
+    }
+    if (this.pendingCr) {
+      this.pendingCr = false;
+      return "\n";
+    }
+    return "";
+  }
+}
+
+export function stripTerminalControls(raw: string): string {
+  const proj = new TerminalTextProjection();
+  return proj.push(raw) + proj.flush();
+}
+
+function jsonMatches(actual: unknown, expected: unknown): boolean {
+  if (expected === undefined) return Boolean(actual);
+  return JSON.stringify(actual) === JSON.stringify(expected);
+}
+
+/**
+ * Deterministic JSONL (NDJSON) streaming subprocess driver:
+ * Sends a structured JSON request line and reads strict UTF-8 LF/CRLF-framed JSON records
+ * until an explicit settled event matches, failing immediately on native error records or malformed UTF-8/JSON.
+ */
+export class JsonlProcessDriver {
+  async execute(binding: Binding<"jsonl">, input: Inputs, ctx: DriverExecutionContext): Promise<DriverOutcome> {
+    const requestPayload = interpolateValue(binding.requestTemplate, input);
+    validateJsonStructure(requestPayload);
+    const cwd = binding.cwd ? resolve(ctx.cwd ?? process.cwd(), binding.cwd) : ctx.cwd;
+    if (ctx.dryRun) {
+      return {
+        ok: true,
+        output: {
+          transport: "jsonl",
+          command: binding.command,
+          args: binding.args ?? [],
+          cwd,
+          settledPointer: binding.settledPointer,
+          requestPreview: requestPayload,
+        },
+      };
+    }
+
+    const signal = deadline(ctx);
+    signal.throwIfAborted();
+    const useGroup = process.platform !== "win32";
+
+    return new Promise(resolveOutcome => {
+      const decoder = new TextDecoder("utf-8", { fatal: true });
+      const textChunks: string[] = [];
+      const records: unknown[] = [];
+      const stderrChunks: Buffer[] = [];
+      let stderrBytes = 0;
+      let totalBytes = 0;
+      let buffer = "";
+      let settled = false;
+
+      const child = spawn(binding.command, binding.args ?? [], {
+        shell: false,
+        cwd,
+        env: binding.env ? { ...process.env, ...binding.env } : process.env,
+        detached: useGroup,
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      });
+
+      const cleanup = () => {
+        killProcessGroupSafe(child.pid, "SIGKILL");
+        try { child.kill("SIGKILL"); } catch { /* Ignore */ }
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      };
+
+      const finish = (outcome: DriverOutcome) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        cleanup();
+        resolveOutcome(outcome);
+      };
+
+      const onAbort = () => {
+        finish({ ok: false, output: null, errorKind: "timeout", error: errorMessage(signal.reason) });
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+
+      const processLine = (rawLine: string): boolean => {
+        const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+        if (!line.trim()) return false;
+        let record: unknown;
+        try {
+          record = JSON.parse(line);
+          validateJsonStructure(record);
+        } catch (err) {
+          finish({ ok: false, output: null, errorKind: "malformed_output", error: "Invalid JSONL record: " + errorMessage(err) });
+          return true;
+        }
+        records.push(record);
+        if (binding.errorPointer) {
+          const errVal = selectPointer(record, binding.errorPointer);
+          if (errVal !== undefined && errVal !== null && errVal !== false && errVal !== "") {
+            const msg = typeof errVal === "string" ? errVal : JSON.stringify(errVal);
+            finish({ ok: false, output: record, errorKind: "driver_error", error: "JSONL backend error: " + msg });
+            return true;
+          }
+        }
+        if (binding.textPointer) {
+          const piece = selectPointer(record, binding.textPointer);
+          if (typeof piece === "string") textChunks.push(piece);
+        }
+        const settledVal = selectPointer(record, binding.settledPointer);
+        if (settledVal !== undefined && jsonMatches(settledVal, binding.settledEquals)) {
+          const joinedText = textChunks.join("");
+          const projected = binding.resultPointer ? selectPointer(record, binding.resultPointer) : undefined;
+          const output = projected !== undefined
+            ? projected
+            : (binding.textPointer ? { text: joinedText, finalRecord: record, recordCount: records.length } : record);
+          finish({ ok: true, output, rawText: joinedText || line, exitCode: 0 });
+          return true;
+        }
+        return false;
+      };
+
+      child.stdout?.on("data", (chunk: Buffer) => {
+        if (settled) return;
+        totalBytes += chunk.byteLength;
+        if (totalBytes > MAX_OUTPUT_BYTES) {
+          finish({ ok: false, output: null, errorKind: "output_limit", error: "JSONL stream exceeded maxOutputBytes" });
+          return;
+        }
+        try {
+          buffer += decoder.decode(chunk, { stream: true });
+        } catch {
+          finish({ ok: false, output: null, errorKind: "malformed_output", error: "JSONL stream contained invalid UTF-8 bytes" });
+          return;
+        }
+        let nl: number;
+        while ((nl = buffer.indexOf("\n")) >= 0) {
+          const line = buffer.slice(0, nl);
+          buffer = buffer.slice(nl + 1);
+          if (processLine(line)) return;
+        }
+      });
+
+      child.stderr?.on("data", (chunk: Buffer) => {
+        if (stderrBytes + chunk.length <= 16 * 1024) {
+          stderrChunks.push(chunk);
+          stderrBytes += chunk.length;
+        }
+      });
+
+      child.once("error", error => {
+        finish({ ok: false, output: null, errorKind: "spawn_error", error: errorMessage(error) });
+      });
+
+      child.once("close", code => {
+        if (settled) return;
+        try { buffer += decoder.decode(); }
+        catch {
+          finish({ ok: false, output: null, errorKind: "malformed_output", error: "Unterminated UTF-8 sequence at JSONL EOF" });
+          return;
+        }
+        if (buffer.trim()) {
+          finish({ ok: false, output: null, errorKind: "malformed_output", error: "Unterminated final JSONL record (missing newline)" });
+          return;
+        }
+        const diag = redactDiagnostic(Buffer.concat(stderrChunks, stderrBytes).toString("utf8"));
+        finish({
+          ok: false,
+          output: { recordCount: records.length },
+          exitCode: code ?? undefined,
+          errorKind: "exit_nonzero",
+          error: diag || "JSONL process exited before emitting a settled event",
+        });
+      });
+
+      child.stdin?.on("error", () => undefined);
+      child.stdin?.write(JSON.stringify(requestPayload) + "\n");
+    });
+  }
+}
+
+const pythonPtyBridge = [
+  "import os, pty, select, signal, sys, termios",
+  "cmd = sys.argv[1:]",
+  "master, slave = pty.openpty()",
+  "attrs = termios.tcgetattr(slave)",
+  "attrs[3] &= ~termios.ECHO",
+  "termios.tcsetattr(slave, termios.TCSANOW, attrs)",
+  "pid = os.fork()",
+  "if pid == 0:",
+  "    os.setsid()",
+  "    os.close(master)",
+  "    os.dup2(slave, 0); os.dup2(slave, 1); os.dup2(slave, 2)",
+  "    if slave > 2: os.close(slave)",
+  "    os.execvp(cmd[0], cmd)",
+  "os.close(slave)",
+  "stdin_open = True",
+  "while True:",
+  "    rlist = [master] + ([0] if stdin_open else [])",
+  "    try: ready, _, _ = select.select(rlist, [], [], 0.2)",
+  "    except InterruptedError: continue",
+  "    if master in ready:",
+  "        try: data = os.read(master, 16384)",
+  "        except OSError: data = b''",
+  "        if not data: break",
+  "        os.write(1, data)",
+  "    if 0 in ready:",
+  "        try: inp = os.read(0, 16384)",
+  "        except OSError: inp = b''",
+  "        if not inp: stdin_open = False",
+  "        else: os.write(master, inp)",
+  "    wpid, status = os.waitpid(pid, os.WNOHANG)",
+  "    if wpid == pid:",
+  "        while True:",
+  "            r2, _, _ = select.select([master], [], [], 0.02)",
+  "            if not r2: break",
+  "            try: tail = os.read(master, 16384)",
+  "            except OSError: break",
+  "            if not tail: break",
+  "            os.write(1, tail)",
+  "        sys.exit(os.waitstatus_to_exitcode(status))",
+  "_, status = os.waitpid(pid, 0)",
+  "sys.exit(os.waitstatus_to_exitcode(status))",
+].join("\n");
+
+function findPython3(): string | undefined {
+  if (process.platform === "win32") return undefined;
+  for (const candidate of ["/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"]) {
+    try { accessSync(candidate, constants.X_OK); return candidate; } catch { /* Try next */ }
+  }
+  return undefined;
+}
+
+/**
+ * Zero-native-addon PTY / Interactive CLI session driver:
+ * Allocates a real kernel pseudo-terminal (`openpty` with ECHO disabled, clean pipe fallback when unavailable),
+ * enforces positive `readyMarker` and `doneMarker` completion framing, and strips CSI/OSC terminal sequences.
+ */
+export class PtyTerminalDriver {
+  async execute(binding: Binding<"pty">, input: Inputs, ctx: DriverExecutionContext): Promise<DriverOutcome> {
+    const renderedInput = interpolateString(binding.inputTemplate, input);
+    const cwd = binding.cwd ? resolve(ctx.cwd ?? process.cwd(), binding.cwd) : ctx.cwd;
+    if (ctx.dryRun) {
+      return {
+        ok: true,
+        output: {
+          transport: "pty",
+          command: binding.command,
+          args: binding.args ?? [],
+          cwd,
+          readyMarker: binding.readyMarker,
+          doneMarker: binding.doneMarker,
+        },
+      };
+    }
+
+    const signal = deadline(ctx);
+    signal.throwIfAborted();
+    const py3 = findPython3();
+    const spawnCmd = py3 ?? binding.command;
+    const spawnArgs = py3 ? ["-u", "-c", pythonPtyBridge, binding.command, ...(binding.args ?? [])] : (binding.args ?? []);
+
+    return new Promise(resolveOutcome => {
+      const decoder = new TextDecoder("utf-8", { fatal: false });
+      const projection = new TerminalTextProjection();
+      let rawBytes = 0;
+      let transcript = "";
+      let submittedOffset = 0;
+      let sentInput = !binding.readyMarker;
+      let settled = false;
+
+      const child = spawn(spawnCmd, spawnArgs, {
+        shell: false,
+        cwd,
+        env: { ...process.env, TERM: "dumb", NO_COLOR: "1", ...(binding.env ?? {}) },
+        detached: process.platform !== "win32",
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      });
+
+      const cleanup = () => {
+        killProcessGroupSafe(child.pid, "SIGKILL");
+        try { child.kill("SIGKILL"); } catch { /* Ignore */ }
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      };
+
+      const finish = (outcome: DriverOutcome) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        cleanup();
+        resolveOutcome(outcome);
+      };
+
+      const onAbort = () => {
+        finish({ ok: false, output: null, rawText: transcript, errorKind: "timeout", error: errorMessage(signal.reason) });
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+
+      const sendTurnInput = () => {
+        submittedOffset = transcript.length;
+        child.stdin?.write(renderedInput.endsWith("\n") ? renderedInput : renderedInput + "\n");
+      };
+
+      const checkMarkers = () => {
+        if (!sentInput && binding.readyMarker && transcript.includes(binding.readyMarker)) {
+          sentInput = true;
+          sendTurnInput();
+          return;
+        }
+        if (sentInput) {
+          const replyWindow = transcript.slice(submittedOffset);
+          const doneIdx = replyWindow.indexOf(binding.doneMarker);
+          if (doneIdx >= 0) {
+            const cleanReply = replyWindow.slice(0, doneIdx).trim();
+            finish({
+              ok: true,
+              output: { text: cleanReply, doneMarker: binding.doneMarker },
+              rawText: cleanReply,
+              exitCode: 0,
+            });
+          }
+        }
+      };
+
+      child.stdout?.on("data", (chunk: Buffer) => {
+        if (settled) return;
+        rawBytes += chunk.byteLength;
+        if (rawBytes > MAX_OUTPUT_BYTES) {
+          finish({ ok: false, output: null, errorKind: "output_limit", error: "PTY output exceeded maxOutputBytes" });
+          return;
+        }
+        transcript += projection.push(decoder.decode(chunk, { stream: true }));
+        checkMarkers();
+      });
+
+      child.stderr?.on("data", (chunk: Buffer) => {
+        if (settled) return;
+        rawBytes += chunk.byteLength;
+        if (rawBytes <= MAX_OUTPUT_BYTES) {
+          transcript += projection.push(decoder.decode(chunk, { stream: true }));
+          checkMarkers();
+        }
+      });
+
+      child.once("error", error => {
+        finish({ ok: false, output: null, errorKind: "spawn_error", error: errorMessage(error) });
+      });
+
+      child.once("close", code => {
+        if (settled) return;
+        try { transcript += projection.push(decoder.decode()) + projection.flush(); }
+        catch (err) {
+          finish({ ok: false, output: null, errorKind: "malformed_output", error: errorMessage(err) });
+          return;
+        }
+        checkMarkers();
+        if (!settled) {
+          finish({
+            ok: false,
+            output: { partialText: transcript.slice(submittedOffset).trim() },
+            rawText: transcript,
+            exitCode: code ?? undefined,
+            errorKind: "exit_nonzero",
+            error: `PTY process exited before emitting doneMarker '${binding.doneMarker}'`,
+          });
+        }
+      });
+
+      child.stdin?.on("error", () => undefined);
+      if (!binding.readyMarker) {
+        sendTurnInput();
+      }
+    });
+  }
+}
