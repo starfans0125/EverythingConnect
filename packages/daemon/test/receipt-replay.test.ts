@@ -5,6 +5,26 @@ import { DatabaseSync } from "node:sqlite";
 import { expect, it } from "vitest";
 import { DaemonClient, ReceiptStore } from "../dist/index.js";
 
+it.each(["process memory", "SQLite"])("lists metadata separately from replayable payloads in %s", backend => {
+  const store = new ReceiptStore();
+  if (backend === "SQLite") store.open(":memory:");
+  try {
+    const input = { packageId: "p", capabilityId: "write", protocol: "cli" };
+    const uncertain = store.create(input);
+    store.finish(uncertain.id, { state: "unknown" });
+    const complete = store.create({ ...input, idempotencyKey: "cached" });
+    const result = { ok: true, output: ["original"] };
+    expect(store.finish(complete.id, { state: "completed", cachedResult: result })).not.toHaveProperty("cachedResult");
+    expect(store.get(complete.id)).not.toHaveProperty("cachedResult");
+    expect(store.list(1, "unknown")).toMatchObject([{ id: uncertain.id }]);
+    const [metadata] = store.list(1, "completed");
+    expect(metadata).not.toHaveProperty("cachedResult");
+    metadata.state = "failed";
+    expect(store.findByIdempotencyKey("p", "write", "cached")).toMatchObject({ state: "completed", cachedResult: result });
+    expect(store.list(NaN)).toHaveLength(2);
+  } finally { store.close(); }
+});
+
 async function registerWriter(client: DaemonClient, stateDir: string, body: string) {
   const entryFile = join(stateDir, "write.mjs");
   await writeFile(entryFile, [

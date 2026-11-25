@@ -30,12 +30,12 @@ import {
 } from "@everything-connect/transpilers";
 import { generateClientConfigs, type ClientConfigOptions } from "./client-configs.js";
 import { convertSchema, convertSoftware } from "./convert.js";
-import { ReceiptStore } from "./receipt-store.js";
+import { ReceiptStore, taskReceiptStates } from "./receipt-store.js";
 import { PackageRegistry, type StateOptions } from "./registry.js";
 import {
   callCapability, doctorPackage, doctorPackages, exportPackage, exposureSchema, findCapabilityOrThrow,
   fingerprintCapability, getRunningApps, hubInstallSchema, installHubTemplate, parseRequest, requirePackage,
-  validateExposures, verifyPackage, verifyPackages,
+  receiptStateSchema, validateExposures, verifyPackage, verifyPackages,
 } from "./runtime.js";
 import { SafetyGuard } from "./safety-guard.js";
 import { unpackSchema, unpackSoftware } from "./unpack.js";
@@ -156,6 +156,7 @@ const searchCapabilitiesInput = z.strictObject({
 
 const receiptQueryInput = z.strictObject({
   receiptId: z.string().min(1).max(128).optional(),
+  state: receiptStateSchema.optional(),
   limit: z.number().int().min(1).max(200).optional(),
 });
 
@@ -289,6 +290,7 @@ const controlTools: Tool[] = [
       type: "object",
       properties: {
         receiptId: { type: "string", description: "Specific receipt ID returned by ec_call_capability. Omit to list recent receipts." },
+        state: { type: "string", enum: [...taskReceiptStates], description: "When listing, return only receipts in this state." },
         limit: { type: "integer", minimum: 1, maximum: 200, description: "Max recent receipts when receiptId is omitted (default 20)." },
       },
       additionalProperties: false,
@@ -1036,7 +1038,7 @@ export class EverythingConnectControlMcpServer {
           if (!receipt) throw new Error("Unknown receipt ID: " + req.receiptId);
           return jsonResult(receipt);
         }
-        return jsonResult({ receipts: this.receiptStore.list(req.limit ?? 20) });
+        return jsonResult({ receipts: this.receiptStore.list(req.limit ?? 20, req.state) });
       }
       case "ec_deconstruct_app": {
         const req = parseRequest(deconstructInput, args);

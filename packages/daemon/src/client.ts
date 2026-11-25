@@ -11,11 +11,11 @@ import {
 import { generateClientConfigs, type ClientConfigOptions } from "./client-configs.js";
 import { processExists, readDiscovery, socketPath, type DiscoveryRecord } from "./discovery.js";
 import { maxRequestBytes } from "./http.js";
-import { ReceiptStore, type TaskReceipt } from "./receipt-store.js";
+import { boundedReceiptLimit, ReceiptStore, type TaskReceipt, type TaskReceiptState } from "./receipt-store.js";
 import { DaemonRequestError, hasCode, PackageRegistry, type ProtocolExposure, type QuarantinedPackage, type StateOptions } from "./registry.js";
 import {
   applyHostLinks, auditFilterSchema, callCapability, deconstructPackage, doctorPackage, doctorPackages, exportPackage,
-  getKernelStatus, getRunningApps, ingestPackage, parseRequest, planHostLinks, requirePackage, validateExposures, verifyPackage, verifyPackages,
+  getKernelStatus, getRunningApps, ingestPackage, parseRequest, planHostLinks, receiptStateSchema, requirePackage, validateExposures, verifyPackage, verifyPackages,
   type ApplyHostLinksRequest, type DoctorReport, type HostLinksRequest, type KernelStatus,
   type CallRequest, type CallResult, type CdpPreviewRequest, type CdpTrafficPreview, type DeconstructRequest, type ExportRequest,
   type HubInstallRequest, type IngestRequest, type VerifyReport, type VerifyRequest,
@@ -193,9 +193,10 @@ export class DaemonClient {
     }
   }
 
-  listReceipts(limit = 50): Promise<TaskReceipt[]> {
-    return this.apply("/api/receipts?limit=" + Math.max(1, Math.trunc(limit)), {}, () =>
-      this.ensureLocalReceiptStore(true).list(limit));
+  async listReceipts(limit = 50, state?: TaskReceiptState): Promise<TaskReceipt[]> {
+    const query = new URLSearchParams({ limit: String(boundedReceiptLimit(limit)) });
+    if (state !== undefined) query.set("state", parseRequest(receiptStateSchema, state));
+    return this.apply("/api/receipts?" + query, {}, () => this.ensureLocalReceiptStore(true).list(limit, state));
   }
 
   async getReceipt(id: string): Promise<TaskReceipt | undefined> {

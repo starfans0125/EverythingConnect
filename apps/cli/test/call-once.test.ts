@@ -47,6 +47,7 @@ it("deduplicates calls across CLI processes and a subsequently started daemon", 
     await expect.poll(() => readFile(join(stateDir, "writes"), "utf8").catch(() => ""), { timeout: 5_000 }).toBe("first\n");
     const [active] = await client.listReceipts();
     expect(active.state).toBe("dispatched");
+    expect(await client.listReceipts(1, "completed")).toEqual([]);
     await Promise.all([1, 2, 3].map(() => expect(invoke("--value", "first", "--force-retry-unknown"))
       .rejects.toMatchObject({ stderr: expect.stringContaining("already in flight (receipt " + active.id + ")") })));
 
@@ -66,6 +67,8 @@ it("deduplicates calls across CLI processes and a subsequently started daemon", 
     await expect(run(...second)).rejects.toMatchObject({ stderr: expect.stringContaining(old.id) });
     expect(JSON.parse((await run(...second, "--force-retry-unknown")).stdout)).toMatchObject({ ok: true, output: "second" });
     expect(await readFile(join(stateDir, "writes"), "utf8")).toBe("first\nsecond\n");
+    const filtered = JSON.parse((await run("receipt", "--state", "unknown", "--limit", "1", "--json")).stdout);
+    expect(filtered).toMatchObject([{ id: old.id, state: "unknown" }]);
   } finally {
     if (first) {
       await writeFile(join(stateDir, "release"), "");

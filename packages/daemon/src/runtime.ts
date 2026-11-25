@@ -17,7 +17,7 @@ import {
 import { applyHostProjectLinks, gatewayCommands, getHubTemplate, ingestAcp, ingestCli, ingestMcp, ingestOpenApi,
   materializeHubTemplate, planHostProjectLinks, type HostProjectLinkPlan } from "@everything-connect/transpilers";
 import type { ClientConfigOptions } from "./client-configs.js";
-import type { ReceiptStore } from "./receipt-store.js";
+import { taskReceiptStates, type ReceiptStore } from "./receipt-store.js";
 import { assertPackageId, checkPackage, DaemonRequestError, PackageRegistry, type QuarantinedPackage } from "./registry.js";
 import { SafetyGuard } from "./safety-guard.js";
 
@@ -60,6 +60,7 @@ export const exportSchema = z.strictObject({
   packageId: text, outDir: text, target: z.enum(["cli", "mcp", "acp", "openapi", "all"]),
 });
 export const verifyRequestSchema = z.strictObject({ liveReadOnly: z.boolean().optional() });
+export const receiptStateSchema = z.enum(taskReceiptStates);
 export const auditFilterSchema = z.strictObject({
   packageId: text.max(128).optional(),
   protocol: callSchema.shape.protocol,

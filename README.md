@@ -75,7 +75,7 @@ pnpm ec export macos-version --out ./exports/macos-version --target all
 | 启动浏览器 Studio | `pnpm ec serve studio --port 0` |
 | 调用能力 | `pnpm ec call <id> <capability> --input-json '<object>' --json`；也可传能力所定义的命令行参数 |
 | 使用幂等键调用 | `pnpm ec call-once <key> <id> <capability> --json`，重试同一次操作时复用相同的键和参数 |
-| 查看任务回执 | `pnpm ec receipt <receiptId> --json`，省略 ID 会列出最近的回执 |
+| 查看任务回执 | `pnpm ec receipt <receiptId> --json`，或用 `pnpm ec receipt --state unknown --json` 列出需要核对结果的调用 |
 | 导出独立连接包 | `pnpm ec export <id> --out <empty-dir> --target cli\|mcp\|acp\|openapi\|all`（`all` 导出该包已启用的协议） |
 | Shell 补全 | 直接执行 `ec completion zsh`、`ec completion bash` 或 `ec completion fish`，并用对应的 shell 加载输出；例如 `source <(ec completion zsh)`，Fish 用 `ec completion fish \| source` |
 

@@ -7,13 +7,8 @@ import { processExists } from "./discovery.js";
 
 const require = createRequire(import.meta.url);
 
-export type TaskReceiptState =
-  | "accepted"
-  | "dispatched"
-  | "completed"
-  | "failed"
-  | "cancelled"
-  | "unknown";
+export const taskReceiptStates = ["accepted", "dispatched", "completed", "failed", "cancelled", "unknown"] as const;
+export type TaskReceiptState = typeof taskReceiptStates[number];
 
 export interface TaskReceipt {
   id: string;
@@ -44,7 +39,7 @@ interface ReceiptRow {
   state: TaskReceiptState;
   idempotency_key: string | null;
   request_fingerprint: string | null;
-  result_json: string | null;
+  result_json?: string | null;
   error_kind: string | null;
   error: string | null;
   duration_ms: number | null;
@@ -53,6 +48,8 @@ interface ReceiptRow {
 }
 
 const MAX_RESULT_JSON_BYTES = 512 * 1024;
+const receiptColumns = `id, package_id, capability_id, protocol, dry_run, state, idempotency_key,
+  request_fingerprint, error_kind, error, duration_ms, created_at, updated_at`;
 const inFlight = "state IN ('accepted', 'dispatched')";
 const interruptReceipt = `
   UPDATE task_receipts SET state = 'unknown', error_kind = 'daemon_restarted',
@@ -84,13 +81,13 @@ function recoverStoppedOwners(db: DatabaseSync): void {
   }
 }
 
-function parseCachedResult(raw: string | null): unknown {
+function parseCachedResult(raw: string | null | undefined): unknown {
   if (!raw) return undefined;
   try { return JSON.parse(raw); } catch { return undefined; }
 }
 
-function rowToReceipt(row: ReceiptRow, includeResult = false): TaskReceipt {
-  const cachedResult = includeResult ? parseCachedResult(row.result_json) : undefined;
+function rowToReceipt(row: ReceiptRow): TaskReceipt {
+  const cachedResult = parseCachedResult(row.result_json);
   return {
     id: row.id,
     packageId: row.package_id,
@@ -107,6 +104,14 @@ function rowToReceipt(row: ReceiptRow, includeResult = false): TaskReceipt {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+function receiptMetadata({ cachedResult: _, ...metadata }: TaskReceipt): TaskReceipt {
+  return metadata;
+}
+
+export function boundedReceiptLimit(limit: number): number {
+  return Number.isNaN(limit) ? 50 : Math.max(1, Math.min(500, Math.trunc(limit)));
 }
 
 /**
@@ -182,6 +187,7 @@ export class ReceiptStore {
       WHERE idempotency_key IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_task_receipts_inflight_owner
       ON task_receipts(owner_pid, owner_id) WHERE ${inFlight};
+      CREATE INDEX IF NOT EXISTS idx_task_receipts_state_updated ON task_receipts(state, updated_at DESC);
     `);
   }
 
@@ -189,10 +195,10 @@ export class ReceiptStore {
     if (this.db) {
       recoverStoppedOwners(this.db);
       const row = this.db.prepare(`
-        SELECT * FROM task_receipts
+        SELECT ${receiptColumns}, result_json FROM task_receipts
         WHERE package_id = ? AND capability_id = ? AND idempotency_key = ?
       `).get(packageId, capabilityId, idempotencyKey) as ReceiptRow | undefined;
-      return row ? rowToReceipt(row, true) : undefined;
+      return row ? rowToReceipt(row) : undefined;
     }
     for (const entry of this.memory.values()) {
       if (entry.packageId === packageId && entry.capabilityId === capabilityId && entry.idempotencyKey === idempotencyKey) {
@@ -343,39 +349,33 @@ export class ReceiptStore {
       existing.cachedResult = JSON.parse(resultJson);
     }
     existing.updatedAt = now;
-    const copy = structuredClone(existing);
-    delete copy.cachedResult;
-    return copy;
+    return receiptMetadata(existing);
   }
 
   get(id: string): TaskReceipt | undefined {
     if (this.db) {
       recoverStoppedOwners(this.db);
-      const row = this.db.prepare("SELECT * FROM task_receipts WHERE id = ?").get(id) as ReceiptRow | undefined;
-      return row ? rowToReceipt(row, false) : undefined;
+      const row = this.db.prepare(`SELECT ${receiptColumns} FROM task_receipts WHERE id = ?`).get(id) as ReceiptRow | undefined;
+      return row ? rowToReceipt(row) : undefined;
     }
     const mem = this.memory.get(id);
-    if (!mem) return undefined;
-    const copy = structuredClone(mem);
-    delete copy.cachedResult;
-    return copy;
+    return mem && receiptMetadata(mem);
   }
 
-  list(limit = 50): TaskReceipt[] {
-    const bounded = Math.max(1, Math.min(500, Math.trunc(limit)));
+  list(limit = 50, state?: TaskReceiptState): TaskReceipt[] {
+    const bounded = boundedReceiptLimit(limit);
     if (this.db) {
       recoverStoppedOwners(this.db);
-      const rows = this.db.prepare("SELECT * FROM task_receipts ORDER BY updated_at DESC LIMIT ?").all(bounded) as unknown as ReceiptRow[];
-      return rows.map(r => rowToReceipt(r, false));
+      const where = state === undefined ? "" : "WHERE state = ?";
+      const query = this.db.prepare(`SELECT ${receiptColumns} FROM task_receipts ${where} ORDER BY updated_at DESC LIMIT ?`);
+      const rows = state === undefined ? query.all(bounded) : query.all(state, bounded);
+      return (rows as unknown as ReceiptRow[]).map(rowToReceipt);
     }
     return [...this.memory.values()]
+      .filter(receipt => state === undefined || receipt.state === state)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       .slice(0, bounded)
-      .map(r => {
-        const copy = structuredClone(r);
-        delete copy.cachedResult;
-        return copy;
-      });
+      .map(receiptMetadata);
   }
 
   close(): void {

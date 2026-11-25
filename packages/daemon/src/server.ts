@@ -25,7 +25,7 @@ import {
   applyHostLinks, applyHostLinksSchema, auditFilterSchema, callCapability, callSchema, cdpPreviewSchema, deconstructPackage,
   deconstructSchema, doctorPackage, doctorPackages, exportPackage, exportSchema, exposureSchema, getKernelStatus, hostLinksSchema, planHostLinks,
   fingerprintCapability, getRunningApps, hubInstallSchema, ingestPackage, ingestSchema, installHubTemplate, parseRequest,
-  previewCdpTraffic, requirePackage, validateExposures, verifyPackage, verifyPackages, verifyRequestSchema, type CallRequest, type CallResult, type DeconstructProgress,
+  previewCdpTraffic, receiptStateSchema, requirePackage, validateExposures, verifyPackage, verifyPackages, verifyRequestSchema, type CallRequest, type CallResult, type DeconstructProgress,
 } from "./runtime.js";
 import { convertSchema, convertSoftware } from "./convert.js";
 import { executeNativeControl, nativeControlSchema, unpackSchema, unpackSoftware } from "./unpack.js";
@@ -333,7 +333,8 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       if (path === "/api/receipts") {
         const rawLimit = url.searchParams.get("limit");
         const limit = rawLimit && /^\d+$/.test(rawLimit) ? Number(rawLimit) : 50;
-        respond(res, 200, this.receiptStore.list(limit)); return;
+        const state = parseRequest(receiptStateSchema.optional(), url.searchParams.get("state") ?? undefined);
+        respond(res, 200, this.receiptStore.list(limit, state)); return;
       }
       if (path === "/api/hub/templates") { respond(res, 200, listHubTemplates()); return; }
       if (path === "/api/tools/catalog") { respond(res, 200, getToolkitCatalog(context)); return; }

@@ -7,7 +7,7 @@ import { verifyStandaloneToolkit } from "@everything-connect/codegen";
 import {
   conversionProfiles, DaemonClient, EverythingConnectControlMcpServer, EverythingConnectDaemon, fingerprintCapability,
   hostLinkTargets, type ControlToolMode, type DestructivePolicy, type ExportRequest, type HostLinksRequest, type IngestRequest,
-  type NativeControlRequest, type ProtocolExposure,
+  taskReceiptStates, type NativeControlRequest, type ProtocolExposure, type TaskReceiptState,
 } from "@everything-connect/daemon";
 import { startSelfHostMcpServer } from "@everything-connect/deconstructor/self-host-mcp";
 import { compileConnectPackage, errorMessage, parseConnectPackage, serializeConnectPackage, type ConnectPackage } from "@everything-connect/ir";
@@ -867,8 +867,9 @@ program.command("kernel").description("Inspect ConnectIR kernel runtime, native 
 
 program.command("receipt [receiptId]").description("Inspect a Task Receipt by ID or list recent Task Receipts")
   .option("--limit <count>", "Max receipts to list", integer("Limit", 1, 200), 20)
+  .addOption(new Option("--state <state>", "Filter the receipt list by execution state").choices([...taskReceiptStates]))
   .option("--json", "Print JSON")
-  .action((receiptId: string | undefined, options: { limit: number; json?: boolean }) => useClient(async client => {
+  .action((receiptId: string | undefined, options: { limit: number; state?: TaskReceiptState; json?: boolean }) => useClient(async client => {
     if (receiptId) {
       const receipt = await client.getReceipt(receiptId);
       if (!receipt) throw new Error("Unknown receipt ID: " + receiptId);
@@ -876,7 +877,7 @@ program.command("receipt [receiptId]").description("Inspect a Task Receipt by ID
       else output(`${receipt.id}  ${receipt.state}  ${receipt.packageId}:${receipt.capabilityId} [${receipt.protocol}]${receipt.error ? "  " + receipt.error : ""}`);
       return;
     }
-    const list = await client.listReceipts(options.limit);
+    const list = await client.listReceipts(options.limit, options.state);
     if (options.json) { json(list); return; }
     if (!list.length) { output("No task receipts recorded."); return; }
     for (const r of list) {
