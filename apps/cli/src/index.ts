@@ -538,20 +538,26 @@ class CapabilityCommand extends Command {
     const parsed = super.parseOptions(argv.slice(0, marker));
     const tail = argv.slice(marker + 1), count = parsed.operands.length + parsed.unknown.length;
     const destination = parsed.unknown.length ? parsed.unknown : parsed.operands;
-    if (count >= 2) destination.push("--", ...tail);
+    if (count >= this.registeredArguments.filter(arg => arg.required).length) destination.push("--", ...tail);
     else destination.push(...tail);
     return parsed;
   }
 }
 
-const call = new CapabilityCommand("call").description("Execute a capability, or preview it without driver side effects")
-  .argument("<pkgId>").argument("<capabilityId>").argument("[extraFlags...]").allowUnknownOption()
-  .option("--input-json <json>", "Provide an object matching the capability input schema")
-  .option("--dry-run", "Preview without executing").option("--yes", "Approve this destructive call once")
-  .option("--json", "Print the full driver result as JSON");
-program.addCommand(call);
-call.action((id: string, capabilityId: string, flags: string[],
-  options: { inputJson?: string; dryRun?: boolean; yes?: boolean; json?: boolean }) => useClient(async client => {
+const call = new CapabilityCommand("call").description("Execute a capability, or preview it without driver side effects");
+const callOnce = new CapabilityCommand("call-once").description("Execute a capability with a persistent idempotency key")
+  .argument("<key>", "Stable identifier for this logical request")
+  .option("--force-retry-unknown", "Retry an uncertain write after verifying its external outcome");
+for (const command of [call, callOnce]) {
+  command.argument("<pkgId>").argument("<capabilityId>").argument("[extraFlags...]").allowUnknownOption()
+    .option("--input-json <json>", "Provide an object matching the capability input schema")
+    .option("--dry-run", "Preview without executing").option("--yes", "Approve this destructive call once")
+    .option("--json", "Print the full driver result as JSON");
+  program.addCommand(command);
+}
+
+type CallOptions = { inputJson?: string; dryRun?: boolean; yes?: boolean; json?: boolean; forceRetryUnknown?: boolean };
+const runCall = (id: string, capabilityId: string, flags: string[], options: CallOptions, idempotencyKey?: string) => useClient(async client => {
   const { resolvePackage } = await packageCatalog(client);
   const pkg = requirePackage(resolvePackage(id), id);
   const cap = pkg.capabilities.find(item => item.id === capabilityId);
@@ -563,6 +569,7 @@ call.action((id: string, capabilityId: string, flags: string[],
   const result = await client.call({
     packageId: id, capabilityId, args, dryRun: options.dryRun, approveDestructive: options.yes, protocol: "cli",
     expectedCapability: fingerprintCapability(cap, pkg, resolvePackage),
+    idempotencyKey, forceRetryUnknown: options.forceRetryUnknown,
   });
   if (options.json) json(result);
   else if (!result.ok) process.stderr.write((result.error ?? "Capability call failed") + "\n");
@@ -570,7 +577,9 @@ call.action((id: string, capabilityId: string, flags: string[],
   else if (typeof result.output === "string") output(result.output);
   else json(result.output);
   if (!result.ok) process.exitCode = 1;
-}));
+});
+call.action((id, capabilityId, flags, options) => runCall(id, capabilityId, flags, options));
+callOnce.action((key, id, capabilityId, flags, options) => runCall(id, capabilityId, flags, options, key));
 
 async function holdServer(start: (stop: () => void) => void | Promise<void>, close: () => Promise<void>, stdio = false): Promise<void> {
   let stop!: () => void;

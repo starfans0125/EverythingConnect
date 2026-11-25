@@ -74,12 +74,18 @@ pnpm ec export macos-version --out ./exports/macos-version --target all
 | 启动守护进程及其 OpenAPI 网关 | `pnpm ec serve daemon --openapi-port 43902`；`--openapi-port 0` 使用临时端口 |
 | 启动浏览器 Studio | `pnpm ec serve studio --port 0` |
 | 调用能力 | `pnpm ec call <id> <capability> --input-json '<object>' --json`；也可传能力所定义的命令行参数 |
+| 使用幂等键调用 | `pnpm ec call-once <key> <id> <capability> --json`，重试同一次操作时复用相同的键和参数 |
+| 查看任务回执 | `pnpm ec receipt <receiptId> --json`，省略 ID 会列出最近的回执 |
 | 导出独立连接包 | `pnpm ec export <id> --out <empty-dir> --target cli\|mcp\|acp\|openapi\|all`（`all` 导出该包已启用的协议） |
 | Shell 补全 | 直接执行 `ec completion zsh`、`ec completion bash` 或 `ec completion fish`，并用对应的 shell 加载输出；例如 `source <(ec completion zsh)`，Fish 用 `ec completion fish \| source` |
 
 `ingest` 默认只输出 ConnectIR，`--save` 同时注册。`call --dry-run` 验证参数并预览驱动操作；守护进程默认要求批准标为 `destructive` 的能力，受信任的 CLI 调用可用 `--yes` 单次批准，ACP 默认向宿主申请确认。只导入并运行受信任的软件和连接包：绑定以本地进程权限执行，环回并不等于多租户隔离。
 
 OpenAPI 监听地址和规范 URL 由启动命令输出；`GET /openapi.json` 返回实际路由和 JSON Schema，调用使用其中的 `POST /capabilities/…`，带 `X-EC-Dry-Run: true` 可预演。守护进程托管的网关会随注册表更新，并把调用记入本地审计；可通过 `GET /api/audit?protocol=openapi` 查询。Studio 的客户端配置显示在线规范地址，若没有在线网关则提供启动命令。
+
+`call-once` 把幂等键按连接包和能力存入状态目录中的 `receipts.sqlite`。守护进程和直接执行的 CLI 共享同一目录时会识别同一次调用。首次调用仍在执行时，重复请求会报告其回执 ID。已完成的调用优先返回缓存结果。结果超过 512 KiB 或无法序列化时，重试会报告原回执 ID 并跳过执行。
+
+若写操作发出后报错，或执行进程退出时尚未记录结果，回执状态为 `unknown`。先用 `ec receipt <receiptId> --json` 查询并核对目标软件里的实际结果。确认需要再次执行时，原命令可加 `--force-retry-unknown`。已完成的回执始终保留原来的幂等键。
 
 `hub install` 和 `cdp-capture` 需要运行中的守护进程。模板安装不会覆盖同 ID 的连接包；可用 `--id` 安装另一个实例。新安装默认仅开放 CLI，其他协议可在 Studio 矩阵中分别启用。
 
