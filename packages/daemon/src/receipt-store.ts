@@ -32,6 +32,9 @@ export interface TaskReceipt {
   updatedAt: string;
 }
 
+type ReceiptInput = Pick<TaskReceipt, "packageId" | "capabilityId" | "protocol">
+  & Partial<Pick<TaskReceipt, "id" | "dryRun" | "idempotencyKey" | "requestFingerprint">>;
+
 interface ReceiptRow {
   id: string;
   package_id: string;
@@ -215,15 +218,23 @@ export class ReceiptStore {
     }
   }
 
-  create(input: {
-    id?: string;
-    packageId: string;
-    capabilityId: string;
-    protocol: string;
-    dryRun?: boolean;
-    idempotencyKey?: string;
-    requestFingerprint?: string;
-  }): TaskReceipt {
+  claim(input: ReceiptInput, forceRetryUnknown = false): { created: boolean; receipt: TaskReceipt } {
+    const key = input.idempotencyKey;
+    if (!key) return { created: true, receipt: this.create(input) };
+    const reserve = () => {
+      const prior = this.findByIdempotencyKey(input.packageId, input.capabilityId, key);
+      if (prior) {
+        const matches = !prior.requestFingerprint || prior.requestFingerprint === input.requestFingerprint;
+        const retryable = prior.state === "failed" || prior.state === "cancelled" || (prior.state === "unknown" && forceRetryUnknown);
+        if (!matches || !retryable) return { created: false, receipt: prior };
+        this.releaseIdempotencyKey(prior.id);
+      }
+      return { created: true, receipt: this.create(input) };
+    };
+    return this.db ? writeTransaction(this.db, reserve) : reserve();
+  }
+
+  create(input: ReceiptInput): TaskReceipt {
     const now = new Date().toISOString();
     const receipt: TaskReceipt = {
       id: input.id ?? randomUUID(),
@@ -309,7 +320,7 @@ export class ReceiptStore {
         UPDATE task_receipts
         SET state = ?, result_json = COALESCE(?, result_json), error_kind = ?, error = ?, duration_ms = ?, updated_at = ?,
             owner_pid = NULL, owner_id = NULL
-        WHERE id = ?
+        WHERE id = ? AND ${inFlight}
       `).run(
         outcome.state,
         resultJson,
@@ -323,6 +334,7 @@ export class ReceiptStore {
     }
     const existing = this.memory.get(id);
     if (!existing) return undefined;
+    if (existing.state !== "accepted" && existing.state !== "dispatched") return this.get(id);
     existing.state = outcome.state;
     existing.errorKind = outcome.errorKind;
     existing.error = outcome.error ? outcome.error.slice(0, 4096) : undefined;

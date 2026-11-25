@@ -92,6 +92,7 @@ export interface CdpTrafficPreview {
   operations: { method: string; pathTemplate: string; count: number }[];
 }
 export type CallRequest = Omit<z.input<typeof callSchema>, "args"> & { args?: Inputs };
+export type CallResult = DriverExecutionResult & { receiptId?: string; deduplicated?: boolean };
 export type ExportRequest = z.input<typeof exportSchema>;
 export type DeconstructProgress = {
   id: string; appPath: string;
@@ -285,7 +286,7 @@ export function findCapabilityOrThrow(pkg: ConnectPackage, capabilityId: string)
 }
 
 export async function callCapability(registry: PackageRegistry, dispatcher: DriverDispatcher, guard: SafetyGuard,
-  request: CallRequest, context: DriverExecutionContext = {}, receiptStore?: ReceiptStore): Promise<DriverExecutionResult & { receiptId?: string; deduplicated?: boolean }> {
+  request: CallRequest, context: DriverExecutionContext = {}, receiptStore?: ReceiptStore): Promise<CallResult> {
   request = parseRequest(callSchema, request);
   const protocol = request.protocol ?? "http";
   const pkg = requirePackage(registry, request.packageId);
@@ -299,35 +300,30 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
     protocol === "http" || protocol === "studio" || Boolean(value.exposedProtocols[protocol]);
   if (!exposed(pkg)) throw new DaemonRequestError(403, protocol.toUpperCase() + " exposure is disabled for " + pkg.id);
 
-  let requestFingerprint: string | undefined;
-  if (request.idempotencyKey) {
-    if (!receiptStore) throw new DaemonRequestError(503, "Idempotent calls require a receipt store");
-    requestFingerprint = sha256Hex(canonicalJson({
-      fingerprint,
-      dryRun: Boolean(request.dryRun),
-      args: request.args ?? {},
-    }));
-    const prior = receiptStore.findByIdempotencyKey(pkg.id, capability.id, request.idempotencyKey);
-    if (prior) {
-      if (prior.requestFingerprint && prior.requestFingerprint !== requestFingerprint) {
-        throw new DaemonRequestError(409, "Idempotency key '" + request.idempotencyKey + "' was already used with different arguments or capability definition");
-      }
-      if (prior.state === "completed") {
-        const cached = prior.cachedResult as DriverExecutionResult | undefined;
-        if (cached?.ok === true) return { ...cached, receiptId: prior.id, deduplicated: true };
-        throw new DaemonRequestError(409, "Call already completed (receipt " + prior.id + "); its result is unavailable for replay");
-      }
-      if (prior.state === "accepted" || prior.state === "dispatched") {
-        throw new DaemonRequestError(409, "A call with idempotencyKey '" + request.idempotencyKey + "' is already in flight (receipt " + prior.id + ")");
-      }
-      if (prior.state === "unknown" && !request.forceRetryUnknown) {
-        throw new DaemonRequestError(409,
-          "Previous call with idempotencyKey '" + request.idempotencyKey + "' ended in 'unknown' state (receipt " + prior.id +
-          "); verify external state first or pass forceRetryUnknown: true");
-      }
-      // Allow explicit retry of failed/cancelled, or unknown when forceRetryUnknown=true
-      receiptStore.releaseIdempotencyKey(prior.id);
+  if (request.idempotencyKey && !receiptStore) throw new DaemonRequestError(503, "Idempotent calls require a receipt store");
+  const requestFingerprint = request.idempotencyKey ? sha256Hex(canonicalJson({
+    fingerprint, dryRun: Boolean(request.dryRun), args: request.args ?? {},
+  })) : undefined;
+  const claim = receiptStore?.claim({
+    packageId: pkg.id, capabilityId: capability.id, protocol, dryRun: request.dryRun,
+    idempotencyKey: request.idempotencyKey, requestFingerprint,
+  }, request.forceRetryUnknown);
+  if (claim && !claim.created) {
+    const prior = claim.receipt;
+    if (prior.requestFingerprint && prior.requestFingerprint !== requestFingerprint) {
+      throw new DaemonRequestError(409, "Idempotency key '" + request.idempotencyKey + "' was already used with different arguments or capability definition");
     }
+    if (prior.state === "completed") {
+      const cached = prior.cachedResult as DriverExecutionResult | undefined;
+      if (cached?.ok === true) return { ...cached, receiptId: prior.id, deduplicated: true };
+      throw new DaemonRequestError(409, "Call already completed (receipt " + prior.id + "); its result is unavailable for replay");
+    }
+    if (prior.state === "unknown") {
+      throw new DaemonRequestError(409,
+        "Previous call with idempotencyKey '" + request.idempotencyKey + "' ended in 'unknown' state (receipt " + prior.id +
+        "); verify external state first or pass forceRetryUnknown: true");
+    }
+    throw new DaemonRequestError(409, "A call with idempotencyKey '" + request.idempotencyKey + "' is already in flight (receipt " + prior.id + ")");
   }
 
   const currentPackage = () => {
@@ -336,14 +332,8 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
     return current && target && exposed(current) &&
       fingerprintCapability(target, current, resolvePackage) === fingerprint ? current : undefined;
   };
-  const receipt = receiptStore?.create({
-    packageId: pkg.id,
-    capabilityId: capability.id,
-    protocol,
-    dryRun: request.dryRun,
-    idempotencyKey: request.idempotencyKey,
-    requestFingerprint,
-  });
+  const receipt = claim?.receipt;
+  let dispatchedKeyedWrite = false;
   try {
     const result = await guard.execute({
       packageId: pkg.id, capability, args: request.args ?? {}, protocol, dryRun: request.dryRun,
@@ -352,11 +342,12 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
       const current = currentPackage();
       if (!current) throw new Error("Capability changed while the call was pending; retry against the current package");
       if (receipt) receiptStore?.markDispatched(receipt.id);
+      dispatchedKeyedWrite = !!request.idempotencyKey && !request.dryRun && capability.safetyLevel !== "read-only";
       return dispatcher.executeCapability(current, capability.id, args, { ...context, resolvePackage, dryRun: request.dryRun });
     });
     if (receipt) {
       const state = result.ok ? "completed"
-        : result.errorKind === "job_unknown" ? "unknown"
+        : dispatchedKeyedWrite || result.errorKind === "job_unknown" ? "unknown"
         : result.errorKind === "cancelled" ? "cancelled"
         : "failed";
       receiptStore?.finish(receipt.id, {
@@ -372,7 +363,7 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
     if (receipt) {
       const cancelled = Boolean(context.signal?.aborted);
       receiptStore?.finish(receipt.id, {
-        state: cancelled ? "cancelled" : "failed",
+        state: dispatchedKeyedWrite ? "unknown" : cancelled ? "cancelled" : "failed",
         errorKind: cancelled ? "cancelled" : "execution_failed",
         error: errorMessage(error),
       });

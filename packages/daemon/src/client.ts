@@ -2,8 +2,8 @@ import { request as httpRequest } from "node:http";
 import { join } from "node:path";
 import { WebSocket } from "ws";
 import { synthesizeCapabilityInput, type PackageHealthReport, type PackageVerificationReport } from "@everything-connect/deconstructor";
-import { DriverDispatcher, type DriverExecutionContext, type DriverExecutionResult } from "@everything-connect/drivers";
-import type { ConnectPackage } from "@everything-connect/ir";
+import { DriverDispatcher, type DriverExecutionContext } from "@everything-connect/drivers";
+import { errorMessage, type ConnectPackage } from "@everything-connect/ir";
 import {
   exportOpenApiSpec, exportSkillMarkdown, exportToolsManualMarkdown, listHubTemplates,
   type HostProjectLinkPlan, type HostProjectLinkResult, type HubTemplate,
@@ -17,7 +17,7 @@ import {
   applyHostLinks, auditFilterSchema, callCapability, deconstructPackage, doctorPackage, doctorPackages, exportPackage,
   getKernelStatus, getRunningApps, ingestPackage, parseRequest, planHostLinks, requirePackage, validateExposures, verifyPackage, verifyPackages,
   type ApplyHostLinksRequest, type DoctorReport, type HostLinksRequest, type KernelStatus,
-  type CallRequest, type CdpPreviewRequest, type CdpTrafficPreview, type DeconstructRequest, type ExportRequest,
+  type CallRequest, type CallResult, type CdpPreviewRequest, type CdpTrafficPreview, type DeconstructRequest, type ExportRequest,
   type HubInstallRequest, type IngestRequest, type VerifyReport, type VerifyRequest,
 } from "./runtime.js";
 import { convertSoftware, type ConvertRequest, type ConvertResult } from "./convert.js";
@@ -75,9 +75,11 @@ export class DaemonClient {
     return AbortSignal.any([this.stop.signal, ...(signal ? [signal] : [])]);
   }
 
-  private ensureLocalReceiptStore(): ReceiptStore {
+  private ensureLocalReceiptStore(requirePersistent = false): ReceiptStore {
     try { this.receiptStore.open(join(this.stateDir, "receipts.sqlite")); }
-    catch { /* Keep in-memory fallback if directory cannot be opened. */ }
+    catch (error) {
+      if (requirePersistent) throw new DaemonRequestError(503, "Persistent task receipts unavailable: " + errorMessage(error));
+    }
     return this.receiptStore;
   }
 
@@ -193,13 +195,13 @@ export class DaemonClient {
 
   listReceipts(limit = 50): Promise<TaskReceipt[]> {
     return this.apply("/api/receipts?limit=" + Math.max(1, Math.trunc(limit)), {}, () =>
-      this.ensureLocalReceiptStore().list(limit));
+      this.ensureLocalReceiptStore(true).list(limit));
   }
 
   async getReceipt(id: string): Promise<TaskReceipt | undefined> {
     try {
       return await this.apply(idPath("receipts", id), {}, () => {
-        const hit = this.ensureLocalReceiptStore().get(id);
+        const hit = this.ensureLocalReceiptStore(true).get(id);
         if (!hit) throw new DaemonRequestError(404, "Unknown receipt: " + id);
         return hit;
       });
@@ -273,12 +275,12 @@ export class DaemonClient {
     }
   }
 
-  call(body: CallRequest, signal?: AbortSignal): Promise<DriverExecutionResult & { receiptId?: string }> {
+  call(body: CallRequest, signal?: AbortSignal): Promise<CallResult> {
     return this.apply("/api/call", { method: "POST", body, signal }, () =>
       callCapability(
         this.registry, this.dispatcher, this.guard, body,
         { ...this.options.driverContext, signal: this.getSignal(signal) },
-        this.ensureLocalReceiptStore(),
+        this.ensureLocalReceiptStore(body.idempotencyKey !== undefined),
       ));
   }
 

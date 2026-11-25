@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { WebSocket, WebSocketServer } from "ws";
 import { z } from "zod";
 import { synthesizeCapabilityInput } from "@everything-connect/deconstructor";
-import { DriverDispatcher, type DriverExecutionContext, type DriverExecutionResult } from "@everything-connect/drivers";
+import { DriverDispatcher, type DriverExecutionContext } from "@everything-connect/drivers";
 import { errorMessage } from "@everything-connect/ir";
 import {
   exportOpenApiSpec, exportSkillMarkdown, exportToolsManualMarkdown,
@@ -25,7 +25,7 @@ import {
   applyHostLinks, applyHostLinksSchema, auditFilterSchema, callCapability, callSchema, cdpPreviewSchema, deconstructPackage,
   deconstructSchema, doctorPackage, doctorPackages, exportPackage, exportSchema, exposureSchema, getKernelStatus, hostLinksSchema, planHostLinks,
   fingerprintCapability, getRunningApps, hubInstallSchema, ingestPackage, ingestSchema, installHubTemplate, parseRequest,
-  previewCdpTraffic, requirePackage, validateExposures, verifyPackage, verifyPackages, verifyRequestSchema, type CallRequest, type DeconstructProgress,
+  previewCdpTraffic, requirePackage, validateExposures, verifyPackage, verifyPackages, verifyRequestSchema, type CallRequest, type CallResult, type DeconstructProgress,
 } from "./runtime.js";
 import { convertSchema, convertSoftware } from "./convert.js";
 import { executeNativeControl, nativeControlSchema, unpackSchema, unpackSoftware } from "./unpack.js";
@@ -183,7 +183,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
     };
   }
 
-  call(request: CallRequest, signal?: AbortSignal): Promise<DriverExecutionResult & { receiptId?: string }> {
+  call(request: CallRequest, signal?: AbortSignal): Promise<CallResult> {
     return callCapability(this.registry, this.dispatcher, this.safetyGuard, request, this.context(signal), this.receiptStore);
   }
 

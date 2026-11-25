@@ -1,31 +1,36 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { expect, it } from "vitest";
-import { DaemonClient } from "../dist/index.js";
+import { DaemonClient, ReceiptStore } from "../dist/index.js";
+
+async function registerWriter(client: DaemonClient, stateDir: string, body: string) {
+  const entryFile = join(stateDir, "write.mjs");
+  await writeFile(entryFile, [
+    'import { appendFile } from "node:fs/promises";',
+    'export default async () => {',
+    '  await appendFile(new URL("./writes", import.meta.url), "written\\n");',
+    body,
+    '}',
+  ].join("\n"));
+  await client.register({
+    irVersion: "2.0", id: "writer", name: "Writer", version: "1.0.0", description: "Receipt fixture",
+    sourceType: "custom", sessionStrategy: "stateless", exposedProtocols: { cli: true, mcp: false, acp: false },
+    capabilities: [{
+      id: "write", name: "Write", description: "Append a line", safetyLevel: "mutating",
+      inputSchema: { type: "object", additionalProperties: false }, binding: { type: "script", entryFile }, evidence: [],
+    }],
+  });
+  return { packageId: "writer", capabilityId: "write", idempotencyKey: "batch.1" };
+}
 
 it("keeps a completed write deduplicated after restart when its result exceeded the cache limit", async () => {
   const stateDir = await mkdtemp(join(tmpdir(), "ec-receipt-replay-"));
   const first = new DaemonClient({ stateDir });
   const retry = new DaemonClient({ stateDir });
   try {
-    const entryFile = join(stateDir, "write.mjs");
-    await writeFile(entryFile, [
-      'import { appendFile } from "node:fs/promises";',
-      'export default async () => {',
-      '  await appendFile(new URL("./writes", import.meta.url), "written\\n");',
-      '  return "界".repeat(180_000);',
-      '}',
-    ].join("\n"));
-    await first.register({
-      irVersion: "2.0", id: "writer", name: "Writer", version: "1.0.0", description: "Receipt fixture",
-      sourceType: "custom", sessionStrategy: "stateless", exposedProtocols: { cli: true, mcp: false, acp: false },
-      capabilities: [{
-        id: "write", name: "Write", description: "Append a line", safetyLevel: "mutating",
-        inputSchema: { type: "object", additionalProperties: false }, binding: { type: "script", entryFile }, evidence: [],
-      }],
-    });
-    const request = { packageId: "writer", capabilityId: "write", idempotencyKey: "batch.1" };
+    const request = await registerWriter(first, stateDir, 'return "界".repeat(180_000);');
     const result = await first.call(request);
     expect(result.ok).toBe(true);
     expect(Buffer.byteLength(result.output as string)).toBe(540_000);
@@ -40,6 +45,69 @@ it("keeps a completed write deduplicated after restart when its result exceeded 
     expect(await readFile(join(stateDir, "writes"), "utf8")).toBe("written\n");
   } finally {
     await Promise.all([first.close(), retry.close()]);
+    await rm(stateDir, { recursive: true, force: true });
+  }
+});
+
+it("blocks an implicit retry when a write reports an error after changing external state", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ec-receipt-uncertain-"));
+  const client = new DaemonClient({ stateDir });
+  try {
+    const request = await registerWriter(client, stateDir, 'throw new Error("response lost");');
+    const result = await client.call(request);
+    expect(result.ok).toBe(false);
+    expect(await client.getReceipt(result.receiptId!)).toMatchObject({ state: "unknown", error: "response lost" });
+    await expect(client.call(request)).rejects.toMatchObject({ status: 409 });
+    expect(await readFile(join(stateDir, "writes"), "utf8")).toBe("written\n");
+  } finally {
+    await client.close();
+    await rm(stateDir, { recursive: true, force: true });
+  }
+});
+
+it("does not dispatch a keyed call when its persistent store cannot open", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ec-receipt-unavailable-"));
+  const client = new DaemonClient({ stateDir });
+  try {
+    const request = await registerWriter(client, stateDir, "return true;");
+    await writeFile(join(stateDir, "receipts.sqlite"), "unreadable SQLite fixture");
+    await expect(client.call(request)).rejects.toMatchObject({ status: 503 });
+    await expect(readFile(join(stateDir, "writes"))).rejects.toMatchObject({ code: "ENOENT" });
+  } finally {
+    await client.close();
+    await rm(stateDir, { recursive: true, force: true });
+  }
+});
+
+it("keeps the original key when persisting an explicit retry fails", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ec-receipt-retry-"));
+  const client = new DaemonClient({ stateDir });
+  const store = new ReceiptStore();
+  try {
+    const dbPath = join(stateDir, "receipts.sqlite");
+    store.open(dbPath);
+    const request = { packageId: "demo", capabilityId: "version", idempotencyKey: "retry.1" };
+    const prior = store.create({ ...request, protocol: "http" });
+    store.finish(prior.id, { state: "unknown" });
+    await client.register({
+      irVersion: "2.0", id: "demo", name: "Demo", version: "1.0.0", description: "Retry fixture",
+      sourceType: "custom", sessionStrategy: "stateless", exposedProtocols: { cli: true, mcp: false, acp: false },
+      capabilities: [{
+        id: "version", name: "Version", description: "Node version", safetyLevel: "read-only",
+        inputSchema: { type: "object" }, binding: { type: "exec", binary: process.execPath, argsTemplate: ["--version"] }, evidence: [],
+      }],
+    });
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec("CREATE TRIGGER fail_retry BEFORE INSERT ON task_receipts BEGIN SELECT RAISE(ABORT, 'retry insert failed'); END");
+      await expect(client.call({ ...request, forceRetryUnknown: true })).rejects.toThrow("retry insert failed");
+      db.exec("DROP TRIGGER fail_retry");
+    } finally { db.close(); }
+    expect(store.findByIdempotencyKey("demo", "version", "retry.1")).toMatchObject({ id: prior.id, state: "unknown" });
+    await expect(client.call(request)).rejects.toMatchObject({ status: 409 });
+  } finally {
+    await client.close();
+    store.close();
     await rm(stateDir, { recursive: true, force: true });
   }
 });

@@ -1191,6 +1191,10 @@ export class EverythingConnectControlMcpServer {
         if (!req.dryRun && this.readOnly && cap.safetyLevel !== "read-only") {
           throw new Error("Control MCP server is in read-only mode; cannot execute " + cap.safetyLevel + " capability '" + cap.id + "'");
         }
+        if (req.idempotencyKey && this.ownsReceiptStore) {
+          if (this.readOnly) throw new Error("Cannot persist an idempotency key in read-only mode");
+          this.receiptStore.open(join(this.registry.stateDir, "receipts.sqlite"));
+        }
         const resolvePackage = (id: string) => this.registry.get(id);
         const result = await callCapability(this.registry, this.dispatcher, this.guard, {
           packageId: req.packageId,
