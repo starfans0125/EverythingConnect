@@ -300,7 +300,8 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
   if (!exposed(pkg)) throw new DaemonRequestError(403, protocol.toUpperCase() + " exposure is disabled for " + pkg.id);
 
   let requestFingerprint: string | undefined;
-  if (request.idempotencyKey && receiptStore) {
+  if (request.idempotencyKey) {
+    if (!receiptStore) throw new DaemonRequestError(503, "Idempotent calls require a receipt store");
     requestFingerprint = sha256Hex(canonicalJson({
       fingerprint,
       dryRun: Boolean(request.dryRun),
@@ -311,8 +312,10 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
       if (prior.requestFingerprint && prior.requestFingerprint !== requestFingerprint) {
         throw new DaemonRequestError(409, "Idempotency key '" + request.idempotencyKey + "' was already used with different arguments or capability definition");
       }
-      if (prior.state === "completed" && prior.cachedResult && typeof prior.cachedResult === "object") {
-        return { ...(prior.cachedResult as DriverExecutionResult), receiptId: prior.id, deduplicated: true };
+      if (prior.state === "completed") {
+        const cached = prior.cachedResult as DriverExecutionResult | undefined;
+        if (cached?.ok === true) return { ...cached, receiptId: prior.id, deduplicated: true };
+        throw new DaemonRequestError(409, "Call already completed (receipt " + prior.id + "); its result is unavailable for replay");
       }
       if (prior.state === "accepted" || prior.state === "dispatched") {
         throw new DaemonRequestError(409, "A call with idempotencyKey '" + request.idempotencyKey + "' is already in flight (receipt " + prior.id + ")");
