@@ -7,9 +7,12 @@ import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
-import { abortKind, deadline, DriverAdmissionError, DriverSessionCapacityError, DriverSessionManager, interruptWith, untilAborted, type DriverErrorKind, type DriverExecutionContext, type DriverExecutionResult, type DriverJobReference, type DriverOutcome } from "./core.js";
+import { abortKind, deadline, DriverAdmissionError, DriverSessionCapacityError, DriverSessionManager, interruptWith, JobObservationError, untilAborted,
+  type DriverErrorKind, type DriverExecutionContext, type DriverExecutionResult, type DriverJobMonitor, type DriverJobReference, type DriverOutcome,
+  type JobObservation, type JobObservationContext } from "./core.js";
 import { ExecDriver, OsAutomationDriver, ScriptHookDriver, L4HookDriver, L4PluginRegistry } from "./local.js";
 import { CdpDriver, HttpWsDriver } from "./network.js";
+import { observeHttpJob } from "./http-job.js";
 import { AcpClientDriver, McpClientDriver } from "./protocol-clients.js";
 import { SqliteDriver } from "./sqlite.js";
 import { PlistDriver } from "./plist.js";
@@ -24,6 +27,10 @@ export * from "./sqlite.js";
 export * from "./sqlite-schema.js";
 export * from "./plist.js";
 export * from "./streaming.js";
+
+function monitorRevision(pkg: ConnectPackage, cap: Capability): string {
+  return sha256Hex(JSON.stringify([pkg.id, pkg.sessionStrategy, fingerprintResolvedCapability(cap)]));
+}
 
 function applyResponseProjection(outcome: DriverOutcome, cap: Capability): DriverOutcome {
   const proj = cap.responseProjection;
@@ -62,12 +69,12 @@ class PackageConcurrencyLimiter {
     return { active, queued, maxConcurrentPerPackage: this.maxPerPackage, maxQueuedPerPackage: this.maxQueued };
   }
 
-  async run(packageId: string, signal: AbortSignal | undefined, task: (queued: boolean) => Promise<DriverOutcome>): Promise<DriverOutcome> {
+  async run<T>(packageId: string, signal: AbortSignal | undefined, task: (queued: boolean) => Promise<T>, full: (message: string) => T): Promise<T> {
     signal?.throwIfAborted();
     const current = this.active.get(packageId) ?? 0;
     if (current >= this.maxPerPackage) {
       const queue = this.queues.get(packageId) ?? new Set<() => void>();
-      if (queue.size >= this.maxQueued) return { ok: false, output: null, errorKind: "queue_full", error: "Driver queue is full for package " + packageId };
+      if (queue.size >= this.maxQueued) return full("Driver queue is full for package " + packageId);
       await new Promise<void>((resolveWait, rejectWait) => {
         const wake = () => {
           signal?.removeEventListener("abort", onAbort);
@@ -206,6 +213,22 @@ export class DriverDispatcher {
 
   getLoad(): DriverLoad { return this.bulkhead.load(); }
 
+  async observeJob(pkg: ConnectPackage, monitor: DriverJobMonitor, recovery: JobObservationContext = {},
+    ctx: DriverExecutionContext = {}, notBefore = monitor.proof.notBefore): Promise<JobObservation> {
+    const cap = pkg.capabilities.find(c => c.id === monitor.capabilityId);
+    if (pkg.id !== monitor.packageId || !cap || cap.binding.type !== "http" || !cap.binding.job || monitorRevision(pkg, cap) !== monitor.capabilityRevision) {
+      throw new JobObservationError(412, "The registered capability no longer matches the accepted job");
+    }
+    const binding = cap.binding, signal = interruptWith(deadline(ctx), this.stop.signal);
+    signal.throwIfAborted(); this.executing++;
+    try {
+      return await this.bulkhead.run<JobObservation>(pkg.id, signal, async queued => {
+        if (ctx.beforeDriverStart) await untilAborted(Promise.resolve(ctx.beforeDriverStart({ packageId: pkg.id, capabilityId: cap.id, safetyLevel: "read-only", queued, signal })), signal);
+        return observeHttpJob(binding, cap.inputSchema, monitor.proof, monitor.handle, recovery, signal, notBefore);
+      }, error => ({ state: "unavailable", observedAt: new Date().toISOString(), error }));
+    } finally { if (--this.executing === 0) this.onIdle?.(); }
+  }
+
   close(): Promise<void> {
     if (this.closing) return this.closing;
     const idle = this.executing ? new Promise<void>(resolve => { this.onIdle = resolve; }) : Promise.resolve();
@@ -224,8 +247,15 @@ export class DriverDispatcher {
       let cap = pkg.capabilities.find(c => c.id === capabilityId);
       if (!cap) throw new Error("Unknown capability: " + capabilityId);
       let jobs: DriverJobReference[] | undefined;
+      let monitorWarning = false;
       const context = { ...ctx, signal: interruptWith(deadline(ctx), this.stop.signal), sessionPool: ctx.dryRun ? undefined : ctx.sessionPool,
         onJobAccepted: (job: DriverJobReference) => { (jobs ??= []).push(job); ctx.onJobAccepted?.(job); },
+        onJobMonitor: ctx.onJobMonitor && ((monitor: DriverJobMonitor) => {
+          try {
+            const listener = ctx.onJobMonitor!(monitor);
+            if (listener) return (value: JobObservation) => { try { listener(value); } catch { monitorWarning = true; } };
+          } catch { monitorWarning = true; }
+        }),
       };
       if (cap.binding.type === "pipeline") {
         // Validate the entire graph before invoking any step, even for direct library callers.
@@ -235,7 +265,8 @@ export class DriverDispatcher {
         cap = pkg.capabilities.find(c => c.id === capabilityId)!;
       }
       const result = await this.dispatch(pkg, cap, args, context);
-      return { ...result, ...(jobs && { jobs }), durationMs: performance.now() - start, dryRun: ctx.dryRun || undefined };
+      return { ...result, ...(jobs && { jobs }), ...(monitorWarning ? { jobMonitorWarning: "A job observation could not be recorded" } : {}),
+        durationMs: performance.now() - start, dryRun: ctx.dryRun || undefined };
     } catch (error) {
       return { ok: false, output: null, errorKind: "driver_error", error: errorMessage(error), durationMs: performance.now() - start,
         dryRun: ctx.dryRun || undefined, evidenceUsed: undefined };
@@ -330,7 +361,9 @@ export class DriverDispatcher {
         switch (binding.type) {
           case "exec": return this.exec.execute(binding, input, context, cap.inputSchema);
           case "http": return this.net.execute(binding, input, context, cap.inputSchema,
-            handle => context.onJobAccepted?.({ packageId: pkg.id, capabilityId: cap.id, steps: jobSteps, handle }));
+            handle => context.onJobAccepted?.({ packageId: pkg.id, capabilityId: cap.id, steps: jobSteps, handle }),
+            context.onJobMonitor && ((proof, handle) => context.onJobMonitor!({ packageId: pkg.id, capabilityId: cap.id, steps: jobSteps,
+              ...(handle !== undefined && { handle }), capabilityRevision: monitorRevision(pkg, cap), proof })));
           case "ws": return this.net.execute(binding, input, sessionContext, cap.inputSchema);
           case "cdp": return this.cdp.execute(binding, input, sessionContext);
           case "applescript":
@@ -357,7 +390,7 @@ export class DriverDispatcher {
 
       let outcome = context.dryRun
         ? await runLeaf()
-        : await this.bulkhead.run(pkg.id, context.signal, runLeaf);
+        : await this.bulkhead.run<DriverOutcome>(pkg.id, context.signal, runLeaf, error => ({ ok: false, errorKind: "queue_full", output: null, error }));
 
       if (!context.dryRun && cap.responseProjection) {
         outcome = applyResponseProjection(outcome, cap);

@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, type TestContext } from "vitest";
-import { DriverDispatcher } from "../dist/index.js";
+import { DriverDispatcher, type DriverJobMonitor, type JobObservation } from "../dist/index.js";
 import { HttpJobPollingSchema, validateConnectPackage } from "@everything-connect/ir";
 
 async function listener(ctx: TestContext, handle: RequestListener) {
@@ -33,6 +33,69 @@ function headerJob(origin: string, config: Record<string, unknown> = {}) {
     job: { statusUrlHeader: "Operation-Location", handleHeader: "Operation-Id", statePointer: "/state", terminalStates: ["done"],
       resultPointer: "/result", pollIntervalMs: 20, ...config } } }] });
 }
+
+it("rechecks just the recorded GET and keeps an accepted job bound to its original leaf", async ctx => {
+  let posts = 0, reads = 0;
+  const origin = await listener(ctx, (req, res) => {
+    if (req.method === "POST") { posts++; res.writeHead(202).end('{"id":0,"state":"queued"}'); return; }
+    expect(req.url).toBe("/status/0");
+    reads++; res.end(reads === 1 ? '{"state":"running"}' : '{"state":"done","result":{"saved":true}}');
+  });
+  const base = job(origin), cap = base.capabilities[0], binding = cap.binding;
+  if (binding.type !== "http") throw new Error("Expected HTTP fixture");
+  const pkg = validateConnectPackage({ ...base, capabilities: [{ ...cap, binding: { ...binding, job: { ...binding.job, maxPolls: 1 } } }] });
+  const driver = new DriverDispatcher(), progress: JobObservation[] = []; let monitor: DriverJobMonitor | undefined;
+  try {
+    const submitted = await driver.executeCapability(pkg, "start", {}, { onJobMonitor: value => { monitor = value; return observation => progress.push(observation); } });
+    expect(submitted.errorKind).toBe("job_unknown");
+    expect(monitor).toMatchObject({ packageId: "jobs", capabilityId: "start", steps: [], handle: 0, proof: { method: "GET", address: "template" } });
+    expect(progress).toMatchObject([{ state: "pending" }]); expect([posts, reads]).toEqual([1,1]);
+    expect(JSON.stringify(monitor)).not.toContain(origin); expect(JSON.stringify(monitor)).not.toContain("Fixture marker");
+    expect(await driver.observeJob(pkg, monitor!, {}, {}, Date.now() + 60000)).toMatchObject({ state: "deferred" });
+    await expect(driver.observeJob({ ...pkg, capabilities: [{ ...pkg.capabilities[0], name: "Changed" }] }, monitor!)).rejects.toMatchObject({ status: 412 });
+    await expect(driver.observeJob(pkg, monitor!, { statusUrl: origin + "/different" })).rejects.toMatchObject({ status: 412 });
+    expect([posts, reads]).toEqual([1,1]);
+    expect(await driver.observeJob(pkg, monitor!)).toMatchObject({ state: "completed", output: { saved: true } });
+    expect([posts, reads]).toEqual([1,2]);
+  } finally { await driver.close(); }
+});
+
+it("requires a matching original address and authorization for a response-header monitor without an ID", async ctx => {
+  const auth: (string | undefined)[] = []; let submits = 0;
+  const origin = await listener(ctx, (req, res) => {
+    if (req.method === "POST") { submits++; res.writeHead(202, { "Operation-Location": "/monitor?token=fixture-private" }).end(); return; }
+    auth.push(req.headers.authorization);
+    res.end(auth.length === 1 ? '{"state":"pending"}' : '{"state":"done","result":false}');
+  });
+  const base = headerJob(origin, { handleHeader: undefined, maxPolls: 1 }), cap = base.capabilities[0];
+  const pkg = validateConnectPackage({ ...base, capabilities: [{ ...cap, binding: { ...cap.binding, headers: { Authorization: "Bearer {{key}}" } } }] });
+  const d = new DriverDispatcher(); let monitor: DriverJobMonitor | undefined;
+  try {
+    await d.executeCapability(pkg, "start", { key: "original-private" }, { onJobMonitor: v => { monitor = v; } });
+    expect(monitor?.handle).toBeUndefined(); expect(monitor?.proof.authorization).toBe(true);
+    expect(JSON.stringify(monitor)).not.toMatch(/fixture-private|original-private|\/monitor/);
+    await expect(d.observeJob(pkg, monitor!)).rejects.toMatchObject({ status: 400 });
+    const statusUrl = origin + "/monitor?token=fixture-private";
+    await expect(d.observeJob(pkg, monitor!, { args: { key: "changed" }, statusUrl })).rejects.toMatchObject({ status: 412 });
+    await expect(d.observeJob(pkg, monitor!, { args: { key: "original-private" }, statusUrl: statusUrl + "2" })).rejects.toMatchObject({ status: 412 });
+    expect(auth).toHaveLength(1);
+    expect(await d.observeJob(pkg, monitor!, { args: { key: "original-private" }, statusUrl })).toMatchObject({ state: "completed", output: false });
+    expect(auth).toEqual(["Bearer original-private","Bearer original-private"]); expect(submits).toBe(1);
+  } finally { await d.close(); }
+});
+
+it("keeps a successful original result if its monitor observer fails, and never resumes a status POST", async ctx => {
+  let posts = 0;
+  const origin = await listener(ctx, (req, res) => {
+    posts++; res.end(req.url === "/submit" ? '{"id":"17"}' : '{"state":"done","result":7}');
+  });
+  const d = new DriverDispatcher(), pkg = job(origin, origin, "POST"); let monitor: DriverJobMonitor | undefined;
+  try {
+    expect(await d.executeCapability(pkg, "start", {}, { onJobMonitor: m => { monitor = m; throw new Error("fixture unavailable"); } }))
+      .toMatchObject({ ok: true, output: 7, jobMonitorWarning: expect.any(String) });
+    await expect(d.observeJob(pkg, monitor!)).rejects.toMatchObject({ status: 409 }); expect(posts).toBe(2);
+  } finally { await d.close(); }
+});
 
 it("uses an accepted job's response headers before the body ends, relative to the final submission URL", async ctx => {
   let accepted = 0;

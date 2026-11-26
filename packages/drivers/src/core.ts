@@ -1,11 +1,39 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { errorMessage, type ConnectPackage, type Evidence, type SafetyLevel } from "@everything-connect/ir";
+import { errorMessage, type ConnectPackage, type Evidence, type Inputs, type SafetyLevel } from "@everything-connect/ir";
 
 export interface DriverJobReference {
   packageId: string;
   capabilityId: string;
   steps: string[];
   handle: string | number;
+}
+
+export interface HttpMonitorProof {
+  version: 1;
+  nonce: string;
+  requestDigest: string;
+  method: "GET" | "POST";
+  address: "template" | "response-header";
+  authorization: boolean;
+  notBefore: number;
+}
+export interface DriverJobMonitor {
+  packageId: string;
+  capabilityId: string;
+  steps: string[];
+  handle?: string | number;
+  capabilityRevision: string;
+  proof: HttpMonitorProof;
+}
+export type JobObservation =
+  | { state: "completed"; observedAt: string; output: unknown }
+  | { state: "failed"; observedAt: string; error: string }
+  | { state: "pending" | "deferred"; observedAt: string; nextCheckAt: number }
+  | { state: "unavailable"; observedAt: string; error: string; httpStatus?: number; nextCheckAt?: number };
+export interface JobObservationContext { args?: Inputs; statusUrl?: string }
+export type JobObservationListener = (observation: JobObservation) => void;
+export class JobObservationError extends Error {
+  constructor(readonly status: 400 | 409 | 412, message: string) { super(message); }
 }
 
 type SessionAdmissionStage = "connect" | "request";
@@ -21,6 +49,7 @@ export interface DriverExecutionContext {
   resolvePackage?: (packageId: string) => ConnectPackage | undefined;
   bypassCache?: boolean;
   onJobAccepted?: (job: DriverJobReference) => void;
+  onJobMonitor?: (monitor: DriverJobMonitor) => JobObservationListener | void;
   /** Session transports also check before setup and immediately before sending each request. */
   beforeDriverStart?: (entry: { packageId: string; capabilityId: string; safetyLevel: SafetyLevel; queued: boolean;
     sessionStage?: SessionAdmissionStage; signal: AbortSignal }) => void | Promise<void>;
@@ -53,6 +82,7 @@ export interface DriverExecutionResult {
   errorKind?: DriverErrorKind;
   jobHandle?: string | number;
   jobs?: DriverJobReference[];
+  jobMonitorWarning?: string;
   durationMs: number;
   dryRun?: boolean;
   cacheHit?: boolean;

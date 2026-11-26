@@ -45,6 +45,8 @@ const httpHeaderName = text.max(128).regex(/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/);
 export const HttpJobPollingSchema = z.strictObject({
   statusUrlTemplate: text.max(2048).optional(),
   statusUrlHeader: httpHeaderName.optional(),
+  /** Optional recipe for reconstructing the same accepted monitor after a restart. */
+  resumeUrlTemplate: text.max(2048).optional(),
   method: z.enum(["GET", "POST"]).optional(),
   handlePointer: jsonPointerSchema.optional(),
   handleHeader: httpHeaderName.optional(),
@@ -58,6 +60,12 @@ export const HttpJobPollingSchema = z.strictObject({
 }).superRefine((job, ctx) => {
   if ((job.statusUrlTemplate === undefined) === (job.statusUrlHeader === undefined)) {
     ctx.addIssue({ code: "custom", message: "Choose exactly one of statusUrlTemplate and statusUrlHeader" });
+  }
+  if (job.resumeUrlTemplate) {
+    const authority = /^https?:\/\/[^/?#]+/i.exec(job.resumeUrlTemplate)?.[0];
+    if (!authority || authority.includes("{{") || authority.includes("@")) {
+      ctx.addIssue({ code: "custom", path: ["resumeUrlTemplate"], message: "The observation recipe requires a fixed HTTP origin" });
+    }
   }
   if (job.handleHeader !== undefined && job.handlePointer !== undefined) {
     ctx.addIssue({ code: "custom", message: "Choose one source for the async job handle" });
