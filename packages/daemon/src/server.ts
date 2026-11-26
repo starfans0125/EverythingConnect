@@ -314,6 +314,10 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
     if (method === "POST" && path === "/api/jobs/observe") {
       respond(res, 200, await observeRecordedJob(this.registry, this.dispatcher, this.receiptStore, await requestJson(req), context)); return;
     }
+    if (method === "POST" && path === "/api/jobs/search") {
+      const query = await requestJson(req, true); context.signal?.throwIfAborted();
+      respond(res, 200, this.receiptStore.pageJobs(query)); return;
+    }
     const point = /^\/api\/toolkits\/installations\/([^/]+)\/rollback-point$/.exec(path);
     if (point && method === "GET") { respond(res, 200, await this.registry.getRollbackPoint(point[1], context.signal)); return; }
     if (point && method === "DELETE") { respond(res, 200, await this.registry.discardRollbackPoint(point[1], context.signal)); return; }

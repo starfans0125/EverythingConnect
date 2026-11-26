@@ -79,6 +79,7 @@ pnpm ec export macos-version --out ./exports/macos-version --target all
 | 使用幂等键调用 | `pnpm ec call-once <key> <id> <capability> --json`，重试同一次操作时复用相同的键和参数 |
 | 从标准输入传入 JSON | `pnpm --silent ec call <id> <capability> --input-json - --json < input.json`，也适用于 `call-once`。独立工具包使用 `node scripts/invoke.mjs <capability> - < input.json` |
 | 查看任务回执 | `pnpm ec receipt <receiptId> --json`，或用 `pnpm ec receipt --state unknown --json` 列出需要核对结果的调用 |
+| 查找异步任务 | `ec jobs --json` 查找尚无已记录终态的监视器。`ec jobs --state all --handle T-17 --json` 也包含已结束的任务。返回的回执和监视器 ID 可直接用于 `ec observe-job`。 |
 | 用原调用的幂等键找回回执 | `pnpm ec receipt-key <key> <id> <capability> --json`，适用于调用方在收到回执 ID 前断开连接的情况 |
 | 等待回执结束 | `pnpm ec receipt <receiptId> --wait 30000 --json`。也可以在 `receipt-key` 上使用 `--wait`，或向 Control MCP 的 `ec_get_receipt` 传入 `waitMs`。 |
 | 导出独立连接包 | `pnpm ec export <id> --out <empty-dir> --target cli\|mcp\|acp\|openapi\|all`（`all` 导出该包已启用的协议） |
@@ -123,6 +124,8 @@ Studio 的「任务回执」会标出来自原执行进程的结果，并刷新�
 若服务用响应头返回查询地址，可在 HTTP 绑定的 `job` 中配置 `"statusUrlHeader": "Location"`，也支持 `Operation-Location` 等自定义头。相对地址基于最终提交响应的 URL 解析，查询地址须与该响应同源。任务编号可以来自 JSON 的 `handlePointer` 或专门的响应头，例如 `"handleHeader": "Operation-Id"`。回执保存配置的任务编号。
 
 新回执详情的 `jobMonitors` 会列出已受理的 HTTP 任务、流水线步骤和已记录的远端状态。实际请求的地址和授权头在监视器描述中以带随机盐的摘要保存。再次读取前会核对重建的请求和原能力定义。对于响应头提供的地址，包作者可用 `job.resumeUrlTemplate` 描述相同的监视地址。
+
+`POST /api/jobs/search` 和 `DaemonClient.listJobs` 可跨回执查找监视器，包括没有幂等键的调用。`state` 默认取 `open`，包含已受理、进行中及暂时无法确认的记录。`packageId`、`capabilityId` 匹配实际执行步骤，`handle` 按任务编号的文本精确匹配。每页按回执创建时间倒序返回，`nextCursor` 可带着原筛选条件继续查询。各页反映读取时已保存的状态。遇到无法校验的候选记录，页面在 `unreadable` 中返回对应 ID，CLI 保留可读取条目并用退出码 1 提示。
 
 向 `POST /api/jobs/observe` 提交 `receiptId` 可查询单个任务，有多个监视器时还需提供 `monitorId`。已记录的终态优先返回。实际访问原服务仅使用核对通过的 GET，允许重定向的绑定在恢复查询时限于监视器的原始同源地址。`recordedOnly` 只读本地证据，`refresh` 主动查询服务，`waitMs` 按原轮询配置及服务的 Retry-After 等待，`save` 保存本次观测。动态地址或授权依赖的输入可通过 `context.args` 和 `context.statusUrl` 提供。观测单个远端步骤不会执行后续步骤，也不会改变原调用回执。升级前只有任务编号的回执仍可用来人工核对。
 

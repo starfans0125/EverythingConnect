@@ -7,7 +7,7 @@ import { generateToolkitClientConfig, recoverStandaloneToolkit, verifyStandalone
 import {
   conversionProfiles, DaemonClient, DaemonRequestError, TaskReceiptError, EverythingConnectControlMcpServer, EverythingConnectDaemon, fingerprintCapability, isPackageId, packageRevision,
   hostLinkTargets, type ControlToolMode, type DestructivePolicy, type ExportRequest, type HostLinksRequest, type IngestRequest,
-  parseJobObservationContext, summarizeAudit, taskReceiptStates, type AuditFilter, type NativeControlRequest, type ProtocolExposure, type ReceiptKey, type TaskReceipt, type TaskReceiptState,
+  jobHistoryStates, parseJobObservationContext, summarizeAudit, taskReceiptStates, type AuditFilter, type JobHistoryQuery, type NativeControlRequest, type ProtocolExposure, type ReceiptKey, type TaskReceipt, type TaskReceiptState,
 } from "@everything-connect/daemon";
 import { startSelfHostMcpServer } from "@everything-connect/deconstructor/self-host-mcp";
 import { compileConnectPackage, errorMessage, parseConnectPackage, serializeConnectPackage, type ConnectPackage } from "@everything-connect/ir";
@@ -1116,6 +1116,30 @@ program.command("audit [auditId]").description("List audit metadata or retrieve 
         (item.auditSource ? "  " + item.auditSource : "") + (item.receiptId ? "  receipt=" + item.receiptId : ""));
       if (id) { output(item.resultSummary); json({ args: item.args, evidenceUsed: item.evidenceUsed }); }
     }
+  })));
+
+program.command("jobs").description("Find recorded jobs across receipts")
+  .addOption(new Option("--state <state>", "Filter by the last recorded remote state (default open)").choices([...jobHistoryStates]))
+  .option("--package <id>", "Filter by the package that started the remote job")
+  .option("--capability <id>", "Filter by the capability that started the remote job")
+  .option("--handle <id>", "Match the exact service job identifier")
+  .option("--limit <count>", "Maximum records per page", integer("Limit", 1, 100))
+  .option("--cursor <cursor>", "Continue with the same filters")
+  .option("--json", "Print the page and continuation cursor as JSON")
+  .action((options: JobHistoryQuery & { package?: string; capability?: string; json?: boolean }) => withInterrupts(signal => useClient(async client => {
+    const page = await client.listJobs({ state: options.state, packageId: options.package, capabilityId: options.capability,
+      handle: options.handle, limit: options.limit, cursor: options.cursor }, signal);
+    if (options.json) json(page);
+    else {
+      if (!page.items.length && !page.unreadable?.length) output("No matching recorded jobs.");
+      for (const job of page.items) {
+        output(job.state + "  " + job.packageId + ":" + job.capabilityId + (job.handle !== undefined ? "  handle=" + JSON.stringify(job.handle) : ""));
+        output("  " + job.receiptCreatedAt + "  receipt=" + JSON.stringify(job.receiptId) + "  monitor=" + job.monitorId);
+      }
+      for (const issue of page.unreadable ?? []) process.stderr.write("Could not verify monitor " + issue.monitorId + " for receipt " + JSON.stringify(issue.receiptId) + "\n");
+      if (page.nextCursor) output("Next cursor " + page.nextCursor);
+    }
+    if (page.unreadable?.length) process.exitCode = 1;
   })));
 
 program.command("observe-job <receiptId> [monitorId]").description("Observe one accepted job through its verified status monitor")

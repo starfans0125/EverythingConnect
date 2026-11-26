@@ -14,6 +14,7 @@ import { maxRequestBytes } from "./http.js";
 import { boundedReceiptLimit, readReceiptHistory, ReceiptStore, sqliteBusy, type ReceiptHistoryQuery, type ReceiptKey, type TaskReceipt, type TaskReceiptState } from "./receipt-store.js";
 import { waitForTerminalReceipt } from "./receipt-wait.js";
 import { waitForRecordedOutcome } from "./client-job-wait.js";
+import type { JobHistoryQuery, JobHistoryPage } from "./receipt-job-history.js";
 import { TaskReceiptError } from "./request-error.js";
 import { observeJobSchema, observeRecordedJob, type ObservedJob, type ObserveJobRequest } from "./observe-job.js";
 import { readAuditHistory } from "./audit-store.js";
@@ -233,6 +234,11 @@ export class DaemonClient {
     const query = new URLSearchParams({ limit: String(boundedReceiptLimit(limit)) });
     if (state !== undefined) query.set("state", parseRequest(receiptStateSchema, state));
     return this.apply("/api/receipts?" + query, {}, () => this.readLocalReceipts({ limit, state }), false);
+  }
+
+  listJobs(query: JobHistoryQuery = {}, signal?: AbortSignal): Promise<JobHistoryPage> {
+    return this.apply("/api/jobs/search", { method: "POST", body: query, signal }, () =>
+      this.receiptStore.pageJobs(query, join(this.stateDir, "receipts.sqlite")), false);
   }
 
   getReceipt(selector: string | ReceiptKey, signal?: AbortSignal): Promise<TaskReceipt | undefined> {
