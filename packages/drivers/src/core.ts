@@ -248,70 +248,125 @@ export interface DriverSession {
   isAlive(): boolean;
 }
 interface SessionSlot {
-  ready: Promise<DriverSession>;
-  tail: Promise<void>;
+  session?: DriverSession;
+  stop: AbortController;
+  waiting: Set<() => void>;
+  busy: boolean;
+}
+
+export class DriverSessionCapacityError extends Error {}
+
+function closeSession(session: DriverSession): Promise<void> {
+  return Promise.resolve().then(() => session.close());
+}
+
+async function runSession<T extends DriverSession, R>(owner: { session?: DriverSession },
+  open: (signal: AbortSignal) => Promise<T>, task: (session: T, signal: AbortSignal) => Promise<R>, signal: AbortSignal): Promise<R> {
+  signal.throwIfAborted();
+  if (!owner.session) {
+    await untilAborted(open(signal).then(session => {
+      if (signal.aborted) void closeSession(session).catch(() => undefined);
+      else owner.session = session;
+    }), signal);
+  }
+  signal.throwIfAborted();
+  const session = owner.session as T | undefined;
+  if (!session?.isAlive()) throw new Error("Driver session closed before sending the request");
+  return untilAborted(task(session, signal), signal);
 }
 
 export class DriverSessionManager {
   private readonly entries = new Map<string, SessionSlot>();
+  private readonly closing = new Set<Promise<void>>();
   private closed = false;
-  constructor(private readonly maxSessions = 64) {}
+  constructor(private readonly maxSessions = 64, private readonly maxQueuedPerSession = 256) {
+    if (!Number.isSafeInteger(maxSessions) || maxSessions < 1) throw new RangeError("maxSessions must be a positive integer");
+    if (!Number.isSafeInteger(maxQueuedPerSession) || maxQueuedPerSession < 0) throw new RangeError("maxQueuedPerSession must be a nonnegative integer");
+  }
 
-  async use<T extends DriverSession, R>(key: string, open: () => Promise<T>,
-    task: (session: T) => Promise<R>, signal: AbortSignal): Promise<R> {
+  async use<T extends DriverSession, R>(key: string, open: (signal: AbortSignal) => Promise<T>,
+    task: (session: T, signal: AbortSignal) => Promise<R>, signal: AbortSignal): Promise<R> {
     signal.throwIfAborted();
     if (this.closed) throw new Error("Driver session manager is closed");
     let slot = this.entries.get(key);
     if (!slot) {
-      if (this.entries.size >= this.maxSessions) throw new Error("Driver session limit reached");
-      slot = { ready: Promise.resolve().then(open), tail: Promise.resolve() };
-      void slot.ready.catch(() => undefined);
+      if (this.entries.size >= this.maxSessions) {
+        for (const [oldKey, idle] of this.entries) {
+          if (!idle.busy && idle.session && !idle.session.isAlive()) this.invalidate(oldKey, idle);
+        }
+        if (this.entries.size >= this.maxSessions) throw new DriverSessionCapacityError("Driver session limit reached");
+      }
+      slot = { stop: new AbortController(), waiting: new Set(), busy: false };
       this.entries.set(key, slot);
     }
-    const activeSlot = slot;
-    const run = slot.tail.then(async () => {
-      signal.throwIfAborted();
-      if (this.entries.get(key) !== activeSlot) throw new Error("Driver session was invalidated; request was not sent");
-      try {
-        const session = await activeSlot.ready as T;
-        signal.throwIfAborted();
-        if (!session.isAlive()) throw new Error("Driver session closed; request was not sent");
-        return await task(session);
-      } catch (error) {
-        if (this.entries.get(key) === activeSlot) {
-          this.entries.delete(key);
-          await this.dispose(activeSlot);
-        }
-        throw error;
+    const active = slot;
+    const callSignal = interruptWith(signal, active.stop.signal);
+    if (active.busy) await this.waitForTurn(active, callSignal);
+    active.busy = true;
+    let entered = false;
+    try {
+      callSignal.throwIfAborted();
+      entered = true;
+      if (active.session && !active.session.isAlive()) {
+        this.dispose(active.session);
+        active.session = undefined;
       }
-    });
-    slot.tail = run.then(() => undefined, () => undefined);
-    return untilAborted(run, signal);
+      return await runSession(active, open, task, callSignal);
+    } catch (error) {
+      if (entered) this.invalidate(key, active);
+      throw error;
+    } finally {
+      const next = active.waiting.values().next().value;
+      if (next) next();
+      else active.busy = false;
+    }
   }
 
-  private async dispose(slot: SessionSlot): Promise<void> {
-    try { await (await slot.ready).close(); } catch { /* Close best-effort, never replay work. */ }
+  private waitForTurn(slot: SessionSlot, signal: AbortSignal): Promise<void> {
+    if (slot.waiting.size >= this.maxQueuedPerSession) throw new DriverSessionCapacityError("Driver session queue is full");
+    return new Promise((resolve, reject) => {
+      const wake = () => {
+        slot.waiting.delete(wake);
+        signal.removeEventListener("abort", abort);
+        resolve();
+      };
+      const abort = () => {
+        slot.waiting.delete(wake);
+        reject(slot.stop.signal.aborted ? new Error("Driver session was invalidated; queued request was not sent") : signal.reason);
+      };
+      slot.waiting.add(wake);
+      signal.addEventListener("abort", abort, { once: true });
+    });
+  }
+
+  private dispose(session: DriverSession): void {
+    const done = untilAborted(closeSession(session), AbortSignal.timeout(2500)).catch(() => undefined);
+    this.closing.add(done);
+    void done.then(() => this.closing.delete(done));
+  }
+
+  private invalidate(key: string, slot: SessionSlot): void {
+    if (this.entries.get(key) !== slot) return;
+    this.entries.delete(key);
+    slot.stop.abort(new Error("Driver session was closed"));
+    if (slot.session) this.dispose(slot.session);
   }
 
   async close(): Promise<void> {
     this.closed = true;
-    const slots = [...this.entries.values()];
-    this.entries.clear();
-    await Promise.all(slots.map(slot => this.dispose(slot)));
+    for (const [key, slot] of this.entries) this.invalidate(key, slot);
+    await Promise.all(this.closing);
   }
 }
 
 export async function withSession<T extends DriverSession, R>(
-  ctx: DriverExecutionContext, key: string, open: () => Promise<T>,
-  task: (session: T) => Promise<R>, signal: AbortSignal,
+  ctx: DriverExecutionContext, key: string, open: (signal: AbortSignal) => Promise<T>,
+  task: (session: T, signal: AbortSignal) => Promise<R>, signal: AbortSignal,
 ): Promise<R> {
   if (ctx.sessionPool) return ctx.sessionPool.use(key, open, task, signal);
-  signal.throwIfAborted();
-  const session = await open();
-  try {
-    signal.throwIfAborted();
-    return await task(session);
-  } finally { await session.close(); }
+  const owner: { session?: DriverSession } = {};
+  try { return await runSession(owner, open, task, signal); }
+  finally { if (owner.session) await untilAborted(closeSession(owner.session), signal); }
 }
 
 export async function responseText(response: Response, limit = MAX_OUTPUT_BYTES): Promise<string> {

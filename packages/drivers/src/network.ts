@@ -346,8 +346,8 @@ export class HttpWsDriver {
           return binding.matchEquals === undefined ? hit !== undefined : jsonEquals(hit, binding.matchEquals);
         }
       : () => true;
-    return withSession(ctx, "ws:" + url.href, () => openSocket(url, signal), async session => ({
-      ok: true, ...await exchange(session.socket, typeof message === "string" ? message : JSON.stringify(message), signal, matchFn),
+    return withSession(ctx, "ws:" + url.href, current => openSocket(url, current), async (session, current) => ({
+      ok: true, ...await exchange(session.socket, typeof message === "string" ? message : JSON.stringify(message), current, matchFn),
     }), signal);
   }
 }
@@ -386,11 +386,11 @@ export class CdpDriver {
       throw new Error("CDP WebSocket must use the requested loopback port");
     }
     if (url.hostname === "localhost") url.hostname = "127.0.0.1";
-    return withSession(ctx, "cdp:" + url.href, () => openSocket(url, signal), async session => {
+    return withSession(ctx, "cdp:" + url.href, current => openSocket(url, current), async (session, current) => {
       const id = Number.parseInt(randomUUID().slice(0, 8), 16) & 0x7fffffff;
       const { output } = await exchange(session.socket, JSON.stringify({
         id, method: "Runtime.evaluate", params: { expression, returnByValue: true, awaitPromise },
-      }), signal, value => (value as { id?: number } | null)?.id === id);
+      }), current, value => (value as { id?: number } | null)?.id === id);
       const reply = output as { error?: { message?: string }; result?: {
         exceptionDetails?: { text?: string; exception?: { description?: string } };
         result?: { value?: unknown; unserializableValue?: string; type?: string };

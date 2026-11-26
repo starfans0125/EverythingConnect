@@ -63,8 +63,8 @@ export class McpClientDriver {
     const signal = deadline(ctx);
     const key = JSON.stringify(["mcp", binding.transport, binding.endpoint, binding.args,
       Object.entries(binding.env ?? {}).sort(([a], [b]) => a.localeCompare(b)), ctx.cwd]);
-    return withSession(ctx, key, () => connectMcp(binding, ctx, signal), async session => {
-      const output = await session.client.callTool({ name: binding.toolName, arguments: args }, undefined, { signal });
+    return withSession(ctx, key, current => connectMcp(binding, ctx, current), async (session, current) => {
+      const output = await session.client.callTool({ name: binding.toolName, arguments: args }, undefined, { signal: current });
       return { ok: !output.isError, output, error: output.isError ? "MCP tool returned an error" : undefined };
     }, signal);
   }
@@ -177,6 +177,6 @@ export class AcpClientDriver {
     if (ctx.dryRun) return { ok: true, output: { transport: "acp", mode: binding.mode, command: binding.commandName } };
     const signal = deadline(ctx);
     const key = JSON.stringify(["acp", binding.command, binding.args, resolve(binding.cwd ?? ctx.cwd ?? process.cwd())]);
-    return withSession(ctx, key, () => connectAcp(binding, ctx, signal), session => session.prompt(text, signal), signal);
+    return withSession(ctx, key, current => connectAcp(binding, ctx, current), (session, current) => session.prompt(text, current), signal);
   }
 }

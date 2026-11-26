@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
-import { abortKind, deadline, DriverSessionManager, interruptWith, untilAborted, type DriverErrorKind, type DriverExecutionContext, type DriverExecutionResult, type DriverJobReference, type DriverOutcome } from "./core.js";
+import { abortKind, deadline, DriverSessionCapacityError, DriverSessionManager, interruptWith, untilAborted, type DriverErrorKind, type DriverExecutionContext, type DriverExecutionResult, type DriverJobReference, type DriverOutcome } from "./core.js";
 import { ExecDriver, OsAutomationDriver, ScriptHookDriver, L4HookDriver, L4PluginRegistry } from "./local.js";
 import { CdpDriver, HttpWsDriver } from "./network.js";
 import { AcpClientDriver, McpClientDriver } from "./protocol-clients.js";
@@ -366,6 +366,7 @@ export class DriverDispatcher {
       if (context.signal?.aborted) {
         return { ok: false, output: null, errorKind: abortKind(context.signal), error: errorMessage(context.signal.reason), evidenceUsed: undefined };
       }
+      if (error instanceof DriverSessionCapacityError) return { ok: false, output: null, errorKind: "queue_full", error: error.message };
       return { ok: false, output: null, errorKind: "validation_error", error: errorMessage(error), evidenceUsed: undefined };
     }
   }
