@@ -19,6 +19,9 @@ import { checkpointBytes, retainPrevious, retainedDefinitions } from "./toolkit-
 import { inspectMembership, repairMembership, replayMembershipRepair, type InstallationVerification } from "./toolkit-repair.js";
 import { readRepairReceipt, type InstallationRepairReceipt } from "./toolkit-repair-log.js";
 import type { MembershipSource } from "./toolkit-repair-source.js";
+import { captureMembershipBackup, prepareMembershipBackup, type InstallationMembershipBackup } from "./toolkit-membership-backup.js";
+import { isPackageId } from "./package-id.js";
+export { isPackageId } from "./package-id.js";
 import { MembershipRowsDigest, scanMembershipRows } from "./toolkit-membership-digest.js";
 import { sqliteBusy } from "./receipt-store.js";
 import { DaemonRequestError } from "./request-error.js";
@@ -35,6 +38,7 @@ export interface InstallationChangeOptions { apply?: boolean; expectedPlanRevisi
 export interface InstallationVerificationOptions {
   repair?: boolean; expectedPlanRevision?: string; signal?: AbortSignal;
   original?: { source: InstallationSource; packages: readonly unknown[] };
+  backup?: unknown;
 }
 export interface UpgradeOptions extends InstallationChangeOptions { keepPrevious?: boolean }
 export interface RollbackOptions extends UpgradeOptions { expectedToolkitRevision?: string }
@@ -124,10 +128,6 @@ async function readPackageBytes(path: string, entry: CatalogFile, signal?: Abort
     throw new DaemonRequestError(503, "Cannot read registered file " + entry.name + ": " + errorMessage(error));
   }
 }
-
-const packageIdPattern = /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$/;
-
-export const isPackageId = (id: string): boolean => packageIdPattern.test(id) && !id.endsWith(".");
 
 export function assertPackageId(id: string): void {
   if (!isPackageId(id)) throw new DaemonRequestError(400, "Invalid package ID");
@@ -737,7 +737,14 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     }, signal);
   }
 
-  async verifyToolkitInstallation(id: string, { repair = false, expectedPlanRevision, signal, original }: InstallationVerificationOptions = {}): Promise<InstallationVerification> {
+  async exportInstallationMembership(id: string, signal?: AbortSignal): Promise<InstallationMembershipBackup> {
+    if (!installationIdPattern.test(id)) throw new DaemonRequestError(400, "Invalid toolkit installation ID");
+    const result = await this.readInstallations(undefined, db => captureMembershipBackup(db, id, signal), signal);
+    if (!result) throw new DaemonRequestError(404, "Unknown toolkit installation: " + id);
+    return result;
+  }
+
+  async verifyToolkitInstallation(id: string, { repair = false, expectedPlanRevision, signal, original, backup }: InstallationVerificationOptions = {}): Promise<InstallationVerification> {
     if (!installationIdPattern.test(id)) throw new DaemonRequestError(400, "Invalid toolkit installation ID");
     signal?.throwIfAborted(); validateRevision(expectedPlanRevision);
     let source: MembershipSource | undefined;
@@ -753,19 +760,20 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
       await scanMembershipRows(members, m => definitions.add([m.id, m.digest]), signal);
       source = { ...identity, members, definitionsRevision: definitions.finish() };
     }
+    const evidence = { source, backup: backup === undefined ? undefined : await prepareMembershipBackup(backup, id, signal) };
     const report = await this.readInstallations(undefined, async db => {
       if (repair && expectedPlanRevision) {
         const replay = await replayMembershipRepair(db, id, expectedPlanRevision, signal);
         if (replay) return replay;
       }
-      return (await inspectMembership(db, id, signal, source)).report;
+      return (await inspectMembership(db, id, signal, evidence)).report;
     }, signal);
     if (!report) throw new DaemonRequestError(404, "Unknown toolkit installation: " + id);
     if (repair && report.status === "verified") return report; // Repeating a successful repair writes nothing.
     if (expectedPlanRevision !== undefined && report.planRevision !== expectedPlanRevision) throw new DaemonRequestError(412, "Installation membership changed since preview");
     if (!repair) return report;
     if (report.status !== "repairable") throw new DaemonRequestError(409, report.detail ?? "Insufficient evidence to repair installation membership");
-    return this.writeInstallationData(id, signal, db => repairMembership(db, id, report.planRevision, signal, source));
+    return this.writeInstallationData(id, signal, db => repairMembership(db, id, report.planRevision, signal, evidence));
   }
 
   async getInstallationRepair(id: string, planRevision?: string, signal?: AbortSignal): Promise<InstallationRepairReceipt> {

@@ -10,6 +10,7 @@ export interface InstallationRepairReceipt extends RepairReference {
   installationId: string; rootId: string; previousPlanRevision?: string;
   verification: InstallationVerification["verification"]; beforeCount: number; afterCount: number;
   changes: InstallationVerification["changes"]; originalToolkit?: InstallationVerification["originalToolkit"];
+  membershipBackup?: InstallationVerification["membershipBackup"];
 }
 interface Header extends RepairReference { previousPlan: string | null; previousDigest: string | null; bodyDigest: string }
 const columns = "sequence,plan_revision AS planRevision,receipt_revision AS receiptRevision,completed_at AS completedAt," +
@@ -19,6 +20,7 @@ const bodySchema = z.strictObject({
   verification: z.enum(["legacy-membership", "ownership-digest"]), beforeCount: z.number().int().nonnegative(), afterCount: z.number().int().positive(),
   changes: z.array(z.strictObject({ packageId: z.string().min(1), action: z.enum(["restore", "correct", "remove", "clear"]) })).min(1),
   originalToolkit: z.strictObject({ toolkitRevision: z.string().regex(hash), matchedDefinitions: z.number().int().positive(), usedForRepair: z.boolean() }).optional(),
+  membershipBackup: z.strictObject({ backupRevision: z.string().regex(hash), matchedMembers: z.number().int().positive(), usedForRepair: z.boolean() }).optional(),
 });
 const exists = (db: DatabaseSync, name: string) => !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
 const invalid = (id: string) => new DaemonRequestError(503, "Cannot verify committed membership repair history for " + id);
@@ -59,7 +61,7 @@ export function recordSuccessfulRepair(db: DatabaseSync, before: InstallationVer
     PRIMARY KEY(installation_id,sequence), UNIQUE(installation_id,plan_revision)
   ) WITHOUT ROWID`);
   const body = JSON.stringify({ verification: before.verification, beforeCount: before.observedCount, afterCount: after.observedCount,
-    changes: before.changes, originalToolkit: before.originalToolkit });
+    changes: before.changes, originalToolkit: before.originalToolkit, membershipBackup: before.membershipBackup });
   const row = { sequence: (latest?.sequence ?? 0) + 1, planRevision: before.planRevision, completedAt: new Date().toISOString(),
     previousPlan: latest?.planRevision ?? null, previousDigest: latest?.receiptRevision ?? null, bodyDigest: sha256Hex(body) };
   const receiptRevision = headerDigest(id, root, row);
@@ -100,7 +102,8 @@ export async function readRepairReceipt(db: DatabaseSync, id: string, plan?: str
   try {
     const body = bodySchema.parse(JSON.parse(text));
     const expectedCount = body.changes.reduce((count, edit) => count + Number(edit.action === "restore") - Number(edit.action === "remove"), body.beforeCount);
-    if (expectedCount !== body.afterCount || (body.originalToolkit && body.originalToolkit.matchedDefinitions !== body.afterCount)) throw invalid(id);
+    if (expectedCount !== body.afterCount || (body.originalToolkit && body.originalToolkit.matchedDefinitions !== body.afterCount) ||
+        (body.membershipBackup && body.membershipBackup.matchedMembers !== body.afterCount)) throw invalid(id);
     return { installationId: id, rootId: root, ...repairReference(wanted), ...(wanted.previousPlan && { previousPlanRevision: wanted.previousPlan }), ...body };
   } catch { throw invalid(id); }
 }
