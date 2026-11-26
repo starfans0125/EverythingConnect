@@ -69,3 +69,35 @@ it("recovers a departed process while the observer stays open and preserves lega
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+it("syncs keyed transitions and accepted job handles on their writing connection", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-receipt-sync-"));
+  const path = join(dir, "receipts.sqlite");
+  const store = new ReceiptStore();
+  try {
+    store.open(path);
+    const db = new DatabaseSync(path);
+    try {
+      db.exec("CREATE TABLE observed (stage, sync, full)");
+      for (const [event, table, stage] of [["INSERT", "task_receipts", "NEW.state"],
+        ["UPDATE OF state", "task_receipts", "NEW.state"], ["INSERT", "receipt_jobs", "'job'"]]) {
+        db.exec(`CREATE TRIGGER observe_${table}_${event.split(" ")[0]} AFTER ${event} ON ${table} BEGIN
+          INSERT INTO observed SELECT ${stage}, synchronous, fullfsync FROM pragma_synchronous, pragma_fullfsync; END`);
+      }
+      const keyed = store.claim({ ...input, idempotencyKey: "keyed" }).receipt;
+      const plain = store.create(input);
+      store.markDispatched(keyed.id);
+      store.markDispatched(plain.id);
+      store.recordJob(plain.id, { packageId: "p", capabilityId: "save", steps: [], handle: 0 });
+      store.finish(plain.id, { state: "completed" });
+      store.finish(keyed.id, { state: "completed" });
+      store.releaseIdempotencyKey(keyed.id);
+      expect(store.get(keyed.id)?.idempotencyKey).toBe("keyed");
+      const rows = db.prepare("SELECT * FROM observed ORDER BY rowid").all();
+      expect(rows.map(r => [r.stage, r.sync])).toEqual([
+        ["accepted", 2], ["accepted", 1], ["dispatched", 2], ["dispatched", 1], ["job", 2], ["completed", 1], ["completed", 2],
+      ]);
+      if (process.platform === "darwin") expect(rows.every(r => r.full === 1)).toBe(true);
+    } finally { db.close(); }
+  } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
+});

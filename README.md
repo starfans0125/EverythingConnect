@@ -88,6 +88,8 @@ OpenAPI 监听地址和规范 URL 由启动命令输出；`GET /openapi.json` �
 
 `call-once` 把幂等键按连接包和能力存入状态目录中的 `receipts.sqlite`。守护进程和直接执行的 CLI 共享同一目录时会识别同一次调用。首次调用仍在执行时，重复请求会报告其回执 ID。已完成的调用优先返回缓存结果。结果超过 512 KiB 或无法序列化时，重试会报告原回执 ID 并跳过执行。
 
+持久回执库使用 SQLite WAL。带幂等键的状态变更和异步任务编号会在返回前按 `synchronous=FULL` 同步，macOS 同时启用 `fullfsync`。普通调用的历史记录使用 `NORMAL`，降低连续调用的写盘开销。
+
 标准输入接收一个 UTF-8 JSON 对象，读到 EOF 后开始调用。输入上限为 8 MiB，经过守护进程时整个 HTTP 请求体也须在 8 MiB 内。Python SDK 自动通过标准输入传参。
 
 `jsonl` 驱动发送一条请求，读取到匹配的完成记录为止。只在标准输入关闭后才开始处理的程序，可以在绑定中设置 `"closeStdinAfterRequest": true`。完成记录和 WebSocket 回复都支持用空 JSON Pointer `""` 匹配完整对象。

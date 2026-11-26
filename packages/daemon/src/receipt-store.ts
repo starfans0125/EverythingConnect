@@ -200,6 +200,7 @@ export function readReceiptHistory(path: string, query: ReceiptHistoryQuery): Ta
  */
 export class ReceiptStore {
   private db?: DatabaseSync;
+  private fullSync?: boolean;
   private readonly ownerId = randomUUID();
   private memory = new Map<string, TaskReceipt>();
   private readonly maxMemoryEntries = 2048;
@@ -215,13 +216,34 @@ export class ReceiptStore {
       try { chmodSync(dbPath, 0o600); } catch { /* Best-effort POSIX permission tightening. */ }
     }
     try {
-      db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+      if (dbPath !== ":memory:") {
+        if (db.prepare("PRAGMA journal_mode = WAL").get()?.journal_mode !== "wal") throw new Error("Could not enable receipt WAL mode");
+        db.exec("PRAGMA synchronous = FULL");
+        if (process.platform === "darwin") db.exec("PRAGMA fullfsync = ON");
+        if (db.prepare("PRAGMA synchronous").get()?.synchronous !== 2 ||
+            (process.platform === "darwin" && db.prepare("PRAGMA fullfsync").get()?.fullfsync !== 1)) {
+          throw new Error("Could not enable durable receipt commits");
+        }
+      }
       writeTransaction(db, () => this.initializeSchema(db));
       recoverStoppedOwners(db);
       this.db = db;
+      this.fullSync = dbPath !== ":memory:" ? true : undefined;
     } catch (error) {
       db.close();
       throw error;
+    }
+  }
+
+  private setWriteDurability(full: boolean): void {
+    if (this.fullSync === undefined || this.fullSync === full) return;
+    this.db!.exec(full ? "PRAGMA synchronous = FULL" : "PRAGMA synchronous = NORMAL");
+    this.fullSync = full;
+  }
+
+  private setReceiptDurability(id: string): void {
+    if (this.fullSync !== undefined) {
+      this.setWriteDurability(!!this.db!.prepare("SELECT 1 FROM task_receipts WHERE id = ? AND idempotency_key IS NOT NULL").get(id));
     }
   }
 
@@ -300,14 +322,15 @@ export class ReceiptStore {
   releaseIdempotencyKey(id: string): void {
     const now = new Date().toISOString();
     if (this.db) {
+      this.setWriteDurability(true);
       this.db.prepare(`
         UPDATE task_receipts SET idempotency_key = NULL, updated_at = ?
-        WHERE id = ?
+        WHERE id = ? AND state IN ('failed', 'cancelled', 'unknown')
       `).run(now, id);
       return;
     }
     const existing = this.memory.get(id);
-    if (existing) {
+    if (existing && (existing.state === "failed" || existing.state === "cancelled" || existing.state === "unknown")) {
       delete existing.idempotencyKey;
       existing.updatedAt = now;
     }
@@ -326,7 +349,9 @@ export class ReceiptStore {
       }
       return { created: true, receipt: this.create(input) };
     };
-    return this.db ? writeTransaction(this.db, reserve) : reserve();
+    if (!this.db) return reserve();
+    this.setWriteDurability(true);
+    return writeTransaction(this.db, reserve);
   }
 
   create(input: ReceiptInput): TaskReceipt {
@@ -344,6 +369,7 @@ export class ReceiptStore {
       updatedAt: now,
     };
     if (this.db) {
+      this.setWriteDurability(!!receipt.idempotencyKey);
       const inserted = this.db.prepare(`
         INSERT INTO task_receipts (
           id, package_id, capability_id, protocol, dry_run, state,
@@ -378,6 +404,7 @@ export class ReceiptStore {
   markDispatched(id: string): void {
     const now = new Date().toISOString();
     if (this.db) {
+      this.setReceiptDurability(id);
       const updated = this.db.prepare(`
         UPDATE task_receipts SET state = 'dispatched', updated_at = ?
         WHERE id = ? AND state = 'accepted' AND owner_id = ?
@@ -398,6 +425,7 @@ export class ReceiptStore {
     const job = { packageId, capabilityId, steps, handle };
     const reference = JSON.stringify(job);
     if (this.db) {
+      this.setWriteDurability(true);
       const saved = this.db.prepare(`
         INSERT INTO receipt_jobs (receipt_id, reference)
         SELECT id, ? FROM task_receipts WHERE id = ? AND state = 'dispatched' AND owner_id = ?
@@ -425,6 +453,7 @@ export class ReceiptStore {
       } catch { /* Omit non-serializable payloads safely. */ }
     }
     if (this.db) {
+      this.setReceiptDurability(id);
       const row = this.db.prepare(`
         UPDATE task_receipts
         SET state = ?, result_json = COALESCE(?, result_json), error_kind = ?, error = ?, duration_ms = ?, updated_at = ?,
@@ -493,11 +522,13 @@ export class ReceiptStore {
   close(): void {
     if (this.db) {
       try {
+        this.setWriteDurability(true);
         this.db.prepare(interruptReceipt + " AND owner_pid = ? AND owner_id = ?")
           .run(new Date().toISOString(), process.pid, this.ownerId);
       } finally {
         this.db.close();
         this.db = undefined;
+        this.fullSync = undefined;
       }
     }
   }
