@@ -3,6 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it, type TestContext } from "vitest";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { exportStandalonePackage, readVerifiedToolkitCatalog } from "@everything-connect/codegen";
+import { validateConnectPackage } from "@everything-connect/ir";
+import { EverythingConnectControlMcpServer } from "../dist/index.js";
 import { PackageRegistry, type BatchRegistration } from "../dist/index.js";
 
 const pkg = (id: string, version = "1") => ({ irVersion: "2.0", id, name: id, version, description: "", sourceType: "custom", sessionStrategy: "stateless",
@@ -103,5 +108,34 @@ it("leaves an unknown historical owner unassigned and limits legacy verification
       originalToolkit: { matchedDefinitions: 2, usedForRepair: false } });
     await expect(r.verifyToolkitInstallation(id, { original, repair: true, expectedPlanRevision: plan.planRevision })).rejects.toMatchObject({ status: 409 });
     expect(members(db, id)).toEqual([]);
+  }
+});
+
+it("lets read-only Control MCP check an original in its own working directory and restricts repair to a writable client", async ctx => {
+  const { registry: r, open } = await fixture(ctx), dir = join(r.stateDir, "original");
+  await exportStandalonePackage(validateConnectPackage(pkg("report")), { outDir: dir, target: "cli" });
+  const saved = await readVerifiedToolkitCatalog(dir), id = installation(await r.registerBatch(saved.packages, {
+    source: { rootId: "report", toolkitRevision: saved.toolkitRevision },
+  }));
+  const db = open(); loseMembers(db, id);
+  for (const readOnly of [true, false]) {
+    const server = new EverythingConnectControlMcpServer({ stateDir: r.stateDir, readOnly, driverContext: { cwd: r.stateDir } });
+    const client = new Client({ name: "source-repair", version: "1" }), [a, b] = InMemoryTransport.createLinkedPair();
+    try {
+      await server.connect(b); await client.connect(a);
+      const call = async (args: Record<string, unknown>) => {
+        const reply = await client.callTool({ name: "ec_verify_toolkit_installation", arguments: { installationId: id, sourceDir: "original", ...args } });
+        const text = Array.isArray(reply.content) && reply.content.find(item => item.type === "text")?.text;
+        if (reply.isError) throw new Error(text);
+        return JSON.parse(text);
+      };
+      const plan = await call({});
+      expect(plan).toMatchObject({ status: "repairable", originalToolkit: { usedForRepair: true } });
+      const request = { repair: true, expectedPlanRevision: plan.planRevision };
+      if (readOnly) {
+        await expect(call(request)).rejects.toThrow(/read.only/i);
+        expect(members(db, id)).toHaveLength(0);
+      } else expect(await call(request)).toMatchObject({ repaired: true, status: "verified" });
+    } finally { await client.close(); await server.close(); }
   }
 });

@@ -36,7 +36,7 @@ import { DaemonRequestError, PackageRegistry, packageRevision, type StateOptions
 import {
   callCapability, doctorPackage, doctorPackages, exportPackage, exposureSchema, findCapabilityOrThrow,
   fingerprintCapability, getRunningApps, hubInstallSchema, installHubTemplate, parseRequest, requirePackage,
-  importToolkit, installationVerificationSchema, receiptKeySchema, receiptStateSchema, recoverToolkit, rollbackToolkit, toolkitImportSchema, toolkitRemovalSchema, toolkitUpgradeSchema, uninstallToolkit, upgradeToolkit, validateExposures, verifyPackage, verifyPackages,
+  importToolkit, installationVerificationSchema, receiptKeySchema, receiptStateSchema, recoverToolkit, rollbackToolkit, toolkitImportSchema, toolkitRemovalSchema, toolkitUpgradeSchema, uninstallToolkit, upgradeToolkit, validateExposures, verifyInstallation, verifyPackage, verifyPackages,
 } from "./runtime.js";
 import { SafetyGuard } from "./safety-guard.js";
 import { unpackSchema, unpackSoftware } from "./unpack.js";
@@ -571,8 +571,8 @@ const controlTools: Tool[] = [
   {
     name: "ec_verify_toolkit_installation",
     title: "Verify installation membership",
-    description: "Check recorded membership and ownership. Preview recoverable metadata changes or set repair to apply the reviewed plan atomically.",
-    inputSchema: { type: "object", properties: { installationId: { type: "string" }, repair: { type: "boolean" },
+    description: "Check recorded membership and ownership. Optionally verify the original toolkit directory to recover missing definitions. Preview or atomically repair the reviewed metadata.",
+    inputSchema: { type: "object", properties: { installationId: { type: "string" }, sourceDir: { type: "string", description: "Exact original toolkit directory." }, repair: { type: "boolean" },
       expectedPlanRevision: { type: "string" } }, required: ["installationId"], additionalProperties: false },
     annotations: mutatingAnn,
   },
@@ -1287,9 +1287,9 @@ export class EverythingConnectControlMcpServer {
         return jsonResult(await uninstallToolkit(this.registry, request, signal));
       }
       case "ec_verify_toolkit_installation": {
-        const { installationId, repair, expectedPlanRevision } = parseRequest(installationVerificationSchema, args);
-        if (repair) this.assertWritable(name);
-        return jsonResult(await this.registry.verifyToolkitInstallation(installationId, { repair, expectedPlanRevision, signal }));
+        const request = parseRequest(installationVerificationSchema, args);
+        if (request.repair) this.assertWritable(name);
+        return jsonResult(await verifyInstallation(this.registry, request, signal, cwd));
       }
       case "ec_upgrade_toolkit": {
         const request = parseRequest(toolkitUpgradeSchema, args);

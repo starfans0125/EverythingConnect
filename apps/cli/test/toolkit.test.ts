@@ -91,6 +91,39 @@ it.for([false, true])("reports a broken receipt with a failing exit code and rep
   expect((await client.call({ packageId: source.id, capabilityId: "version" })).ok).toBe(true);
 });
 
+it.for([false, true])("recovers from the relocated original toolkit and rechecks the files before committing (daemon %s)", { timeout: 20_000 }, async (online, ctx) => {
+  const root = await mkdtemp(join(tmpdir(), "ec-cli-original-")), stateDir = join(root, "state");
+  const daemon = online ? new EverythingConnectDaemon({ stateDir, port: 0 }) : undefined;
+  const client = new DaemonClient({ stateDir, fallback: !online });
+  ctx.onTestFinished(async () => { await client.close(); await daemon?.close(); await rm(root, { recursive: true, force: true }); });
+  await daemon?.start();
+  const original = join(root, "kit"), moved = join(root, "archive");
+  await exportStandalonePackage(validateConnectPackage(source), { outDir: original, target: "cli" });
+  const installed = await client.importToolkit({ sourceDir: original, apply: true }), id = installed.installationId!;
+  const db = new DatabaseSync(join(stateDir, "packages", ".ec-imports.sqlite"));
+  try {
+    db.prepare("DELETE FROM toolkit_members WHERE installation_id=?").run(id);
+    db.prepare("DELETE FROM toolkit_member_edits WHERE installation_id=?").run(id);
+  } finally { db.close(); }
+  await rename(original, moved);
+  const invoke = (...args: string[]) => run(process.execPath, [cli, "verify-installation", id, "--json", ...args], {
+    env: { ...process.env, ECONNECT_HOME: stateDir }, cwd: root, timeout: 6000,
+  });
+  expect((await client.verifyToolkitInstallation({ installationId: id })).status).toBe("unrecoverable");
+  const plan = await invoke("--source", "archive").then(() => { throw new Error("Expected an unresolved receipt"); }, (error: { code: number; stdout: string }) => {
+    expect(error.code).toBe(1); return JSON.parse(error.stdout);
+  });
+  expect(plan).toMatchObject({ status: "repairable", originalToolkit: { toolkitRevision: installed.toolkitRevision, matchedDefinitions: 1, usedForRepair: true } });
+  const file = join(moved, "TOOLS.md"), bytes = await readFile(file);
+  await writeFile(file, "edited export");
+  await expect(client.verifyToolkitInstallation({ installationId: id, sourceDir: moved, repair: true, expectedPlanRevision: plan.planRevision })).rejects.toMatchObject({ status: 422 });
+  expect((await client.verifyToolkitInstallation({ installationId: id })).observedCount).toBe(0);
+  await writeFile(file, bytes);
+  const done = JSON.parse((await invoke("--source", "archive", "--repair", "--if-plan", plan.planRevision)).stdout);
+  expect(done).toMatchObject({ status: "verified", repaired: true, changes: plan.changes, planRevision: plan.planRevision });
+  expect((await client.call({ packageId: source.id, capabilityId: "version" })).ok).toBe(true);
+});
+
 it.for([false, true])("upgrades a callable toolkit and retrieves its receipt without the source (daemon %s)", { timeout: 25_000 }, async (online, ctx) => {
   const root = await mkdtemp(join(tmpdir(), "ec-upgrade-cli-")), stateDir = join(root, "state");
   const daemon = online ? new EverythingConnectDaemon({ stateDir, port: 0 }) : undefined;

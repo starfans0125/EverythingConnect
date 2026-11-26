@@ -957,18 +957,21 @@ for (const operation of ["upgrade", "rollback"] as const) {
 }
 
 program.command("verify-installation <installationId>").description("Verify installation membership and recorded package ownership")
+  .option("--source <directory>", "Verify the original toolkit and check missing membership against its recorded ownership digest")
   .option("--repair", "Apply recoverable membership corrections in one transaction")
   .option("--if-plan <digest>", "Require the reviewed repair plan")
   .option("--json", "Print the integrity result and proposed or completed corrections")
-  .action((installationId: string, options: { repair?: boolean; ifPlan?: string; json?: boolean }) => withInterrupts(signal => useClient(async client => {
-    const report = await client.verifyToolkitInstallation({ installationId, repair: options.repair, expectedPlanRevision: options.ifPlan }, signal);
+  .action((installationId: string, options: { source?: string; repair?: boolean; ifPlan?: string; json?: boolean }) => withInterrupts(signal => useClient(async client => {
+    const report = await client.verifyToolkitInstallation({ installationId, repair: options.repair, expectedPlanRevision: options.ifPlan,
+      ...(options.source !== undefined && { sourceDir: resolve(options.source) }) }, signal);
     if (report.status !== "verified") process.exitCode = 1;
     if (options.json) { json(report); return; }
     output(report.rootId + "  " + (report.repaired ? "repaired" : report.status) + "  " + report.observedCount + "/" + report.expectedCount + " members");
     output("Evidence " + report.verification);
+    if (report.originalToolkit) output("Original toolkit matched " + report.originalToolkit.matchedDefinitions + " package definitions");
     for (const item of report.changes) output("  " + item.action + "  " + item.packageId);
     if (report.detail) output(report.detail);
-    if (report.status === "repairable") output("Apply this preview with --repair --if-plan " + report.planRevision);
+    if (report.status === "repairable") output((report.originalToolkit ? "Rerun with the same --source directory and " : "Apply this preview with ") + "--repair --if-plan " + report.planRevision);
   })));
 
 program.command("rollback-point <installationId>").description("Inspect or release saved predecessor definitions for this installation")

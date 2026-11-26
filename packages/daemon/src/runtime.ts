@@ -67,7 +67,7 @@ const toolkitRecoverySchema = z.strictObject({ sourceDir: filePath, outDir: file
 export type ToolkitRecoveryRequest = z.input<typeof toolkitRecoverySchema>;
 const sha256Digest = z.string().regex(/^[a-f0-9]{64}$/, "Expected a SHA-256 revision");
 export const installationVerificationSchema = z.strictObject({
-  installationId: z.uuid(), repair: z.boolean().optional(), expectedPlanRevision: sha256Digest.optional(),
+  installationId: z.uuid(), sourceDir: filePath.optional(), repair: z.boolean().optional(), expectedPlanRevision: sha256Digest.optional(),
 });
 export type InstallationVerificationRequest = z.input<typeof installationVerificationSchema>;
 export const toolkitImportSchema = z.strictObject({ sourceDir: filePath, apply: z.boolean().optional(),
@@ -565,9 +565,16 @@ export function uninstallToolkit(registry: PackageRegistry, value: unknown, sign
   return registry.uninstallToolkit(installationId, { apply, expectedPlanRevision, signal });
 }
 
-export function verifyInstallation(registry: PackageRegistry, value: unknown, signal?: AbortSignal) {
-  const { installationId, repair, expectedPlanRevision } = parseRequest(installationVerificationSchema, value);
-  return registry.verifyToolkitInstallation(installationId, { repair, expectedPlanRevision, signal });
+export async function verifyInstallation(registry: PackageRegistry, value: unknown, signal?: AbortSignal, cwd = process.cwd()) {
+  const { installationId, sourceDir, repair, expectedPlanRevision } = parseRequest(installationVerificationSchema, value);
+  const options = { repair, expectedPlanRevision, signal };
+  if (!sourceDir) return registry.verifyToolkitInstallation(installationId, options);
+  const installation = await registry.getToolkitInstallation(installationId, signal);
+  const { integrity, toolkitRevision, packages } = await verifiedSource(resolve(cwd, sourceDir), undefined, signal);
+  if (toolkitRevision !== installation.toolkitRevision) {
+    throw new DaemonRequestError(expectedPlanRevision === undefined ? 409 : 412, "Original toolkit manifest does not match this installation");
+  }
+  return registry.verifyToolkitInstallation(installationId, { ...options, original: { source: { rootId: integrity.packageId, toolkitRevision }, packages } });
 }
 
 export async function upgradeToolkit(registry: PackageRegistry, value: unknown, signal?: AbortSignal, cwd = process.cwd()) {
