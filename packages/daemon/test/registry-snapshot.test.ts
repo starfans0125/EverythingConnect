@@ -8,6 +8,34 @@ import { expect, it } from "vitest";
 const run = promisify(execFile);
 const lib = new URL("../dist/index.js", import.meta.url).href;
 
+it("coalesces queued refreshes without sharing an older observation across a writer or late reader", async () => {
+  const root = await mkdtemp(join(tmpdir(), "ec-registry-reader-batch-"));
+  try {
+    const code = `
+      import fs from 'node:fs/promises';import {join} from 'node:path';import {syncBuiltinESMExports} from 'node:module';
+      const root=process.argv[2],dir=join(root,'packages'),file=join(dir,'p.json'),open=fs.open,stat=fs.lstat;
+      let reads=0,stats=0,hold=false,entered,release;
+      const gate=new Promise(r=>release=r), started=new Promise(r=>entered=r);
+      fs.open=async(path,...rest)=>{if(path===file)reads++;return open(path,...rest)};
+      fs.lstat=async(path,...rest)=>{const info=await stat(path,...rest);if(path===file){stats++;if(hold){hold=false;entered();await gate;}}return info;};
+      syncBuiltinESMExports();const {PackageRegistry}=await import(process.argv[1]),registry=new PackageRegistry({stateDir:root});
+      const pkg={irVersion:'2.0',id:'p',name:'first',description:'',version:'1',sourceType:'custom',sessionStrategy:'stateless',
+        exposedProtocols:{cli:true,mcp:false,acp:false},capabilities:[]};
+      await registry.register(pkg);await registry.refresh();reads=stats=0;
+      const batch=await Promise.all([...Array.from({length:15},()=>registry.refresh()),registry.loadAll(),registry.loadAll()]);
+      const forcedReads=reads,inventoryStats=stats, left=batch.at(-2),right=batch.at(-1);
+      left[0].name='caller edit';const isolated=right[0].name;
+      const before=registry.loadAll(), change=registry.update('p',{...pkg,name:'second'}),after=registry.loadAll();
+      const ordered=await Promise.all([before,change,after]);hold=true;
+      const first=registry.refresh();await started;await fs.writeFile(file,JSON.stringify({...pkg,name:'external'}));
+      const late=registry.refresh();release();await Promise.all([first,late]);
+      console.log(JSON.stringify({forcedReads,inventoryStats,isolated,before:ordered[0][0].name,after:ordered[2][0].name,late:registry.get('p').name}));
+    `;
+    const { stdout } = await run(process.execPath, ["--input-type=module", "-e", code, lib, root], { timeout: 6000 });
+    expect(JSON.parse(stdout)).toEqual({ forcedReads: 1, inventoryStats: 2, isolated: "first", before: "first", after: "second", late: "external" });
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 it("reuses unchanged file decodes, revalidates dependency admission and rereads mutation targets", async () => {
   const root = await mkdtemp(join(tmpdir(), "ec-catalog-incremental-"));
   try {

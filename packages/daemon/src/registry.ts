@@ -155,6 +155,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
   private quarantined = new Map<string, QuarantinedPackage>();
   private parsedFiles = new Map<string, ParsedFile>();
   private queue = Promise.resolve();
+  private pendingRead?: { request: { force: boolean }; result: Promise<Map<string, ConnectPackage>> };
   private loaded = false;
   private failedObservation = false;
   private snapshotAt?: string;
@@ -186,6 +187,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
   }
 
   private mutate<T>(work: () => Promise<T>, target: { filename: string; missing?: () => T }): Promise<T> {
+    this.pendingRead = undefined; // A read requested after this writer must wait for its result.
     return this.serialize(async () => {
       if (target.missing) {
         const file = await lstat(join(this.packagesDir, target.filename)).catch(error => {
@@ -385,19 +387,33 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     throw new DaemonRequestError(503, "Package registry changed during refresh; retry the operation");
   }
 
-  /** Explicit loadAll revalidates every file. Only stable snapshots are made visible to subscribers. */
-  refresh(force = false): Promise<void> { return this.serialize(() => this.read(force)); }
-
-  loadAll(): Promise<ConnectPackage[]> {
-    return this.serialize(async () => {
-      await this.read(true);
-      return this.list();
+  private requestSnapshot(force: boolean): Promise<Map<string, ConnectPackage>> {
+    if (this.pendingRead) {
+      this.pendingRead.request.force ||= force;
+      return this.pendingRead.result;
+    }
+    const request = { force };
+    const result = this.serialize(async () => {
+      // A later arrival needs an observation that starts after it requested the snapshot.
+      if (this.pendingRead?.request === request) this.pendingRead = undefined;
+      await this.read(request.force);
+      return this.packages;
     });
+    this.pendingRead = { request, result };
+    return result;
   }
 
-  list(): ConnectPackage[] {
-    return [...this.packages.keys()].sort().map(id => structuredClone(this.packages.get(id)!));
+  async refresh(force = false): Promise<void> { await this.requestSnapshot(force); }
+
+  async loadAll(): Promise<ConnectPackage[]> {
+    return this.copyPackages(await this.requestSnapshot(true));
   }
+
+  private copyPackages(snapshot: Map<string, ConnectPackage>): ConnectPackage[] {
+    return [...snapshot.keys()].sort().map(id => structuredClone(snapshot.get(id)!));
+  }
+
+  list(): ConnectPackage[] { return this.copyPackages(this.packages); }
 
   listQuarantined(): QuarantinedPackage[] {
     return [...this.quarantined.values()].sort((a, b) => a.filename.localeCompare(b.filename)).map(item => ({ ...item }));
