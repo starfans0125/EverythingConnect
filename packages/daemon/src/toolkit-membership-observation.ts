@@ -3,6 +3,13 @@ import { setImmediate as yieldToLoop } from "node:timers/promises";
 import { DaemonRequestError } from "./request-error.js";
 
 const tracking = (db: DatabaseSync) => !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='toolkit_member_edits'").get();
+interface MemberBeforeEdit { id: string; digest: string | null; added: number | null; origin: string | null }
+
+export function observedMemberEdits(db: DatabaseSync, id: string): MemberBeforeEdit[] {
+  if (!tracking(db)) return [];
+  return db.prepare(`SELECT package_id AS id,digest,added,origin_id AS origin FROM toolkit_member_edits
+    WHERE installation_id=? ORDER BY package_id COLLATE BINARY`).all(id) as unknown as MemberBeforeEdit[];
+}
 const active = (row: "OLD" | "NEW") => `EXISTS (SELECT 1 FROM toolkit_installations WHERE id=${row}.installation_id AND status='active')`;
 const rememberOld = `INSERT OR IGNORE INTO toolkit_member_edits SELECT OLD.installation_id,OLD.package_id,OLD.digest,OLD.added,OLD.origin_id WHERE ${active("OLD")};`;
 const rememberNew = `INSERT OR IGNORE INTO toolkit_member_edits SELECT NEW.installation_id,NEW.package_id,NULL,NULL,NULL WHERE ${active("NEW")}

@@ -16,6 +16,7 @@ import { classifyRemoval, removalDigest, type ToolkitRemoval } from "./toolkit-r
 import { classifyUpgrade, saveUpgrade, storedUpgrade, upgradeDigest, type ToolkitUpgrade } from "./toolkit-upgrade.js";
 import { matchesRollback, rollbackHistory, rollbackPointInfo, rollbackTarget, type RollbackTarget, type ToolkitRollback, type ToolkitRollbackPoint } from "./toolkit-rollback.js";
 import { checkpointBytes, retainPrevious, retainedDefinitions } from "./toolkit-checkpoint.js";
+import { inspectMembership, repairMembership, type InstallationVerification } from "./toolkit-repair.js";
 import { sqliteBusy } from "./receipt-store.js";
 import { DaemonRequestError } from "./request-error.js";
 export { DaemonRequestError } from "./request-error.js";
@@ -28,6 +29,7 @@ export interface RegisterOptions { createOnly?: boolean; replace?: boolean }
 export interface UpdateOptions { expectedRevision?: string }
 export interface BatchRegisterOptions { preview?: boolean; expectedCatalogRevision?: string; signal?: AbortSignal; source?: InstallationSource }
 export interface InstallationChangeOptions { apply?: boolean; expectedPlanRevision?: string; signal?: AbortSignal }
+export interface InstallationVerificationOptions { repair?: boolean; expectedPlanRevision?: string; signal?: AbortSignal }
 export interface UpgradeOptions extends InstallationChangeOptions { keepPrevious?: boolean }
 export interface RollbackOptions extends UpgradeOptions { expectedToolkitRevision?: string }
 export interface BatchRegistration { applied: boolean; beforeRevision: string; revision: string; added: string[]; reused: string[]; installationId?: string }
@@ -712,6 +714,31 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     return item;
   }
 
+  /** Receipt maintenance needs the writer reservation but can run while unrelated package files are unavailable. */
+  private writeInstallationData<T>(id: string, signal: AbortSignal | undefined, work: (db: DatabaseSync) => Promise<T>): Promise<T> {
+    return this.serialize(async () => {
+      await checkStateDirectory(this.stateDir);
+      const writer = await acquireCatalogWriter(this.stateDir, signal);
+      try {
+        const expectedRevision = await this.readInstallations(undefined, transactionRevision, signal);
+        if (expectedRevision === undefined) throw new DaemonRequestError(404, "Unknown toolkit installation: " + id);
+        return await writeImportTransaction(join(this.packagesDir, importStoreName), { expectedRevision, signal }, work);
+      } finally { writer.close(); }
+    }, signal);
+  }
+
+  async verifyToolkitInstallation(id: string, { repair = false, expectedPlanRevision, signal }: InstallationVerificationOptions = {}): Promise<InstallationVerification> {
+    if (!installationIdPattern.test(id)) throw new DaemonRequestError(400, "Invalid toolkit installation ID");
+    signal?.throwIfAborted(); validateRevision(expectedPlanRevision);
+    const report = await this.readInstallations(undefined, db => inspectMembership(db, id).report, signal);
+    if (!report) throw new DaemonRequestError(404, "Unknown toolkit installation: " + id);
+    if (repair && report.status === "verified") return report; // Repeating a successful repair writes nothing.
+    if (expectedPlanRevision !== undefined && report.planRevision !== expectedPlanRevision) throw new DaemonRequestError(412, "Installation membership changed since preview");
+    if (!repair) return report;
+    if (report.status !== "repairable") throw new DaemonRequestError(409, report.detail ?? "Insufficient evidence to repair installation membership");
+    return this.writeInstallationData(id, signal, db => repairMembership(db, id, report.planRevision, signal));
+  }
+
   private async changeInstallation<T extends object>(id: string, apply: boolean, signal: AbortSignal | undefined,
     plan: (db: DatabaseSync) => { result: T; next?: CatalogSnapshot }, commit: (db: DatabaseSync, result: T) => Promise<T>): Promise<T> {
     if (!apply) return this.serialize(async () => {
@@ -783,21 +810,12 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
   async discardRollbackPoint(id: string, signal?: AbortSignal): Promise<ToolkitRollbackPoint & { discarded: boolean }> {
     const before = await this.getRollbackPoint(id, signal);
     if (!before.retained) return { ...before, discarded: false };
-    // Releasing saved definitions needs only their receipt store, even if unrelated flat packages are unreadable.
-    return this.serialize(async () => {
-      await checkStateDirectory(this.stateDir);
-      const writer = await acquireCatalogWriter(this.stateDir, signal);
-      try {
-        const observed = await this.readInstallations(undefined, db => ({ point: rollbackPointInfo(db, id), revision: transactionRevision(db) }), signal);
-        if (!observed) throw new DaemonRequestError(404, "Unknown toolkit installation: " + id);
-        if (!observed.point.retained) return { ...observed.point, discarded: false };
-        return await writeImportTransaction(join(this.packagesDir, importStoreName), { expectedRevision: observed.revision, signal }, async db => {
-          const point = rollbackPointInfo(db, id, true);
-          if (db.prepare("DELETE FROM toolkit_rollback_points WHERE installation_id=?").run(id).changes !== 1) throw new DaemonRequestError(412, "Rollback point changed before release");
-          return { ...point, retained: false, definitionBytes: 0, discarded: true };
-        });
-      } finally { writer.close(); }
-    }, signal);
+    return this.writeInstallationData(id, signal, async db => {
+      const point = rollbackPointInfo(db, id, true);
+      if (!point.retained) return { ...point, discarded: false };
+      if (db.prepare("DELETE FROM toolkit_rollback_points WHERE installation_id=?").run(id).changes !== 1) throw new DaemonRequestError(412, "Rollback point changed before release");
+      return { ...point, retained: false, definitionBytes: 0, discarded: true };
+    });
   }
 
   async rollbackToolkit(id: string, original: { source: InstallationSource; packages: readonly unknown[] } | undefined = undefined,

@@ -1,6 +1,7 @@
 export { DaemonClient, DaemonUnavailableError, type DaemonClientOptions } from "./client.js";
 export type { InstallationPage, InstallationPageQuery, ToolkitInstallation } from "./toolkit-installations.js";
 export type { ToolkitRemoval } from "./toolkit-removal.js";
+export type { InstallationVerification } from "./toolkit-repair.js";
 export type { ToolkitUpgrade } from "./toolkit-upgrade.js";
 export type { ToolkitRollback, ToolkitRollbackPoint } from "./toolkit-rollback.js";
 export { generateClientConfigs, type ClientConfigs, type ClientConfigOptions } from "./client-configs.js";

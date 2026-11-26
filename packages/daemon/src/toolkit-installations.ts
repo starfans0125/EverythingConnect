@@ -24,7 +24,7 @@ const projection = "id, root_id AS rootId, revision AS toolkitRevision, installe
 const tracked = (db: DatabaseSync) => Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='toolkit_installations'").get());
 
 interface MembershipHeader extends InstallationSource { definitions: string; packageCount: number; addedCount: number; ownership: string | null }
-interface RecordedMember { id: string; digest: string; added: number; origin: string | null }
+export interface RecordedMember { id: string; digest: string; added: number; origin: string | null }
 
 function hasOwnershipColumn(db: DatabaseSync): boolean {
   return !!db.prepare("SELECT 1 FROM pragma_table_info('toolkit_installations') WHERE name='ownership_digest'").get();
@@ -34,7 +34,7 @@ function ownershipDigest(id: string, source: InstallationSource, definitions: st
   return sha256Hex(JSON.stringify([id, source.rootId, source.toolkitRevision, definitions, members.map(m => [m.id, m.added, m.origin])]));
 }
 
-function verifyMembership(id: string, header: MembershipHeader, members: RecordedMember[]): void {
+export function verifyMembership(id: string, header: MembershipHeader, members: RecordedMember[]): void {
   if (!members.some(item => item.id === header.rootId) || members.length !== header.packageCount ||
       members.some(item => !/^[a-f0-9]{64}$/.test(item.digest) || (item.origin !== null && !installationIdPattern.test(item.origin)) ||
         (item.added !== 0 && (item.added !== 1 || item.origin !== id))) ||
@@ -47,15 +47,22 @@ function verifyMembership(id: string, header: MembershipHeader, members: Recorde
   }
 }
 
-export function recordedMembership(db: DatabaseSync, id: string) {
-  const header = db.prepare(`SELECT root_id AS rootId,revision AS toolkitRevision,definitions,package_count AS packageCount,added_count AS addedCount,
+export function membershipEvidence(db: DatabaseSync, id: string) {
+  if (!tracked(db)) return;
+  const header = db.prepare(`SELECT root_id AS rootId,revision AS toolkitRevision,definitions,status,package_count AS packageCount,added_count AS addedCount,
     ${hasOwnershipColumn(db) ? "ownership_digest" : "NULL"} AS ownership
-    FROM toolkit_installations WHERE id=?`).get(id) as unknown as MembershipHeader | undefined;
-  if (!header) throw new DaemonRequestError(503, "Missing recorded toolkit installation: " + id);
+    FROM toolkit_installations WHERE id=?`).get(id) as unknown as MembershipHeader & { status: ToolkitInstallation["status"] } | undefined;
+  if (!header) return;
   const members = db.prepare(`SELECT package_id AS id,digest,added,origin_id AS origin FROM toolkit_members
     WHERE installation_id=? ORDER BY package_id COLLATE BINARY`).all(id) as unknown as RecordedMember[];
-  verifyMembership(id, header, members);
   return { ...header, members };
+}
+
+export function recordedMembership(db: DatabaseSync, id: string) {
+  const evidence = membershipEvidence(db, id);
+  if (!evidence) throw new DaemonRequestError(503, "Missing recorded toolkit installation: " + id);
+  verifyMembership(id, evidence, evidence.members);
+  return evidence;
 }
 
 function ensureInstallationIndexes(db: DatabaseSync): void {
