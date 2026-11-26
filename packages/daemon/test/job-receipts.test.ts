@@ -7,6 +7,47 @@ import { join } from "node:path";
 import { expect, it } from "vitest";
 import { DaemonClient, EverythingConnectDaemon, ReceiptStore } from "../dist/index.js";
 
+it.for([false, true])("keeps dispatched unkeyed writes uncertain after an error or a caller disconnect (daemon %s)", async (online, ctx) => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ec-unkeyed-outcome-")), writes: string[] = [];
+  let acceptWrite!: () => void;
+  const waiting = new Promise<void>(resolve => { acceptWrite = resolve; });
+  const service = createServer((req, res) => {
+    if (req.method === "POST") writes.push(req.url!);
+    if (req.url === "/disconnect") { acceptWrite(); return; }
+    res.writeHead(503).end("fixture lost confirmation");
+  });
+  const daemon = online ? new EverythingConnectDaemon({ stateDir, port: 0 }) : undefined;
+  const client = new DaemonClient({ stateDir });
+  ctx.onTestFinished(async () => {
+    service.closeAllConnections();
+    await client.close(); await daemon?.close();
+    await new Promise<void>(resolve => service.close(() => resolve()));
+    await rm(stateDir, { recursive: true, force: true });
+  });
+  await new Promise<void>(resolve => service.listen(0, "127.0.0.1", resolve)); await daemon?.start();
+  const address = service.address();
+  if (!address || typeof address === "string") throw new Error("Missing fixture address");
+  const cap = (id: string, method: "GET" | "POST") => ({ id, name: id, description: "local fixture",
+    inputSchema: { type: "object" }, safetyLevel: method === "POST" ? "mutating" : "read-only",
+    binding: { type: "http", method, urlTemplate: "http://127.0.0.1:" + address.port + "/" + id }, evidence: [] });
+  const packageId = "notes";
+  await client.register({ irVersion: "2.0", id: packageId, name: "Notes", description: "", version: "1", sourceType: "custom",
+    sessionStrategy: "stateless", exposedProtocols: { cli: true, mcp: false, acp: false },
+    capabilities: [cap("write", "POST"), cap("read", "GET"), cap("disconnect", "POST")] });
+  for (const [capabilityId, state] of [["read", "failed"], ["write", "unknown"]]) {
+    const failed = await client.call({ packageId, capabilityId });
+    expect(failed.ok).toBe(false);
+    expect(await client.getReceipt(failed.receiptId!)).toMatchObject({ state, capabilityId });
+  }
+  const stop = new AbortController(), call = client.call({ packageId, capabilityId: "disconnect" }, stop.signal).catch(() => undefined);
+  await waiting;
+  const inFlight = (await client.listReceipts(10, "dispatched")).find(r => r.capabilityId === "disconnect");
+  expect(inFlight).toBeDefined();
+  stop.abort(); await call;
+  expect(await client.waitForReceipt(inFlight!.id, { timeoutMs: 2500 })).toMatchObject({ state: "unknown" });
+  expect(writes).toEqual(["/write", "/disconnect"]);
+});
+
 it("keeps the job handle through a killed caller and daemon restart without submitting again", async () => {
   const stateDir = await mkdtemp(join(tmpdir(), "ec-accepted-job-"));
   let submitted = 0;

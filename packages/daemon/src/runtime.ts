@@ -352,7 +352,7 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
   };
   const receipt = claim?.receipt;
   let dispatched = false;
-  let dispatchedKeyedWrite = false;
+  let dispatchedWrite = false;
   const recordOutcome = (outcome: ReceiptOutcome) => {
     if (!receipt || !receiptStore) return;
     try {
@@ -382,7 +382,7 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
           if (entry.sessionStage === "connect") return;
           if (!dispatched && receipt) receiptStore?.markDispatched(receipt.id);
           dispatched = true;
-          if (request.idempotencyKey && !request.dryRun && entry.safetyLevel !== "read-only") dispatchedKeyedWrite = true;
+          if (!request.dryRun && entry.safetyLevel !== "read-only") dispatchedWrite = true;
         },
         onJobAccepted(job) {
           if (receipt) receiptStore?.recordJob(receipt.id, job);
@@ -393,14 +393,14 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
   } catch (error) {
     const cancelled = Boolean(context.signal?.aborted);
     recordOutcome({
-      state: dispatchedKeyedWrite ? "unknown" : cancelled ? "cancelled" : "failed",
+      state: dispatchedWrite ? "unknown" : cancelled ? "cancelled" : "failed",
       errorKind: cancelled ? "cancelled" : "execution_failed",
       error: errorMessage(error),
     });
     throw error;
   }
   const state = result.ok ? "completed"
-    : dispatchedKeyedWrite || result.errorKind === "job_unknown" ? "unknown"
+    : dispatchedWrite || result.errorKind === "job_unknown" ? "unknown"
     : result.errorKind === "cancelled" ? "cancelled"
     : "failed";
   recordOutcome({
