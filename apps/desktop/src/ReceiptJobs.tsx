@@ -3,7 +3,7 @@ import type { JobMonitorSummary, ObservedJob, TaskReceipt } from "@everything-co
 import { api, json, message } from "./api.js";
 import { CopyButton } from "./ui.js";
 
-const states = { accepted: "服务已受理", pending: "任务进行中", completed: "远端已完成", failed: "远端报告失败", deferred: "等待查询间隔", unavailable: "暂时无法确认" };
+export const jobStateLabels = { accepted: "服务已受理", pending: "任务进行中", completed: "远端已完成", failed: "远端报告失败", deferred: "等待查询间隔", unavailable: "暂时无法确认" };
 const sources = { recorded: "回执记录", service: "远端服务", schedule: "查询时间限制", observer: "本地观测" };
 const jobKey = (j: { packageId: string; capabilityId: string; steps: string[]; handle?: string | number }) => JSON.stringify([j.packageId,j.capabilityId,j.steps,j.handle]);
 const jobTitle = (j: { packageId: string; capabilityId: string; steps: string[] }) => j.packageId + " / " + j.capabilityId + (j.steps.length ? " · " + j.steps.join(" / ") : "");
@@ -14,7 +14,7 @@ export function ReceiptJobs({ receipt, open }: { receipt: TaskReceipt; open: (mo
   if (!monitors.length && !legacy.length) return null;
   return <section className="form" aria-label="异步任务"><h3>异步任务</h3>
     {monitors.map(m => <div key={m.id} className="receipt-job"><span>{jobTitle(m)}</span>
-      <span className="muted">{states[m.observation?.state ?? "accepted"]}</span>
+      <span className="muted">{jobStateLabels[m.observation?.state ?? "accepted"]}</span>
       <div className="row wrap">{m.handle !== undefined && <><code className="break-text">{String(m.handle)}</code><CopyButton value={String(m.handle)} label="复制任务编号" className="button compact" /></>}
         <button className="button compact" type="button" onClick={() => open(m)}>查看远端任务</button></div>
     </div>)}
@@ -23,7 +23,8 @@ export function ReceiptJobs({ receipt, open }: { receipt: TaskReceipt; open: (mo
   </section>;
 }
 
-export function RemoteJob({ receiptId, monitor, back }: { receiptId: string; monitor: JobMonitorSummary; back: () => void }) {
+type JobLink = Pick<JobMonitorSummary, "id" | "method" | "packageId" | "capabilityId" | "steps">;
+export function RemoteJob({ receiptId, monitor, back, openReceipt }: { receiptId: string; monitor: JobLink; back: () => void; openReceipt?: () => void }) {
   const active = useRef<AbortController>(undefined), [report, setReport] = useState<ObservedJob>();
   const [busy, setBusy] = useState(false), [problem, setProblem] = useState(""), [notice, setNotice] = useState("");
   const [statusUrl, setStatusUrl] = useState(""), [inputs, setInputs] = useState(""), [expanded, setExpanded] = useState(false);
@@ -59,7 +60,9 @@ export function RemoteJob({ receiptId, monitor, back }: { receiptId: string; mon
   }
   function cancel() { active.current?.abort(); setNotice("已停止本次观测。"); }
   return <section className="form" aria-label="远端任务观测">
-    <div className="row spread wrap"><strong>远端任务 · {jobTitle(monitor)}</strong><button type="button" className="button compact" onClick={back}>返回回执详情</button></div>
+    <div className="row spread wrap"><strong>远端任务 · {jobTitle(monitor)}</strong><div className="row wrap">
+      {openReceipt && <button type="button" className="button compact" onClick={openReceipt}>查看原调用回执</button>}
+      <button type="button" className="button compact" onClick={back}>{openReceipt ? "返回任务列表" : "返回回执详情"}</button></div></div>
     <details className="details"><summary>监视器 ID</summary><code className="break-text">{monitor.id}</code></details>
     {monitor.method === "GET" && <details className="details"><summary>原查询上下文（可选）</summary>
       <div className="form"><label className="field">原状态地址<input type="password" autoComplete="off" spellCheck={false} value={statusUrl}
@@ -77,7 +80,7 @@ export function RemoteJob({ receiptId, monitor, back }: { receiptId: string; mon
     {monitor.method !== "GET" && <p className="muted">此任务通过 POST 查询状态，可在此等候原执行进程写入结果。</p>}
     {problem && <p className="error" role="alert">{problem}</p>}
     {notice && <p className="muted" role="status">{notice}</p>}
-    {report && <div className="form" role="status"><strong>{states[report.state]}</strong>
+    {report && <div className="form" role="status"><strong>{jobStateLabels[report.state]}</strong>
       <dl className="receipt-facts"><dt>来源</dt><dd>{sources[report.source]}</dd>
         {report.observedAt && <><dt>观测时间</dt><dd>{new Date(report.observedAt).toLocaleString()}</dd></>}
         {report.nextCheckAt !== undefined && <><dt>下次可查</dt><dd>{new Date(report.nextCheckAt).toLocaleString()}</dd></>}</dl>

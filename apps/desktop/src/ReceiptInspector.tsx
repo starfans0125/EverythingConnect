@@ -5,6 +5,7 @@ import { api, ApiError, message, route } from "./api.js";
 import { Badge, CopyButton, DialogSurface } from "./ui.js";
 import { ReceiptAudit } from "./CallAuditView.js";
 import { ReceiptJobs, RemoteJob } from "./ReceiptJobs.js";
+import { JobHistory } from "./JobHistory.js";
 
 export type ReceiptTarget = string | ReceiptKey;
 interface RetrySelection { scope: ReceiptKey; choose: (receipt: TaskReceipt) => void }
@@ -135,12 +136,17 @@ function ReceiptList({ filter, select }: { filter: string; select: (id: string) 
 
 export function ReceiptInspector({ initial, close, review }: { initial?: ReceiptTarget; close: () => void; review?: RetrySelection }) {
   const [target, setTarget] = useState(initial);
+  const [section, setSection] = useState<"receipts" | "jobs">("receipts");
   const [filter, setFilter] = useState("");
   const [id, setId] = useState("");
   return <DialogSurface drawer title="任务回执" close={close}><div className="form">
+    {!target && <div className="segments narrow" role="group" aria-label="回执视图">
+      <button type="button" aria-pressed={section === "receipts"} className={section === "receipts" ? "selected" : ""} onClick={() => setSection("receipts")}>调用回执</button>
+      <button type="button" aria-pressed={section === "jobs"} className={section === "jobs" ? "selected" : ""} onClick={() => setSection("jobs")}>异步任务</button></div>}
+    {section === "jobs" && <JobHistory active={!target} openReceipt={setTarget} />}
     {target ? <>
       <button type="button" className="button compact receipt-back" onClick={() => setTarget(undefined)}><ArrowLeft size={14} />返回列表</button>
-      <ReceiptDetail key={JSON.stringify(target)} target={target} select={setTarget} review={review} /></> : <>
+      <ReceiptDetail key={JSON.stringify(target)} target={target} select={setTarget} review={review} /></> : section === "receipts" && <>
       <form className="receipt-lookup" onSubmit={event => { event.preventDefault(); if (id.trim()) setTarget(id.trim()); }}>
         <label className="field">回执 ID<input value={id} onChange={event => setId(event.target.value)} spellCheck={false} /></label>
         <button className="button" disabled={!id.trim()}>查询</button>
