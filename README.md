@@ -136,6 +136,10 @@ HTTP 的 `POST /api/toolkits/import` 和 Control MCP 的 `ec_import_toolkit` 接
 
 成功导入会返回本地安装编号 `installationId`。重试同一个已完整安装的工具包会得到原编号。记录随连接定义在同一个事务中提交，包含包标识和摘要。迁移注册表时请一并保留安装记录所在的 SQLite 文件。
 
+可用 `ec toolkit-installations --json` 找回当前安装编号，加 `--history` 可查历史。运行 `ec uninstall-toolkit <安装编号> --json` 会列出拟撤回的连接、需要保留的连接及原因，即使原工具包目录已移走也可使用。核对后，加 `--apply --if-plan <planRevision>` 一次提交。原有连接、后来编辑或同名重建的连接，以及其他安装和工作流需要的依赖会保留。最后一个安装撤回时可以一并移除由工具包引入且无人使用的依赖。重复撤回同一编号会返回当时的结果。
+
+HTTP 提供 `GET /api/toolkits/installations` 和 `POST /api/toolkits/uninstall`。Control MCP 对应 `ec_list_toolkit_installations` 和 `ec_uninstall_toolkit`，只读模式可以查询和预览。撤回接受 `installationId`、`apply` 和可选的 `expectedPlanRevision`。早期版本导入的包缺少安装回执，继续使用原有的单包管理方式。
+
 用相同内容重试中断的原地导出时，会直接校验并复用先前的暂存文件。若工具包已完整发布，再次执行 `recover-toolkit` 会重新校验并返回 `alreadyPublished: true`。
 
 要保留冲突现场，可以运行 `ec recover-toolkit <原目录> --to <另一个目录> --json`。该命令从通过校验的暂存文件或已发布工具包生成独立副本，仅复制清单列出的内容。新位置也会经过完整性校验。

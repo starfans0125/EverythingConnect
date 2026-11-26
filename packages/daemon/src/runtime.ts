@@ -70,6 +70,8 @@ export const toolkitImportSchema = z.strictObject({ sourceDir: filePath, apply: 
   expectedCatalogRevision: sha256Digest.optional(), expectedToolkitRevision: sha256Digest.optional() });
 export type ToolkitImportRequest = z.input<typeof toolkitImportSchema>;
 export type ToolkitImportResult = Awaited<ReturnType<typeof importToolkit>>;
+export const toolkitRemovalSchema = z.strictObject({ installationId: z.uuid(), apply: z.boolean().optional(), expectedPlanRevision: sha256Digest.optional() });
+export type ToolkitRemovalRequest = z.input<typeof toolkitRemovalSchema>;
 export const auditFilterSchema = z.strictObject({
   packageId: text.max(128).optional(),
   protocol: callSchema.shape.protocol,
@@ -546,4 +548,9 @@ export async function importToolkit(registry: PackageRegistry, value: unknown, s
   const registration = await registry.registerBatch(packages, { preview: !request.apply, expectedCatalogRevision: request.expectedCatalogRevision,
     source: { rootId: integrity.packageId, toolkitRevision }, signal });
   return { ...registration, integrity, toolkitRevision };
+}
+
+export function uninstallToolkit(registry: PackageRegistry, value: unknown, signal?: AbortSignal) {
+  const { installationId, apply, expectedPlanRevision } = parseRequest(toolkitRemovalSchema, value);
+  return registry.uninstallToolkit(installationId, { apply, expectedPlanRevision, signal });
 }

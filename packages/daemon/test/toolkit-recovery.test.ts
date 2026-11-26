@@ -40,6 +40,32 @@ it("previews verified toolkit imports in read-only Control MCP and commits them 
       }
     } finally { await client.close(); await mcp.close(); }
   }
+  for (const readOnly of [true, false]) {
+    const mcp = new EverythingConnectControlMcpServer({ stateDir, readOnly });
+    const client = new Client({ name: "withdraw-test", version: "1" });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    try {
+      await mcp.connect(b); await client.connect(a);
+      const call = async (name: string, args: Record<string, unknown>) => {
+        const result = await client.callTool({ name, arguments: args });
+        const content = Array.isArray(result.content) && result.content.find(item => item.type === "text")?.text;
+        if (result.isError) throw new Error(content);
+        return JSON.parse(content);
+      };
+      const [item] = await call("ec_list_toolkit_installations", {});
+      expect(item.rootId).toBe("portable");
+      const preview = await call("ec_uninstall_toolkit", { installationId: item.id });
+      expect(preview.removed).toEqual(["portable"]);
+      const request = { installationId: item.id, apply: true, expectedPlanRevision: preview.planRevision };
+      if (readOnly) {
+        await expect(call("ec_uninstall_toolkit", request)).rejects.toThrow(/read.only/i);
+        expect(await call("ec_list_toolkit_installations", {})).toHaveLength(1);
+      } else {
+        expect(await call("ec_uninstall_toolkit", request)).toEqual({ ...preview, applied: true });
+        expect(await call("ec_list_toolkit_installations", { history: true })).toMatchObject([{ id: item.id, status: "removed" }]);
+      }
+    } finally { await client.close(); await mcp.close(); }
+  }
 });
 
 it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("keeps recovery and receipts available on cold start while catalog files cannot be read", async () => {

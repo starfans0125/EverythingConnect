@@ -26,7 +26,7 @@ import {
   applyHostLinks, applyHostLinksSchema, auditFilterSchema, callCapability, callSchema, cdpPreviewSchema, deconstructPackage,
   deconstructSchema, doctorPackage, doctorPackages, exportPackage, exportSchema, exposureSchema, getKernelStatus, hostLinksSchema, planHostLinks,
   fingerprintCapability, getRunningApps, hubInstallSchema, ingestPackage, ingestSchema, installHubTemplate, parseRequest,
-  importToolkit, previewCdpTraffic, receiptKeySchema, receiptStateSchema, recoverToolkit, requirePackage, validateExposures, verifyPackage, verifyPackages, verifyRequestSchema, type CallRequest, type CallResult, type DeconstructProgress,
+  importToolkit, previewCdpTraffic, receiptKeySchema, receiptStateSchema, recoverToolkit, requirePackage, uninstallToolkit, validateExposures, verifyPackage, verifyPackages, verifyRequestSchema, type CallRequest, type CallResult, type DeconstructProgress,
 } from "./runtime.js";
 import { convertSchema, convertSoftware } from "./convert.js";
 import { executeNativeControl, nativeControlSchema, unpackSchema, unpackSoftware } from "./unpack.js";
@@ -361,6 +361,11 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
     }
     if (method === "GET") {
       if (path === "/api/catalog/sync") { respond(res, 200, await this.registry.syncCatalog(url.searchParams.get("since") ?? undefined)); return; }
+      if (path === "/api/toolkits/installations") {
+        const history = url.searchParams.get("history");
+        if (history !== null && history !== "true" && history !== "false") throw new DaemonRequestError(400, "history must be true or false");
+        respond(res, 200, await this.registry.listToolkitInstallations(history === "true", context.signal)); return;
+      }
       if (path === "/api/kernel") { respond(res, 200, await getKernelStatus(this.registry, context)); return; }
       if (path === "/api/quarantine") { respond(res, 200, this.registry.listQuarantined()); return; }
       if (path === "/api/receipt-lookup") {
@@ -440,13 +445,14 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
           event => this.broadcast({ type: "deconstruct:progress", timestamp: new Date().toISOString(), ...event }));
         respond(res, 200, result); return;
       }
-      if (path === "/api/export" || path === "/api/toolkits/recover" || path === "/api/toolkits/import") {
+      if (path === "/api/export" || path === "/api/toolkits/recover" || path === "/api/toolkits/import" || path === "/api/toolkits/uninstall") {
         const result = await this.toolkitOperations.run(req.headers["x-ec-toolkit-operation"], auth, context.signal, async signal => {
           const reading = requestJson(req);
           const body = signal ? await untilAborted(reading, signal) : await reading;
           signal?.throwIfAborted();
           if (path === "/api/export") return exportPackage(this.registry, parseRequest(exportSchema, body), signal);
           if (path === "/api/toolkits/import") return importToolkit(this.registry, body, signal);
+          if (path === "/api/toolkits/uninstall") return uninstallToolkit(this.registry, body, signal);
           return recoverToolkit(body, signal);
         });
         respond(res, 200, result); return;

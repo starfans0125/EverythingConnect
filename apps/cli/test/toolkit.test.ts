@@ -45,6 +45,16 @@ it.for([false, true])("imports and invokes a relocated toolkit with guarded CLI 
   const called = await invoke("call", "workflow", "run");
   expect(called.ok).toBe(true);
   expect(JSON.stringify(called.output.steps.version)).toContain(process.version);
+  expect(await invoke("toolkit-installations")).toMatchObject([{ id: applied.installationId, rootId: "workflow" }]);
+  const withdrawal = await invoke("uninstall-toolkit", applied.installationId);
+  expect(withdrawal).toMatchObject({ applied: false, removed: ["node-version", "workflow"], retained: [] });
+  await expect(invoke("uninstall-toolkit", applied.installationId, "--apply", "--if-plan", "0".repeat(64)))
+    .rejects.toMatchObject({ stderr: expect.stringContaining("plan changed") });
+  const remove = () => invoke("uninstall-toolkit", applied.installationId, "--apply", "--if-plan", withdrawal.planRevision);
+  expect(await remove()).toEqual({ ...withdrawal, applied: true });
+  expect(await remove()).toEqual({ ...withdrawal, applied: true, alreadyRemoved: true });
+  expect(await invoke("toolkit-installations")).toEqual([]);
+  expect(await invoke("toolkit-installations", "--history")).toMatchObject([{ id: applied.installationId, status: "removed" }]);
 });
 
 it.skipIf(process.platform === "win32")("propagates a CLI termination to an active HTTP export and removes its unpublished stage", async () => {

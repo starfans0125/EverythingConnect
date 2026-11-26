@@ -36,7 +36,7 @@ import { DaemonRequestError, PackageRegistry, packageRevision, type StateOptions
 import {
   callCapability, doctorPackage, doctorPackages, exportPackage, exposureSchema, findCapabilityOrThrow,
   fingerprintCapability, getRunningApps, hubInstallSchema, installHubTemplate, parseRequest, requirePackage,
-  importToolkit, receiptKeySchema, receiptStateSchema, recoverToolkit, toolkitImportSchema, validateExposures, verifyPackage, verifyPackages,
+  importToolkit, receiptKeySchema, receiptStateSchema, recoverToolkit, toolkitImportSchema, toolkitRemovalSchema, uninstallToolkit, validateExposures, verifyPackage, verifyPackages,
 } from "./runtime.js";
 import { SafetyGuard } from "./safety-guard.js";
 import { unpackSchema, unpackSoftware } from "./unpack.js";
@@ -70,6 +70,7 @@ const toolError = (message: string): CallToolResult => ({ isError: true, content
 const readOnlyAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
 const mutatingAnn = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
 const destructiveAnn = { readOnlyHint: false, destructiveHint: true, openWorldHint: false };
+const independentCatalogReads = new Set(["ec_get_receipt", "ec_recover_toolkit", "ec_import_toolkit", "ec_list_toolkit_installations", "ec_uninstall_toolkit"]);
 
 const nonEmptyPath = z.string().min(1).max(4096).refine(v => v.trim().length > 0 && !v.includes("\0"), "Invalid path");
 
@@ -533,6 +534,21 @@ const controlTools: Tool[] = [
     annotations: mutatingAnn,
   },
   {
+    name: "ec_list_toolkit_installations",
+    title: "List toolkit installations",
+    description: "List local installation IDs and root packages. Set history to include removed and superseded installations.",
+    inputSchema: { type: "object", properties: { history: { type: "boolean" } }, additionalProperties: false },
+    annotations: readOnlyAnn,
+  },
+  {
+    name: "ec_uninstall_toolkit",
+    title: "Withdraw a toolkit installation",
+    description: "Preview the package registrations to remove or retain. Pass apply and the preview's planRevision to commit the reviewed change.",
+    inputSchema: { type: "object", properties: { installationId: { type: "string" }, apply: { type: "boolean" },
+      expectedPlanRevision: { type: "string" } }, required: ["installationId"], additionalProperties: false },
+    annotations: destructiveAnn,
+  },
+  {
     name: "ec_recover_toolkit",
     title: "Recover a standalone toolkit",
     description: "Finish a staged publication or restore its verified files into a separate directory. Returns the integrity result and any cleanup warning.",
@@ -949,7 +965,7 @@ export class EverythingConnectControlMcpServer {
   private async handleControlTool(name: string, rawArgs: unknown, signal: AbortSignal, pool: DriverSessionManager): Promise<CallToolResult> {
     const args = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs : {};
     if (this.stopped) throw new Error("Control MCP server is closed");
-    if (name !== "ec_get_receipt" && name !== "ec_recover_toolkit" && name !== "ec_import_toolkit") {
+    if (!independentCatalogReads.has(name)) {
       await this.ensureLoaded(name === "ec_list_packages" && parseRequest(listPackagesInput, args).refresh === true);
     }
     const ctx = this.context(signal, pool);
@@ -1220,6 +1236,15 @@ export class EverythingConnectControlMcpServer {
         const request = parseRequest(toolkitImportSchema, args);
         if (request.apply) this.assertWritable(name);
         return jsonResult(await importToolkit(this.registry, request, signal, cwd));
+      }
+      case "ec_list_toolkit_installations": {
+        const { history } = parseRequest(z.strictObject({ history: z.boolean().optional() }), args);
+        return jsonResult(await this.registry.listToolkitInstallations(history, signal));
+      }
+      case "ec_uninstall_toolkit": {
+        const request = parseRequest(toolkitRemovalSchema, args);
+        if (request.apply) this.assertWritable(name);
+        return jsonResult(await uninstallToolkit(this.registry, request, signal));
       }
       case "ec_client_configs": {
         const { packageId } = parseRequest(optionalPackageIdInput, args);

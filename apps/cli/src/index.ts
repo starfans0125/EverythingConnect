@@ -900,6 +900,30 @@ program.command("import-toolkit <dir>").description("Verify and preview registra
     if (!result.applied) output("Apply this preview with --apply --if-catalog " + result.beforeRevision + " --if-toolkit " + result.toolkitRevision);
   })));
 
+program.command("toolkit-installations").description("List installed toolkits and their local installation IDs")
+  .option("--history", "Include removed and superseded installations")
+  .option("--json", "Print JSON")
+  .action((options: { history?: boolean; json?: boolean }) => withInterrupts(signal => useClient(async client => {
+    const items = await client.listToolkitInstallations(options.history, signal);
+    if (options.json) { json(items); return; }
+    if (!items.length) output("No matching toolkit installations");
+    for (const item of items) output([item.id, item.rootId, item.status, item.installedAt].join("  "));
+  })));
+
+program.command("uninstall-toolkit <installationId>").description("Preview withdrawal of a local toolkit installation")
+  .option("--apply", "Commit the withdrawal and retain shared or edited packages")
+  .option("--if-plan <digest>", "Require the plan revision returned by the preview")
+  .option("--json", "Print the removal plan or committed result")
+  .action((installationId: string, options: { apply?: boolean; ifPlan?: string; json?: boolean }) => withInterrupts(signal => useClient(async client => {
+    const result = await client.uninstallToolkit({ installationId, apply: options.apply, expectedPlanRevision: options.ifPlan }, signal);
+    if (options.json) { json(result); return; }
+    output((result.alreadyRemoved ? "Recorded withdrawal of " : result.applied ? "Withdrew " : "Withdrawal preview for ") + result.rootId);
+    if (result.removed.length) output((result.applied || result.alreadyRemoved ? "Removed " : "Would remove ") + result.removed.join(", "));
+    for (const item of result.retained) output("Retain " + item.id + " (" + item.reason + (item.requiredBy ? ", " + item.requiredBy : "") + ")");
+    if (result.missing.length) output("Already absent " + result.missing.join(", "));
+    if (!result.applied && !result.alreadyRemoved) output("Apply this preview with --apply --if-plan " + result.planRevision);
+  })));
+
 program.command("recover-toolkit <dir>").description("Finish an interrupted publication from the verified staged files")
   .option("--to <directory>", "Recover the verified toolkit into a separate directory")
   .option("--exact", "Preserve original host config paths and manifest bytes with --to")

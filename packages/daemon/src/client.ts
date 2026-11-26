@@ -16,10 +16,10 @@ import { waitForTerminalReceipt } from "./receipt-wait.js";
 import { catalogRevision, DaemonRequestError, hasCode, PackageRegistry, type CatalogSyncResult, type ProtocolExposure, type QuarantinedPackage, type StateOptions, type UpdateOptions } from "./registry.js";
 import {
   applyHostLinks, auditFilterSchema, callCapability, deconstructPackage, doctorPackage, doctorPackages, exportPackage,
-  getKernelStatus, getRunningApps, importToolkit, ingestPackage, parseRequest, planHostLinks, receiptKeySchema, receiptStateSchema, recoverToolkit, requirePackage, validateExposures, verifyPackage, verifyPackages,
+  getKernelStatus, getRunningApps, importToolkit, ingestPackage, parseRequest, planHostLinks, receiptKeySchema, receiptStateSchema, recoverToolkit, requirePackage, uninstallToolkit, validateExposures, verifyPackage, verifyPackages,
   type ApplyHostLinksRequest, type DoctorReport, type HostLinksRequest, type KernelStatus,
   type CallRequest, type CallResult, type CdpPreviewRequest, type CdpTrafficPreview, type DeconstructRequest, type ExportRequest,
-  type HubInstallRequest, type IngestRequest, type ToolkitImportRequest, type ToolkitRecoveryRequest, type VerifyReport, type VerifyRequest,
+  type HubInstallRequest, type IngestRequest, type ToolkitImportRequest, type ToolkitRemovalRequest, type ToolkitRecoveryRequest, type VerifyReport, type VerifyRequest,
 } from "./runtime.js";
 import { convertSoftware, type ConvertRequest, type ConvertResult } from "./convert.js";
 import {
@@ -400,6 +400,15 @@ export class DaemonClient {
 
   importToolkit(body: ToolkitImportRequest, signal?: AbortSignal) {
     return this.apply("/api/toolkits/import", { method: "POST", body, signal }, () => importToolkit(this.registry, body, this.getSignal(signal)), false);
+  }
+
+  listToolkitInstallations(history = false, signal?: AbortSignal) {
+    return this.apply("/api/toolkits/installations" + (history ? "?history=true" : ""), { signal },
+      () => this.registry.listToolkitInstallations(history, this.getSignal(signal)), false);
+  }
+
+  uninstallToolkit(body: ToolkitRemovalRequest, signal?: AbortSignal) {
+    return this.apply("/api/toolkits/uninstall", { method: "POST", body, signal }, () => uninstallToolkit(this.registry, body, this.getSignal(signal)), false);
   }
 
   skill(id: string): Promise<string> {

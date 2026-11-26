@@ -461,7 +461,9 @@ it("exposes EverythingConnect itself over stdio (`ec mcp`) and Streamable HTTP C
     expect(initialTools).toContain("ec_generate_toolkit");
     expect(initialTools).toContain("ec_get_receipt");
     expect(initialTools).toContain("ec_import_toolkit");
-    expect(initialTools.filter(n => n.startsWith("ec_"))).toHaveLength(23);
+    expect(initialTools).toContain("ec_list_toolkit_installations");
+    expect(initialTools).toContain("ec_uninstall_toolkit");
+    expect(initialTools.filter(n => n.startsWith("ec_"))).toHaveLength(25);
 
     // Overview resource + control prompt
     const resources = await stdioClient.listResources();
