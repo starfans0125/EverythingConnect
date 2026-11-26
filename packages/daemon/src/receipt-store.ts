@@ -1,10 +1,10 @@
 import { chmodSync, closeSync, constants, lstatSync, mkdirSync, openSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { DriverJobReference } from "@everything-connect/drivers";
-import { processExists } from "./discovery.js";
+import { acquireReceiptOwner, receiptOwnerObserver, type ReceiptOwnerLease } from "./receipt-owner.js";
 
 const require = createRequire(import.meta.url);
 const liveStatements = new WeakMap<DatabaseSync, Map<string, StatementSync>>();
@@ -104,12 +104,13 @@ function writeTransaction<T>(db: DatabaseSync, work: () => T): T {
   }
 }
 
-function recoverStoppedOwners(db: DatabaseSync, opportunistic = false): void {
+function recoverStoppedOwners(db: DatabaseSync, path?: string, opportunistic = false): void {
   const owners = db.prepare(`
     SELECT DISTINCT owner_pid, owner_id FROM task_receipts
-    WHERE ${inFlight} AND owner_pid IS NOT ?
-  `).all(process.pid) as Array<{ owner_pid: number | null; owner_id: string | null }>;
-  const stopped = owners.filter(row => row.owner_pid === null || !processExists(row.owner_pid));
+    WHERE ${inFlight}
+  `).all() as Array<{ owner_pid: number | null; owner_id: string | null }>;
+  const alive = receiptOwnerObserver(path);
+  const stopped = owners.filter(row => row.owner_pid === null || !alive(row.owner_pid, row.owner_id));
   if (!stopped.length) return;
   const recover = () => {
     const settle = db.prepare(interruptReceipt + " AND owner_pid IS ? AND owner_id IS ?");
@@ -147,9 +148,10 @@ function rowToReceipt(row: ReceiptRow): TaskReceipt {
   };
 }
 
-function observeReceipt(row: ReceiptRow & { owner_pid: number | null }, alive: (pid: number) => boolean): TaskReceipt {
+type OwnedReceiptRow = ReceiptRow & { owner_pid: number | null; owner_id: string | null };
+function observeReceipt(row: OwnedReceiptRow, alive: ReturnType<typeof receiptOwnerObserver>): TaskReceipt {
   const receipt = rowToReceipt(row);
-  if ((receipt.state === "accepted" || receipt.state === "dispatched") && (row.owner_pid === null || !alive(row.owner_pid))) {
+  if ((receipt.state === "accepted" || receipt.state === "dispatched") && (row.owner_pid === null || !alive(row.owner_pid, row.owner_id))) {
     receipt.state = "unknown";
     receipt.errorKind = "daemon_restarted";
     receipt.error = interruptedMessage;
@@ -228,7 +230,7 @@ function enableReceiptWal(db: DatabaseSync): void {
   }
 }
 
-function selectHistory(db: DatabaseSync, query: ReceiptHistoryQuery, projection: string, hasJobs?: () => boolean): TaskReceipt[] {
+function selectHistory(db: DatabaseSync, query: ReceiptHistoryQuery, projection: string, path?: string, hasJobs?: () => boolean): TaskReceipt[] {
   const select = `SELECT ${projection} FROM task_receipts`;
   let sql = select;
   const params: string[] = [];
@@ -250,15 +252,11 @@ function selectHistory(db: DatabaseSync, query: ReceiptHistoryQuery, projection:
     params.push(query.state);
   }
   const rows = receiptStatement(db, sql + " ORDER BY updated_at DESC");
-  const alive = new Map<number, boolean>();
+  const alive = receiptOwnerObserver(path);
   const receipts: TaskReceipt[] = [];
   const limit = boundedReceiptLimit(query.limit);
   for (const raw of rows.iterate(...params)) {
-    const row = raw as unknown as ReceiptRow & { owner_pid: number | null };
-    const receipt = observeReceipt(row, pid => {
-      if (!alive.has(pid)) alive.set(pid, processExists(pid));
-      return alive.get(pid)!;
-    });
+    const receipt = observeReceipt(raw as unknown as OwnedReceiptRow, alive);
     if (query.receiptId === undefined && query.state !== undefined && receipt.state !== query.state) continue;
     receipts.push(receipt);
     if (receipts.length === limit) break;
@@ -281,8 +279,9 @@ export function readReceiptHistory(path: string, query: ReceiptHistoryQuery, bus
     const projection = metadataColumns.map(name =>
       !columns.has(name) && (name === "idempotency_key" || name === "request_fingerprint") ? "NULL AS " + name : name);
     projection.push(columns.has("owner_pid") ? "owner_pid" : "NULL AS owner_pid");
+    projection.push(columns.has("owner_id") ? "owner_id" : "NULL AS owner_id");
     if (query.byKey && !columns.has("idempotency_key")) return [];
-    return selectHistory(db, query, projection.join(", "), () =>
+    return selectHistory(db, query, projection.join(", "), path, () =>
       !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='receipt_jobs'").get());
   } finally { db.close(); }
 }
@@ -294,7 +293,9 @@ export function readReceiptHistory(path: string, query: ReceiptHistoryQuery, bus
 export class ReceiptStore {
   private db?: DatabaseSync;
   private fullSync?: boolean;
-  private readonly ownerId = randomUUID();
+  private ownerId: string = randomUUID();
+  private filePath?: string;
+  private lease?: ReceiptOwnerLease;
   private readonly memory = new Map<string, TaskReceipt>();
   private readonly memoryKeys = new Map<string, string>();
   private readonly evictable = new Set<string>();
@@ -304,6 +305,8 @@ export class ReceiptStore {
 
   open(dbPath: string): void {
     if (this.db) return;
+    const path = dbPath === ":memory:" ? undefined : resolve(dbPath);
+    this.ownerId = randomUUID();
     if (dbPath !== ":memory:") prepareReceiptFile(dbPath);
     const { DatabaseSync: SqliteDatabase } = require("node:sqlite") as typeof import("node:sqlite");
     const db = new SqliteDatabase(dbPath, { timeout: 3000 });
@@ -334,19 +337,21 @@ export class ReceiptStore {
       if (this.memory.size || !this.schemaReady(db)) {
         writeTransaction(db, () => {
           this.initializeSchema(db);
-          recoverStoppedOwners(db);
+          recoverStoppedOwners(db, path);
           if (!this.memory.size) return;
           const insert = db.prepare(insertReceipt);
           const insertJob = db.prepare("INSERT INTO receipt_jobs (receipt_id, reference) VALUES (?, ?)");
           for (const receipt of this.memory.values()) {
+            if (path && !this.lease && (receipt.state === "accepted" || receipt.state === "dispatched")) this.acquireOwner(path, db);
             insertOwnedReceipt(insert, receipt, this.ownerId);
             for (const job of receipt.jobs ?? []) {
               if (insertJob.run(receipt.id, JSON.stringify(job)).changes !== 1) throw new Error("Could not persist job for receipt " + receipt.id);
             }
           }
         });
-      } else recoverStoppedOwners(db, true);
+      } else recoverStoppedOwners(db, path, true);
       this.db = db;
+      this.filePath = path;
       liveStatements.set(db, new Map());
       this.fullSync = dbPath !== ":memory:" ? true : undefined;
       this.memory.clear();
@@ -354,8 +359,15 @@ export class ReceiptStore {
       this.evictable.clear();
     } catch (error) {
       db.close();
+      this.lease?.close(true);
+      this.lease = undefined;
       throw error;
     }
+  }
+
+  private acquireOwner(path: string, db: DatabaseSync): void {
+    this.lease = acquireReceiptOwner(path, db);
+    this.ownerId = this.lease.id;
   }
 
   private setWriteDurability(full: boolean): void {
@@ -433,10 +445,10 @@ export class ReceiptStore {
   findByIdempotencyKey(packageId: string, capabilityId: string, idempotencyKey: string): TaskReceipt | undefined {
     if (this.db) {
       const row = receiptStatement(this.db, `
-        SELECT ${receiptColumns}, result_json, owner_pid FROM task_receipts
+        SELECT ${receiptColumns}, result_json, owner_pid, owner_id FROM task_receipts
         WHERE ${keyMatch}
-      `).get(packageId, capabilityId, idempotencyKey) as (ReceiptRow & { owner_pid: number | null }) | undefined;
-      return row ? observeReceipt(row, processExists) : undefined;
+      `).get(packageId, capabilityId, idempotencyKey) as OwnedReceiptRow | undefined;
+      return row ? observeReceipt(row, receiptOwnerObserver(this.filePath)) : undefined;
     }
     const entry = this.memoryByKey({ packageId, capabilityId, idempotencyKey });
     return entry && structuredClone(entry);
@@ -517,8 +529,14 @@ export class ReceiptStore {
       updatedAt: now,
     };
     if (this.db) {
+      const db = this.db, path = this.filePath;
       this.setWriteDurability(!!receipt.idempotencyKey);
-      insertOwnedReceipt(receiptStatement(this.db, insertReceipt), receipt, this.ownerId);
+      const insert = () => {
+        if (path && !this.lease) this.acquireOwner(path, db);
+        insertOwnedReceipt(receiptStatement(db, insertReceipt), receipt, this.ownerId);
+      };
+      if (path && !this.lease && !db.isTransaction) writeTransaction(db, insert);
+      else insert();
     } else {
       if (this.memory.has(receipt.id)) throw new Error("Duplicate task receipt " + receipt.id);
       const key = receipt.idempotencyKey && memoryKey(receipt.packageId, receipt.capabilityId, receipt.idempotencyKey);
@@ -681,7 +699,7 @@ export class ReceiptStore {
     if (this.db) {
       const query = typeof selector === "string" ? { receiptId: selector } : { byKey: selector };
       this.db.exec("BEGIN");
-      try { return selectHistory(this.db, { ...query, limit: 1 }, receiptColumns + ", owner_pid")[0]; }
+      try { return selectHistory(this.db, { ...query, limit: 1 }, receiptColumns + ", owner_pid, owner_id", this.filePath)[0]; }
       finally { if (this.db.isTransaction) this.db.exec("END"); }
     }
     const mem = typeof selector === "string" ? this.memory.get(selector) : this.memoryByKey(selector);
@@ -691,7 +709,7 @@ export class ReceiptStore {
   list(limit = 50, state?: TaskReceiptState): TaskReceipt[] {
     const bounded = boundedReceiptLimit(limit);
     if (this.db) {
-      return selectHistory(this.db, { limit: bounded, state }, receiptColumns + ", owner_pid");
+      return selectHistory(this.db, { limit: bounded, state }, receiptColumns + ", owner_pid, owner_id", this.filePath);
     }
     return [...this.memory.values()]
       .filter(receipt => state === undefined || receipt.state === state)
@@ -709,16 +727,25 @@ export class ReceiptStore {
       }
     }
     if (this.db) {
+      let settled = false;
       try {
+        this.db.exec("PRAGMA busy_timeout = 0");
         const own = " AND owner_pid = ? AND owner_id = ?";
-        if (this.db.prepare("SELECT 1 FROM task_receipts WHERE " + inFlight + own + " LIMIT 1").get(process.pid, this.ownerId)) {
+        const remaining = this.db.prepare("SELECT 1 FROM task_receipts WHERE " + inFlight + own + " LIMIT 1");
+        if (remaining.get(process.pid, this.ownerId)) {
           this.setWriteDurability(true);
           this.db.prepare(interruptReceipt + own).run(new Date().toISOString(), process.pid, this.ownerId);
-        }
+          settled = !remaining.get(process.pid, this.ownerId);
+        } else settled = true;
+      } catch (error) {
+        // Releasing the independent writer lock also proves retirement when the main DB is unavailable.
+        if (!this.lease) throw error;
       } finally {
         liveStatements.delete(this.db);
-        this.db.close();
+        try { this.db.close(); } finally { this.lease?.close(settled); }
         this.db = undefined;
+        this.lease = undefined;
+        this.filePath = undefined;
         this.fullSync = undefined;
         this.pendingRepairs.clear();
       }

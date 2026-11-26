@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -8,6 +8,44 @@ import { expect, it } from "vitest";
 import { DaemonClient, ReceiptStore } from "../dist/index.js";
 
 const input = { packageId: "p", capabilityId: "save", protocol: "cli" };
+
+it("releases just the closing writer while another connection holds the receipt database lock", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-receipt-lease-close-")), path = join(dir, "receipts.sqlite");
+  const writer = new ReceiptStore(), other = new ReceiptStore();
+  const observe = async (id: string) => {
+    const code = `
+      import { DaemonClient } from ${JSON.stringify(new URL("../dist/index.js", import.meta.url).href)};
+      const client = new DaemonClient({ stateDir: process.argv[1] });
+      try { console.log((await client.getReceipt(process.argv[2])).state); } finally { await client.close(); }
+    `;
+    return (await promisify(execFile)(process.execPath, ["--input-type=module", "-e", code, dir, id])).stdout.trim();
+  };
+  try {
+    writer.open(path); other.open(path);
+    const key = { ...input, idempotencyKey: "same-operation" };
+    const first = writer.claim(key).receipt, running = other.create(input);
+    writer.markDispatched(first.id); other.markDispatched(running.id);
+    expect(await observe(first.id)).toBe("dispatched");
+    const blocker = new DatabaseSync(path);
+    try {
+      blocker.exec("BEGIN IMMEDIATE");
+      const started = performance.now();
+      writer.close();
+      expect(performance.now() - started).toBeLessThan(900);
+      expect(await observe(first.id)).toBe("unknown");
+      expect(await observe(running.id)).toBe("dispatched");
+      expect(other.claim(key)).toMatchObject({ created: false, receipt: { id: first.id, state: "unknown" } });
+      expect(blocker.prepare("SELECT state FROM task_receipts WHERE id=?").get(first.id)?.state).toBe("dispatched");
+    } finally { blocker.close(); }
+    writer.open(path);
+    const retry = writer.claim(key, true);
+    expect(retry.created).toBe(true);
+    expect(writer.get(first.id)?.state).toBe("unknown");
+    expect(await observe(retry.receipt.id)).toBe("accepted");
+    writer.finish(retry.receipt.id, { state: "completed" });
+    other.finish(running.id, { state: "completed" });
+  } finally { writer.close(); other.close(); await rm(dir, { recursive: true, force: true }); }
+});
 
 it("returns the most recent unknown receipts across persisted, accepted and dispatched rows", async () => {
   const dir = await mkdtemp(join(tmpdir(), "ec-unknown-history-")), path = join(dir, "receipts.sqlite");
@@ -53,6 +91,36 @@ it("leaves an unrelated database, malformed file and orphaned journal intact", a
     await expect(stat(missing)).rejects.toMatchObject({ code: "ENOENT" });
     expect(await readFile(missing + "-wal", "utf8")).toBe("journal fixture");
   } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+it("recognizes a stopped writer independently of PID reuse and preserves an unobservable reservation", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-receipt-reused-pid-")), path = join(dir, "receipts.sqlite");
+  const client = new DaemonClient({ stateDir: dir }), observer = new ReceiptStore();
+  try {
+    const code = `
+      import { ReceiptStore } from ${JSON.stringify(new URL("../dist/index.js", import.meta.url).href)};
+      const store = new ReceiptStore(); store.open(process.argv[1]);
+      const r = store.create({ id: "orphan", packageId: "p", capabilityId: "save", protocol: "cli", idempotencyKey: "orphan" });
+      store.markDispatched(r.id);
+      if (process.platform === "win32") process.exit(71); else process.kill(process.pid, "SIGKILL");
+    `;
+    await expect(promisify(execFile)(process.execPath, ["--input-type=module", "-e", code, path])).rejects.toMatchObject(
+      process.platform === "win32" ? { code: 71 } : { signal: "SIGKILL" });
+    const db = new DatabaseSync(path);
+    try { db.prepare("UPDATE task_receipts SET owner_pid = ? WHERE id = 'orphan'").run(process.pid); }
+    finally { db.close(); }
+    const leases = path + ".owners", [file] = await readdir(leases);
+    expect((await client.getReceipt("orphan"))?.state).toBe("unknown");
+    await rename(join(leases, file), join(dir, "temporarily-unavailable"));
+    expect((await client.getReceipt("orphan"))?.state).toBe("dispatched");
+    await rename(join(dir, "temporarily-unavailable"), join(leases, file));
+    observer.open(path);
+    const next = observer.create(input);
+    expect(observer.get("orphan")?.state).toBe("unknown");
+    observer.finish(next.id, { state: "completed" });
+    observer.close();
+    expect(await readdir(leases)).toEqual([]);
+  } finally { await client.close(); observer.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
 it("allows concurrent processes to initialize one private receipt database", async () => {
