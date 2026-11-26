@@ -11,6 +11,8 @@ export type DestructivePolicy = "prompt" | "allow" | "deny";
 export interface AuditEntry {
   id: string;
   receiptId?: string;
+  /** Source of a terminal observation still awaiting primary audit storage. */
+  auditSource?: "writer-checkpoint" | "session";
   timestamp: string;
   packageId: string;
   capabilityId: string;
@@ -43,7 +45,7 @@ export interface PendingApproval {
 export type ApprovalSummary = Omit<PendingApproval, "resolve">;
 export interface AuditSnapshot { entries: AuditEntry[]; pendingApprovals: ApprovalSummary[] }
 type CallSummary = Pick<AuditEntry, "id" | "receiptId" | "timestamp" | "packageId" | "capabilityId" | "protocol" | "safetyLevel" | "dryRun">;
-export type AuditedResult = DriverExecutionResult & { auditId: string };
+export type AuditedResult = DriverExecutionResult & { auditId: string; auditSource?: "writer-checkpoint" };
 export class AuditPersistenceError extends DaemonRequestError {
   constructor(readonly auditId: string, reason: unknown) { super(503, "Could not persist audit " + auditId + ": " + errorMessage(reason)); }
 }
@@ -109,14 +111,7 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
 
   openAudit(path: string): void {
     if (this.closed || this.store || this.active || this.cursor || this.audit[0]) throw new Error("Audit persistence must be initialized before calls");
-    const store = new AuditStore(path, this.audit.length);
-    try {
-      for (const entry of store.load()) this.record(entry);
-      this.store = store;
-    } catch (error) {
-      store.close();
-      throw error;
-    }
+    this.store = new AuditStore(path, this.audit.length);
   }
 
   private record(entry: AuditEntry): void {
@@ -125,7 +120,9 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
   }
 
   listAudit(filter: AuditFilter = {}): AuditEntry[] {
-    const final = [...this.audit.slice(this.cursor), ...this.audit.slice(0, this.cursor)];
+    let final: (AuditEntry | undefined)[];
+    try { final = this.store ? this.store.load() : [...this.audit.slice(this.cursor), ...this.audit.slice(0, this.cursor)]; }
+    catch (error) { throw new DaemonRequestError(503, "Cannot read audit history: " + errorMessage(error)); }
     const entries = [...final, ...[...this.pending.values()].map(entry => entry.audit)].reverse()
       .filter((entry): entry is AuditEntry => !!entry &&
         (filter.packageId === undefined || filter.packageId === entry.packageId) &&
@@ -231,14 +228,14 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
       (async () => call.onOutcome?.(observed))(),
       (async () => {
         audit.evidenceUsed = structuredClone(result.evidenceUsed ?? []);
+        if (this.store) return this.store.append(audit);
         this.record(audit);
-        this.store?.append(audit);
       })(),
     ]);
     this.emit("call:finished", { ...meta, status: audit.status, durationMs: audit.durationMs });
     if (outcomeWrite.status === "rejected") throw outcomeWrite.reason;
     if (auditWrite.status === "rejected") throw new AuditPersistenceError(audit.id, auditWrite.reason);
-    return observed;
+    return auditWrite.value ? { ...observed, auditSource: auditWrite.value } : observed;
   }
 
   close(): Promise<void> {

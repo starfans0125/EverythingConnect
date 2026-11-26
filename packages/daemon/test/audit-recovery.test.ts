@@ -1,8 +1,10 @@
+import { execFile } from "node:child_process";
 import { createServer } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { promisify } from "node:util";
 import { expect, it, type TestContext } from "vitest";
 import { DaemonClient, EverythingConnectDaemon } from "../dist/index.js";
 
@@ -27,21 +29,26 @@ async function fixture(ctx: TestContext) {
     inputSchema: { type: "object" }, binding: { type: "http", method: "POST", urlTemplate: "http://127.0.0.1:" + addr.port + "/" + id } });
   await client.register({ irVersion: "2.0", id: key.packageId, name: "Notes", description: "", version: "1", sourceType: "custom",
     sessionStrategy: "stateless", exposedProtocols: { cli: true, mcp: true, acp: false }, capabilities: ["save","uncertain","delete"].map(cap) });
-  return { dir, path, db, daemon, client, writes };
+  const journalPath = join(path + ".pending", String(db.prepare("SELECT store_id FROM audit_meta WHERE singleton=1").get()?.store_id) + ".sqlite");
+  return { dir, path, db, daemon, client, writes, journalPath };
 }
 
-it.for(["IGNORE", "ABORT", "ROLLBACK", "delete"])("keeps the observed result and its audit ID when SQLite cannot retain the entry (%s)", async (fault, ctx) => {
+it.for(["IGNORE", "ABORT", "ROLLBACK", "delete"])("recovers the observed audit entry and result when the primary cannot retain it (%s)", async (fault, ctx) => {
   const { db, client, writes } = await fixture(ctx);
   db.exec(fault === "delete" ? "CREATE TRIGGER audit_fault AFTER INSERT ON audit_entries BEGIN DELETE FROM audit_entries WHERE sequence=NEW.sequence; END"
     : "CREATE TRIGGER audit_fault BEFORE INSERT ON audit_entries BEGIN SELECT RAISE(" + (fault === "IGNORE" ? "IGNORE" : fault + ",'audit unavailable'") + "); END");
-  await expect(client.call(key)).rejects.toMatchObject({ status: 503, receiptState: "completed" });
+  const first = await client.call(key);
+  expect(first).toMatchObject({ ok: true, auditSource: "writer-checkpoint", receiptState: "completed" });
   const original = await client.getReceipt(key), audit = await client.getAudit({ packageId: "notes" });
-  expect(audit.entries).toMatchObject([{ receiptId: original!.id, status: "completed" }]);
+  expect(audit.entries).toMatchObject([{ id: first.auditId, receiptId: original!.id, status: "completed", auditSource: "writer-checkpoint" }]);
   expect(db.prepare("SELECT count(*) AS n FROM audit_entries").get()?.n).toBe(0);
   db.exec("DROP TRIGGER audit_fault");
   const replay = await client.call(key);
   expect(replay).toMatchObject({ ok: true, receiptId: original!.id, receiptState: "completed", auditId: audit.entries[0].id,
     deduplicated: true, output: { saved: 1 } });
+  await expect.poll(() => db.prepare("SELECT count(*) AS n FROM audit_entries").get()?.n).toBe(1);
+  const stored = (await client.getAudit()).entries[0];
+  expect(stored.id).toBe(first.auditId); expect(stored).not.toHaveProperty("auditSource");
   expect(writes).toEqual(["/save"]);
 });
 
@@ -50,7 +57,7 @@ it("keeps an uncertain write and an approval denial distinct when the audit comm
   db.exec("CREATE TRIGGER audit_fault BEFORE INSERT ON audit_entries BEGIN SELECT RAISE(ABORT,'audit unavailable'); END");
   for (const [capabilityId, state] of [["uncertain","unknown"],["delete","failed"]]) {
     const request = { ...key, capabilityId };
-    await expect(client.call(request)).rejects.toMatchObject({ status: 503, receiptState: state });
+    expect(await client.call(request)).toMatchObject({ ok: false, receiptState: state, auditSource: "writer-checkpoint" });
     const receipt = await client.getReceipt(request);
     expect(receipt).toMatchObject({ state });
     const entry = (await client.getAudit({ packageId: "notes" })).entries.find(item => item.capabilityId === capabilityId);
@@ -59,3 +66,70 @@ it("keeps an uncertain write and an approval denial distinct when the audit comm
   await expect(client.call({ ...key, capabilityId: "uncertain" })).rejects.toMatchObject({ status: 409, receiptState: "unknown" });
   expect(writes).toEqual(["/uncertain"]);
 });
+
+it("returns a confirmed task state and reports the audit failure if neither database accepts the event", async ctx => {
+  const { journalPath, db, client, writes } = await fixture(ctx);
+  db.exec("CREATE TRIGGER audit_fault BEFORE INSERT ON audit_entries BEGIN SELECT RAISE(ABORT,'primary fault'); END");
+  const seed = await client.call({ ...key, idempotencyKey: "seed", dryRun: true });
+  expect(seed.auditSource).toBe("writer-checkpoint");
+  const pending = new DatabaseSync(journalPath);
+  try {
+    pending.exec("CREATE TRIGGER checkpoint_fault BEFORE INSERT ON pending_audits BEGIN SELECT RAISE(IGNORE); END");
+    await expect(client.call(key)).rejects.toMatchObject({ status: 503, receiptState: "completed", message: expect.stringContaining("Checkpoint write failed") });
+    const receipt = await client.getReceipt(key);
+    const live = (await client.getAudit()).entries.find(e => e.receiptId === receipt!.id);
+    expect(live).toMatchObject({ status: "completed", auditSource: "session" });
+    pending.exec("DROP TRIGGER checkpoint_fault"); db.exec("DROP TRIGGER audit_fault");
+    await expect.poll(() => db.prepare("SELECT count(*) AS n FROM audit_entries").get()?.n, { timeout: 3000 }).toBe(2);
+    expect(await client.call(key)).toMatchObject({ auditId: live!.id, deduplicated: true, output: { saved: 1 } });
+    expect(writes).toEqual(["/save"]);
+  } finally { pending.close(); }
+});
+
+it("recovers after writer death on both sides of the primary audit commit and keeps a single external write", async ctx => {
+  const { dir, journalPath, db, daemon, client, writes } = await fixture(ctx);
+  await daemon.close();
+  db.exec("CREATE TRIGGER stop_audit BEFORE INSERT ON audit_entries BEGIN SELECT RAISE(ABORT,'storage unavailable'); END");
+  const run = promisify(execFile), lib = new URL("../dist/index.js", import.meta.url).href;
+  const child = (phase: string) => run(process.execPath, ["--input-type=module", "-e", `
+    import { DatabaseSync, StatementSync } from "node:sqlite";
+    const [lib, stateDir, key, phase] = process.argv.slice(1), { EverythingConnectDaemon } = await import(lib);
+    const stop = () => { if (process.platform === "win32") process.exit(71); process.kill(process.pid, "SIGKILL"); };
+    if (phase === "committed") {
+      let inserting = false;
+      const run = StatementSync.prototype.run, execute = DatabaseSync.prototype.exec;
+      StatementSync.prototype.run = function(...args) {
+        const r = run.apply(this, args); if (this.sourceSQL.startsWith("INSERT INTO audit_entries(sequence,entry)")) inserting = true; return r;
+      };
+      DatabaseSync.prototype.exec = function(sql) { const r = execute.call(this, sql); if (inserting && sql === "COMMIT") stop(); return r; };
+    }
+    const daemon = await new EverythingConnectDaemon({stateDir, port:0}).start();
+    if (phase === "observed") {
+      const result = await daemon.call(JSON.parse(key));
+      if (!result.ok || result.auditSource !== "writer-checkpoint" || result.receiptState !== "completed") process.exit(80);
+      stop();
+    }
+    setTimeout(() => process.exit(81), 5000);
+  `, lib, dir, JSON.stringify(key), phase], { timeout: 9000 });
+  const exited = process.platform === "win32" ? { code: 71 } : { signal: "SIGKILL" };
+  await expect(child("observed")).rejects.toMatchObject(exited);
+  const journal = new DatabaseSync(journalPath);
+  try {
+    const id = journal.prepare("SELECT id FROM pending_audits").get()?.id;
+    expect(typeof id).toBe("string"); expect(writes).toEqual(["/save"]);
+    expect(db.prepare("SELECT count(*) AS n FROM audit_entries").get()?.n).toBe(0);
+    db.exec("DROP TRIGGER stop_audit"); await expect(child("committed")).rejects.toMatchObject(exited);
+    expect(journal.prepare("SELECT count(*) AS n FROM pending_audits").get()?.n).toBe(1);
+    expect(db.prepare("SELECT count(*) AS n FROM audit_entries").get()?.n).toBe(1);
+    const fresh = new EverythingConnectDaemon({ stateDir: dir, port: 0 });
+    try {
+      await fresh.start();
+      const replay = await client.call(key);
+      expect(replay).toMatchObject({ ok: true, auditId: id, deduplicated: true, output: { saved: 1 } });
+      expect((await client.getAudit()).entries).toMatchObject([{ id, receiptId: replay.receiptId }]);
+      await expect.poll(() => journal.prepare("SELECT count(*) AS n FROM pending_audits").get()?.n).toBe(0);
+      expect(db.prepare("SELECT count(*) AS n FROM audit_entries").get()?.n).toBe(1);
+      expect(writes).toEqual(["/save"]);
+    } finally { await fresh.close(); }
+  } finally { journal.close(); }
+}, 15_000);

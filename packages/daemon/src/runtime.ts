@@ -115,7 +115,7 @@ export interface CdpTrafficPreview {
   operations: { method: string; pathTemplate: string; count: number }[];
 }
 export type CallRequest = Omit<z.input<typeof callSchema>, "args"> & { args?: Inputs };
-export type CallResult = DriverExecutionResult & { auditId?: string; receiptId?: string; receiptState?: ReceiptOutcome["state"]; deduplicated?: boolean };
+export type CallResult = DriverExecutionResult & { auditId?: string; auditSource?: "writer-checkpoint"; receiptId?: string; receiptState?: ReceiptOutcome["state"]; deduplicated?: boolean };
 export type ExportRequest = z.input<typeof exportSchema>;
 export type DeconstructProgress = {
   id: string; appPath: string;

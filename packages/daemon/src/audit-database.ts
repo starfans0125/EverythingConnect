@@ -17,13 +17,13 @@ export function verifyAuditFile(path: string, original: BigIntStats): void {
   if (!current || current.dev !== original.dev || current.ino !== original.ino) throw new Error("Audit database was replaced: " + path);
 }
 
-export function openAuditFile(path: string, mode: "create" | "read", timeout = 0) {
+export function openAuditFile(path: string, mode: "create" | "write" | "read", timeout = 0) {
   let info = privateFile(path);
   for (const suffix of ["-wal", "-shm", "-journal"]) {
     if (privateFile(path + suffix) && !info && !(info = privateFile(path))) throw new Error("Audit journal exists without its database");
   }
   if (!info) {
-    if (mode === "read") return;
+    if (mode !== "create") return;
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     try { closeSync(openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600)); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }

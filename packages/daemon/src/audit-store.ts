@@ -3,10 +3,14 @@ import type { BigIntStats } from "node:fs";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { AuditEntry } from "./safety-guard.js";
 import { auditTransaction, openAuditFile, verifyAuditFile } from "./audit-database.js";
+import { AuditCheckpoints, verifyAuditCheckpoint, type AuditCheckpoint } from "./audit-checkpoint.js";
 
 const auditFormat = 0x45434131; // ECA1
 const keyMatch = "json_valid(entry) AND json_extract(entry,'$.id')=?";
 const maxSequence = (1n << 63n) - 1n;
+const memoryBudget = 16 * 1024 * 1024;
+class AuditConflict extends Error {}
+const detail = (error: unknown) => error instanceof Error ? error.message : String(error);
 interface AuditMeta { storeId: string; floor: bigint }
 export interface PreparedAudit { storeId: string; id: string; order: bigint; encoded: string }
 
@@ -43,6 +47,11 @@ export class AuditStore {
   private readonly cutoff: StatementSync;
   private readonly existing: StatementSync;
   private readonly insert: StatementSync;
+  private readonly checkpoints: AuditCheckpoints;
+  private readonly volatile = new Map<string, PreparedAudit>();
+  private volatileBytes = 0;
+  private timer?: NodeJS.Timeout;
+  private after = "";
 
   constructor(readonly path: string, private readonly capacity: number) {
     const { db, info } = openAuditFile(path, "create", 3000)!;
@@ -71,6 +80,10 @@ export class AuditStore {
       this.insert = db.prepare("INSERT INTO audit_entries(sequence,entry) VALUES (?,?)");
       if (this.cutoff.get(capacity)) auditTransaction(db, () => this.prune());
       verifyAuditFile(path, info);
+      db.exec("PRAGMA busy_timeout=0");
+      this.checkpoints = new AuditCheckpoints(path + ".pending", this.storeId, capacity);
+      try { if (this.checkpoints.ids("", 1).length) this.schedule(25); }
+      catch { this.schedule(1000); }
     } catch (error) {
       db.close();
       throw error;
@@ -88,8 +101,33 @@ export class AuditStore {
   }
 
   load(): AuditEntry[] {
-    return this.db.prepare("SELECT entry FROM audit_entries ORDER BY sequence DESC LIMIT ?").all(this.capacity)
-      .reverse().map(row => JSON.parse(String(row.entry)) as AuditEntry);
+    const pending = this.checkpoints.rows(this.capacity);
+    verifyAuditFile(this.path, this.info);
+    const query = this.db.prepare("SELECT sequence,entry FROM audit_entries ORDER BY sequence DESC LIMIT ?");
+    query.setReadBigInts(true);
+    this.db.exec("BEGIN");
+    try {
+      const primary = query.all(this.capacity);
+      if (!pending.length && !this.volatile.size) return primary.reverse().map(row => JSON.parse(String(row.entry)) as AuditEntry);
+      const meta = metadata(this.db);
+      if (meta.storeId !== this.storeId) throw new AuditConflict("Audit store identity has changed");
+      const seen = new Map<string, string>();
+      const entries = primary.map(row => {
+        const encoded = String(row.entry), item = JSON.parse(encoded) as AuditEntry;
+        seen.set(item.id, encoded);
+        return { order: row.sequence as bigint, item };
+      });
+      const include = (r: PreparedAudit, item: AuditEntry, source: AuditEntry["auditSource"]) => {
+        const original = seen.get(item.id);
+        if (original !== undefined && original !== r.encoded) throw new AuditConflict("Conflicting audit observations for " + item.id);
+        if (original !== undefined || r.order <= meta.floor) return;
+        seen.set(item.id, r.encoded); entries.push({ order: r.order, item: { ...item, auditSource: source } });
+      };
+      for (const r of pending) include(r, verifyAuditCheckpoint(r), "writer-checkpoint");
+      for (const r of this.volatile.values()) include(r, JSON.parse(r.encoded) as AuditEntry, "session");
+      entries.sort((a, b) => a.order < b.order ? -1 : a.order > b.order ? 1 : a.item.id.localeCompare(b.item.id));
+      return entries.slice(-this.capacity).map(r => r.item);
+    } finally { this.db.exec("END"); }
   }
 
   prepare(entry: AuditEntry): PreparedAudit {
@@ -99,14 +137,14 @@ export class AuditStore {
   }
 
   commit(record: PreparedAudit): void {
-    if (record.storeId !== this.storeId) throw new Error("Audit record belongs to another store");
+    if (record.storeId !== this.storeId) throw new AuditConflict("Audit record belongs to another store");
     verifyAuditFile(this.path, this.info);
     auditTransaction(this.db, () => {
       const meta = metadata(this.db);
-      if (meta.storeId !== this.storeId) throw new Error("Audit store identity has changed");
+      if (meta.storeId !== this.storeId) throw new AuditConflict("Audit store identity has changed");
       const existing = this.existing.all(record.encoded, record.id);
       if (existing.length) {
-        if (existing.some(row => row.identical !== 1)) throw new Error("A different audit entry already owns ID " + record.id);
+        if (existing.some(row => row.identical !== 1)) throw new AuditConflict("A different audit entry already owns ID " + record.id);
         return;
       }
       if (record.order <= meta.floor) return;
@@ -125,7 +163,62 @@ export class AuditStore {
     verifyAuditFile(this.path, this.info);
   }
 
-  append(entry: AuditEntry): void { this.commit(this.prepare(entry)); }
+  append(entry: AuditEntry): "writer-checkpoint" | undefined {
+    const record = this.prepare(entry);
+    try { this.commit(record); }
+    catch (error) {
+      if (error instanceof AuditConflict) throw error;
+      verifyAuditFile(this.path, this.info);
+      try {
+        const retained = this.checkpoints.put(record);
+        this.schedule(25); return retained ? "writer-checkpoint" : undefined;
+      } catch (checkpointError) {
+        const bytes = Buffer.byteLength(record.encoded);
+        if (!this.volatile.has(record.id) && this.volatile.size < this.capacity && this.volatileBytes + bytes <= memoryBudget) {
+          this.volatile.set(record.id, record); this.volatileBytes += bytes; this.schedule(50);
+        }
+        throw new Error("Primary audit write failed (" + detail(error) + "). Checkpoint write failed (" + detail(checkpointError) + ")");
+      }
+    }
+  }
 
-  close(): void { this.db.close(); }
+  private schedule(delay: number): void {
+    if (this.timer) return;
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      let progress = 0, pending = false;
+      const acknowledged: Pick<AuditCheckpoint, "id" | "seal">[] = [];
+      const deadline = performance.now() + 12;
+      try {
+        let ids = this.checkpoints.ids(this.after, 8);
+        if (!ids.length && this.after) { this.after = ""; ids = this.checkpoints.ids("", 8); }
+        for (const id of ids) {
+          this.after = id;
+          try {
+            const record = this.checkpoints.rows(1, id)[0];
+            if (record) { verifyAuditCheckpoint(record); this.commit(record); acknowledged.push({ id, seal: record.seal }); }
+          } catch { /* Preserve this record and give other pending IDs a turn. */ }
+          if (performance.now() >= deadline) break;
+        }
+        this.checkpoints.release(acknowledged); progress += acknowledged.length;
+        pending = this.checkpoints.ids("", 1).length !== 0;
+      } catch { pending = true; }
+      const count = Math.min(8, this.volatile.size);
+      for (let i = 0; i < count; i++) {
+        const [id, record] = this.volatile.entries().next().value!;
+        this.volatile.delete(id);
+        try {
+          try { this.commit(record); } catch (error) {
+            if (error instanceof AuditConflict) throw error;
+            verifyAuditFile(this.path, this.info); this.checkpoints.put(record); pending = true;
+          }
+          this.volatileBytes -= Buffer.byteLength(record.encoded); progress++;
+        } catch { this.volatile.set(id, record); }
+        if (performance.now() >= deadline) break;
+      }
+      if (pending || this.volatile.size) this.schedule(progress ? 10 : Math.min(5000, Math.max(50, delay * 2)));
+    }, delay).unref();
+  }
+
+  close(): void { clearTimeout(this.timer); this.timer = undefined; this.db.close(); }
 }
