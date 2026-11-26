@@ -135,6 +135,8 @@ OpenAPI 监听地址和规范 URL 由启动命令输出；`GET /openapi.json` �
 
 生成、恢复和校验工具包时可以按 Ctrl+C。通过守护进程导出时，断开请求也会通知导出任务停止。发布前取消会清理本次私有暂存目录；原地发布已经开始时，保留可供 `recover-toolkit` 使用的现场。
 
+若发布已经成功，进程只在清理暂存文件时退出，再次执行 `recover-toolkit` 会核对目录身份和文件摘要后继续清理。额外添加的文件和内容发生变化的暂存文件会保留，并在 `cleanupWarning` 中给出位置。
+
 `ec check-package <目录> --json` 会核对清单中的文件摘要与权限、已启用协议的入口，以及跨包流水线的依赖。检查期间文件发生变动时会返回错误，等待复制或编辑结束后可再次校验。
 
 移动工具包后，可在新目录执行 `node scripts/invoke.mjs --client-config mcp` 或 `--client-config acp`，得到可直接交给宿主的配置。已安装 EverythingConnect 的机器也可用 `ec toolkit-config <目录> --protocol mcp`。输出使用当前工具包的绝对路径和当前 Node 运行时。

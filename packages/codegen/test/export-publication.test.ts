@@ -152,6 +152,37 @@ it("keeps an existing working directory attached to the exported files", async c
   expect(JSON.parse(stdout)).toMatchObject({ same: true, names: expect.arrayContaining(["connect.ir.json", "package-integrity.json"]) });
 });
 
+it("finishes interrupted cleanup after publication and preserves edits in the retired stage", async ctx => {
+  const root = await scratch(ctx), outDir = join(root, "result");
+  await mkdir(outDir);
+  const code = `
+    import fs from 'node:fs/promises'; import { basename, dirname } from 'node:path'; import { syncBuiltinESMExports } from 'node:module';
+    const remove = fs.unlink;
+    fs.unlink = async path => {
+      await remove(path);
+      if (basename(path) === 'runtime.mjs' && basename(dirname(dirname(path))).startsWith('.ec-toolkit-')) process.exit(76);
+    };
+    syncBuiltinESMExports();
+    const { exportStandalonePackage } = await import(process.argv[1]);
+    await exportStandalonePackage(JSON.parse(process.argv[2]), { outDir:process.argv[3], target:'cli' });
+  `;
+  await expect(run(process.execPath, ["--input-type=module", "-e", code, codegen, JSON.stringify(pkg), outDir])).rejects.toMatchObject({ code: 76 });
+  const retired = (await readdir(outDir)).find(name => name.startsWith(".ec-toolkit-"))!;
+  const edited = join(outDir, retired, "SKILL.md"), extra = join(outDir, retired, "personal-note");
+  const saved = await readFile(edited);
+  await writeFile(edited, "keep my edit");
+  await writeFile(extra, "keep this too");
+  const recover = async () => JSON.parse((await run(process.execPath, [fileURLToPath(new URL("../../../apps/cli/dist/index.js", import.meta.url)),
+    "recover-toolkit", outDir, "--json"])).stdout);
+  expect(await recover()).toMatchObject({ alreadyPublished: true, cleanupWarning: expect.stringContaining(retired) });
+  expect(await readFile(edited, "utf8")).toBe("keep my edit");
+  expect(await readFile(extra, "utf8")).toBe("keep this too");
+  await writeFile(edited, saved); await unlink(extra);
+  expect((await recover()).cleanupWarning).toBeUndefined();
+  expect((await readdir(outDir)).some(name => name.startsWith(".ec-"))).toBe(false);
+  expect((await verifyStandaloneToolkit(outDir)).ok).toBe(true);
+});
+
 it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("can use a writable destination inside a read-only parent", async ctx => {
   const root = await scratch(ctx);
   const parent = join(root, "protected"), outDir = join(parent, "writable");
