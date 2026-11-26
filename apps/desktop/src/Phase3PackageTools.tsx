@@ -1,9 +1,8 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { Check, FileCode2, FolderOpen, ListChecks, LoaderCircle, Plus, Save, TriangleAlert, Workflow, X } from "lucide-react";
 import type { HostLinksRequest, PackageVerificationReport } from "@everything-connect/daemon";
 import type { BinaryData, PackageHealthReport } from "@everything-connect/deconstructor";
 import type { Binding, Capability, ConnectPackage, SafetyLevel } from "@everything-connect/ir";
-import { parseStructuredDocument, stringifyStructuredDocument } from "@everything-connect/ir/document";
 import type { HostProjectLinkPlan, HostProjectLinkResult, HostProjectTarget } from "@everything-connect/transpilers";
 import { api, ApiError, applyHostLinks, json, jsonDigest, message, planHostLinks, route } from "./api.js";
 import { Badge, CopyButton, DialogSurface, HealthBadge, VerifyBadge, time } from "./ui.js";
@@ -47,7 +46,6 @@ export function VerifyDetails({ report }: { report: PackageVerificationReport })
 }
 
 type Format = "json" | "yaml";
-const parseSource = (source: string, format: Format): unknown => format === "json" ? JSON.parse(source) : parseStructuredDocument(source);
 type PipelineTarget = Pick<Capability, "id" | "name" | "safetyLevel">;
 function sourceCapabilities(value: unknown): PipelineTarget[] | undefined {
   if (!isRecord(value) || !Array.isArray(value.capabilities)) return;
@@ -154,8 +152,18 @@ export function IrEditor({ pkg, allPackages, save, close }: {
   pkg: ConnectPackage; allPackages: readonly ConnectPackage[];
   save: (id: string, body: unknown, expectedRevision: string) => Promise<ConnectPackage>; close: () => void;
 }) {
+  const [yaml, setYaml] = useState<typeof import("@everything-connect/ir/document")>();
+  const [yamlFailed, setYamlFailed] = useState(false);
+  useEffect(() => {
+    let open = true;
+    void import("@everything-connect/ir/document").then(codec => { if (open) setYaml(codec); })
+      .catch(() => { if (open) setYamlFailed(true); });
+    return () => { open = false; };
+  }, []);
+  const parseSource = (value: string, type: Format): unknown => type === "json" ? JSON.parse(value) : yaml!.parseStructuredDocument(value);
+  const writeSource = (value: unknown, type: Format) => type === "json" ? json(value) + "\n" : yaml!.stringifyStructuredDocument(value, type);
   const [format, setFormat] = useState<Format>("json");
-  const [source, setSource] = useState(() => stringifyStructuredDocument(pkg, "json"));
+  const [source, setSource] = useState(() => writeSource(pkg, "json"));
   const [base, setBase] = useState(pkg);
   const [conflict, setConflict] = useState<"changed" | "missing">();
   const [retainedDrafts, setRetainedDrafts] = useState<string[]>([]);
@@ -166,7 +174,7 @@ export function IrEditor({ pkg, allPackages, save, close }: {
   function switchFormat(next: Format) {
     if (next === format) return;
     try {
-      setSource(stringifyStructuredDocument(parseSource(source, format), next));
+      setSource(writeSource(parseSource(source, format), next));
       setFormat(next); setProblem("");
     } catch (error) { setProblem(`无法转换源码：${message(error)}`); }
   }
@@ -186,7 +194,7 @@ export function IrEditor({ pkg, allPackages, save, close }: {
       const value = parseSource(source, format);
       if (!isRecord(value)) throw new Error("ConnectIR 必须是一个对象。");
       const updated = await save(base.id, format === "yaml" ? source : value, await jsonDigest(base));
-      setBase(updated); setSource(stringifyStructuredDocument(updated, format)); setSaved(true);
+      setBase(updated); setSource(writeSource(updated, format)); setSaved(true);
     } catch (error) {
       if (error instanceof ApiError && error.status === 412) setConflict("changed");
       else setProblem(`校验或更新失败：${message(error)}`);
@@ -198,7 +206,7 @@ export function IrEditor({ pkg, allPackages, save, close }: {
     try {
       const latest = await api<ConnectPackage>(route("packages", base.id));
       setRetainedDrafts(drafts => drafts.includes(source) ? drafts : [...drafts, source]);
-      setBase(latest); setSource(stringifyStructuredDocument(latest, format)); setConflict(undefined);
+      setBase(latest); setSource(writeSource(latest, format)); setConflict(undefined);
     } catch (error) {
       if (error instanceof ApiError && error.status === 404) setConflict("missing");
       else setProblem(message(error));
@@ -208,11 +216,12 @@ export function IrEditor({ pkg, allPackages, save, close }: {
     <div className="form phase3-editor">
       <div className="row spread wrap"><code className="muted break-text">{base.id} · v{base.version}</code>
         <div className="segments" aria-label="源码格式">{(["json", "yaml"] as const).map(next => <button type="button" key={next}
-          disabled={busy || !!composer} aria-pressed={next === format} className={next === format ? "selected" : ""}
+          disabled={busy || !!composer || (next === "yaml" && !yaml)} aria-pressed={next === format} className={next === format ? "selected" : ""}
           onClick={() => switchFormat(next)}>{next.toUpperCase()}</button>)}</div></div>
+      {yamlFailed && <p className="warning" role="status">YAML 组件加载失败。可继续编辑 JSON，保存草稿后重新打开工作台即可重试。</p>}
       {composer && <PipelineComposer packageId={pkg.id} targets={composer.targets} allPackages={allPackages} close={() => setComposer(undefined)} insert={cap => {
         const next = { ...composer.value, capabilities: [...composer.value.capabilities as unknown[], cap] };
-        setSource(stringifyStructuredDocument(next, format)); setComposer(undefined); setSaved(false); setProblem("");
+        setSource(writeSource(next, format)); setComposer(undefined); setSaved(false); setProblem("");
       }} />}
       <form className="form" onSubmit={event => void submit(event)}>
         <label className="field">ConnectIR 源码（{format.toUpperCase()}）
