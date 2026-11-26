@@ -37,22 +37,24 @@ export function RemoteJob({ receiptId, monitor, back }: { receiptId: string; mon
     return () => { active.current?.abort(); active.current = undefined; };
   }, [receiptId, monitor.id]);
 
-  async function observe(mode: "read" | "check" | "wait") {
+  async function observe(mode: "read" | "check" | "wait" | "waitForRecord") {
     if (active.current) return;
+    const local = mode === "read" || mode === "waitForRecord";
     let args: unknown;
     try {
-      if (mode !== "read" && inputs.trim()) {
+      if (!local && inputs.trim()) {
         args = JSON.parse(inputs); if (!args || Array.isArray(args) || typeof args !== "object") throw new Error();
       }
     } catch { setProblem("原步骤参数需要是 JSON 对象。"); return; }
     const controller = new AbortController();
-    active.current = controller; setBusy(true); setProblem(""); setNotice(""); setExpanded(false);
+    active.current = controller; setBusy(true); setProblem(""); setExpanded(false);
+    setNotice(mode === "waitForRecord" ? "正在等待任务结果写入本地回执…" : "");
     try {
       const next = await api<ObservedJob>("jobs/observe", { method: "POST", signal: controller.signal, body: { receiptId, monitorId: monitor.id,
-        ...(mode === "read" ? { recordedOnly: true } : { refresh: true, ...(mode === "wait" && { save: true, waitMs: 30000 }),
+        ...(local ? { recordedOnly: true, ...(mode === "waitForRecord" && { waitMs: 30000 }) } : { refresh: true, ...(mode === "wait" && { save: true, waitMs: 30000 }),
           ...((args || statusUrl.trim()) && { context: { args, statusUrl: statusUrl.trim() || undefined } }) }) } });
-      if (!controller.signal.aborted) setReport(next);
-    } catch (error) { if (!controller.signal.aborted) setProblem(message(error)); }
+      if (!controller.signal.aborted) { setReport(next); setNotice(""); }
+    } catch (error) { if (!controller.signal.aborted) { setProblem(message(error)); setNotice(""); } }
     finally { if (active.current === controller) { active.current = undefined; setBusy(false); } }
   }
   function cancel() { active.current?.abort(); setNotice("已停止本次观测。"); }
@@ -68,9 +70,11 @@ export function RemoteJob({ receiptId, monitor, back }: { receiptId: string; mon
       {monitor.method === "GET" && <><button type="button" className="button primary" disabled={busy} onClick={() => void observe("check")}>核对远端状态</button>
         <button type="button" className="button" disabled={busy} onClick={() => void observe("wait")}>等待并保存（30 秒）</button></>}
       <button type="button" className="button" disabled={busy} onClick={() => void observe("read")}>读取已保存观测</button>
+      {(report?.source !== "recorded" || !["completed", "failed"].includes(report.state)) &&
+        <button type="button" className="button" disabled={busy} onClick={() => void observe("waitForRecord")}>等待回执结果（30 秒）</button>}
       {busy && <button type="button" className="button compact" onClick={cancel}>停止观测</button>}
     </div>
-    {monitor.method !== "GET" && <p className="muted">此任务的状态查询使用 POST，可在此查看已保存的观测。</p>}
+    {monitor.method !== "GET" && <p className="muted">此任务通过 POST 查询状态，可在此等候原执行进程写入结果。</p>}
     {problem && <p className="error" role="alert">{problem}</p>}
     {notice && <p className="muted" role="status">{notice}</p>}
     {report && <div className="form" role="status"><strong>{states[report.state]}</strong>

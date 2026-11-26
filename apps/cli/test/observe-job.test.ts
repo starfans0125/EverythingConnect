@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { expect, it } from "vitest";
-import { DaemonClient, EverythingConnectDaemon } from "@everything-connect/daemon";
+import { DaemonClient, EverythingConnectDaemon, ReceiptStore } from "@everything-connect/daemon";
 
 it("uses sensitive observation context from stdin and reads the same result after the service and daemon stop", async ctx => {
   const dir = await mkdtemp(join(tmpdir(), "ec-cli-observed-job-")), stateDir = join(dir,"state");
@@ -43,6 +43,7 @@ it("uses sensitive observation context from stdin and reads the same result afte
   expect(receipt.jobMonitors).toMatchObject([{method:"GET",address:"response-header"}]); expect(JSON.stringify(receipt)).not.toMatch(/private-test|fixture-secret/);
   const args = ["observe-job",id,receipt.jobMonitors[0].id], statusUrl = origin+"/watch?code=private-test";
   expect(JSON.parse((await run(...args,"--recorded-only","--json")).stdout)).toMatchObject({source:"recorded",state:"pending"});
+  await expect(run(...args, "--recorded-only", "--wait", "40")).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining("Wait expired") });
   await daemon.start(); done = true;
   await expect(fromInput(args,{statusUrl,args:{token:"wrong"}})).rejects.toThrow(/does not match/);
   expect(requests).toEqual(["POST","GET"]);
@@ -63,3 +64,15 @@ it("uses sensitive observation context from stdin and reads the same result afte
   expect(metadata).toMatchObject({ source: "recorded", saved: true }); expect(metadata).not.toHaveProperty("output");
   expect(JSON.parse((await run("receipt",id,"--json")).stdout).state).toBe("unknown"); expect(requests).toEqual(["POST","GET","GET","GET"]);
 }, 15_000);
+
+it("returns a structured registration timeout for a known active receipt", async ctx => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ec-cli-registration-timeout-")), store = new ReceiptStore();
+  ctx.onTestFinished(async () => { store.close(); await rm(stateDir, { recursive: true, force: true }); });
+  store.open(join(stateDir, "receipts.sqlite"));
+  const receipt = store.create({ packageId: "reports", capabilityId: "start", protocol: "cli" });
+  const cli = fileURLToPath(new URL("../dist/index.js", import.meta.url));
+  const failure = await promisify(execFile)(process.execPath, [cli, "observe-job", receipt.id, "--recorded-only", "--wait", "60", "--json"],
+    { env: { ...process.env, ECONNECT_HOME: stateDir }, timeout: 4000 }).catch(error => error);
+  expect(failure.code).toBe(1);
+  expect(JSON.parse(failure.stdout)).toMatchObject({ ok: false, status: 408, receiptId: receipt.id, receiptState: "accepted" });
+});

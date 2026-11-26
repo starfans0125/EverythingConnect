@@ -1130,7 +1130,11 @@ program.command("observe-job <receiptId> [monitorId]").description("Observe one 
     contextJson?: string; metadataOnly?: boolean; json?: boolean }) => withInterrupts(signal => useClient(async client => {
     const context = options.contextJson === undefined ? undefined : parseJobObservationContext(await readCliJsonObject(options.contextJson, signal));
     const seen = await client.observeJob({ receiptId, monitorId, context, recordedOnly: options.recordedOnly, refresh: options.refresh, save: options.save,
-      waitMs: options.wait, includeOutput: !options.metadataOnly }, signal);
+      waitMs: options.wait, includeOutput: !options.metadataOnly }, signal).catch(error => {
+      if (options.json && error instanceof DaemonRequestError) json({ ok: false, status: error.status, error: error.message,
+        ...(error instanceof TaskReceiptError && { receiptId: error.receiptId, receiptState: error.receiptState }) });
+      throw error;
+    });
     if (options.json) json(seen);
     else {
       output(seen.state + "  " + seen.packageId + ":" + seen.capabilityId + "  " + seen.source + "  " + seen.monitorId);
@@ -1138,6 +1142,8 @@ program.command("observe-job <receiptId> [monitorId]").description("Observe one 
       if (seen.observedAt) output("  Observed " + seen.observedAt);
       if (seen.nextCheckAt !== undefined) output("  Next check " + new Date(seen.nextCheckAt).toISOString());
       if (seen.error) process.stderr.write(seen.error + "\n");
+      if (seen.waitExpired) process.stderr.write("Wait expired before a terminal job observation\n");
+      if (seen.pollLimitReached) process.stderr.write("Job polling limit reached\n");
       if (seen.saveError) process.stderr.write("Observation not saved (" + seen.saveStatus + "): " + seen.saveError + "\n");
       if (Object.hasOwn(seen, "output")) json(seen.output);
       else if (seen.outputAvailable === false) output("  The result body was not retained");

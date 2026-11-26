@@ -32,6 +32,8 @@ it("lets read-only MCP check the verified status and reserves archiving for a wr
       const content=(reply:Awaited<ReturnType<typeof invoke>>)=>JSON.parse(Array.isArray(reply.content)&&reply.content.find(i=>i.type==="text")?.text);
       if(readOnly && reads===1) {
         expect((await invoke({save:true})).isError).toBe(true); expect(reads).toBe(1);
+        expect(content(await invoke({ recordedOnly: true, waitMs: 50 }))).toMatchObject({ state: "pending", source: "recorded", waitExpired: true });
+        expect(reads).toBe(1);
         const result=content(await invoke({waitMs:1200})); expect(result).toMatchObject({state:"completed",source:"service"}); expect(result).not.toHaveProperty("output");
         expect(content(await invoke({recordedOnly:true})).state).toBe("pending");
       } else if(!readOnly) {
