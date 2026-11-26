@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { DaemonEvent, DaemonHealth, HubInstallRequest, RunningAppsResult } from "@everything-connect/daemon";
 import type { ConnectPackage } from "@everything-connect/ir";
 import { api, ApiError, convertTarget, deconstruct, doctor, doctorPackage, enableToolkit, getAudit, installHubTemplate as installTemplate,
-  listHubTemplates, message, nativeControl, route, runBuiltinTool, synthesizeCdpTraffic, togglePackageProtocol, toolkitCatalog, unpackTarget, updatePackage, verify, verifyPackage, type AuditFilter, type AuditSnapshot } from "./api.js";
+  listHubTemplates, message, nativeControl, readPackageSnapshot, route, runBuiltinTool, synthesizeCdpTraffic, togglePackageProtocol, toolkitCatalog, unpackTarget, updatePackage, verify, verifyPackage, type AuditFilter, type AuditSnapshot, type StudioCatalog } from "./api.js";
 
 type Pending = { id: string; packageId: string; capabilityId: string; createdAt: string; args?: Record<string, unknown> };
 export type CallEvent = Extract<DaemonEvent, { type: "call:started" | "call:finished" }>;
@@ -11,7 +11,9 @@ export type Studio = ReturnType<typeof useStudio>;
 
 export function useStudio() {
   const [health, setHealth] = useState<DaemonHealth>();
-  const [packages, setPackages] = useState<ConnectPackage[]>([]);
+  const [catalog, setCatalog] = useState<StudioCatalog>({ packages: [] });
+  const catalogRef = useRef(catalog);
+  const packages = catalog.packages;
   const [ready, setReady] = useState(false);
   const [problem, setProblem] = useState("");
   const [ws, setWs] = useState<"connecting" | "online" | "offline">("connecting");
@@ -34,8 +36,8 @@ export function useStudio() {
   const reloadPackages = useCallback(async () => {
     const version = ++packagesVersion.current;
     try {
-      const result = await api<ConnectPackage[]>("packages");
-      if (version === packagesVersion.current) { setPackages(result); setReady(true); setProblem(""); }
+      const result = await readPackageSnapshot(catalogRef.current);
+      if (version === packagesVersion.current) { catalogRef.current = result; setCatalog(result); setReady(true); setProblem(""); }
     } catch (error) {
       if (version === packagesVersion.current) { setReady(false); setProblem(message(error)); }
     }
@@ -107,6 +109,11 @@ export function useStudio() {
     let timer: ReturnType<typeof setTimeout>;
     let delay = 800;
     const sync = () => { void reloadHealth(); void reloadPackages(); void reloadAudit(); };
+    let catalogTimer: ReturnType<typeof setTimeout> | undefined;
+    const syncCatalogSoon = () => {
+      if (catalogTimer !== undefined) return;
+      catalogTimer = setTimeout(() => { catalogTimer = undefined; void reloadPackages(); void reloadHealth(); }, 25);
+    };
     let auditTimer: ReturnType<typeof setTimeout> | undefined;
     const syncAuditSoon = () => {
       if (auditTimer !== undefined) return;
@@ -115,7 +122,7 @@ export function useStudio() {
     const receive = (event: DaemonEvent) => {
       switch (event.type) {
         case "registry:observation":
-        case "package:updated": void reloadPackages(); void reloadHealth(); break;
+        case "package:updated": syncCatalogSoon(); break;
         case "call:started":
           setLiveCalls(calls => [event, ...calls.filter(call => call.id !== event.id)].slice(0, 50));
           setLastCall(event);
@@ -159,9 +166,9 @@ export function useStudio() {
     };
     sync(); connect();
     const poll = setInterval(() => { if (socket?.readyState !== WebSocket.OPEN) sync(); else void reloadHealth(); }, 6_000);
-    return () => { closed = true; clearInterval(poll); clearTimeout(timer); clearTimeout(auditTimer); socket?.close(); };
+    return () => { closed = true; clearInterval(poll); clearTimeout(timer); clearTimeout(auditTimer); clearTimeout(catalogTimer); socket?.close(); };
   }, [reloadAudit, reloadHealth, reloadPackages]);
-  return { health, packages, ready, problem, ws, running, appsLoading, appsError, audit, auditFilter, auditError, auditLoading,
+  return { health, packages, catalogRevision: catalog.revision, ready, problem, ws, running, appsLoading, appsError, audit, auditFilter, auditError, auditLoading,
     pending, liveCalls, lastCall, probes, changeAuditFilter, reloadApps, reloadAudit, reloadPackages, savePackage, toggleProtocol,
     doctor, doctorPackage, verify, verifyPackage, deconstruct, convertTarget, unpackTarget, nativeControl, toolkitCatalog, enableToolkit, runBuiltinTool, listHubTemplates, installHubTemplate, synthesizeCdpTraffic, decide };
 }

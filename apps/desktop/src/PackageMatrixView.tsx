@@ -105,7 +105,7 @@ export function useMatrixActions(studio: Studio) {
   const [liveReadOnly, setLiveReadOnly] = useState(false);
   const [verifyingAll, setVerifyingAll] = useState(false);
   const [verified, setVerified] = useState<{ report: VerifyReport; catalog: string }>();
-  const catalog = useMemo(() => JSON.stringify(studio.packages), [studio.packages]);
+  const catalog = useMemo(() => studio.catalogRevision ?? JSON.stringify(studio.packages), [studio.catalogRevision, studio.packages]);
   const enabled = studio.ready && studio.packages.length > 0;
   async function checkAll() {
     if (!enabled || checking) return;

@@ -1,4 +1,4 @@
-import type { ApplyHostLinksRequest, AuditFilter, AuditSnapshot, CdpPreviewRequest, CdpTrafficPreview,
+import type { ApplyHostLinksRequest, AuditFilter, AuditSnapshot, CatalogSyncResult, CdpPreviewRequest, CdpTrafficPreview,
   ConvertRequest, ConvertResult, DaemonClient, DeconstructRequest, DoctorReport, EnableToolkitRequest, HostLinksRequest, HubInstallRequest,
   NativeControlRequest, NativeControlResponse, PackageVerificationReport, RunBuiltinToolRequest, UnpackRequest, UnpackResult, VerifyReport } from "@everything-connect/daemon";
 import type { DeconstructResult, PackageHealthReport } from "@everything-connect/deconstructor";
@@ -33,6 +33,27 @@ export async function api<T>(path: string, options: { method?: string; body?: un
   return (options.text ? await response.text() : await response.json()) as T;
 }
 export const route = (section: string, id: string) => `${section}/${encodeURIComponent(id)}`;
+export interface StudioCatalog { packages: ConnectPackage[]; revision?: string }
+
+export async function readPackageSnapshot(previous: StudioCatalog): Promise<StudioCatalog> {
+  const path = "catalog/sync" + (previous.revision ? "?since=" + encodeURIComponent(previous.revision) : "");
+  let result: CatalogSyncResult;
+  try { result = await api<CatalogSyncResult>(path); }
+  catch (error) {
+    if (error instanceof ApiError && error.status === 404) return { packages: await api<ConnectPackage[]>("packages") };
+    throw error;
+  }
+  if (result.mode === "unchanged" && result.revision === previous.revision) return previous;
+  if (result.mode === "delta" && result.baseRevision === previous.revision) {
+    const packages = new Map(previous.packages.map(pkg => [pkg.id, pkg]));
+    for (const id of result.removed) packages.delete(id);
+    for (const pkg of result.packages) packages.set(pkg.id, pkg);
+    return { revision: result.revision, packages: [...packages.keys()].sort().map(id => packages.get(id)!) };
+  }
+  if (result.mode !== "full") result = await api<CatalogSyncResult>("catalog/sync");
+  if (result.mode !== "full") throw new Error("未能取得完整的连接包目录。");
+  return { revision: result.revision, packages: result.packages };
+}
 export const message = (error: unknown) => error instanceof Error ? error.message : "操作未完成";
 export const json = (value: unknown) => JSON.stringify(value ?? null, null, 2);
 
