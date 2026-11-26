@@ -127,6 +127,8 @@ Studio 的「任务回执」会标出来自原执行进程的结果，并刷新�
 
 `POST /api/jobs/search` 和 `DaemonClient.listJobs` 可跨回执查找监视器，包括没有幂等键的调用。`state` 默认取 `open`，包含已受理、进行中及暂时无法确认的记录。`packageId`、`capabilityId` 匹配实际执行步骤，`handle` 按任务编号的文本精确匹配。每页按回执创建时间倒序返回，`nextCursor` 可带着原筛选条件继续查询。各页反映读取时已保存的状态。遇到无法校验的候选记录，页面在 `unreadable` 中返回对应 ID，CLI 保留可读取条目并用退出码 1 提示。
 
+新建回执库会为这些查询建立索引。守护进程启动时发现已有任务历史缺少索引，会在独立线程中逐个补齐。旧格式、索引准备中以及服务离线时仍可查询原回执库。
+
 向 `POST /api/jobs/observe` 提交 `receiptId` 可查询单个任务，有多个监视器时还需提供 `monitorId`。已记录的终态优先返回。实际访问原服务仅使用核对通过的 GET，允许重定向的绑定在恢复查询时限于监视器的原始同源地址。`recordedOnly` 只读本地证据，`refresh` 主动查询服务，`waitMs` 按原轮询配置及服务的 Retry-After 等待，`save` 保存本次观测。动态地址或授权依赖的输入可通过 `context.args` 和 `context.statusUrl` 提供。观测单个远端步骤不会执行后续步骤，也不会改变原调用回执。升级前只有任务编号的回执仍可用来人工核对。
 
 用 `ec observe-job <回执ID> [监视器ID] --json` 查远端任务，`--recorded-only` 可离线查证。`--wait 30000 --save` 等待并保留原任务的观测，`--refresh` 重新核对服务。需要补充原上下文时，`--context-json -` 从标准输入读取含 `args` 或 `statusUrl` 的 JSON 对象。等待期限或轮询次数耗尽、远端失败、服务不可达或保存失败时，CLI 退出码为 1。只读 Control MCP 可用 `ec_list_jobs` 查找任务，再用 `ec_observe_job` 查证。默认返回状态元数据，`includeOutput: true` 可读取结果，保存需要可写模式。

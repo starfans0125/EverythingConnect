@@ -1,8 +1,11 @@
-import { chmodSync, closeSync, constants, lstatSync, mkdirSync, openSync } from "node:fs";
+import { chmodSync, closeSync, constants, mkdirSync, openSync } from "node:fs";
+import { inspectReceiptFiles, receiptFile, sqliteBusy, sqliteSuffixes } from "./receipt-files.js";
+export { sqliteBusy } from "./receipt-files.js";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
+import { Worker } from "node:worker_threads";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { DriverJobMonitor, DriverJobReference, JobObservation } from "@everything-connect/drivers";
 import { acquireReceiptOwner, receiptOwnerObserver, RetiredReceiptOutcomes, type ReceiptOwnerLease } from "./receipt-owner.js";
@@ -273,25 +276,6 @@ function readRetryNeighbors(db: DatabaseSync, receipt: TaskReceipt) {
   }
 }
 
-const sqliteSuffixes = ["-wal", "-shm", "-journal"];
-function receiptFile(path: string) {
-  const info = lstatSync(path, { throwIfNoEntry: false });
-  if (info && (!info.isFile() || info.nlink !== 1 || (process.getuid && info.uid !== process.getuid()))) {
-    throw new Error("Expected a local receipt database owned by the current user");
-  }
-  return info;
-}
-
-function inspectReceiptFiles(path: string) {
-  let main = receiptFile(path);
-  for (const suffix of sqliteSuffixes) {
-    if (receiptFile(path + suffix) && !main) {
-      main = receiptFile(path);
-      if (!main) throw new Error("Found SQLite journal files without their receipt database");
-    }
-  }
-  return main;
-}
 
 function openReceiptDataVersion(path: string): ReceiptDataVersion {
   if (!inspectReceiptFiles(path)) throw new Error("Missing receipt database");
@@ -312,11 +296,6 @@ function prepareReceiptFile(path: string): void {
   }
 }
 
-export function sqliteBusy(error: unknown): boolean {
-  if (!error || typeof error !== "object" || !("errcode" in error) || typeof error.errcode !== "number") return false;
-  const code = error.errcode & 255;
-  return code === 5 || code === 6; // SQLITE_BUSY or SQLITE_LOCKED
-}
 
 function enableReceiptWal(db: DatabaseSync): void {
   const until = performance.now() + 3000;
@@ -433,6 +412,7 @@ export class ReceiptStore {
   private readonly memory = new Map<string, TaskReceipt>();
   private readonly memoryMonitors = new Map<string, Map<string, MonitorRow>>();
   private readonly jobWatches = new ReceiptJobWatches(sqliteBusy, openReceiptDataVersion);
+  private indexUpgrade?: { stop: () => void; done: Promise<boolean> };
   private readonly memoryKeys = new Map<string, string>();
   private readonly memoryRetries = new Map<string, RetryLink>();
   private readonly memoryParents = new Map<string, string>();
@@ -958,6 +938,35 @@ export class ReceiptStore {
 
   getJobWaitLoad() { return this.jobWatches.load(); }
 
+  /** Add optional query indexes to an existing writable store, outside the daemon's request thread. */
+  prepareJobHistoryIndexes(): Promise<boolean> {
+    if (this.indexUpgrade) return this.indexUpgrade.done;
+    const db = this.db, path = this.filePath;
+    if (!db || !path) return Promise.resolve(false);
+    try {
+      const ready = withoutBusyWait(db, () => {
+        if (!hasJobMonitors(db)) return true;
+        const indexes = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE type='index' AND name GLOB 'ec_job_history_*'").all().map(r => r.name));
+        return Object.keys(historyIndexSql).every(name => indexes.has(name));
+      });
+      if (ready) return Promise.resolve(true);
+      const info = inspectReceiptFiles(path);
+      if (!info) return Promise.resolve(false);
+      const cancellation = new SharedArrayBuffer(4);
+      const worker = new Worker(new URL("./job-history-index-worker.js", import.meta.url), { execArgv: [], workerData: { path, dev: info.dev, ino: info.ino, cancellation } });
+      const done = new Promise<boolean>((resolve, reject) => {
+        let complete = false, failure: Error | undefined;
+        worker.once("message", value => { complete = value === true; }); worker.once("error", error => { failure = error; });
+        worker.once("exit", code => {
+          if (this.indexUpgrade?.done === done) this.indexUpgrade = undefined;
+          if (failure) reject(failure); else resolve(code === 0 && complete);
+        });
+      });
+      this.indexUpgrade = { done, stop: () => { Atomics.store(new Int32Array(cancellation), 0, 1); worker.postMessage("stop"); } };
+      return done;
+    } catch (error) { return Promise.reject(error); }
+  }
+
   pageJobs(query: unknown = {}, pathIfClosed?: string): JobHistoryPage {
     const page = parseJobHistory(query), local = { receipts: this.memory, monitors: this.memoryMonitors };
     const snapshot = (db: DatabaseSync) => readSnapshot(db, () => jobHistoryPage(db, local, page));
@@ -1239,6 +1248,7 @@ export class ReceiptStore {
   }
 
   close(): void {
+    this.indexUpgrade?.stop(); this.indexUpgrade = undefined;
     this.jobWatches.close();
     clearTimeout(this.retiredTimer); this.retiredTimer = undefined;
     this.retiredScan.cursors.clear(); this.retiredScan.afterOwner = undefined;

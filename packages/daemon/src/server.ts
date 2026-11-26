@@ -68,6 +68,7 @@ export interface DaemonHealth {
   activeApprovals: number;
   driverLoad?: DriverLoad;
   jobWaitLoad?: JobWaitLoad;
+  jobHistoryIndexIssue?: string;
   mcpEndpoint?: string;
   openapiEndpoint?: string;
 }
@@ -143,6 +144,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
   private closing?: Promise<void>;
   private stopped?: Promise<void>;
   private heartbeat?: ReturnType<typeof setInterval>;
+  private jobHistoryIndexIssue?: string;
   private stopRegistryWatcher?: () => Promise<void>;
   private startedAt = performance.now();
   private boundPort?: number;
@@ -206,6 +208,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       packageCount: this.registry.size, quarantinedCount: this.registry.quarantinedCount,
       registryObservation: this.registry.observation,
       activeApprovals: this.safetyGuard.activeApprovals, driverLoad: this.dispatcher.getLoad(), jobWaitLoad: this.receiptStore.getJobWaitLoad(),
+      ...(this.jobHistoryIndexIssue && { jobHistoryIndexIssue: this.jobHistoryIndexIssue }),
       ...(this.endpoint ? { mcpEndpoint: this.endpoint } : {}),
       ...(this.openapiEndpoint ? { openapiEndpoint: this.openapiEndpoint } : {}),
     };
@@ -524,6 +527,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
     }
     this.safetyGuard.openAudit(this.options.auditDbPath ?? join(this.stateDir, "audit.sqlite"));
     this.receiptStore.open(join(this.stateDir, "receipts.sqlite"));
+    void this.receiptStore.prepareJobHistoryIndexes().catch(() => { this.jobHistoryIndexIssue = "Could not prepare job history indexes"; });
     this.studioRoot = await findStudio(this.options);
     this.tcp = this.controlServer(false);
     await listen(this.tcp, { host: "127.0.0.1", port: this.options.port ?? 43900 });

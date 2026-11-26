@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it } from "vitest";
-import { ReceiptStore, type JobHistoryQuery, type TaskReceipt } from "../dist/index.js";
+import { DaemonClient, EverythingConnectDaemon, ReceiptStore, type JobHistoryQuery, type TaskReceipt } from "../dist/index.js";
 
 const rootRevision = "a".repeat(64), time = new Date().toISOString();
 function receipt(store: ReceiptStore, id: string) {
@@ -93,5 +93,27 @@ it("returns the same pages with analyzed indexes and older writable schemas", as
     expect(capture()).toEqual(indexed);
     expect(indexed[2].items.map(j => j.monitorId).sort()).toEqual([one, two].sort());
     expect(db.prepare("SELECT 1 FROM sqlite_schema WHERE name GLOB 'ec_job_history_*'").get()).toBeUndefined();
+  } finally { db.close(); }
+});
+
+it("serves an old database during an independent writer lock and resumes stopped index preparation on restart", async ctx => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-job-history-upgrade-")), path = join(dir, "receipts.sqlite"), store = new ReceiptStore();
+  const first = new EverythingConnectDaemon({ stateDir: dir, port: 0 }), next = new EverythingConnectDaemon({ stateDir: dir, port: 0 });
+  const client = new DaemonClient({ stateDir: dir, fallback: false });
+  ctx.onTestFinished(async () => { await client.close(); await first.close(); await next.close(); store.close(); await rm(dir, { recursive: true, force: true }); });
+  store.open(path); const r = receipt(store, "archive"), id = add(store, r, "step", "original"); store.finish(r.id, { state: "unknown" }); store.close();
+  const db = new DatabaseSync(path);
+  try {
+    const names = () => db.prepare("SELECT name FROM sqlite_schema WHERE type='index' AND name GLOB 'ec_job_history_*'").all().map(row => String(row.name));
+    for (const name of names()) db.exec("DROP INDEX " + name);
+    db.exec("BEGIN IMMEDIATE");
+    await first.start();
+    const stopped = first.receiptStore.prepareJobHistoryIndexes();
+    expect((await client.listJobs({ handle: "original" })).items).toMatchObject([{ monitorId: id }]); expect(names()).toEqual([]);
+    await first.close(); expect(await stopped).toBe(false);
+    await next.start(); const prepared = next.receiptStore.prepareJobHistoryIndexes();
+    expect((await client.health())?.ok).toBe(true);
+    db.exec("COMMIT"); expect(await prepared).toBe(true); expect(names()).toHaveLength(4);
+    expect((await client.listJobs({ handle: "original" })).items).toMatchObject([{ receiptId: r.id, monitorId: id }]);
   } finally { db.close(); }
 });
