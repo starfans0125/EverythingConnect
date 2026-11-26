@@ -36,7 +36,7 @@ function PackageCard({ pkg, open, play, studio, query, globalCheck, checkingAll,
 
   async function change(protocol: typeof protocols[number]) {
     setChanging(true); setProblem("");
-    try { await api(route("packages", pkg.id) + "/protocols", { method: "PATCH", body: { [protocol]: !Boolean(pkg.exposedProtocols[protocol]) } }); await studio.reloadPackages(); }
+    try { await studio.toggleProtocol(pkg, protocol); }
     catch (error) { setProblem(message(error)); }
     finally { setChanging(false); }
   }
@@ -77,7 +77,7 @@ function PackageCard({ pkg, open, play, studio, query, globalCheck, checkingAll,
     <div className="proto-chips" role="group" aria-label={`${pkg.name} 协议出口`}>
       {protocols.map(protocol => {
         const on = Boolean(pkg.exposedProtocols[protocol]);
-        return <button type="button" key={protocol} className={`proto-chip ${on ? "on" : ""}`} aria-pressed={on} disabled={changing}
+        return <button type="button" key={protocol} className={`proto-chip ${on ? "on" : ""}`} aria-pressed={on} disabled={changing || !studio.ready}
           aria-label={`${pkg.name} ${protocol.toUpperCase()} 暴露`} title={on ? "点击关闭" : "点击开启"} onClick={() => void change(protocol)}>
           {on ? <Check size={13} strokeWidth={2.5} /> : <Plus size={13} />}{protocol === "openapi" ? "OpenAPI" : protocol.toUpperCase()}
         </button>;
@@ -129,6 +129,7 @@ export type MatrixActions = ReturnType<typeof useMatrixActions>;
 
 export function PackageMatrixView({ studio, matrix, open, play, goLab, importGit }: { studio: Studio; matrix: MatrixActions; open: (value: PackageDialog) => void; play: (packageId: string, capabilityId?: string) => void; goLab: () => void; importGit: () => void }) {
   const [recoveryOpen, setRecoveryOpen] = useState(false);
+  const unavailable = studio.health?.registryObservation?.state === "unavailable";
   const [query, setQuery] = useState("");
   const { enabled, setShowHost, checking, problem, result, liveReadOnly, setLiveReadOnly, verifyingAll, verified, catalog, checkAll, verifyAll } = matrix;
   const currentVerification = verified?.catalog === catalog ? verified.report : undefined;
@@ -141,11 +142,11 @@ export function PackageMatrixView({ studio, matrix, open, play, goLab, importGit
     { report, signature: result.signatures.get(report.packageId) ?? "" }]));
   return <>
     <PageHead index="02" eyebrow="已连接应用" title="我的连接与协议转换" actions={<>
-      <button className="button" disabled={!studio.ready} onClick={() => setRecoveryOpen(true)}>恢复工具包</button>
+      <button className="button" disabled={!studio.health?.ok} onClick={() => setRecoveryOpen(true)}>恢复工具包</button>
       <button className="button" disabled={!enabled} onClick={() => setShowHost(true)}><FolderOpen size={16} />批量写入宿主配置</button>
       <button className="button primary" onClick={goLab}><Plus size={17} />连接新应用</button></>} />
     <div className="matrix-toolbar"><label className="search"><Search size={16} /><input aria-label="搜索连接包、能力或证据" value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索应用、能力或协议" /></label>
-      <span className="muted matrix-count">{needle ? `${matches.length} / ${studio.packages.length}` : studio.packages.length} 个应用</span>
+      <span className="muted matrix-count">{unavailable ? "等待读取注册表" : (needle ? `${matches.length} / ${studio.packages.length}` : studio.packages.length) + " 个应用"}</span>
       <span className="matrix-spacer" />
       {current && <span className="row" role="status"><small className="muted">体检</small><HealthBadge status={result.report.status} /></span>}
       {currentVerification && <span className="row" role="status"><small className="muted">契约</small><VerifyBadge status={currentVerification.status} /></span>}
@@ -162,8 +163,8 @@ export function PackageMatrixView({ studio, matrix, open, play, goLab, importGit
     )}
     {matches.length ? <div className="matrix-grid">{matches.map(pkg => <PackageCard key={pkg.id} pkg={pkg} open={open} play={play} studio={studio} query={needle}
       globalCheck={reports.get(pkg.id)} checkingAll={checking} verification={{ catalog, report: verificationReports.get(pkg.id), liveReadOnly, verifyingAll }} />)}</div>
-      : <section className="surface blank-panel"><Empty title={needle ? "没有匹配的应用" : studio.ready ? "还没有连接任何应用" : "注册表尚未连接"}>
-        {needle ? <button className="button" onClick={() => setQuery("")}>清除搜索</button> : <div className="row wrap"><button className="button primary" onClick={goLab}><Plus size={16} />前往「开始连接」</button><button className="button" disabled={!studio.ready} onClick={importGit}><Terminal size={16} />快速导入 Git CLI</button></div>}
+      : <section className="surface blank-panel"><Empty title={unavailable ? "等待读取连接包" : needle ? "没有匹配的应用" : studio.ready ? "还没有连接任何应用" : "注册表尚未连接"}>
+        {unavailable ? <span className="muted">守护进程正在重试。</span> : needle ? <button className="button" onClick={() => setQuery("")}>清除搜索</button> : <div className="row wrap"><button className="button primary" onClick={goLab}><Plus size={16} />前往「开始连接」</button><button className="button" disabled={!studio.ready} onClick={importGit}><Terminal size={16} />快速导入 Git CLI</button></div>}
       </Empty></section>}
     {recoveryOpen && <DialogSurface title="恢复工具包" close={() => setRecoveryOpen(false)}><ToolkitTransfer /></DialogSurface>}
   </>;

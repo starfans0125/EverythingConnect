@@ -484,11 +484,7 @@ export function ConnectHomeView({
     setToggling(`${pkg.id}:${protocol}`);
     setToggleError("");
     try {
-      await api(route("packages", pkg.id) + "/protocols", {
-        method: "PATCH",
-        body: { [protocol]: !Boolean(pkg.exposedProtocols[protocol]) },
-      });
-      await studio.reloadPackages();
+      await studio.toggleProtocol(pkg, protocol);
     } catch (error) {
       setToggleError(message(error));
     } finally {
@@ -1169,7 +1165,7 @@ export function ConnectHomeView({
                           className="switch"
                           aria-label={`${activePkg.name} 开启 ${card.title}`}
                           checked={on}
-                          disabled={busy}
+                          disabled={!!toggling || !studio.ready}
                           onChange={() => void toggleProtocol(activePkg, card.id)}
                         />
                       </div>

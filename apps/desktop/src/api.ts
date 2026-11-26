@@ -56,7 +56,12 @@ export const runBuiltinTool = (body: RunBuiltinToolRequest, signal?: AbortSignal
 export const synthesizeCdpTraffic = (body: CdpPreviewRequest, signal?: AbortSignal) =>
   api<CdpTrafficPreview>("cdp/synthesize", { method: "POST", body, signal });
 export const updatePackage = (id: string, body: unknown, expectedRevision: string) =>
-  api<ConnectPackage>(route("packages", id) + "?expectedRevision=" + encodeURIComponent(expectedRevision), { method: "PUT", body });
+  api<ConnectPackage>(route("packages", id) + "/if-current?expectedRevision=" + encodeURIComponent(expectedRevision), { method: "PUT", body });
+export async function togglePackageProtocol(pkg: ConnectPackage, protocol: keyof ConnectPackage["exposedProtocols"]): Promise<ConnectPackage> {
+  const revision = await jsonDigest(pkg);
+  return api<ConnectPackage>(route("packages", pkg.id) + "/protocols/if-current?expectedRevision=" + revision,
+    { method: "PATCH", body: { [protocol]: !Boolean(pkg.exposedProtocols[protocol]) } });
+}
 export const doctor = () => api<DoctorReport>("doctor");
 export const doctorPackage = (id: string) => api<PackageHealthReport>(route("doctor", id));
 export const verify = (liveReadOnly?: boolean) => api<VerifyReport>("verify", { method: "POST", body: { liveReadOnly } });

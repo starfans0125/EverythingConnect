@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { DaemonEvent, DaemonHealth, HubInstallRequest, RunningAppsResult } from "@everything-connect/daemon";
 import type { ConnectPackage } from "@everything-connect/ir";
 import { api, ApiError, convertTarget, deconstruct, doctor, doctorPackage, enableToolkit, getAudit, installHubTemplate as installTemplate,
-  listHubTemplates, message, nativeControl, route, runBuiltinTool, synthesizeCdpTraffic, toolkitCatalog, unpackTarget, updatePackage, verify, verifyPackage, type AuditFilter, type AuditSnapshot } from "./api.js";
+  listHubTemplates, message, nativeControl, route, runBuiltinTool, synthesizeCdpTraffic, togglePackageProtocol, toolkitCatalog, unpackTarget, updatePackage, verify, verifyPackage, type AuditFilter, type AuditSnapshot } from "./api.js";
 
 type Pending = { id: string; packageId: string; capabilityId: string; createdAt: string; args?: Record<string, unknown> };
 export type CallEvent = Extract<DaemonEvent, { type: "call:started" | "call:finished" }>;
@@ -84,6 +84,13 @@ export function useStudio() {
     await reloadPackages();
     return pkg;
   }, [reloadPackages]);
+  const toggleProtocol = useCallback(async (pkg: ConnectPackage, protocol: keyof ConnectPackage["exposedProtocols"]) => {
+    try { await togglePackageProtocol(pkg, protocol); }
+    catch (error) {
+      if (error instanceof ApiError && error.status === 412) throw new Error("连接包版本已变化。请核对当前设置后再切换协议。");
+      throw error;
+    } finally { await reloadPackages(); }
+  }, [reloadPackages]);
   const decide = useCallback(async (id: string, approve: boolean) => {
     try {
       await api(route("approvals", id), { method: "POST", body: { approve } });
@@ -107,6 +114,7 @@ export function useStudio() {
     };
     const receive = (event: DaemonEvent) => {
       switch (event.type) {
+        case "registry:observation":
         case "package:updated": void reloadPackages(); void reloadHealth(); break;
         case "call:started":
           setLiveCalls(calls => [event, ...calls.filter(call => call.id !== event.id)].slice(0, 50));
@@ -154,6 +162,6 @@ export function useStudio() {
     return () => { closed = true; clearInterval(poll); clearTimeout(timer); clearTimeout(auditTimer); socket?.close(); };
   }, [reloadAudit, reloadHealth, reloadPackages]);
   return { health, packages, ready, problem, ws, running, appsLoading, appsError, audit, auditFilter, auditError, auditLoading,
-    pending, liveCalls, lastCall, probes, changeAuditFilter, reloadApps, reloadAudit, reloadPackages, savePackage,
+    pending, liveCalls, lastCall, probes, changeAuditFilter, reloadApps, reloadAudit, reloadPackages, savePackage, toggleProtocol,
     doctor, doctorPackage, verify, verifyPackage, deconstruct, convertTarget, unpackTarget, nativeControl, toolkitCatalog, enableToolkit, runBuiltinTool, listHubTemplates, installHubTemplate, synthesizeCdpTraffic, decide };
 }

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Activity, ChevronDown, FileJson2, RefreshCw, Server, ShieldCheck, Unplug } from "lucide-react";
+import { Activity, ChevronDown, Database, FileJson2, RefreshCw, Server, ShieldCheck, Unplug } from "lucide-react";
 import { Badge, CopyButton } from "./ui.js";
 import type { Studio } from "./useStudio.js";
 
@@ -19,8 +19,10 @@ export function StatusMenu({ studio }: { studio: Studio }) {
 
   const online = Boolean(studio.health);
   const live = online && studio.ws === "online";
-  const tone = !online ? "red" : live ? "mint" : "amber";
-  const label = !online ? "未连接" : live ? "已连接" : "连接中";
+  const observation = studio.health?.registryObservation;
+  const unavailable = observation?.state === "unavailable";
+  const tone = !online ? "red" : live && !unavailable ? "mint" : "amber";
+  const label = !online ? "未连接" : unavailable ? "注册表暂不可读" : live ? "已连接" : "连接中";
   const ax = studio.running?.accessibilityTrusted;
   const mcp = studio.health?.mcpEndpoint;
   const openapi = studio.health?.openapiEndpoint;
@@ -56,6 +58,9 @@ export function StatusMenu({ studio }: { studio: Studio }) {
             <span>实时事件流<small>调用、审批与拆解进度实时推送</small></span>
             <Badge tone={live ? "mint" : "amber"}>{studio.ws === "online" ? "实时" : studio.ws === "connecting" ? "连接中" : "重连中"}</Badge>
           </div>
+          {unavailable && <div className="status-row"><Database size={16} />
+            <span>连接包注册表<small>{observation.snapshotAt ? "最近完整快照 " + new Date(observation.snapshotAt).toLocaleString("zh-CN") : "尚未取得完整快照"}</small></span>
+            <Badge tone="amber">自动重试中</Badge></div>}
           <div className="status-row">
             <ShieldCheck size={16} />
             <span>辅助功能权限<small>{ax === false ? "拆解原生界面控件时需要授权" : ax ? "可读取原生界面控件" : "正在检测…"}</small></span>
@@ -76,7 +81,8 @@ export function StatusMenu({ studio }: { studio: Studio }) {
             </div>
           )}
           <footer>
-            <small>{studio.packages.length} 个连接 · {studio.packages.reduce((n, pkg) => n + pkg.capabilities.length, 0)} 项能力</small>
+            <small>{unavailable ? (observation.snapshotAt ? `上次快照含 ${studio.health!.packageCount} 个连接` : "连接包数量待核对")
+              : `${studio.packages.length} 个连接 · ${studio.packages.reduce((n, pkg) => n + pkg.capabilities.length, 0)} 项能力`}</small>
             <button
               type="button"
               className="button compact"
