@@ -12,7 +12,7 @@ import {
   type CallToolResult, type Prompt, type Resource, type Tool,
 } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { exportStandalonePackage, verifyStandaloneToolkit } from "@everything-connect/codegen";
+import { exportStandalonePackage } from "@everything-connect/codegen";
 import {
   deconstructTarget, discoverLiveUtmGuests, listAsarFiles, readAsarFile, synthesizeCapabilityInput, unpackAsarFiles,
 } from "@everything-connect/deconstructor";
@@ -971,32 +971,21 @@ export class EverythingConnectControlMcpServer {
         this.assertWritable("ec_generate_toolkit");
         const req = parseRequest(generateToolkitInput, args);
         const outDir = resolve(cwd, req.outDir);
-        let pkg: ConnectPackage;
-        if (req.packageId) {
-          pkg = requirePackage(this.registry, req.packageId);
-        } else {
-          const conv = await convertSoftware(this.registry, {
-            target: req.target!,
-            register: req.register ?? true,
-            replace: true,
-            cwd,
-          }, ctx);
-          pkg = conv.package;
-        }
-        const exported = await exportStandalonePackage(pkg, {
-          outDir,
-          target: req.exportTarget ?? "all",
-          bundlePackages: this.registry.list(),
-        });
-        const integrity = await verifyStandaloneToolkit(exported.outDir);
+        const target = req.exportTarget ?? "all";
+        const exported = req.packageId
+          ? await exportStandalonePackage(requirePackage(this.registry, req.packageId), { outDir, target, bundlePackages: this.registry.list() })
+          : (await convertSoftware(this.registry, {
+            target: req.target!, register: req.register ?? true, replace: true, cwd, exportOutDir: outDir, exportTarget: target,
+          }, ctx)).exported;
+        if (!exported) throw new Error("Conversion did not produce a toolkit");
         return jsonResult({
           ok: true,
-          packageId: pkg.id,
+          packageId: exported.integrity.packageId,
           outDir: exported.outDir,
           files: exported.files,
           toolsManualPath: join(exported.outDir, "TOOLS.md"),
           skillPath: join(exported.outDir, "SKILL.md"),
-          integrity,
+          integrity: exported.integrity,
         });
       }
       case "ec_search_capabilities": {

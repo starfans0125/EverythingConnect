@@ -28,6 +28,7 @@ export interface StandaloneExport {
   outDir: string;
   files: string[];
   configFingerprint: string;
+  integrity: StandaloneIntegrityResult;
 }
 
 type Protocol = Exclude<ExportTarget, "all">;
@@ -541,13 +542,14 @@ export async function exportStandalonePackage(value: ConnectPackage, options: St
   add("package-integrity.json", JSON.stringify(integrityManifest, null, 2) + "\n");
 
   const subdirs = [...new Set([...files.keys()].map(f => dirname(f)).filter(d => d !== "."))].sort();
-  await publish(async stage => {
+  const integrity = await publish(async stage => {
     for (const dir of subdirs) {
       await mkdir(join(stage, dir), { recursive: true, mode: 0o700 });
     }
     for (const [file, { data, mode }] of files) {
       await writeFile(join(stage, file), data, { flag: "wx", mode });
     }
+    return verifyStandaloneToolkit(stage);
   });
-  return { outDir, files: [...files.keys()], configFingerprint: compiled.configFingerprint };
+  return { outDir, files: [...files.keys()], configFingerprint: compiled.configFingerprint, integrity };
 }

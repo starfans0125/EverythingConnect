@@ -1,7 +1,7 @@
 import { mkdir, realpath, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { z } from "zod";
-import { exportStandalonePackage, verifyStandaloneToolkit, type StandaloneIntegrityResult } from "@everything-connect/codegen";
+import { exportStandalonePackage, type StandaloneIntegrityResult } from "@everything-connect/codegen";
 import {
   compileDeterministicGoal, synthesizeCapabilityInput, unpackAsarFiles, verifyNativeControl,
   type ElectronData, type GoalPlanResult, type NativeControlReadiness, type UnpackAsarResult,
@@ -147,8 +147,7 @@ export async function unpackSoftware(
       target: req.exportTarget ?? "all",
       bundlePackages: registry.list(),
     });
-    const integrity = await verifyStandaloneToolkit(exported.outDir);
-    standaloneExport = { outDir: exported.outDir, files: exported.files, integrity };
+    standaloneExport = { outDir: exported.outDir, files: exported.files, integrity: exported.integrity };
   }
 
   await saveText("manifest.json", JSON.stringify({

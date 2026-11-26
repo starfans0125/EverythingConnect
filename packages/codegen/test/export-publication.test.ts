@@ -84,3 +84,19 @@ it("preserves a file added to the destination while the toolkit is being assembl
   expect(await readdir(outDir)).toEqual(["user-note"]);
   expect(await readFile(join(outDir, "user-note"), "utf8")).toBe("keep this");
 });
+
+it("verifies staged bytes before making the toolkit visible", async ctx => {
+  const root = await scratch(ctx);
+  const outDir = join(root, "verified");
+  await expect(run(process.execPath, ["--input-type=module", "-e", `
+    import fs from "node:fs/promises";
+    import { basename } from "node:path";
+    import { syncBuiltinESMExports } from "node:module";
+    const write = fs.writeFile;
+    fs.writeFile = (path, data, flags) => write(path, basename(path) === "TOOLS.md" ? "short write" : data, flags);
+    syncBuiltinESMExports();
+    const { exportStandalonePackage } = await import(process.argv[1]);
+    await exportStandalonePackage(JSON.parse(process.argv[2]), { outDir: process.argv[3], target: "cli" });
+  `, codegen, JSON.stringify(pkg), outDir])).rejects.toMatchObject({ stderr: expect.stringContaining("TOOLS.md") });
+  expect(await readdir(root)).toEqual([]);
+});

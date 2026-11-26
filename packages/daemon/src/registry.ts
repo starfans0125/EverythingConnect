@@ -66,8 +66,10 @@ const fileStamp = (info: BigIntStats) => `${info.dev}:${info.ino}:${info.size}:$
 
 const packageIdPattern = /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$/;
 
+export const isPackageId = (id: string): boolean => packageIdPattern.test(id) && !id.endsWith(".");
+
 export function assertPackageId(id: string): void {
-  if (!packageIdPattern.test(id) || id.endsWith(".")) throw new DaemonRequestError(400, "Invalid package ID");
+  if (!isPackageId(id)) throw new DaemonRequestError(400, "Invalid package ID");
 }
 
 export function checkPackage(value: unknown): ConnectPackage {

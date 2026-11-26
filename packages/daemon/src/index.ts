@@ -2,7 +2,7 @@ export { DaemonClient, DaemonUnavailableError, type DaemonClientOptions } from "
 export { generateClientConfigs, type ClientConfigs, type ClientConfigOptions } from "./client-configs.js";
 export { ReceiptStore, taskReceiptStates, type TaskReceipt, type TaskReceiptState } from "./receipt-store.js";
 export {
-  DaemonRequestError, PackageRegistry, packageRevision, resolveStateDir, type ProtocolExposure, type QuarantinedPackage, type RegisterOptions, type UpdateOptions,
+  DaemonRequestError, PackageRegistry, isPackageId, packageRevision, resolveStateDir, type ProtocolExposure, type QuarantinedPackage, type RegisterOptions, type UpdateOptions,
   type RegistryChange, type RegistryOptions, type StateOptions,
 } from "./registry.js";
 export {

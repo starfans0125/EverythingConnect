@@ -29,11 +29,11 @@ export async function prepareOutputDirectory(requested: string) {
     return current;
   }
 
-  async function publish(write: (stage: string) => Promise<void>) {
+  async function publish<T>(write: (stage: string) => Promise<T>): Promise<T> {
     const stage = await mkdtemp(join(parent, ".ec-toolkit-"));
     let published = false;
     try {
-      await write(stage);
+      const result = await write(stage);
       const current = await checkDestination();
       if (current && process.platform !== "win32") {
         const info = await lstat(stage);
@@ -55,6 +55,7 @@ export async function prepareOutputDirectory(requested: string) {
         }
       }
       published = true;
+      return result;
     } finally {
       if (!published) await rm(stage, { recursive: true, force: true });
     }

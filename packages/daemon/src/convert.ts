@@ -5,7 +5,7 @@ import { basename, dirname, extname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
-import { exportStandalonePackage } from "@everything-connect/codegen";
+import { exportStandalonePackage, type StandaloneExport } from "@everything-connect/codegen";
 import {
   buildUtmPackage, compileDeterministicGoal, deconstructTarget, detectArchiveKind, evidence, filterCapabilitiesByProfile,
   fuseCapabilities, genericAxCapabilities, inspectPlistFile, inspectSqliteDatabase, isPeFile, readAppInfoPlist,
@@ -94,7 +94,7 @@ export interface ConvertResult {
   verification?: PackageVerificationReport;
   nativeControl?: NativeControlReadiness;
   goalPlan?: GoalPlanResult;
-  exported?: { outDir: string; files: string[] };
+  exported?: StandaloneExport;
   deconstructReport?: DeconstructReport;
   warnings: string[];
 }
@@ -746,21 +746,23 @@ export async function convertSoftware(
       nativeControl = await verifyNativeControl(pkg, { ...context, signal });
     }
 
-    if (request.register) {
-      pkg = await registry.register(pkg, { replace: request.replace });
-    } else {
-      pkg = checkPackage(pkg);
-    }
-
-    let exported: { outDir: string; files: string[] } | undefined;
+    pkg = checkPackage(pkg);
+    let exported: StandaloneExport | undefined;
     if (request.exportOutDir) {
-      const res = await exportStandalonePackage(pkg, {
+      exported = await exportStandalonePackage(pkg, {
         outDir: resolve(cwd, request.exportOutDir),
         target: request.exportTarget ?? "all",
         bundlePackages: registry.list(),
       });
-      exported = { outDir: res.outDir, files: res.files };
       strategies.push("standalone-export:" + (request.exportTarget ?? "all"));
+    }
+    if (request.register) {
+      try { pkg = await registry.register(pkg, { replace: request.replace }); }
+      catch (error) {
+        if (!exported) throw error;
+        throw new DaemonRequestError(error instanceof DaemonRequestError ? error.status : 422,
+          "Toolkit verified at " + exported.outDir + ". Package registration failed: " + errorMessage(error));
+      }
     }
 
     return {

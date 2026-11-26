@@ -5,7 +5,7 @@ import { delimiter, isAbsolute, resolve } from "node:path";
 import { Argument, Command, InvalidArgumentError, Option } from "commander";
 import { verifyStandaloneToolkit } from "@everything-connect/codegen";
 import {
-  conversionProfiles, DaemonClient, EverythingConnectControlMcpServer, EverythingConnectDaemon, fingerprintCapability,
+  conversionProfiles, DaemonClient, EverythingConnectControlMcpServer, EverythingConnectDaemon, fingerprintCapability, isPackageId,
   hostLinkTargets, type ControlToolMode, type DestructivePolicy, type ExportRequest, type HostLinksRequest, type IngestRequest,
   taskReceiptStates, type NativeControlRequest, type ProtocolExposure, type TaskReceiptState,
 } from "@everything-connect/daemon";
@@ -806,14 +806,18 @@ program.command("toolkit <targetOrPkgId>").description("Convert or select a pack
   .option("--json", "Print JSON")
   .action((targetOrPkgId: string, options: { out: string; target: ExportRequest["target"]; save: boolean; json?: boolean }) => useClient(async client => {
     const outDir = resolve(options.out);
-    const existing = await client.getPackage(targetOrPkgId);
-    const pkgId = existing ? existing.id : (await client.convert({
-      target: targetOrPkgId, register: options.save, replace: true, cwd,
-    })).package.id;
-    const exported = await client.export({ packageId: pkgId, outDir, target: options.target });
-    const integrity = await verifyStandaloneToolkit(exported.outDir);
+    const existing = isPackageId(targetOrPkgId) ? await client.getPackage(targetOrPkgId) : undefined;
+    const exported = existing
+      ? await client.export({ packageId: existing.id, outDir, target: options.target })
+      : (await client.convert({
+        target: targetOrPkgId, register: options.save, replace: true, cwd, exportOutDir: outDir, exportTarget: options.target,
+      })).exported;
+    if (!exported) throw new Error("Conversion did not produce a toolkit");
+    // Older running daemons return only the path and file list for converted exports.
+    const integrity = exported.integrity ?? await verifyStandaloneToolkit(exported.outDir);
+    const pkgId = integrity.packageId;
     if (options.json) {
-      json({ ...exported, packageId: pkgId, integrity });
+      json({ ...exported, configFingerprint: integrity.configFingerprint, packageId: pkgId, integrity });
     } else {
       output("Generated zero-install toolkit for " + pkgId + " -> " + exported.outDir);
       output("Verified " + integrity.filesChecked + " files (fingerprint=" + integrity.configFingerprint.slice(0, 16) + "...)");
