@@ -3,6 +3,7 @@ import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { expect, it, type TestContext } from "vitest";
 import { DriverDispatcher } from "@everything-connect/drivers";
 import { validateConnectPackage, type ConnectPackage } from "@everything-connect/ir";
@@ -27,6 +28,47 @@ async function install(r: PackageRegistry, group: ConnectPackage[], version = "a
   if (!result.installationId) throw new Error("Missing installation ID");
   return result.installationId;
 }
+
+it("verifies the original owner on repeated imports and withdrawals, including changed packages that were not newly added", async ctx => {
+  const r = await registry(ctx), original = await install(r, [pkg("tool", "1")]);
+  const newer = [pkg("tool", "2")], target = source("tool", "b");
+  const id = (await r.upgradeBatch(original, newer, target, { apply: true })).installationId!;
+  const db = new DatabaseSync(join(r.packagesDir, ".ec-imports.sqlite"));
+  try {
+    const member = db.prepare("SELECT added,origin_id FROM toolkit_members WHERE installation_id=? AND package_id='tool'");
+    expect(member.get(id)).toMatchObject({ added: 0, origin_id: id });
+    db.prepare("UPDATE toolkit_members SET origin_id=NULL WHERE installation_id=?").run(id);
+    const cold = new PackageRegistry({ stateDir: r.stateDir });
+    for (const preview of [true, false]) {
+      await expect(cold.registerBatch(newer, { source: target, preview })).rejects.toMatchObject({ status: 503, message: expect.stringContaining("ownership") });
+      await expect(cold.uninstallToolkit(id, { apply: !preview })).rejects.toMatchObject({ status: 503 });
+    }
+    expect((await cold.getToolkitInstallation(id)).status).toBe("active");
+    expect((await cold.loadAll()).map(p => [p.id,p.version])).toEqual([["tool","2"]]);
+    db.prepare("UPDATE toolkit_members SET origin_id=? WHERE installation_id=?").run(id,id);
+    expect((await cold.registerBatch(newer, { source: target })).installationId).toBe(id);
+    expect((await cold.uninstallToolkit(id)).removed).toEqual(["tool"]);
+  } finally { db.close(); }
+});
+
+it("reads a legacy installation without migrating it and records ownership on the next new installation", async ctx => {
+  const r = await registry(ctx), legacy = [pkg("original")], id = await install(r, legacy);
+  const db = new DatabaseSync(join(r.packagesDir, ".ec-imports.sqlite"));
+  const column = () => !!db.prepare("SELECT 1 FROM pragma_table_info('toolkit_installations') WHERE name='ownership_digest'").get();
+  try {
+    db.exec("ALTER TABLE toolkit_installations DROP COLUMN ownership_digest");
+    const cold = new PackageRegistry({ stateDir: r.stateDir });
+    expect((await cold.registerBatch(legacy, { source: source("original","a"), preview: true })).installationId).toBe(id);
+    expect((await cold.uninstallToolkit(id)).removed).toEqual(["original"]);
+    expect(column()).toBe(false);
+    const other = await install(cold, [pkg("another")], "f");
+    const ownership = db.prepare("SELECT ownership_digest FROM toolkit_installations WHERE id=?");
+    expect(ownership.get(other)?.ownership_digest).toMatch(/^[0-9a-f]{64}$/);
+    expect(ownership.get(id)?.ownership_digest).toBeNull();
+    db.prepare("DELETE FROM toolkit_members WHERE installation_id=?").run(id);
+    await expect(cold.registerBatch(legacy, { source: source("original","a") })).rejects.toMatchObject({ status: 503 });
+  } finally { db.close(); }
+});
 
 it("publishes replacements, additions, retired dependencies and their successor receipt together", async ctx => {
   const r = await registry(ctx);

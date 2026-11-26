@@ -22,20 +22,33 @@ export const installationIdPattern = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89a
 const projection = "id, root_id AS rootId, revision AS toolkitRevision, installed_at AS installedAt, status, package_count AS packageCount, added_count AS addedCount";
 const tracked = (db: DatabaseSync) => Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='toolkit_installations'").get());
 
-interface MembershipHeader { rootId: string; toolkitRevision: string; definitions: string; packageCount: number; addedCount: number }
+interface MembershipHeader extends InstallationSource { definitions: string; packageCount: number; addedCount: number; ownership: string | null }
 interface RecordedMember { id: string; digest: string; added: number; origin: string | null }
+
+function hasOwnershipColumn(db: DatabaseSync): boolean {
+  return !!db.prepare("SELECT 1 FROM pragma_table_info('toolkit_installations') WHERE name='ownership_digest'").get();
+}
+
+function ownershipDigest(id: string, source: InstallationSource, definitions: string, members: RecordedMember[]): string {
+  return sha256Hex(JSON.stringify([id, source.rootId, source.toolkitRevision, definitions, members.map(m => [m.id, m.added, m.origin])]));
+}
 
 function verifyMembership(id: string, header: MembershipHeader, members: RecordedMember[]): void {
   if (!members.some(item => item.id === header.rootId) || members.length !== header.packageCount ||
-      members.some(item => !/^[a-f0-9]{64}$/.test(item.digest) || (item.added !== 0 && (item.added !== 1 || item.origin !== id))) ||
+      members.some(item => !/^[a-f0-9]{64}$/.test(item.digest) || (item.origin !== null && !installationIdPattern.test(item.origin)) ||
+        (item.added !== 0 && (item.added !== 1 || item.origin !== id))) ||
       members.filter(item => item.added).length !== header.addedCount ||
       sha256Hex(JSON.stringify(members.map(item => [item.id, item.digest]))) !== header.definitions) {
     throw new DaemonRequestError(503, "Incomplete toolkit installation membership: " + id);
   }
+  if (header.ownership !== null && ownershipDigest(id, header, header.definitions, members) !== header.ownership) {
+    throw new DaemonRequestError(503, "Toolkit installation ownership does not match its receipt: " + id);
+  }
 }
 
 export function recordedMembership(db: DatabaseSync, id: string) {
-  const header = db.prepare(`SELECT root_id AS rootId,revision AS toolkitRevision,definitions,package_count AS packageCount,added_count AS addedCount
+  const header = db.prepare(`SELECT root_id AS rootId,revision AS toolkitRevision,definitions,package_count AS packageCount,added_count AS addedCount,
+    ${hasOwnershipColumn(db) ? "ownership_digest" : "NULL"} AS ownership
     FROM toolkit_installations WHERE id=?`).get(id) as unknown as MembershipHeader | undefined;
   if (!header) throw new DaemonRequestError(503, "Missing recorded toolkit installation: " + id);
   const members = db.prepare(`SELECT package_id AS id,digest,added,origin_id AS origin FROM toolkit_members
@@ -55,7 +68,7 @@ function ensureInstallations(db: DatabaseSync): void {
     CREATE TABLE toolkit_installations (
       id TEXT PRIMARY KEY, root_id TEXT NOT NULL, revision TEXT NOT NULL, definitions TEXT NOT NULL,
       installed_at TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('active','removed','superseded')),
-      package_count INTEGER NOT NULL, added_count INTEGER NOT NULL, removal TEXT
+      package_count INTEGER NOT NULL, added_count INTEGER NOT NULL, removal TEXT, ownership_digest TEXT
     );
     CREATE UNIQUE INDEX active_toolkit_revision ON toolkit_installations(revision) WHERE status='active';
     CREATE TABLE toolkit_members (
@@ -70,6 +83,7 @@ function ensureInstallations(db: DatabaseSync): void {
     CREATE TRIGGER toolkit_created AFTER INSERT ON toolkit_installations BEGIN UPDATE catalog_revision SET generation=generation+1 WHERE id=1; END;
     CREATE TRIGGER toolkit_closed AFTER UPDATE ON toolkit_installations BEGIN UPDATE catalog_revision SET generation=generation+1 WHERE id=1; END;
   `);
+  else if (!hasOwnershipColumn(db)) db.exec("ALTER TABLE toolkit_installations ADD COLUMN ownership_digest TEXT");
   ensureInstallationIndexes(db);
 }
 
@@ -111,7 +125,8 @@ export function installationPage(db: DatabaseSync, page: ReturnType<typeof parse
 }
 
 export function withdrawalHeader(db: DatabaseSync, id: string): { previous: ToolkitRemoval } | MembershipHeader {
-  const row = tracked(db) && db.prepare("SELECT root_id,revision,status,removal,definitions,package_count,added_count FROM toolkit_installations WHERE id=?").get(id);
+  const row = tracked(db) && db.prepare(`SELECT root_id,revision,status,removal,definitions,package_count,added_count,
+    ${hasOwnershipColumn(db) ? "ownership_digest" : "NULL"} AS ownership FROM toolkit_installations WHERE id=?`).get(id);
   if (!row) throw new DaemonRequestError(404, "Unknown toolkit installation: " + id);
   if (row.status === "superseded") throw new DaemonRequestError(409, "Installation was superseded by a later import: " + id);
   if (row.status === "removed") {
@@ -121,7 +136,8 @@ export function withdrawalHeader(db: DatabaseSync, id: string): { previous: Tool
       return { previous };
     } catch { throw new DaemonRequestError(503, "Cannot read the committed removal receipt for " + id); }
   }
-  return { rootId: String(row.root_id), toolkitRevision: String(row.revision), definitions: String(row.definitions), packageCount: Number(row.package_count), addedCount: Number(row.added_count) };
+  return { rootId: String(row.root_id), toolkitRevision: String(row.revision), definitions: String(row.definitions),
+    packageCount: Number(row.package_count), addedCount: Number(row.added_count), ownership: row.ownership === null ? null : String(row.ownership) };
 }
 
 const nextMember = (seek: boolean) => `(SELECT peer.installation_id FROM toolkit_members peer
@@ -168,8 +184,11 @@ export function recordRemoval(db: DatabaseSync, result: ToolkitRemoval): void {
 export function activeInstallation(db: DatabaseSync, source: InstallationSource, definitions: string): string | undefined {
   if (!tracked(db)) return undefined;
   const active = db.prepare("SELECT id,root_id,definitions FROM toolkit_installations WHERE revision=? AND status='active'").get(source.toolkitRevision);
-  if (active && (active.root_id !== source.rootId || active.definitions !== definitions)) throw new DaemonRequestError(409, "Toolkit revision has different package definitions");
-  return active ? String(active.id) : undefined;
+  if (!active) return;
+  const id = String(active.id);
+  recordedMembership(db, id);
+  if (active.root_id !== source.rootId || active.definitions !== definitions) throw new DaemonRequestError(409, "Toolkit revision has different package definitions");
+  return id;
 }
 
 /** Save only identifiers, digests and ownership. Package rows and their receipt share the transaction. */
@@ -181,20 +200,28 @@ export async function recordInstallation(db: DatabaseSync, source: InstallationS
   if (staleCatalog) throw new DaemonRequestError(412, "Package catalog changed since preview");
   if (active) db.prepare("UPDATE toolkit_installations SET status='superseded' WHERE id=?").run(active);
   const id = randomUUID();
-  db.prepare("INSERT INTO toolkit_installations (id,root_id,revision,definitions,installed_at,status,package_count,added_count) VALUES (?,?,?,?,?,'active',?,?)")
-    .run(id, source.rootId, source.toolkitRevision, definitions, new Date().toISOString(), members.length, members.filter(item => item.added).length);
+  const installedAt = new Date().toISOString();
   await applyImportWrites(db, writes, signal);
-  const member = db.prepare("INSERT INTO toolkit_members VALUES (?,?,?,?,(SELECT installation_id FROM toolkit_origins WHERE package_id=?))");
+  const member = db.prepare("INSERT INTO toolkit_members VALUES (?,?,?,?,(SELECT installation_id FROM toolkit_origins WHERE package_id=?)) RETURNING origin_id AS origin");
   const origin = db.prepare("INSERT INTO toolkit_origins VALUES (?,?)");
+  const recorded: RecordedMember[] = [];
   let lastYield = performance.now();
-  for (const item of members) {
+  for (const item of [...members].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)) {
     if (performance.now() - lastYield >= 12) {
       await yieldToLoop();
       lastYield = performance.now();
       signal?.throwIfAborted();
     }
     if (item.added || item.updated) origin.run(item.id, id);
-    member.run(id, item.id, item.digest, Number(item.added), item.id);
+    const added = Number(item.added), row = member.get(id, item.id, item.digest, added, item.id);
+    if (!row || (row.origin !== null && (typeof row.origin !== "string" || !installationIdPattern.test(row.origin)))) {
+      throw new DaemonRequestError(503, "Invalid toolkit origin for " + item.id);
+    }
+    recorded.push({ id: item.id, digest: item.digest, added, origin: row.origin });
   }
+  // Only publish the header once its exact membership and ownership have been recorded.
+  db.prepare("INSERT INTO toolkit_installations (id,root_id,revision,definitions,installed_at,status,package_count,added_count,ownership_digest) VALUES (?,?,?,?,?,'active',?,?,?)")
+    .run(id, source.rootId, source.toolkitRevision, definitions, installedAt, members.length, members.filter(item => item.added).length,
+      ownershipDigest(id, source, definitions, recorded));
   return id;
 }
