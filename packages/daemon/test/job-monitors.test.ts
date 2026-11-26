@@ -102,7 +102,9 @@ it.for(["memory", "SQLite"])("shares one verified probe across job waiters and r
   const probe = vi.spyOn(store, "getJobMonitor"), stop = new AbortController();
   const cancelled = store.waitForJobChange(current, path, stop.signal).catch(error => error);
   const live = new AbortController(), waiting = Array.from({ length: 32 }, () => store.waitForJobChange(current, path, live.signal));
+  expect(store.getJobWaitLoad()).toEqual({ subscriptions: 33, monitorGroups: 1, registrationGroups: 0, versionReaders: backend === "SQLite" ? 1 : 0 });
   stop.abort(); expect((await cancelled).name).toBe("AbortError");
+  expect(store.getJobWaitLoad().subscriptions).toBe(32);
   const due = Date.now() + 5000;
   store.saveJobObservation(receipt.id, id, { state: "pending", observedAt: time, nextCheckAt: due });
   const results = await Promise.all(waiting);
@@ -113,6 +115,7 @@ it.for(["memory", "SQLite"])("shares one verified probe across job waiters and r
   expect((await next).observation?.nextCheckAt).toBe(due + 1000); expect(probe).toHaveBeenCalledTimes(2);
   const closed = store.waitForJobChange(await next, path, live.signal).catch(error => error);
   store.close(); expect((await closed).message).toMatch(/store closed/i);
+  expect(store.getJobWaitLoad()).toEqual({ subscriptions: 0, monitorGroups: 0, registrationGroups: 0, versionReaders: 0 });
 });
 
 it("detects other SQLite writers through a short version probe and leaves the WAL available for checkpoint", async ctx => {
@@ -142,6 +145,7 @@ it("pins a selected monitor, rejects ambiguous registration and stops when a wri
   ctx.onTestFinished(async () => { await cold.close(); store.close(); await rm(dir, { recursive: true, force: true }); });
   store.open(path); const r = store.create(request); store.markDispatched(r.id);
   const signal = AbortSignal.timeout(2000), choose = store.waitForJobRegistration(r.id, undefined, path, signal);
+  expect(store.getJobWaitLoad()).toMatchObject({ subscriptions: 1, registrationGroups: 1, monitorGroups: 0 });
   const first = store.recordJobMonitor(r, root, monitor());
   const selected = await choose; expect(selected.id).toBe(first);
   const completion = store.waitForJobChange(selected, path, signal);

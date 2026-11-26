@@ -1,6 +1,7 @@
 import type { BoundJobMonitor } from "./receipt-job-monitors.js";
 
 export interface ReceiptDataVersion { read: () => number; close: () => void }
+export interface JobWaitLoad { subscriptions: number; monitorGroups: number; registrationGroups: number; versionReaders: number }
 interface DatabaseClock extends ReceiptDataVersion { path: string; users: number; nextSample: number; value?: number }
 interface Subscriber {
   revision?: string;
@@ -26,7 +27,14 @@ const watchKey = (path: string | undefined, receipt: string, monitor: string | u
 export class ReceiptJobWatches {
   private readonly active = new Map<string, Watch>();
   private readonly clocks = new Map<string, DatabaseClock>();
+  private subscriptions = 0;
+  private registrationGroups = 0;
   constructor(private readonly isBusy: (error: unknown) => boolean, private readonly openVersion: (path: string) => ReceiptDataVersion) {}
+
+  load(): JobWaitLoad {
+    return { subscriptions: this.subscriptions, monitorGroups: this.active.size - this.registrationGroups,
+      registrationGroups: this.registrationGroups, versionReaders: this.clocks.size };
+  }
 
   private acquireClock(path?: string): DatabaseClock | undefined {
     if (!path) return;
@@ -47,15 +55,18 @@ export class ReceiptJobWatches {
     let group = this.active.get(key);
     if (!group) {
       group = { read, registration: !current, listeners: new Set(), interval: 40, verifiedAt: -Infinity, clock: this.acquireClock(path) };
+      if (group.registration) this.registrationGroups++;
       this.active.set(key, group); this.schedule(key, group, group.interval);
     }
     const watch = group;
     return new Promise((resolve, reject) => {
       const detach = () => {
         signal.removeEventListener("abort", abort);
-        watch.listeners.delete(listener);
+        if (!watch.listeners.delete(listener)) return;
+        this.subscriptions--;
         if (!watch.listeners.size) {
           clearTimeout(watch.timer); this.active.delete(key);
+          if (watch.registration) this.registrationGroups--;
           if (watch.clock && !--watch.clock.users) {
             this.clocks.delete(watch.clock.path); watch.clock.close();
           }
@@ -65,6 +76,7 @@ export class ReceiptJobWatches {
       const listener: Subscriber = { revision: current?.observationRevision,
         resolve: value => { detach(); resolve(structuredClone(value)); }, reject: error => { detach(); reject(error); } };
       watch.listeners.add(listener);
+      this.subscriptions++;
       signal.addEventListener("abort", abort, { once: true });
     });
   }

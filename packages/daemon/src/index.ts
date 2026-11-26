@@ -3,6 +3,7 @@ export { TaskReceiptError } from "./request-error.js";
 export { summarizeAudit } from "./audit-history.js";
 export type { InstallationPage, InstallationPageQuery, ToolkitInstallation } from "./toolkit-installations.js";
 export type { JobMonitorSummary, JobObservationSummary, SavedJobObservation } from "./receipt-job-monitors.js";
+export type { JobWaitLoad } from "./receipt-job-watch.js";
 export { parseJobObservationContext, type ObservedJob, type ObserveJobRequest } from "./observe-job.js";
 export type { ToolkitRemoval } from "./toolkit-removal.js";
 export type { InstallationVerification } from "./toolkit-repair.js";

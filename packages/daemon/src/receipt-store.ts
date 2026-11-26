@@ -952,6 +952,8 @@ export class ReceiptStore {
     return this.watchJob(receiptId, monitorId, undefined, pathIfClosed, signal);
   }
 
+  getJobWaitLoad() { return this.jobWatches.load(); }
+
   private openJobForSave(receiptId: string, monitorId: string, pathIfClosed?: string): void {
     if (!this.db && !this.memory.has(receiptId) && pathIfClosed) {
       this.getJobMonitor(receiptId, monitorId, pathIfClosed, false);

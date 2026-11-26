@@ -26,11 +26,12 @@ it.for([true, false])("continues waiting for the original monitor across a daemo
   const f = await setup(ctx, fallback);
   const pending = f.client.observeJob({ receiptId: f.receiptId, recordedOnly: true, waitMs: 3000 });
   void pending.catch(() => {});
-  await expect.poll(() => f.watch.mock.calls.length).toBeGreaterThan(0);
+  await expect.poll(async () => (await f.client.health())?.jobWaitLoad?.monitorGroups).toBe(1);
   await f.daemon.close();
   f.record(f.register(9), "other"); f.record(f.monitorId, false);
   if (!fallback) await f.restarted.start();
   expect(await pending).toMatchObject({ receiptId: f.receiptId, monitorId: f.monitorId, state: "completed", source: "recorded", output: false });
+  if (!fallback) expect((await f.client.health())?.jobWaitLoad).toEqual({ subscriptions: 0, monitorGroups: 0, registrationGroups: 0, versionReaders: 0 });
 });
 
 it("spans several transport timeouts within a single recorded wait and preserves cancellation", async ctx => {
