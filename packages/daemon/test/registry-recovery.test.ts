@@ -308,6 +308,34 @@ it("preserves another process's changes to metadata and dependencies during a st
   expect((await first.loadAll()).map(p => p.id)).toEqual(["dependent", "source"]);
 });
 
+it("rechecks imported dependencies after reserving the data transaction", async ctx => {
+  const stateDir = await state(ctx);
+  const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", `
+    import { DatabaseSync } from 'node:sqlite'; import { basename, join } from 'node:path';
+    import { PackageRegistry, packageRevision } from ${JSON.stringify(new URL("../dist/index.js", import.meta.url).href)};
+    const stateDir=process.argv[1], members=JSON.parse(process.argv[2]), changed=JSON.parse(process.argv[3]);
+    const registry=new PackageRegistry({stateDir});
+    await registry.registerBatch(members);
+    const target=registry.get('target'), database=join(registry.packagesDir,'.ec-imports.sqlite');
+    const exec=DatabaseSync.prototype.exec;
+    let injected=false;
+    DatabaseSync.prototype.exec=function(sql) {
+      if(!injected && sql==='BEGIN IMMEDIATE' && basename(this.prepare('PRAGMA database_list').get().file)==='.ec-imports.sqlite') {
+        injected=true;
+        const other=new DatabaseSync(database);
+        try { other.prepare('UPDATE packages SET definition=?,digest=? WHERE id=?').run(JSON.stringify(changed),packageRevision(changed),changed.id); }
+        finally { other.close(); }
+      }
+      return exec.call(this,sql);
+    };
+    const status=await registry.remove(target.id,{expectedRevision:packageRevision(target)}).then(()=>200,e=>e.status);
+    const fresh=new PackageRegistry({stateDir});
+    const packages=(await fresh.loadAll()).map(pkg=>pkg.id);
+    console.log(JSON.stringify({injected,status,packages,quarantined:fresh.quarantinedCount}));
+  `, stateDir, JSON.stringify([pkg("target"), pkg("later")]), JSON.stringify(pkg("later", "target"))]);
+  expect(JSON.parse(stdout)).toEqual({ injected: true, status: 412, packages: ["later", "target"], quarantined: 0 });
+});
+
 it("preserves a repaired file on quarantine cleanup and requires explicit replacement of a damaged file", async ctx => {
   const stateDir = await state(ctx);
   const registry = new PackageRegistry({ stateDir });

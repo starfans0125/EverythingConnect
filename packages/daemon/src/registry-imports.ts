@@ -4,6 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { setImmediate as yieldToLoop, setTimeout as delay } from "node:timers/promises";
 import { sha256Hex } from "@everything-connect/ir";
 import { sqliteBusy } from "./receipt-store.js";
+import { DaemonRequestError } from "./request-error.js";
 
 const require = createRequire(import.meta.url);
 export const importStoreName = ".ec-imports.sqlite";
@@ -51,7 +52,7 @@ function hasSchema(db: DatabaseSync): boolean {
   throw new Error("Unrecognized imported-package database format");
 }
 
-function readStore<T>(path: string, work: (db: DatabaseSync) => T): T {
+export function readImportStore<T>(path: string, work: (db: DatabaseSync) => T): T {
   const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
   // A surviving rollback journal may require SQLite to recover a departed writer.
   const journal = lstatSync(path + "-journal", { throwIfNoEntry: false });
@@ -74,23 +75,25 @@ function addRevisionTracking(db: DatabaseSync): void {
   }
 }
 
+function transactionRevision(db: DatabaseSync): string {
+  if (!hasSchema(db)) return "empty";
+  if (!hasRevision(db)) {
+    // Original stores remain readable without a migration until the next successful write.
+    const entries = db.prepare("SELECT id, digest FROM packages ORDER BY id").all();
+    return sha256Hex(JSON.stringify(entries));
+  }
+  const revision = db.prepare("SELECT epoch || ':' || generation AS revision FROM catalog_revision WHERE id = 1").get()?.revision;
+  if (typeof revision !== "string" || !/^[a-f0-9]{32}:[0-9]+$/.test(revision)) throw new Error("Invalid imported catalog revision");
+  return revision;
+}
+
 export function importedCatalogRevision(path: string): string {
-  return readStore(path, db => {
-    if (!hasSchema(db)) return "empty";
-    if (!hasRevision(db)) {
-      // Original stores remain readable without a migration until the next successful write.
-      const entries = db.prepare("SELECT id, digest FROM packages ORDER BY id").all();
-      return sha256Hex(JSON.stringify(entries));
-    }
-    const revision = db.prepare("SELECT epoch || ':' || generation AS revision FROM catalog_revision WHERE id = 1").get()?.revision;
-    if (typeof revision !== "string" || !/^[a-f0-9]{32}:[0-9]+$/.test(revision)) throw new Error("Invalid imported catalog revision");
-    return revision;
-  });
+  return readImportStore(path, transactionRevision);
 }
 
 /** Read revisions and fetch definitions on demand from a single SQLite snapshot. */
 export function visitImportedPackages(path: string, visit: (id: string, digest: string, load: () => string) => void): void {
-  readStore(path, db => {
+  readImportStore(path, db => {
     if (!hasSchema(db)) return;
     const lookup = db.prepare("SELECT CASE WHEN length(CAST(definition AS BLOB)) <= 8388608 THEN definition END AS definition FROM packages WHERE id = ?");
     for (const { id, digest } of db.prepare("SELECT id, digest FROM packages ORDER BY id").iterate()) {
@@ -106,10 +109,14 @@ export function visitImportedPackages(path: string, visit: (id: string, digest: 
 
 export type ImportWrite = { action: "insert" | "update"; id: string; data: string; digest: string } | { action: "delete"; id: string };
 
-/** Called under the registry writer lock. All members become visible at COMMIT. */
-export async function writeImportedPackages(path: string, writes: ImportWrite[], signal?: AbortSignal, beforeCommit?: () => Promise<void>): Promise<void> {
+export interface ImportTransactionOptions { expectedRevision: string; signal?: AbortSignal; beforeCommit?: () => Promise<void> }
+
+/** Compare the catalog the caller validated under the SQLite write reservation, before changing records or schema. */
+export async function writeImportTransaction<T>(path: string, { expectedRevision, signal, beforeCommit }: ImportTransactionOptions,
+  work: (db: DatabaseSync) => Promise<T>): Promise<T> {
   signal?.throwIfAborted();
   if (!importStoreStamp(path)) {
+    if (expectedRevision !== "empty") throw new DaemonRequestError(412, "Imported catalog was removed before the change");
     closeSync(openSync(path, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600));
   }
   const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
@@ -119,25 +126,13 @@ export async function writeImportedPackages(path: string, writes: ImportWrite[],
     db.exec("PRAGMA trusted_schema = OFF; PRAGMA synchronous = FULL");
     if (process.platform === "darwin") db.exec("PRAGMA fullfsync = ON");
     await retryRegistryBusy(() => db.exec("BEGIN IMMEDIATE"), signal);
+    if (transactionRevision(db) !== expectedRevision) throw new DaemonRequestError(412, "Imported catalog changed before the write transaction");
     if (!hasSchema(db)) {
       db.exec("CREATE TABLE packages (id TEXT PRIMARY KEY COLLATE NOCASE, digest TEXT NOT NULL, definition TEXT NOT NULL) WITHOUT ROWID");
       db.exec("PRAGMA application_id = " + applicationId + "; PRAGMA user_version = 1");
     }
     addRevisionTracking(db);
-    const insert = db.prepare("INSERT INTO packages (digest, definition, id) VALUES (?, ?, ?)");
-    const update = db.prepare("UPDATE packages SET digest = ?, definition = ? WHERE id = ?");
-    const remove = db.prepare("DELETE FROM packages WHERE id = ?");
-    let lastYield = performance.now();
-    for (const item of writes) {
-      if (performance.now() - lastYield >= 12) {
-        await yieldToLoop();
-        lastYield = performance.now();
-        signal?.throwIfAborted();
-      }
-      const result = item.action === "delete" ? remove.run(item.id) :
-        (item.action === "insert" ? insert : update).run(item.digest, item.data, item.id);
-      if (result.changes !== 1) throw new Error("Imported package changed before commit: " + item.id);
-    }
+    const result = await work(db);
     if (signal) await yieldToLoop();
     await retryRegistryBusy(async () => {
       if (beforeCommit) await beforeCommit();
@@ -146,5 +141,27 @@ export async function writeImportedPackages(path: string, writes: ImportWrite[],
       if (current.dev !== opened.dev || current.ino !== opened.ino || current.nlink !== 1n) throw new Error("Imported-package database was replaced during a change");
       db.exec("COMMIT");
     }, signal);
+    return result;
   } finally { db.close(); } // Closing an uncommitted transaction rolls back its entire batch.
+}
+
+export async function applyImportWrites(db: DatabaseSync, writes: ImportWrite[], signal?: AbortSignal): Promise<void> {
+  const insert = db.prepare("INSERT INTO packages (digest, definition, id) VALUES (?, ?, ?)");
+  const update = db.prepare("UPDATE packages SET digest = ?, definition = ? WHERE id = ?");
+  const remove = db.prepare("DELETE FROM packages WHERE id = ?");
+  let lastYield = performance.now();
+  for (const item of writes) {
+    if (performance.now() - lastYield >= 12) {
+      await yieldToLoop();
+      lastYield = performance.now();
+      signal?.throwIfAborted();
+    }
+    const row = item.action === "delete" ? remove.run(item.id) :
+      (item.action === "insert" ? insert : update).run(item.digest, item.data, item.id);
+    if (row.changes !== 1) throw new Error("Imported package changed before commit: " + item.id);
+  }
+}
+
+export function writeImportedPackages(path: string, writes: ImportWrite[], options: ImportTransactionOptions) {
+  return writeImportTransaction(path, options, db => applyImportWrites(db, writes, options.signal));
 }

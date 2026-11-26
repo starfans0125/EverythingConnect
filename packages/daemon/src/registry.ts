@@ -10,6 +10,8 @@ import { errorMessage, parseConnectPackage, sha256Hex, validateConnectPackage, v
 import { ZodError } from "zod";
 import { importedCatalogRevision, importStoreName, importStoreStamp, retryRegistryBusy, visitImportedPackages, writeImportedPackages, type ImportWrite } from "./registry-imports.js";
 import { sqliteBusy } from "./receipt-store.js";
+import { DaemonRequestError } from "./request-error.js";
+export { DaemonRequestError } from "./request-error.js";
 
 const require = createRequire(import.meta.url);
 
@@ -40,10 +42,6 @@ export interface QuarantinedPackage {
 export interface RegistryObservation { state: "ready" | "unavailable" | "unloaded"; snapshotAt?: string }
 export interface RegistryOptions extends StateOptions {
   validateSnapshot?: (packages: readonly ConnectPackage[]) => void;
-}
-
-export class DaemonRequestError extends Error {
-  constructor(readonly status: number, message: string) { super(message); }
 }
 
 export function hasCode(error: unknown, ...codes: string[]): boolean {
@@ -80,7 +78,7 @@ async function checkStateDirectory(dir: string, optional = false) {
 const fileStamp = (info: BigIntStats) => `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
 
 interface CatalogFile { name: string; info: BigIntStats; stamp: string }
-interface CatalogInventory { stamp: string; flatStamp: string; files: CatalogFile[]; importStamp?: string }
+interface CatalogInventory { stamp: string; flatStamp: string; files: CatalogFile[]; importStamp?: string; importRevision?: string }
 type ParsedFile = { stamp: string; imported?: true } & ({ pkg: ConnectPackage } | { reason: string });
 interface CatalogSnapshot { parsed: Map<string, ParsedFile>; packages: Map<string, ConnectPackage>; quarantined: Map<string, QuarantinedPackage> }
 class CatalogChangedDuringRead extends Error {}
@@ -178,6 +176,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
   private lastStamp?: string;
   private lastFlatStamp?: string;
   private lastImportStamp?: string;
+  private observedImportRevision = "empty";
 
   get catalogVersion(): number { return this.version; }
   get needsRefresh(): boolean { return this.failedObservation; }
@@ -417,7 +416,10 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     this.quarantined = quarantined;
     this.lastStamp = inventory?.stamp;
     this.lastFlatStamp = inventory?.flatStamp;
-    if (inventory) this.lastImportStamp = inventory.importStamp;
+    if (inventory) {
+      this.lastImportStamp = inventory.importStamp;
+      this.observedImportRevision = inventory.importRevision ?? "empty";
+    }
     this.loaded = true;
     this.failedObservation = false;
     this.snapshotAt = new Date().toISOString();
@@ -441,12 +443,15 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     const dir = await checkStateDirectory(this.packagesDir, true);
     if (!dir) return { stamp: "missing", flatStamp: "missing", files: [] };
     const entries = await readdir(this.packagesDir);
-    let importStamp: string | undefined;
+    let importStamp: string | undefined, importRevision: string | undefined;
     if (!flatOnly && entries.some(name => name === importStoreName || name.startsWith(importStoreName + "-"))) {
       const path = join(this.packagesDir, importStoreName);
       try {
         const physical = importStoreStamp(path);
-        if (physical) importStamp = physical + ":" + await retryRegistryBusy(() => importedCatalogRevision(path), signal);
+        if (physical) {
+          importRevision = await retryRegistryBusy(() => importedCatalogRevision(path), signal);
+          importStamp = physical + ":" + importRevision;
+        }
       } catch (error) {
         signal?.throwIfAborted();
         throw new DaemonRequestError(503, "Cannot inspect imported packages: " + errorMessage(error));
@@ -464,7 +469,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
       for (const entry of batch) { files.push(entry); parts.push(entry.name, entry.stamp); }
     }
     const flatStamp = parts.join("\0");
-    return { stamp: importStamp ? flatStamp + "\0imports\0" + importStamp : flatStamp, flatStamp, files, importStamp };
+    return { stamp: importStamp ? flatStamp + "\0imports\0" + importStamp : flatStamp, flatStamp, files, importStamp, importRevision };
   }
 
   private async read(force: boolean, verifyFile?: string, signal?: AbortSignal): Promise<void> {
@@ -570,7 +575,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     await checkStateDirectory(this.stateDir, true);
     await checkStateDirectory(this.packagesDir, true);
     if (this.parsedFiles.get(filename)?.imported) {
-      await writeImportedPackages(join(this.packagesDir, importStoreName), [{ action: "delete", id: filename.slice(0, -5) }]);
+      await writeImportedPackages(join(this.packagesDir, importStoreName), [{ action: "delete", id: filename.slice(0, -5) }], { expectedRevision: this.observedImportRevision });
     } else await unlink(join(this.packagesDir, filename)).catch(error => { if (!hasCode(error, "ENOENT")) throw error; });
   }
 
@@ -581,7 +586,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     await ensureStateDirectory(this.stateDir);
     await ensureStateDirectory(this.packagesDir);
     if (imported) {
-      await writeImportedPackages(join(this.packagesDir, importStoreName), [imported]);
+      await writeImportedPackages(join(this.packagesDir, importStoreName), [imported], { expectedRevision: this.observedImportRevision });
     } else {
       const temporary = join(this.packagesDir, "." + randomUUID() + ".tmp");
       const data = encodeRecord(pkg);
@@ -656,8 +661,10 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
           if (created.files.length || created.importStamp) throw changed();
           expected = created.flatStamp;
         }
-        await writeImportedPackages(join(this.packagesDir, importStoreName), writes, signal, async () => {
-          if ((await this.inventory(true, signal)).flatStamp !== expected) throw changed();
+        await writeImportedPackages(join(this.packagesDir, importStoreName), writes, {
+          expectedRevision: this.observedImportRevision, signal, beforeCommit: async () => {
+            if ((await this.inventory(true, signal)).flatStamp !== expected) throw changed();
+          },
         });
         this.installSnapshot(next);
       }
