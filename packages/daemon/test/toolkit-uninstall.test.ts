@@ -96,11 +96,36 @@ it("resolves the same live owner on legacy and indexed stores without migrating 
     const steps = db.prepare("EXPLAIN QUERY PLAN " + lookup).all(owner).map(row => String(row.detail));
     expect(steps).toEqual(expect.arrayContaining([
       expect.stringMatching(/toolkit_active_ids .*id>\? AND id<\?/),
+      expect.stringMatching(/toolkit_member_owners .*installation_id>\?/),
       expect.stringMatching(/toolkit_member_owners .*installation_id=\?/),
     ]));
     await r.uninstallToolkit(peers[1], { apply: true });
     expect((await r.uninstallToolkit(owner)).retained[0].requiredBy).toBe(peers[3]);
     await r.uninstallToolkit(peers[3], { apply: true });
+    expect((await r.uninstallToolkit(owner)).removed).toEqual(["common"]);
+  } finally { db.close(); }
+});
+
+it("finds an eligible peer beyond an interleaved run of archived claims and unrelated live installations", async ctx => {
+  const r = await registry(ctx), owner = await install(r, [pkg("common")]), unrelated = await install(r, [pkg("other")], "b");
+  const db = new DatabaseSync(join(r.packagesDir, ".ec-imports.sqlite"));
+  try {
+    const copy = db.prepare(`INSERT INTO toolkit_installations (id,root_id,revision,definitions,installed_at,status,package_count,added_count)
+      SELECT ?,root_id,?,definitions,installed_at,'active',1,0 FROM toolkit_installations WHERE id=?`);
+    const member = db.prepare(`INSERT INTO toolkit_members (installation_id,package_id,digest,added,origin_id)
+      SELECT ?,package_id,digest,0,origin_id FROM toolkit_members WHERE installation_id=?`);
+    const close = db.prepare("UPDATE toolkit_installations SET status='superseded' WHERE id=?");
+    let last = "";
+    db.exec("BEGIN IMMEDIATE");
+    for (let i = 1; i <= 65; i++) {
+      last = "00000000-0000-4000-8000-" + String(i).padStart(12, "0");
+      const shared = i % 2 === 1, seed = shared ? owner : unrelated;
+      copy.run(last, i.toString(16).padStart(64, "0"), seed); member.run(last, seed);
+      if (shared && i < 65) close.run(last);
+    }
+    db.exec("COMMIT");
+    expect((await r.uninstallToolkit(owner)).retained).toEqual([{ id: "common", reason: "shared", requiredBy: last }]);
+    close.run(last);
     expect((await r.uninstallToolkit(owner)).removed).toEqual(["common"]);
   } finally { db.close(); }
 });

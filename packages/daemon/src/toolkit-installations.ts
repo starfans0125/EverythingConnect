@@ -103,20 +103,34 @@ export function withdrawalHeader(db: DatabaseSync, id: string): { previous: Tool
   return { rootId: String(row.root_id), toolkitRevision: String(row.revision), definitions: String(row.definitions), packageCount: Number(row.package_count), addedCount: Number(row.added_count) };
 }
 
-// The ordered member index supplies the first/last possible peer without walking its archived receipts.
-const peerBoundary = (order: "ASC" | "DESC") => `(SELECT edge.installation_id FROM toolkit_members edge
-  WHERE edge.package_id=m.package_id AND edge.origin_id=m.origin_id AND edge.installation_id<>m.installation_id
-  ORDER BY edge.installation_id ${order} LIMIT 1)`;
+const nextMember = (seek: boolean) => `(SELECT peer.installation_id FROM toolkit_members peer
+  WHERE peer.package_id=m.package_id AND peer.origin_id=m.origin_id AND peer.installation_id<>m.installation_id
+    ${seek ? "AND peer.installation_id>=keys.live" : ""} ORDER BY peer.installation_id LIMIT 1)`;
+const nextLive = (seek: boolean) => `(SELECT other.id FROM toolkit_installations other
+  WHERE other.status='active' AND other.id<>m.installation_id ${seek ? "AND other.id>=keys.peer" : ""} ORDER BY other.id LIMIT 1)`;
+
+// Find the first common ID in two ordered indexes. Seek across gaps in either list.
+// For long interleaved runs, switch to a single ordered join instead of repeatedly seeking both trees.
+const firstLiveMember = `WITH RECURSIVE keys(peer,live,turn) AS (
+  SELECT ${nextMember(false)}, ${nextLive(false)}, 0
+  UNION ALL
+  SELECT CASE WHEN peer<live THEN ${nextMember(true)} ELSE peer END,
+         CASE WHEN live<peer THEN ${nextLive(true)} ELSE live END,turn+1
+  FROM keys WHERE peer<>live AND turn<8
+)
+SELECT CASE WHEN peer=live THEN peer WHEN turn=8 AND peer IS NOT NULL AND live IS NOT NULL THEN (
+  SELECT other.id FROM toolkit_installations other CROSS JOIN toolkit_members candidate
+  WHERE other.status='active' AND other.id<>m.installation_id AND other.id>=max(keys.peer,keys.live)
+    AND other.id<=(SELECT edge.installation_id FROM toolkit_members edge WHERE edge.package_id=m.package_id
+      AND edge.origin_id=m.origin_id AND edge.installation_id<>m.installation_id ORDER BY edge.installation_id DESC LIMIT 1)
+    AND candidate.package_id=m.package_id AND candidate.origin_id=m.origin_id AND candidate.installation_id=other.id
+  ORDER BY other.id LIMIT 1) END FROM keys WHERE peer=live OR peer IS NULL OR live IS NULL OR turn=8 LIMIT 1`;
 
 export function removalState(db: DatabaseSync, id: string): { previous: ToolkitRemoval } | { rootId: string; toolkitRevision: string; members: RemovalMember[] } {
   const header = withdrawalHeader(db, id);
   if ("previous" in header) return header;
   const members = db.prepare(`SELECT m.package_id AS id, m.digest, m.added, m.origin_id AS origin, o.installation_id AS currentOrigin,
-    CASE WHEN m.origin_id=o.installation_id THEN (
-      SELECT other.id FROM toolkit_installations other CROSS JOIN toolkit_members peer
-      WHERE other.status='active' AND other.id<>m.installation_id AND other.id BETWEEN ${peerBoundary("ASC")} AND ${peerBoundary("DESC")}
-        AND peer.package_id=m.package_id AND peer.origin_id=m.origin_id AND peer.installation_id=other.id
-      ORDER BY other.id LIMIT 1) END AS sharedWith
+    CASE WHEN m.origin_id=o.installation_id THEN (${firstLiveMember}) END AS sharedWith
     FROM toolkit_members m LEFT JOIN toolkit_origins o ON o.package_id=m.package_id WHERE m.installation_id=?
     ORDER BY m.package_id COLLATE BINARY`).all(id) as unknown as (RemovalMember & { added: number })[];
   if (!members.some(item => item.id === header.rootId) || members.length !== header.packageCount ||
