@@ -9,11 +9,11 @@ import type { DeconstructResult } from "@everything-connect/deconstructor";
 import type { ConnectPackage } from "@everything-connect/ir";
 import type { HubTemplate, HubTemplateId, LocalToolchainReport } from "@everything-connect/transpilers";
 import { api, json, message, route } from "./api.js";
-import type { LabShortcut } from "./DeconstructLabView.js";
 import type { PackageDialog } from "./PackageMatrixView.js";
 import { Badge, CopyButton, Disclosure, protocols, safetyLabels, safetyTone, sourceMeta } from "./ui.js";
 import type { Studio } from "./useStudio.js";
 
+export type ConnectShortcut = { kind: "git" | "mac"; nonce: number };
 type WizardStep = 1 | 2 | 3;
 type SourceMode = "auto" | "tools" | "hub" | "app" | "protocol";
 type AgentTarget = "antigravity" | "claudeDesktop" | "cursor" | "zed" | "cli" | "openapi";
@@ -124,7 +124,7 @@ export function ConnectHomeView({
   goPackages,
 }: {
   studio: Studio;
-  shortcut?: LabShortcut;
+  shortcut?: ConnectShortcut;
   openPackage: (dialog: PackageDialog) => void;
   play: (packageId: string, capabilityId: string) => void;
   openHostLinker: () => void;

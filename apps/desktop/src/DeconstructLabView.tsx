@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
+import { useEffect, useState, type DragEvent, type FormEvent } from "react";
 import { AppWindow, ArrowRight, AudioLines, Binary, FileCode2, FolderOpen, Layers3, LoaderCircle, Plug2, RefreshCw, ScanLine, Terminal, Upload } from "lucide-react";
 import type { ClientConfigs, DeconstructRequest, IngestRequest, RunningAppsResult } from "@everything-connect/daemon";
 import type { BinaryData, DeconstructResult } from "@everything-connect/deconstructor";
@@ -9,7 +9,6 @@ import { L4AutomationDetails } from "./Phase3PackageTools.js";
 import { Badge, CopyButton, EvidenceList, PageHead } from "./ui.js";
 import type { Studio } from "./useStudio.js";
 
-export type LabShortcut = { kind: "git" | "mac"; nonce: number };
 const layers = [
   { id: "L1-SYSTEM", label: "系统集成", detail: "Info.plist · URL Scheme · AppleScript", icon: Layers3, tone: "cyan" },
   { id: "L2-ELECTRON", label: "Electron 桥接", detail: "ASAR · AST / IPC · Bridge", icon: Binary, tone: "violet" },
@@ -29,7 +28,7 @@ function argv(value: string): string[] {
   return parsed;
 }
 
-export function DeconstructLabView({ studio, shortcut, inspect, embedded = false }: { studio: Studio; shortcut?: LabShortcut; inspect: (pkg: ConnectPackage) => void; embedded?: boolean }) {
+export function DeconstructLabView({ studio, inspect, embedded = false }: { studio: Studio; inspect: (pkg: ConnectPackage) => void; embedded?: boolean }) {
   const [path, setPath] = useState("");
   const [pid, setPid] = useState<number>();
   const [cdp, setCdp] = useState("");
@@ -55,7 +54,6 @@ export function DeconstructLabView({ studio, shortcut, inspect, embedded = false
   const [importing, setImporting] = useState(false);
   const [importError, setImportError] = useState("");
   const [imported, setImported] = useState<ConnectPackage>();
-  const handled = useRef(0);
   const progress = studio.probes.filter(event => event.id === job);
   const { running, reloadPackages } = studio;
 
@@ -95,18 +93,6 @@ export function DeconstructLabView({ studio, shortcut, inspect, embedded = false
     if (existing) setImported(existing);
     else void ingest({ kind: "cli", binary: "git", discoverSubcommands: false });
   }
-
-  useEffect(() => {
-    if (!shortcut || shortcut.nonce === handled.current || !studio.ready) return;
-    if (shortcut.kind === "git" && importing || shortcut.kind === "mac" && probing) return;
-    handled.current = shortcut.nonce;
-    if (shortcut.kind === "git") importGit();
-    else {
-      const app = running?.apps.find(item => item.bundleId === "com.apple.Notes" && item.bundlePath);
-      const target = app?.bundlePath ?? appPaths.notes;
-      setPath(target); setPid(app?.pid); setCdp(""); setSqlite(""); setPlist(""); void deconstruct(target, app?.pid);
-    }
-  }, [shortcut, running, importing, probing, studio.ready]);
 
   async function pick(openApi = false) {
     const fail = openApi ? setImportError : setProbeError;

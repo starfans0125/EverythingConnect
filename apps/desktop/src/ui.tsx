@@ -60,12 +60,14 @@ export function PageHead({ index, title, eyebrow, actions }: { index: string; ti
 }
 
 /** Collapsible secondary content; closed by default so each view only shows what is needed now. */
-export function Disclosure({ title, hint, icon: Icon, children, defaultOpen = false, plain = false, className = "" }: {
-  title: ReactNode; hint?: ReactNode; icon?: LucideIcon; children: ReactNode; defaultOpen?: boolean; plain?: boolean; className?: string;
+export function Disclosure({ title, hint, icon: Icon, children, defaultOpen = false, mountOnOpen = false, plain = false, className = "" }: {
+  title: ReactNode; hint?: ReactNode; icon?: LucideIcon; children: ReactNode; defaultOpen?: boolean; mountOnOpen?: boolean; plain?: boolean; className?: string;
 }) {
-  return <details className={`disclosure ${plain ? "plain" : ""} ${className}`} open={defaultOpen || undefined}>
+  const [opened, setOpened] = useState(defaultOpen);
+  return <details className={`disclosure ${plain ? "plain" : ""} ${className}`} open={defaultOpen || undefined}
+    onToggle={mountOnOpen ? event => { if (event.target === event.currentTarget && event.currentTarget.open) setOpened(true); } : undefined}>
     <summary>{Icon && <Icon size={15} />}<span>{title}</span>{hint && <small>{hint}</small>}<ChevronDown size={15} className="disclosure-chevron" /></summary>
-    <div className="disclosure-body">{children}</div>
+    <div className="disclosure-body">{(!mountOnOpen || opened) && children}</div>
   </details>;
 }
 

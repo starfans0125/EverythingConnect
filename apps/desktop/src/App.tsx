@@ -5,8 +5,8 @@ import {
 } from "lucide-react";
 import type { ConnectPackage } from "@everything-connect/ir";
 import { CommandMenu } from "./CommandMenu.js";
-import { ConnectHomeView } from "./ConnectHomeView.js";
-import { DeconstructLabView, type LabShortcut } from "./DeconstructLabView.js";
+import { ConnectHomeView, type ConnectShortcut } from "./ConnectHomeView.js";
+import { DeconstructLabView } from "./DeconstructLabView.js";
 import { MobiusMark } from "./MobiusMark.js";
 import { PackageMatrixView, PackageOverlay, useMatrixActions, type PackageDialog } from "./PackageMatrixView.js";
 import { HostLinker } from "./Phase3PackageTools.js";
@@ -49,10 +49,11 @@ export default function App() {
   const [theme, setTheme] = useTheme();
   const [commandOpen, setCommandOpen] = useState(false);
   const [tab, setTab] = useState<Tab>("connect");
+  const [visited, setVisited] = useState<ReadonlySet<Tab>>(() => new Set(["connect"]));
   const [dialog, setDialog] = useState<PackageDialog>();
   const [draft, setDraft] = useState<ConnectPackage>();
   const [selection, select] = useState<PlaySelection>();
-  const [shortcut, setShortcut] = useState<LabShortcut>();
+  const [shortcut, setShortcut] = useState<ConnectShortcut>();
   const nonce = useRef(0);
   const main = useRef<HTMLElement>(null);
   const viewed = dialog && (studio.packages.find(pkg => pkg.id === dialog.packageId) ?? (draft?.id === dialog.packageId ? draft : undefined));
@@ -70,13 +71,16 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  function navigate(next: Tab) { setTab(next); main.current?.scrollTo({ top: 0 }); }
+  function navigate(next: Tab) {
+    setVisited(previous => previous.has(next) ? previous : new Set([...previous, next]));
+    setTab(next); main.current?.scrollTo({ top: 0 });
+  }
   function open(value: PackageDialog) {
     setDraft(value.kind === "edit" ? studio.packages.find(pkg => pkg.id === value.packageId) : undefined);
     setDialog(value);
   }
   function inspect(pkg: ConnectPackage) { setDraft(pkg); setDialog({ packageId: pkg.id, kind: "inspect" }); }
-  function quick(kind: LabShortcut["kind"]) { setShortcut({ kind, nonce: ++nonce.current }); navigate("connect"); }
+  function quick(kind: ConnectShortcut["kind"]) { setShortcut({ kind, nonce: ++nonce.current }); navigate("connect"); }
   function play(packageId: string, capabilityId?: string) { setDialog(undefined); select({ packageId, capabilityId }); navigate("play"); }
 
   return (
@@ -172,7 +176,7 @@ export default function App() {
               />
             </div>
 
-            <div hidden={tab !== "packages"} className="view-enter">
+            {visited.has("packages") && <div hidden={tab !== "packages"} className="view-enter">
               <PackageMatrixView
                 studio={studio}
                 matrix={matrix}
@@ -181,9 +185,9 @@ export default function App() {
                 goLab={() => navigate("connect")}
                 importGit={() => quick("git")}
               />
-            </div>
+            </div>}
 
-            <div hidden={tab !== "play"} className="view-enter">
+            {visited.has("play") && <div hidden={tab !== "play"} className="view-enter">
               <PlaygroundAuditView
                 studio={studio}
                 selection={selection}
@@ -191,9 +195,9 @@ export default function App() {
                 goLab={() => navigate("connect")}
                 goMatrix={() => navigate("packages")}
               />
-            </div>
+            </div>}
 
-            <div hidden={tab !== "map"} className="view-enter">
+            {visited.has("map") && <div hidden={tab !== "map"} className="view-enter">
               <TopologyMeshView
                 studio={studio}
                 inspect={inspect}
@@ -204,13 +208,14 @@ export default function App() {
               />
               <Disclosure
                 className="advanced-lab-drawer"
+                mountOnOpen
                 icon={FlaskConical}
                 title="展开完整高阶拆解实验室"
                 hint="四级探测诊断 · CDP 实时流量录制 · 自举拆解 MCP · 专家工具"
               >
-                <DeconstructLabView studio={studio} shortcut={shortcut} inspect={inspect} embedded />
+                <DeconstructLabView studio={studio} inspect={inspect} embedded />
               </Disclosure>
-            </div>
+            </div>}
           </div>
         </main>
       </div>
