@@ -230,6 +230,49 @@ export async function invokeStandaloneCapability(
   }
 }
 
+async function withCliSignals(run: (signal: AbortSignal) => Promise<number>): Promise<number> {
+  const controller = new AbortController();
+  let signalExitCode: number | undefined;
+  const interrupt = () => { signalExitCode = 130; controller.abort(new Error("Interrupted by SIGINT")); };
+  const terminate = () => { signalExitCode = 143; controller.abort(new Error("Interrupted by SIGTERM")); };
+  process.once("SIGINT", interrupt).once("SIGTERM", terminate);
+  try {
+    const code = await run(controller.signal);
+    return signalExitCode ?? code;
+  } finally { process.off("SIGINT", interrupt).off("SIGTERM", terminate); }
+}
+
+function printInvocation(value: unknown): Promise<void> {
+  const text = JSON.stringify(value, null, 2) + "\n";
+  return new Promise((done, fail) => process.stdout.write(text, error => error ? fail(error) : done()));
+}
+
+export async function runStandaloneInvocation(location: URL, argv: readonly string[]): Promise<number> {
+  try {
+    if (argv.includes("--check")) {
+      await printInvocation(await checkStandaloneIntegrity(location));
+      return 0;
+    }
+    if (!argv.length || argv.some(arg => ["--list", "--help", "-h"].includes(arg))) {
+      await printInvocation({ ok: true, capabilities: await listStandaloneCapabilities(location) });
+      return 0;
+    }
+    const positional = argv.filter(arg => arg !== "--dry-run" && arg !== "--json");
+    const unknown = positional.find(arg => arg.startsWith("-"));
+    if (unknown) throw new Error("Unknown invocation option: " + unknown);
+    if (!positional.length || positional.length > 2) throw new Error("Usage: invoke.mjs <capabilityId> [jsonObject] [--dry-run]");
+    const args = parseJsonObject(positional[1] ?? "{}");
+    return await withCliSignals(async signal => {
+      const result = await invokeStandaloneCapability(location, positional[0], args, { dryRun: argv.includes("--dry-run"), signal });
+      await printInvocation(result);
+      return result.ok ? 0 : 1;
+    });
+  } catch (error) {
+    await printInvocation({ ok: false, error: errorMessage(error) });
+    return 2;
+  }
+}
+
 function usage(pkg: ConnectPackage, capability?: string): string {
   const match = pkg.capabilities.find(cap => cap.id === capability);
   return [
@@ -296,24 +339,17 @@ export async function runStandaloneCli(location: URL, argv: readonly string[]): 
     const args: Inputs = options.inputJson === undefined ? parseFlagArguments(options.flags, capability.inputSchema) :
       parseJsonObject(options.inputJson);
     const dispatcher = new DriverDispatcher();
-    const controller = new AbortController();
-    let signalExitCode: number | undefined;
-    const interrupt = () => { signalExitCode = 130; controller.abort(new Error("Interrupted by SIGINT")); };
-    const terminate = () => { signalExitCode = 143; controller.abort(new Error("Interrupted by SIGTERM")); };
-    process.once("SIGINT", interrupt).once("SIGTERM", terminate);
     try {
-      const result = await dispatcher.executeCapability(pkg, capability.id, args,
-        { ...context, dryRun: options.dryRun, signal: controller.signal });
-      if (options.json) process.stdout.write(JSON.stringify(result, null, 2) + "\n");
-      else if (result.ok) {
-        const text = typeof result.output === "string" ? result.output : JSON.stringify(result.output ?? null, null, 2);
-        process.stdout.write(text.endsWith("\n") ? text : text + "\n");
-      } else process.stderr.write((result.error ?? "Capability failed") + "\n");
-      return signalExitCode ?? (result.ok ? 0 : 1);
-    } finally {
-      process.off("SIGINT", interrupt).off("SIGTERM", terminate);
-      await dispatcher.close();
-    }
+      return await withCliSignals(async signal => {
+        const result = await dispatcher.executeCapability(pkg, capability.id, args, { ...context, dryRun: options.dryRun, signal });
+        if (options.json) await printInvocation(result);
+        else if (result.ok) {
+          const text = typeof result.output === "string" ? result.output : JSON.stringify(result.output ?? null, null, 2);
+          process.stdout.write(text.endsWith("\n") ? text : text + "\n");
+        } else process.stderr.write((result.error ?? "Capability failed") + "\n");
+        return result.ok ? 0 : 1;
+      });
+    } finally { await dispatcher.close(); }
   } catch (error) {
     if (jsonMode) {
       process.stdout.write(JSON.stringify({ ok: false, error: errorMessage(error) }, null, 2) + "\n");
