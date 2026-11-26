@@ -129,6 +129,8 @@ OpenAPI 监听地址和规范 URL 由启动命令输出；`GET /openapi.json` �
 
 要保留冲突现场，可以运行 `ec recover-toolkit <原目录> --to <另一个目录> --json`。该命令从通过校验的暂存文件或已发布工具包生成独立副本，仅复制清单列出的内容。新位置也会经过完整性校验。
 
+原地发布保留独立的暂存原件。进程中断后，编辑目标目录中已经出现的文件，仍可用 `--to` 从原件恢复到其他位置。旧版暂存数据按原格式读取，已损坏的源文件会报告校验失败。
+
 `ec check-package <目录> --json` 会核对清单中的文件摘要与权限、已启用协议的入口，以及跨包流水线的依赖。检查期间文件发生变动时会返回错误，等待复制或编辑结束后可再次校验。
 
 移动工具包后，可在新目录执行 `node scripts/invoke.mjs --client-config mcp` 或 `--client-config acp`，得到可直接交给宿主的配置。已安装 EverythingConnect 的机器也可用 `ec toolkit-config <目录> --protocol mcp`。输出使用当前工具包的绝对路径和当前 Node 运行时。

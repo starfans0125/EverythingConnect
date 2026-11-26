@@ -130,7 +130,7 @@ it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("can use a w
   } finally { await chmod(parent, 0o700); }
 });
 
-it.for(["link", "copy"])("resumes an interrupted in-place %s without replacing the destination", async (method, ctx) => {
+it.for(["link", "copy", "legacy-copy"])("resumes an interrupted in-place %s without replacing the destination", async (method, ctx) => {
   const root = await scratch(ctx);
   const outDir = join(root, "interrupted");
   await mkdir(outDir);
@@ -160,12 +160,28 @@ it.for(["link", "copy"])("resumes an interrupted in-place %s without replacing t
     syncBuiltinESMExports();
     const { exportStandalonePackage } = await import(process.argv[1]);
     await exportStandalonePackage(JSON.parse(process.argv[2]), { outDir, target: 'cli' });
-  `, codegen, JSON.stringify(pkg), outDir, method])).rejects.toMatchObject(
+  `, codegen, JSON.stringify(pkg), outDir, method === "legacy-copy" ? "copy" : method])).rejects.toMatchObject(
     method === "link" && process.platform !== "win32" ? { signal: "SIGKILL" } : { code: 75 });
   await expect(stat(join(outDir, "connect.ir.json"))).rejects.toMatchObject({ code: "ENOENT" });
-  if (method === "copy") expect((await stat(join(outDir, "src/runtime.mjs"))).size).toBe(1024);
+  if (method !== "link") expect((await stat(join(outDir, "src/runtime.mjs"))).size).toBe(1024);
+  if (method === "legacy-copy") {
+    const path = join(outDir, ".ec-toolkit-pending", ".ec-publication.json");
+    const { root, signature } = JSON.parse(await readFile(path, "utf8"));
+    await writeFile(path, JSON.stringify({ format: "ec-toolkit-publication/1", root, signature }));
+  }
   await expect(exportStandalonePackage({ ...pkg, name: "Changed" }, { outDir, target: "cli" })).rejects.toThrow(/different contents/);
   if (method === "link") {
+    const partial = join(outDir, "src/runtime.mjs"), staged = join(outDir, ".ec-toolkit-pending/src/runtime.mjs");
+    const originalBytes = await readFile(staged);
+    await writeFile(partial, "local edit");
+    expect((await stat(staged)).size).toBe(originalBytes.length);
+    const copy = join(root, "separate");
+    const cli = fileURLToPath(new URL("../../../apps/cli/dist/index.js", import.meta.url));
+    await expect(run(process.execPath, [cli, "recover-toolkit", outDir])).rejects.toMatchObject({ stderr: expect.stringContaining("preserved file") });
+    await run(process.execPath, [cli, "recover-toolkit", outDir, "--to", copy]);
+    expect(await readFile(partial, "utf8")).toBe("local edit");
+    expect((await readFile(join(copy, "src/runtime.mjs"))).equals(originalBytes)).toBe(true);
+    await writeFile(partial, originalBytes);
     await run(process.execPath, ["--input-type=module", "-e", `
       import fs from 'node:fs/promises';
       import { syncBuiltinESMExports } from 'node:module';
