@@ -51,8 +51,8 @@ export const runBuiltinTool = (body: RunBuiltinToolRequest, signal?: AbortSignal
   api<unknown>("tools/run", { method: "POST", body, signal });
 export const synthesizeCdpTraffic = (body: CdpPreviewRequest, signal?: AbortSignal) =>
   api<CdpTrafficPreview>("cdp/synthesize", { method: "POST", body, signal });
-export const updatePackage = (id: string, body: unknown) =>
-  api<ConnectPackage>(route("packages", id), { method: "PUT", body });
+export const updatePackage = (id: string, body: unknown, expectedRevision: string) =>
+  api<ConnectPackage>(route("packages", id) + "?expectedRevision=" + encodeURIComponent(expectedRevision), { method: "PUT", body });
 export const doctor = () => api<DoctorReport>("doctor");
 export const doctorPackage = (id: string) => api<PackageHealthReport>(route("doctor", id));
 export const verify = (liveReadOnly?: boolean) => api<VerifyReport>("verify", { method: "POST", body: { liveReadOnly } });
@@ -62,8 +62,8 @@ export const planHostLinks = (body: HostLinksRequest) =>
   api<HostProjectLinkPlan>("host-links/plan", { method: "POST", body });
 export const applyHostLinks = (body: ApplyHostLinksRequest) =>
   api<HostProjectLinkResult>("host-links/apply", { method: "POST", body });
-export async function hostPlanDigest(plan: HostProjectLinkPlan): Promise<string> {
-  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(plan)));
+export async function jsonDigest(value: unknown): Promise<string> {
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(value)));
   return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
 }
 export function getAudit(filter: AuditFilter = {}) {

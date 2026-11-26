@@ -71,7 +71,10 @@ export default function App() {
   }, []);
 
   function navigate(next: Tab) { setTab(next); main.current?.scrollTo({ top: 0 }); }
-  function open(value: PackageDialog) { setDraft(undefined); setDialog(value); }
+  function open(value: PackageDialog) {
+    setDraft(value.kind === "edit" ? studio.packages.find(pkg => pkg.id === value.packageId) : undefined);
+    setDialog(value);
+  }
   function inspect(pkg: ConnectPackage) { setDraft(pkg); setDialog({ packageId: pkg.id, kind: "inspect" }); }
   function quick(kind: LabShortcut["kind"]) { setShortcut({ kind, nonce: ++nonce.current }); navigate("connect"); }
   function play(packageId: string, capabilityId?: string) { setDialog(undefined); select({ packageId, capabilityId }); navigate("play"); }

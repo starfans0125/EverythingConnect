@@ -79,8 +79,8 @@ export function useStudio() {
     await Promise.all([reloadPackages(), reloadHealth()]);
     return pkg;
   }, [reloadPackages, reloadHealth]);
-  const savePackage = useCallback(async (id: string, value: unknown) => {
-    const pkg = await updatePackage(id, value);
+  const savePackage = useCallback(async (id: string, value: unknown, expectedRevision: string) => {
+    const pkg = await updatePackage(id, value, expectedRevision);
     await reloadPackages();
     return pkg;
   }, [reloadPackages]);

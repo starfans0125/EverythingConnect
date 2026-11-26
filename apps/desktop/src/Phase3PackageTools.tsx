@@ -5,7 +5,7 @@ import type { BinaryData, PackageHealthReport } from "@everything-connect/decons
 import type { Binding, Capability, ConnectPackage, SafetyLevel } from "@everything-connect/ir";
 import { parseStructuredDocument, stringifyStructuredDocument } from "@everything-connect/ir/document";
 import type { HostProjectLinkPlan, HostProjectLinkResult, HostProjectTarget } from "@everything-connect/transpilers";
-import { applyHostLinks, hostPlanDigest, json, message, planHostLinks } from "./api.js";
+import { api, ApiError, applyHostLinks, json, jsonDigest, message, planHostLinks, route } from "./api.js";
 import { Badge, CopyButton, DialogSurface, HealthBadge, VerifyBadge, time } from "./ui.js";
 
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
@@ -152,10 +152,13 @@ function PipelineComposer({ packageId, targets, allPackages, insert, close }: {
 
 export function IrEditor({ pkg, allPackages, save, close }: {
   pkg: ConnectPackage; allPackages: readonly ConnectPackage[];
-  save: (id: string, body: unknown) => Promise<ConnectPackage>; close: () => void;
+  save: (id: string, body: unknown, expectedRevision: string) => Promise<ConnectPackage>; close: () => void;
 }) {
   const [format, setFormat] = useState<Format>("json");
   const [source, setSource] = useState(() => stringifyStructuredDocument(pkg, "json"));
+  const [base, setBase] = useState(pkg);
+  const [conflict, setConflict] = useState<"changed" | "missing">();
+  const [retainedDrafts, setRetainedDrafts] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
   const [saved, setSaved] = useState(false);
@@ -176,18 +179,34 @@ export function IrEditor({ pkg, allPackages, save, close }: {
     } catch (error) { setProblem(message(error)); }
   }
   async function submit(event: FormEvent) {
-    event.preventDefault(); setProblem(""); setSaved(false); setBusy(true);
+    event.preventDefault();
+    if (busy || conflict) return;
+    setProblem(""); setSaved(false); setBusy(true);
     try {
       const value = parseSource(source, format);
       if (!isRecord(value)) throw new Error("ConnectIR 必须是一个对象。");
-      const updated = await save(pkg.id, format === "yaml" ? source : value);
-      setSource(stringifyStructuredDocument(updated, format)); setSaved(true);
-    } catch (error) { setProblem(`校验或更新失败：${message(error)}`); }
+      const updated = await save(base.id, format === "yaml" ? source : value, await jsonDigest(base));
+      setBase(updated); setSource(stringifyStructuredDocument(updated, format)); setSaved(true);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 412) setConflict("changed");
+      else setProblem(`校验或更新失败：${message(error)}`);
+    }
     finally { setBusy(false); }
+  }
+  async function loadLatest() {
+    setBusy(true); setProblem("");
+    try {
+      const latest = await api<ConnectPackage>(route("packages", base.id));
+      setRetainedDrafts(drafts => drafts.includes(source) ? drafts : [...drafts, source]);
+      setBase(latest); setSource(stringifyStructuredDocument(latest, format)); setConflict(undefined);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) setConflict("missing");
+      else setProblem(message(error));
+    } finally { setBusy(false); }
   }
   return <DialogSurface title="在线精修 ConnectIR" close={() => { if (!busy) close(); }} drawer>
     <div className="form phase3-editor">
-      <div className="row spread wrap"><code className="muted break-text">{pkg.id} · v{pkg.version}</code>
+      <div className="row spread wrap"><code className="muted break-text">{base.id} · v{base.version}</code>
         <div className="segments" aria-label="源码格式">{(["json", "yaml"] as const).map(next => <button type="button" key={next}
           disabled={busy || !!composer} aria-pressed={next === format} className={next === format ? "selected" : ""}
           onClick={() => switchFormat(next)}>{next.toUpperCase()}</button>)}</div></div>
@@ -201,9 +220,18 @@ export function IrEditor({ pkg, allPackages, save, close }: {
             onChange={event => { setSource(event.target.value); setProblem(""); setSaved(false); }} />
         </label>
         {problem && <p className="error phase3-error" role="alert">{problem}</p>}
+        {conflict && <div className="form">
+          <p className="error phase3-error" role="alert">{conflict === "missing" ? "连接包已移除，可复制当前草稿。" : "连接包已有其他变更。请载入最新版本后合并草稿。"}</p>
+          <div className="row wrap"><button className="button" type="button" disabled={busy || !!composer} onClick={() => void loadLatest()}>{busy ? "正在载入最新版本" : "保留草稿并载入最新版本"}</button>
+            <CopyButton value={source} label="复制当前草稿" /></div>
+        </div>}
+        {retainedDrafts.length > 0 && <details className="details">
+          <summary>本窗口保留的草稿（{retainedDrafts.length}）</summary>
+          {retainedDrafts.map((text, index) => <div key={index}><CopyButton value={text} label={retainedDrafts.length === 1 ? "复制草稿" : `复制草稿 ${index + 1}`} /><pre>{text}</pre></div>)}
+        </details>}
         {saved && <p role="status" className="row check-ok"><Check size={16} />已热更新</p>}
         <div className="row wrap"><button className="button" type="button" disabled={busy || !!composer} onClick={startComposer}><Workflow size={16} />添加流水线</button>
-          <button className="button primary" disabled={busy || !!composer || !source.trim()}>{busy ? <LoaderCircle size={16} className="spin" /> : <Save size={16} />}{busy ? "正在更新" : "校验并热更新"}</button></div>
+          <button className="button primary" disabled={busy || !!composer || !!conflict || !source.trim()}>{busy && !conflict ? <LoaderCircle size={16} className="spin" /> : <Save size={16} />}{busy && !conflict ? "正在更新" : "校验并热更新"}</button></div>
       </form>
     </div>
   </DialogSurface>;
@@ -240,7 +268,7 @@ export function HostLinker({ packages, close }: { packages: ConnectPackage[]; cl
     const request = { targetDir: directory.trim(), targets, ...(packageId && { packageIds: [packageId] }) };
     try {
       const plan = await planHostLinks(request);
-      setPreview({ plan, request, digest: await hostPlanDigest(plan) });
+      setPreview({ plan, request, digest: await jsonDigest(plan) });
     } catch (error) { setProblem(message(error)); }
     finally { setBusy(undefined); }
   }
