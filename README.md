@@ -105,6 +105,8 @@ OpenAPI 监听地址和规范 URL 由启动命令输出；`GET /openapi.json` �
 
 提交响应和状态响应中的 `Retry-After` 可以延长下次查询前的等待时间。状态 GET 遇到限流、服务端错误或连接中断时，最多连续重试两次，整个调用沿用原来的截止时间。
 
+若服务用响应头返回查询地址，可在 HTTP 绑定的 `job` 中配置 `"statusUrlHeader": "Location"`，也支持 `Operation-Location` 等自定义头。相对地址基于最终提交响应的 URL 解析，查询地址须与该响应同源。任务编号可以来自 JSON 的 `handlePointer` 或专门的响应头，例如 `"handleHeader": "Operation-Id"`。回执保存配置的任务编号。
+
 `hub install` 和 `cdp-capture` 需要运行中的守护进程。模板安装不会覆盖同 ID 的连接包；可用 `--id` 安装另一个实例。新安装默认仅开放 CLI，其他协议可在 Studio 矩阵中分别启用。
 
 `ec link` 的目标必须是已存在的项目目录。它生成 `.mcp.json`、`.cursor/mcp.json`、`.zed/settings.json` 和 `skills/<id>/SKILL.md`；合并保留无关配置，替换已有托管内容需显式加 `--overwrite`。

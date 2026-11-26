@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, type TestContext } from "vitest";
 import { DriverDispatcher } from "../dist/index.js";
-import { validateConnectPackage } from "@everything-connect/ir";
+import { HttpJobPollingSchema, validateConnectPackage } from "@everything-connect/ir";
 
 async function listener(ctx: TestContext, handle: RequestListener) {
   const server = createServer(handle);
@@ -26,6 +26,80 @@ function job(origin: string, status = origin, pollMethod: "GET" | "POST" = "GET"
         job: { method: pollMethod, statusUrlTemplate: status + "/status/{{handle}}", statePointer: "/state", handlePointer: "/id",
           terminalStates: ["done"], resultPointer: "/result", pollIntervalMs: 20, maxPolls: 8 } } }] });
 }
+
+function headerJob(origin: string, config: Record<string, unknown> = {}) {
+  const base = job(origin), cap = base.capabilities[0];
+  return validateConnectPackage({ ...base, capabilities: [{ ...cap, binding: { ...cap.binding, followRedirects: "same-origin",
+    job: { statusUrlHeader: "Operation-Location", handleHeader: "Operation-Id", statePointer: "/state", terminalStates: ["done"],
+      resultPointer: "/result", pollIntervalMs: 20, ...config } } }] });
+}
+
+it("uses an accepted job's response headers before the body ends, relative to the final submission URL", async ctx => {
+  let accepted = 0;
+  const handles: (string | number)[] = [], queries: string[] = [];
+  const origin = await listener(ctx, (req, res) => {
+    if (req.url === "/submit") { res.writeHead(307, { Location: "/v2/start" }).end(); return; }
+    if (req.url === "/v2/start") {
+      accepted++; res.writeHead(202, { "Operation-Location": "status/7?watch=fixture", "Operation-Id": "id-7" }).flushHeaders();
+      return;
+    }
+    queries.push(req.method + " " + req.url);
+    res.end(JSON.stringify({ state: "done", result: handles.length === 1 && req.headers.authorization === "Fixture marker" }));
+  });
+  const driver = new DriverDispatcher();
+  try {
+    const pkg = headerJob(origin);
+    expect(await driver.executeCapability(pkg, "start", {}, { dryRun: true })).toMatchObject({ output: { asyncJobStatusHeader: "Operation-Location" } });
+    const result = await driver.executeCapability(pkg, "start", {}, { timeoutMs: 2500, onJobAccepted: job => handles.push(job.handle) });
+    expect(result).toMatchObject({ ok: true, output: true, jobs: [{ packageId: "jobs", capabilityId: "start", steps: [], handle: "id-7" }] });
+    expect(JSON.stringify(result.jobs)).not.toContain("watch=");
+    expect([accepted, handles, queries]).toEqual([1, ["id-7"], ["GET /v2/status/7?watch=fixture"]]);
+  } finally { await driver.close(); }
+});
+
+it("retains a header job ID when the configured monitor is missing or on a different origin", async ctx => {
+  let unexpected = 0, sets = 0;
+  const other = await listener(ctx, (_, res) => { unexpected++; res.end(); });
+  const origin = await listener(ctx, (req, res) => {
+    if (req.url !== "/submit") unexpected++;
+    res.writeHead(202, { "Operation-Id": "job", ...(sets++ === 0 ? { "Operation-Location": other + "/status" } : {}) }).end();
+  });
+  const driver = new DriverDispatcher();
+  try {
+    for (const error of [/responding HTTP origin/, /Missing job status/]) {
+      expect(await driver.executeCapability(headerJob(origin), "start")).toMatchObject({ ok: false, errorKind: "job_unknown",
+        jobHandle: "job", error: expect.stringMatching(error), jobs: [{ handle: "job" }] });
+    }
+    expect([sets, unexpected]).toEqual([2, 0]);
+  } finally { await driver.close(); }
+});
+
+it("validates a single monitor and a single persistable handle source", () => {
+  const base = { statePointer: "/state", terminalStates: ["done"] };
+  for (const fields of [{}, { statusUrlTemplate: "x", statusUrlHeader: "Location" },
+    { statusUrlHeader: "Location", handlePointer: "/id", handleHeader: "Job-Id" },
+    { statusUrlHeader: "Operation-Location", handleHeader: "operation-location" },
+    { statusUrlHeader: "Location", handleHeader: "Set-Cookie" }, { statusUrlHeader: "bad header" }]) {
+    expect(HttpJobPollingSchema.safeParse({ ...base, ...fields }).success).toBe(false);
+  }
+});
+
+it("records a header job ID even if the submission body disconnects", async ctx => {
+  let closeBody!: () => void, requests = 0;
+  const origin = await listener(ctx, (req, res) => {
+    requests++;
+    res.writeHead(202, { "Operation-Id": "accepted-id" }).write("{");
+    closeBody = () => res.destroy();
+  });
+  const driver = new DriverDispatcher();
+  try {
+    const pkg = headerJob(origin, { statusUrlHeader: undefined, statusUrlTemplate: origin + "/status/{{handle}}" });
+    expect(await driver.executeCapability(pkg, "start", {}, { onJobAccepted: () => closeBody() })).toMatchObject({
+      ok: false, errorKind: "job_unknown", jobHandle: "accepted-id", jobs: [{ handle: "accepted-id" }],
+    });
+    expect(requests).toBe(1);
+  } finally { await driver.close(); }
+});
 
 it("honors Retry-After on submission and recovers from throttled status GETs", async ctx => {
   let submitted = 0, firstPoll = 0, submissions = 0, polls = 0;

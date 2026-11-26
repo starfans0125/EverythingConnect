@@ -41,10 +41,13 @@ export const ResponseProjectionSchema = z.strictObject({
 });
 export type ResponseProjection = z.infer<typeof ResponseProjectionSchema>;
 
+const httpHeaderName = text.max(128).regex(/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/);
 export const HttpJobPollingSchema = z.strictObject({
-  statusUrlTemplate: text.max(2048),
+  statusUrlTemplate: text.max(2048).optional(),
+  statusUrlHeader: httpHeaderName.optional(),
   method: z.enum(["GET", "POST"]).optional(),
   handlePointer: jsonPointerSchema.optional(),
+  handleHeader: httpHeaderName.optional(),
   statePointer: jsonPointerSchema,
   terminalStates: z.array(text.max(128)).min(1).max(16),
   failureStates: z.array(text.max(128)).max(16).optional(),
@@ -52,6 +55,17 @@ export const HttpJobPollingSchema = z.strictObject({
   errorPointer: jsonPointerSchema.optional(),
   pollIntervalMs: z.number().int().min(20).max(30_000).optional(),
   maxPolls: z.number().int().min(1).max(600).optional(),
+}).superRefine((job, ctx) => {
+  if ((job.statusUrlTemplate === undefined) === (job.statusUrlHeader === undefined)) {
+    ctx.addIssue({ code: "custom", message: "Choose exactly one of statusUrlTemplate and statusUrlHeader" });
+  }
+  if (job.handleHeader !== undefined && job.handlePointer !== undefined) {
+    ctx.addIssue({ code: "custom", message: "Choose one source for the async job handle" });
+  }
+  if (job.handleHeader && (job.handleHeader.toLowerCase() === job.statusUrlHeader?.toLowerCase() ||
+      /^(?:set-cookie|cookie|(?:proxy-)?authorization|www-authenticate|proxy-authenticate|location)$/i.test(job.handleHeader))) {
+    ctx.addIssue({ code: "custom", path: ["handleHeader"], message: "Use a separate job ID header suitable for storage in a receipt" });
+  }
 });
 export type HttpJobPolling = z.infer<typeof HttpJobPollingSchema>;
 

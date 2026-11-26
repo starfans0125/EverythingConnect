@@ -190,17 +190,54 @@ function jobPollDelay(headers: Headers, intervalMs: number): number {
   return Number.isNaN(ms) ? intervalMs : Math.max(intervalMs, Math.min(2_147_483_647, ms));
 }
 
+function jobStatusUrl(job: HttpJobPolling, params: Inputs, response: Response): URL {
+  if (job.statusUrlTemplate) return urlFor(job.statusUrlTemplate, params, ["http:", "https:"]);
+  const location = job.statusUrlHeader && response.headers.get(job.statusUrlHeader);
+  if (!location) throw new Error("Missing job status URL response header");
+  const source = new URL(response.url);
+  const url = new URL(location, source);
+  if (!["http:", "https:"].includes(url.protocol) || url.origin !== source.origin || url.username || url.password) {
+    throw new Error("Job status URL response header must reference the responding HTTP origin");
+  }
+  return url;
+}
+
+const usableJobHandle = (value: unknown) => value !== undefined && value !== null &&
+  !(typeof value === "string" && (!value.trim() || value === "." || value === ".."));
+
 async function pollHttpJob(
-  initialJson: unknown,
-  input: Inputs,
-  submissionOrigin: string,
-  baseHeaders: Headers,
-  response: Response,
+  response: Response, request: ReturnType<typeof prepareHttp>, input: Inputs,
   followMode: Binding<"http">["followRedirects"],
   job: HttpJobPolling,
   signal: AbortSignal,
   onAccepted?: (handle: string | number) => void,
 ): Promise<DriverOutcome> {
+  let handle: unknown = job.handleHeader ? response.headers.get(job.handleHeader) ?? undefined : undefined;
+  let lastPayload: unknown = null;
+  const unknown = (error: string, rawText?: string): DriverOutcome => ({
+    ok: false, output: lastPayload, errorKind: "job_unknown", error,
+    ...(usableJobHandle(handle) && (typeof handle === "string" || typeof handle === "number") ? { jobHandle: handle } : {}),
+    ...(rawText !== undefined ? { rawText } : {}),
+  });
+  if (typeof handle === "string" && usableJobHandle(handle)) {
+    try { onAccepted?.(handle); }
+    catch (error) {
+      await response.body?.cancel().catch(() => undefined);
+      return unknown("Could not record accepted job: " + errorMessage(error));
+    }
+  }
+  // A header-only 202 can keep its body open indefinitely. The monitor is already available.
+  let initialJson: unknown = null;
+  if (response.status === 202 && job.statusUrlHeader && response.headers.has(job.statusUrlHeader) && job.handlePointer === undefined &&
+      (!job.handleHeader || usableJobHandle(handle))) {
+    await response.body?.cancel().catch(() => undefined);
+  } else {
+    try {
+      const rawText = await responseText(response);
+      initialJson = rawText ? parseOutput(rawText) : null;
+    } catch (error) { return unknown("Could not read accepted job response: " + errorMessage(error)); }
+  }
+  lastPayload = initialJson;
   const initialCheck = classifyJobStatus(initialJson, job);
   if (initialCheck.state === "terminal") {
     return { ok: true, output: initialCheck.output, rawText: JSON.stringify(initialCheck.output) };
@@ -209,17 +246,9 @@ async function pollHttpJob(
     return { ok: false, output: initialJson, errorKind: "job_failed", error: initialCheck.error };
   }
 
-  const handle = job.handlePointer !== undefined ? selectPointer(initialJson, job.handlePointer) : undefined;
-  const usableHandle = handle !== undefined && handle !== null
-    && !(typeof handle === "string" && (!handle.trim() || handle === "." || handle === ".."));
-  let lastPayload: unknown = initialJson;
-  const unknown = (error: string, rawText?: string): DriverOutcome => ({
-    ok: false, output: lastPayload, errorKind: "job_unknown", error,
-    ...(usableHandle && (typeof handle === "string" || typeof handle === "number") ? { jobHandle: handle } : {}),
-    ...(rawText !== undefined ? { rawText } : {}),
-  });
-  if (job.handlePointer !== undefined && !usableHandle) return unknown("Accepted job response did not contain a usable job handle");
-  if (typeof handle === "number" || typeof handle === "string") {
+  if (job.handlePointer !== undefined) handle = selectPointer(initialJson, job.handlePointer);
+  if ((job.handleHeader || job.handlePointer !== undefined) && !usableJobHandle(handle)) return unknown("Accepted job response did not contain a usable job handle");
+  if (job.handlePointer !== undefined && (typeof handle === "number" || typeof handle === "string")) {
     try { onAccepted?.(handle); }
     catch (error) { return unknown("Could not record accepted job: " + errorMessage(error)); }
   }
@@ -229,12 +258,12 @@ async function pollHttpJob(
     ...(initialJson && typeof initialJson === "object" && !Array.isArray(initialJson) ? { response: initialJson } : {}),
   };
   let pollUrl: URL;
-  try { pollUrl = urlFor(job.statusUrlTemplate, pollParams, ["http:", "https:"]); }
+  try { pollUrl = jobStatusUrl(job, pollParams, response); }
   catch (error) { return unknown("Cannot resolve the accepted job's status URL: " + errorMessage(error)); }
   const pollMethod = job.method ?? "GET";
   const pollHeaders = new Headers();
-  const auth = baseHeaders.get("authorization");
-  if (auth && pollUrl.origin === submissionOrigin) pollHeaders.set("authorization", auth);
+  const auth = request.headers.get("authorization");
+  if (auth && pollUrl.origin === request.url.origin) pollHeaders.set("authorization", auth);
   pollHeaders.set("accept", "application/json");
 
   const maxPolls = job.maxPolls ?? 60;
@@ -337,23 +366,17 @@ export class HttpWsDriver {
         output: {
           method: request.method,
           url: request.url.origin + request.url.pathname,
-          ...(binding.job ? { asyncJobStatusUrl: binding.job.statusUrlTemplate } : {}),
+          ...(binding.job?.statusUrlTemplate && { asyncJobStatusUrl: binding.job.statusUrlTemplate }),
+          ...(binding.job?.statusUrlHeader && { asyncJobStatusHeader: binding.job.statusUrlHeader }),
         },
       };
       const sig = deadline(ctx);
       const response = await fetchControlled(request.url, request, binding.followRedirects, sig);
-      let rawText: string;
-      try { rawText = await responseText(response); }
-      catch (error) {
-        if (!binding.job || !response.ok) throw error;
-        return { ok: false, output: null, errorKind: "job_unknown", error: "Could not read accepted job response: " + errorMessage(error) };
-      }
+      if (response.ok && binding.job) return pollHttpJob(response, request, input, binding.followRedirects, binding.job, sig, onAccepted);
+      const rawText = await responseText(response);
       const parsed = rawText ? parseOutput(rawText) : null;
       if (!response.ok) {
         return { ok: false, output: parsed, rawText, errorKind: "http_error", error: "HTTP " + response.status };
-      }
-      if (binding.job) {
-        return pollHttpJob(parsed, input, request.url.origin, request.headers, response, binding.followRedirects, binding.job, sig, onAccepted);
       }
       return { ok: true, output: parsed, rawText };
     }
