@@ -28,7 +28,7 @@ export * from "./streaming.js";
 function applyResponseProjection(outcome: DriverOutcome, cap: Capability): DriverOutcome {
   const proj = cap.responseProjection;
   if (!proj || outcome.output === null || outcome.output === undefined) return outcome;
-  if (proj.errorPointer) {
+  if (proj.errorPointer !== undefined) {
     const errVal = selectPointer(outcome.output, proj.errorPointer);
     if (errVal !== undefined && errVal !== null && errVal !== false && errVal !== "") {
       const msg = typeof errVal === "string" ? errVal : JSON.stringify(errVal);

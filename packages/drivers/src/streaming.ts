@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { accessSync, constants } from "node:fs";
 import { resolve } from "node:path";
 import {
-  errorMessage, interpolateString, interpolateValue, selectPointer, validateJsonStructure,
+  errorMessage, interpolateString, interpolateValue, jsonEquals, selectPointer, validateJsonStructure,
   type Binding, type Inputs,
 } from "@everything-connect/ir";
 import {
@@ -79,11 +79,6 @@ export function stripTerminalControls(raw: string): string {
   return proj.push(raw) + proj.flush();
 }
 
-function jsonMatches(actual: unknown, expected: unknown): boolean {
-  if (expected === undefined) return Boolean(actual);
-  return JSON.stringify(actual) === JSON.stringify(expected);
-}
-
 /**
  * Deterministic JSONL (NDJSON) streaming subprocess driver:
  * Sends a structured JSON request line and reads strict UTF-8 LF/CRLF-framed JSON records
@@ -104,6 +99,7 @@ export class JsonlProcessDriver {
           cwd,
           settledPointer: binding.settledPointer,
           requestPreview: requestPayload,
+          ...(binding.closeStdinAfterRequest && { closeStdinAfterRequest: true }),
         },
       };
     }
@@ -113,13 +109,15 @@ export class JsonlProcessDriver {
     const useGroup = process.platform !== "win32";
 
     return new Promise(resolveOutcome => {
-      const decoder = new TextDecoder("utf-8", { fatal: true });
+      const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
       const textChunks: string[] = [];
-      const records: unknown[] = [];
+      let recordCount = 0;
       const stderrChunks: Buffer[] = [];
       let stderrBytes = 0;
       let totalBytes = 0;
-      let buffer = "";
+      let parts: Buffer[] = [];
+      let partialBytes = 0;
+      let firstLine = true;
       let settled = false;
 
       const child = spawn(binding.command, binding.args ?? [], {
@@ -162,8 +160,8 @@ export class JsonlProcessDriver {
           finish({ ok: false, output: null, errorKind: "malformed_output", error: "Invalid JSONL record: " + errorMessage(err) });
           return true;
         }
-        records.push(record);
-        if (binding.errorPointer) {
+        recordCount++;
+        if (binding.errorPointer !== undefined) {
           const errVal = selectPointer(record, binding.errorPointer);
           if (errVal !== undefined && errVal !== null && errVal !== false && errVal !== "") {
             const msg = typeof errVal === "string" ? errVal : JSON.stringify(errVal);
@@ -171,48 +169,64 @@ export class JsonlProcessDriver {
             return true;
           }
         }
-        if (binding.textPointer) {
+        if (binding.textPointer !== undefined) {
           const piece = selectPointer(record, binding.textPointer);
           if (typeof piece === "string") textChunks.push(piece);
         }
         const settledVal = selectPointer(record, binding.settledPointer);
-        if (settledVal !== undefined && jsonMatches(settledVal, binding.settledEquals)) {
+        if (settledVal !== undefined && (binding.settledEquals === undefined ? Boolean(settledVal) : jsonEquals(settledVal, binding.settledEquals))) {
           const joinedText = textChunks.join("");
-          const projected = binding.resultPointer ? selectPointer(record, binding.resultPointer) : undefined;
+          const projected = binding.resultPointer !== undefined ? selectPointer(record, binding.resultPointer) : undefined;
           const output = projected !== undefined
             ? projected
-            : (binding.textPointer ? { text: joinedText, finalRecord: record, recordCount: records.length } : record);
+            : (binding.textPointer !== undefined ? { text: joinedText, finalRecord: record, recordCount } : record);
           finish({ ok: true, output, rawText: joinedText || line, exitCode: 0 });
           return true;
         }
         return false;
       };
 
+      const decodeLine = (last: Buffer) => {
+        let bytes = last;
+        if (partialBytes) {
+          parts.push(last);
+          bytes = Buffer.concat(parts, partialBytes + last.length);
+          parts = []; partialBytes = 0;
+        }
+        const text = decoder.decode(bytes);
+        const skipBom = firstLine && text.charCodeAt(0) === 0xfeff;
+        firstLine = false;
+        return skipBom ? text.slice(1) : text;
+      };
+
       child.stdout?.on("data", (chunk: Buffer) => {
         if (settled) return;
-        totalBytes += chunk.byteLength;
-        if (totalBytes > MAX_OUTPUT_BYTES) {
-          finish({ ok: false, output: null, errorKind: "output_limit", error: "JSONL stream exceeded maxOutputBytes" });
-          return;
-        }
-        try {
-          buffer += decoder.decode(chunk, { stream: true });
-        } catch {
-          finish({ ok: false, output: null, errorKind: "malformed_output", error: "JSONL stream contained invalid UTF-8 bytes" });
-          return;
-        }
-        let nl: number;
-        while ((nl = buffer.indexOf("\n")) >= 0) {
-          const line = buffer.slice(0, nl);
-          buffer = buffer.slice(nl + 1);
+        for (let start = 0; start < chunk.length;) {
+          const lf = chunk.indexOf(10, start);
+          const end = lf === -1 ? chunk.length : lf + 1;
+          totalBytes += end - start;
+          if (totalBytes > MAX_OUTPUT_BYTES) {
+            finish({ ok: false, output: null, errorKind: "output_limit", error: "JSONL stream exceeded maxOutputBytes" });
+            return;
+          }
+          const part = chunk.subarray(start, lf === -1 ? end : lf);
+          if (lf === -1) { parts.push(part); partialBytes += part.length; return; }
+          let line: string;
+          try { line = decodeLine(part); }
+          catch {
+            finish({ ok: false, output: null, errorKind: "malformed_output", error: "JSONL stream contained invalid UTF-8 bytes" });
+            return;
+          }
           if (processLine(line)) return;
+          start = end;
         }
       });
 
       child.stderr?.on("data", (chunk: Buffer) => {
-        if (stderrBytes + chunk.length <= 16 * 1024) {
-          stderrChunks.push(chunk);
-          stderrBytes += chunk.length;
+        const keep = Math.min(chunk.length, 16 * 1024 - stderrBytes);
+        if (!settled && keep > 0) {
+          stderrChunks.push(chunk.subarray(0, keep));
+          stderrBytes += keep;
         }
       });
 
@@ -222,19 +236,20 @@ export class JsonlProcessDriver {
 
       child.once("close", code => {
         if (settled) return;
-        try { buffer += decoder.decode(); }
+        let tail: string;
+        try { tail = decodeLine(Buffer.alloc(0)); }
         catch {
           finish({ ok: false, output: null, errorKind: "malformed_output", error: "Unterminated UTF-8 sequence at JSONL EOF" });
           return;
         }
-        if (buffer.trim()) {
+        if (tail.trim()) {
           finish({ ok: false, output: null, errorKind: "malformed_output", error: "Unterminated final JSONL record (missing newline)" });
           return;
         }
         const diag = redactDiagnostic(Buffer.concat(stderrChunks, stderrBytes).toString("utf8"));
         finish({
           ok: false,
-          output: { recordCount: records.length },
+          output: { recordCount },
           exitCode: code ?? undefined,
           errorKind: "exit_nonzero",
           error: diag || "JSONL process exited before emitting a settled event",
@@ -242,7 +257,9 @@ export class JsonlProcessDriver {
       });
 
       child.stdin?.on("error", () => undefined);
-      child.stdin?.write(JSON.stringify(requestPayload) + "\n");
+      const requestLine = JSON.stringify(requestPayload) + "\n";
+      if (binding.closeStdinAfterRequest) child.stdin?.end(requestLine);
+      else child.stdin?.write(requestLine);
     });
   }
 }

@@ -2,7 +2,7 @@ import WebSocket from "ws";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import {
-  errorMessage, interpolateString, interpolateValue, scalarText, selectPointer,
+  errorMessage, interpolateString, interpolateValue, jsonEquals, scalarText, selectPointer,
   type Binding, type HttpJobPolling, type Inputs, type JsonSchema,
 } from "@everything-connect/ir";
 import { deadline, MAX_OUTPUT_BYTES, parseOutput, responseText, withSession,
@@ -167,11 +167,11 @@ function classifyJobStatus(payload: unknown, job: HttpJobPolling):
   const stateStr = typeof stateVal === "string" || typeof stateVal === "number" ? String(stateVal) : undefined;
   if (stateStr !== undefined) {
     if (job.failureStates?.includes(stateStr)) {
-      const errDetail = job.errorPointer ? selectPointer(payload, job.errorPointer) : undefined;
+      const errDetail = job.errorPointer !== undefined ? selectPointer(payload, job.errorPointer) : undefined;
       return { state: "failed", error: typeof errDetail === "string" ? errDetail : `Async job failed with state '${stateStr}'` };
     }
     if (job.terminalStates.includes(stateStr)) {
-      const result = job.resultPointer ? selectPointer(payload, job.resultPointer) : payload;
+      const result = job.resultPointer !== undefined ? selectPointer(payload, job.resultPointer) : payload;
       return { state: "terminal", output: result === undefined ? payload : result };
     }
   }
@@ -340,10 +340,10 @@ export class HttpWsDriver {
     const message = interpolateValue(binding.messageTemplate, input);
     if (ctx.dryRun) return { ok: true, output: { transport: "ws", endpoint: url.origin + url.pathname } };
     const signal = deadline(ctx);
-    const matchFn = binding.matchPointer
+    const matchFn = binding.matchPointer !== undefined
       ? (val: unknown) => {
           const hit = selectPointer(val, binding.matchPointer!);
-          return binding.matchEquals === undefined ? hit !== undefined : JSON.stringify(hit) === JSON.stringify(binding.matchEquals);
+          return binding.matchEquals === undefined ? hit !== undefined : jsonEquals(hit, binding.matchEquals);
         }
       : () => true;
     return withSession(ctx, "ws:" + url.href, () => openSocket(url, signal), async session => ({

@@ -110,7 +110,7 @@ export const DriverBindingSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("acp-client"), command: text, args: z.array(z.string()).optional(),
     cwd: text.optional(), mode: z.enum(["slash-command", "prompt"]), commandName: text.optional() }),
   z.strictObject({ type: z.literal("jsonl"), command: text, args: z.array(z.string()).optional(),
-    cwd: text.optional(), env: strings.optional(), requestTemplate: z.json(),
+    cwd: text.optional(), env: strings.optional(), requestTemplate: z.json(), closeStdinAfterRequest: z.boolean().optional(),
     settledPointer: jsonPointerSchema, settledEquals: z.json().optional(),
     textPointer: jsonPointerSchema.optional(), resultPointer: jsonPointerSchema.optional(),
     errorPointer: jsonPointerSchema.optional() }),
@@ -624,7 +624,7 @@ export function resolvePipelineStepArgs(template: Binding<"pipeline">["steps"][n
   return resolvePipelineValue(template ?? {}, input, stepOutputs, preview) as Inputs;
 }
 
-function jsonEquals(a: unknown, b: unknown): boolean {
+export function jsonEquals(a: unknown, b: unknown): boolean {
   if (a === b) return true;
   if (!a || !b || typeof a !== "object" || typeof b !== "object" || Array.isArray(a) !== Array.isArray(b)) return false;
   const keys = Object.keys(a);
