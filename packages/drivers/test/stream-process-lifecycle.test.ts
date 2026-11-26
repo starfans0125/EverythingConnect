@@ -59,7 +59,7 @@ it.skipIf(process.platform === "win32").for(["done", "cancel"])("reaps the PTY w
     if (mode === "cancel") controller.abort(new Error("caller closed"));
     const result = await running;
     if (mode === "done") expect(result).toMatchObject({ ok: true, output: { text: "reply" } });
-    else expect(result).toMatchObject({ ok: false, error: "caller closed" });
+    else expect(result).toMatchObject({ ok: false, errorKind: "cancelled", error: "caller closed" });
     const pids = await f.pids();
     await expect.poll(() => pids.filter(alive), { timeout: 800 }).toEqual([]);
   } finally {

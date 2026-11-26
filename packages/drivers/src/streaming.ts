@@ -6,7 +6,7 @@ import {
   type Binding, type Inputs,
 } from "@everything-connect/ir";
 import {
-  deadline, killProcessGroupSafe, MAX_OUTPUT_BYTES, redactDiagnostic,
+  abortKind, deadline, killProcessGroupSafe, MAX_OUTPUT_BYTES, redactDiagnostic,
   type DriverExecutionContext, type DriverOutcome,
 } from "./core.js";
 
@@ -147,7 +147,7 @@ export class JsonlProcessDriver {
       };
 
       const onAbort = () => {
-        finish({ ok: false, output: null, errorKind: "timeout", error: errorMessage(signal.reason) });
+        finish({ ok: false, output: null, errorKind: abortKind(signal), error: errorMessage(signal.reason) });
       };
       signal.addEventListener("abort", onAbort, { once: true });
 
@@ -381,7 +381,7 @@ export class PtyTerminalDriver {
       };
 
       const onAbort = () => {
-        finish({ ok: false, output: null, rawText: transcript, errorKind: "timeout", error: errorMessage(signal.reason) });
+        finish({ ok: false, output: null, rawText: transcript, errorKind: abortKind(signal), error: errorMessage(signal.reason) });
       };
       signal.addEventListener("abort", onAbort, { once: true });
 

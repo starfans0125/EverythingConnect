@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
-import { deadline, DriverSessionManager, type DriverExecutionContext, type DriverExecutionResult, type DriverOutcome } from "./core.js";
+import { abortKind, deadline, DriverSessionManager, type DriverExecutionContext, type DriverExecutionResult, type DriverOutcome } from "./core.js";
 import { ExecDriver, OsAutomationDriver, ScriptHookDriver, L4HookDriver, L4PluginRegistry } from "./local.js";
 import { CdpDriver, HttpWsDriver } from "./network.js";
 import { AcpClientDriver, McpClientDriver } from "./protocol-clients.js";
@@ -202,9 +202,8 @@ export class DriverDispatcher {
     try {
       let cap = pkg.capabilities.find(c => c.id === capabilityId);
       if (!cap) throw new Error("Unknown capability: " + capabilityId);
-      const context = { ...ctx, sessionPool: ctx.dryRun ? undefined : ctx.sessionPool };
+      const context = { ...ctx, signal: deadline(ctx), sessionPool: ctx.dryRun ? undefined : ctx.sessionPool };
       if (cap.binding.type === "pipeline") {
-        context.signal = deadline(context);
         // Validate the entire graph before invoking any step, even for direct library callers.
         const packages = resolvePipelinePackages(pkg, capabilityId, context.resolvePackage);
         pkg = packages.get(pkg.id)!;
@@ -326,7 +325,7 @@ export class DriverDispatcher {
         return { ok: true, output: { driver: binding.type, deferred: true, unresolved, message: errorMessage(error) } };
       }
       if (context.signal?.aborted) {
-        return { ok: false, output: null, errorKind: "cancelled", error: errorMessage(error), evidenceUsed: undefined };
+        return { ok: false, output: null, errorKind: abortKind(context.signal), error: errorMessage(context.signal.reason), evidenceUsed: undefined };
       }
       return { ok: false, output: null, errorKind: "validation_error", error: errorMessage(error), evidenceUsed: undefined };
     }
@@ -345,7 +344,7 @@ export class DriverDispatcher {
     | { kind: "completed"; output: unknown; evidenceUsed: Evidence[] }
     | { kind: "skipped"; recovered?: { id: string; error: string; policy: "skip" } }
     | { kind: "fallback"; output: unknown; recovered: { id: string; error: string; policy: "fallback" } }
-    | { kind: "failed"; errorKind: "cancelled" | "driver_error"; error: string }
+    | { kind: "failed"; errorKind: "cancelled" | "timeout" | "driver_error"; error: string }
   > {
     let failure: string;
     try {
@@ -380,18 +379,16 @@ export class DriverDispatcher {
       }
       failure = result.error ?? "Capability failed";
     } catch (error) {
-      if (context.signal?.aborted) {
-        return { kind: "failed", errorKind: "cancelled", error: errorMessage(error) };
-      }
       failure = errorMessage(error);
     }
+    if (context.signal?.aborted) return { kind: "failed", errorKind: abortKind(context.signal), error: errorMessage(context.signal.reason) };
     if (step.onError === "skip") {
       return { kind: "skipped", recovered: { id: step.id, error: failure, policy: "skip" } };
     }
     if (step.onError === "fallback") {
       return { kind: "fallback", output: step.fallbackValue ?? null, recovered: { id: step.id, error: failure, policy: "fallback" } };
     }
-    return { kind: "failed", errorKind: context.signal?.aborted ? "cancelled" : "driver_error", error: failure };
+    return { kind: "failed", errorKind: "driver_error", error: failure };
   }
 
   private buildExecutionWaves(pkg: ConnectPackage, binding: Binding<"pipeline">, context: DriverExecutionContext): Binding<"pipeline">["steps"][] {
@@ -512,7 +509,7 @@ export class DriverDispatcher {
           completedSteps.push(step.id);
           recoveredSteps.push(res.recovered);
         } else {
-          const errorKind = context.signal?.aborted ? "cancelled" : "driver_error";
+          const errorKind = context.signal?.aborted ? abortKind(context.signal) : "driver_error";
           return {
             ok: false,
             errorKind,

@@ -1,0 +1,71 @@
+import { createServer, type ServerResponse } from "node:http";
+import { setTimeout as delay } from "node:timers/promises";
+import { expect, it } from "vitest";
+import { validateConnectPackage } from "@everything-connect/ir";
+import { DriverDispatcher, JsonlProcessDriver, deadline, runFile } from "../dist/index.js";
+
+function reader(url: string) {
+  return validateConnectPackage({ irVersion: "2.0", id: "deadline", name: "Deadline", version: "1", description: "",
+    sourceType: "custom", sessionStrategy: "stateless", exposedProtocols: { cli: true, mcp: false, acp: false },
+    capabilities: ["hold", "write"].map(id => ({ id, name: id, description: id, safetyLevel: id === "hold" ? "read-only" : "mutating",
+      inputSchema: { type: "object" }, evidence: [], binding: { type: "http", method: id === "hold" ? "GET" : "POST", urlTemplate: url + "/" + id } })) });
+}
+
+it("expires a queued write before a package slot opens and never sends it later", async () => {
+  let hold!: (res: ServerResponse) => void;
+  const received = new Promise<ServerResponse>(resolve => { hold = resolve; });
+  let writes = 0;
+  const server = createServer((req, res) => { if (req.url === "/hold") hold(res); else { writes++; res.end("saved"); } });
+  const driver = new DriverDispatcher(undefined, { maxConcurrentPerPackage: 1 });
+  try {
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing fixture listener");
+    const pkg = reader("http://127.0.0.1:" + address.port);
+    const first = driver.executeCapability(pkg, "hold", {}, { timeoutMs: 4000 });
+    const response = await received;
+    const queued = driver.executeCapability(pkg, "write", {}, { timeoutMs: 55 });
+    const beforeRelease = await Promise.race([queued, delay(500, "still waiting")]);
+    response.end("done");
+    await Promise.all([first, queued]);
+    expect(beforeRelease).toMatchObject({ ok: false, errorKind: "timeout" });
+    expect(writes).toBe(0);
+    expect((await driver.executeCapability(pkg, "write")).ok).toBe(true);
+    expect(writes).toBe(1);
+  } finally {
+    server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve()));
+    await driver.close();
+  }
+});
+
+it("retains the originating timeout or caller cancellation through driver layers", async () => {
+  const timeout = await runFile(process.execPath, ["-e", "setTimeout(()=>{},2000)"], { signal: AbortSignal.timeout(70), timeoutMs: 1000 });
+  expect(timeout.errorKind).toBe("timeout");
+  const controller = new AbortController();
+  const stream = new JsonlProcessDriver().execute({ type: "jsonl", command: process.execPath, args: ["-e", "setTimeout(()=>{},2000)"],
+    requestTemplate: {}, settledPointer: "/done" }, {}, { signal: controller.signal, timeoutMs: 1000 });
+  controller.abort(new Error("caller stopped"));
+  expect(await stream).toMatchObject({ ok: false, errorKind: "cancelled", error: "caller stopped" });
+});
+
+it("reuses an inherited tighter deadline and still permits a shorter driver timeout", () => {
+  const outer = deadline({ timeoutMs: 1000 });
+  expect(deadline({ signal: outer, timeoutMs: 2000 })).toBe(outer);
+  expect(deadline({ signal: outer, timeoutMs: 50 })).not.toBe(outer);
+});
+
+it("preserves step diagnostics and refuses a fallback after the whole pipeline expires", async () => {
+  const driver = new DriverDispatcher();
+  const base = reader("http://127.0.0.1");
+  const pkg = validateConnectPackage({ ...base, capabilities: [
+    { ...base.capabilities[0], id: "slow", binding: { type: "exec", binary: process.execPath, argsTemplate: ["-e", "setTimeout(()=>{},2000)"] } },
+    { ...base.capabilities[0], id: "flow", binding: { type: "pipeline", steps: [
+      { id: "lookup", capabilityId: "slow", onError: "fallback", fallbackValue: "default" },
+    ] } },
+  ] });
+  try {
+    expect(await driver.executeCapability(pkg, "flow", {}, { timeoutMs: 70 })).toMatchObject({
+      ok: false, errorKind: "timeout", output: { failedStep: "lookup", completedSteps: [] },
+    });
+  } finally { await driver.close(); }
+});

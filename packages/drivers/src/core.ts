@@ -44,11 +44,21 @@ export type DriverOutcome = Omit<DriverExecutionResult, "durationMs" | "evidence
 export const DEFAULT_TIMEOUT = 30_000;
 export const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 
+const deadlines = new WeakMap<AbortSignal, number>();
+
 export function deadline(ctx: DriverExecutionContext, fallback = DEFAULT_TIMEOUT): AbortSignal {
   const timeout = ctx.timeoutMs ?? fallback;
   if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 2_147_483_647) throw new Error("Invalid timeoutMs");
-  return ctx.signal ? AbortSignal.any([ctx.signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout);
+  const expires = performance.now() + timeout;
+  if (ctx.signal && (ctx.signal.aborted || (deadlines.get(ctx.signal) ?? Infinity) <= expires)) return ctx.signal;
+  const timer = AbortSignal.timeout(timeout);
+  const signal = ctx.signal ? AbortSignal.any([ctx.signal, timer]) : timer;
+  deadlines.set(signal, expires);
+  return signal;
 }
+
+export const abortKind = (signal: AbortSignal): "timeout" | "cancelled" =>
+  signal.reason?.name === "TimeoutError" ? "timeout" : "cancelled";
 
 export function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -91,9 +101,7 @@ export function killProcessGroupSafe(pid: number | undefined, sig: NodeJS.Signal
 export function runFile(binary: string, args: readonly string[], options: DriverExecutionContext & {
   env?: NodeJS.ProcessEnv; maxBuffer?: number; includeStderr?: boolean; stdin?: string;
 } = {}): Promise<DriverOutcome> {
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT;
-  const timeoutSignal = AbortSignal.timeout(timeoutMs);
-  const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
+  const signal = deadline(options);
   signal.throwIfAborted();
 
   const maxBytes = options.maxBuffer ?? MAX_OUTPUT_BYTES;
@@ -137,12 +145,11 @@ export function runFile(binary: string, args: readonly string[], options: Driver
       const stdout = Buffer.concat(outChunks, outBytes).toString("utf8");
       const stderr = Buffer.concat(errChunks, errBytes).toString("utf8");
       const rawText = options.includeStderr ? [stdout, stderr].filter(Boolean).join("\n") : stdout;
-      const isTimeout = timeoutSignal.aborted && !options.signal?.aborted;
       finish({
         ok: false,
         output: parseOutput(rawText),
         rawText,
-        errorKind: isTimeout ? "timeout" : "cancelled",
+        errorKind: abortKind(signal),
         error: errorMessage(signal.reason),
       });
     };
@@ -185,8 +192,7 @@ export function runFile(binary: string, args: readonly string[], options: Driver
         return;
       }
       if (signal.aborted) {
-        const isTimeout = timeoutSignal.aborted && !options.signal?.aborted;
-        finish({ ok: false, output, rawText, errorKind: isTimeout ? "timeout" : "cancelled", error: errorMessage(signal.reason) });
+        finish({ ok: false, output, rawText, errorKind: abortKind(signal), error: errorMessage(signal.reason) });
         return;
       }
       if (stdinError) {
