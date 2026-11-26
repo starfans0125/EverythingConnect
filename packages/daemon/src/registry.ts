@@ -126,8 +126,18 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     return operation;
   }
 
-  private mutate<T>(work: () => Promise<T>): Promise<T> {
+  private mutate<T>(work: () => Promise<T>, existing?: { filename: string; missing: () => T }): Promise<T> {
     return this.serialize(async () => {
+      if (existing) {
+        const file = await lstat(join(this.packagesDir, existing.filename)).catch(error => {
+          if (!hasCode(error, "ENOENT")) throw error;
+        });
+        if (!file) {
+          await this.read();
+          const id = existing.filename.slice(0, -".json".length);
+          if (!this.packages.has(id) && !this.quarantined.has(existing.filename)) return existing.missing();
+        }
+      }
       await ensureStateDirectory(this.stateDir);
       const writer = await acquireCatalogWriter(this.stateDir);
       try {
@@ -311,7 +321,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
       await unlink(join(this.packagesDir, filename)).catch(error => { if (!hasCode(error, "ENOENT")) throw error; });
       this.quarantined.delete(filename);
       return true;
-    });
+    }, { filename, missing: () => false });
   }
 
   get size(): number { return this.packages.size; }
@@ -367,16 +377,20 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     if (expectedRevision !== undefined && (typeof expectedRevision !== "string" || !/^[a-f0-9]{64}$/.test(expectedRevision))) {
       throw new DaemonRequestError(400, "Expected a SHA-256 package revision");
     }
+    const missing = (): never => {
+      if (expectedRevision !== undefined) throw new DaemonRequestError(412, "Package was removed since it was opened: " + id);
+      throw new DaemonRequestError(404, "Unknown package: " + id);
+    };
     return this.mutate(async () => {
       const current = this.packages.get(id);
-      if (expectedRevision !== undefined && (!current || packageRevision(current) !== expectedRevision)) {
-        throw new DaemonRequestError(412, "Package changed or was removed since it was opened: " + id);
+      if (!current) return missing();
+      if (expectedRevision !== undefined && packageRevision(current) !== expectedRevision) {
+        throw new DaemonRequestError(412, "Package changed since it was opened: " + id);
       }
-      if (!current) throw new DaemonRequestError(404, "Unknown package: " + id);
       const pkg = checkPackage(value);
       if (pkg.id !== id) throw new DaemonRequestError(400, "Package ID must match " + id);
       return this.persist(pkg, true);
-    });
+    }, { filename: id + ".json", missing });
   }
 
   async remove(id: string): Promise<boolean> {
@@ -392,7 +406,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
       this.packages = next;
       this.publishChanges([{ action: "removed", packageId: id }], true);
       return true;
-    });
+    }, { filename: id + ".json", missing: () => false });
   }
 
   async setProtocolExposure(id: string, exposure: ProtocolExposure): Promise<ConnectPackage | undefined> {
@@ -413,6 +427,6 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
         return structuredClone(pkg);
       }
       return this.persist({ ...pkg, exposedProtocols: protocols }, true);
-    });
+    }, { filename: id + ".json", missing: () => undefined });
   }
 }

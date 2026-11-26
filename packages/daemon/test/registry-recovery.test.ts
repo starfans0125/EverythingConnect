@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
@@ -120,6 +120,26 @@ it("preserves a repaired file on quarantine cleanup and requires explicit replac
   await writeFile(file, "broken again");
   await registry.register(pkg("repair"), { replace: true });
   expect((await registry.loadAll()).map(p => p.id)).toEqual(["repair"]);
+});
+
+it("does not initialize storage for empty receipt lookups or missing package edits", async ctx => {
+  const parent = await state(ctx);
+  const stateDir = join(parent, "unused");
+  const client = new DaemonClient({ stateDir });
+  const registry = new PackageRegistry({ stateDir });
+  try {
+    expect(await client.listReceipts()).toEqual([]);
+    expect(await client.getReceipt("absent")).toBeUndefined();
+    expect(await readdir(parent)).toEqual([]);
+    expect(await registry.remove("absent")).toBe(false);
+    expect(await registry.removeQuarantined("absent.json")).toBe(false);
+    expect(await registry.setProtocolExposure("absent", { mcp: true })).toBeUndefined();
+    await expect(registry.update("absent", pkg("absent"))).rejects.toMatchObject({ status: 404 });
+    expect(await readdir(parent)).toEqual([]);
+    await mkdir(registry.packagesDir, { recursive: true });
+    await expect(registry.update("absent", pkg("absent"), { expectedRevision: "0".repeat(64) })).rejects.toMatchObject({ status: 412 });
+    expect(await readdir(stateDir)).toEqual(["packages"]);
+  } finally { await client.close(); }
 });
 
 it("publishes external registrations after a cold start and follows a replaced package directory", async ctx => {

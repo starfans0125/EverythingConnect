@@ -11,7 +11,7 @@ import {
 import { generateClientConfigs, type ClientConfigOptions } from "./client-configs.js";
 import { processExists, readDiscovery, socketPath, type DiscoveryRecord } from "./discovery.js";
 import { maxRequestBytes } from "./http.js";
-import { boundedReceiptLimit, ReceiptStore, type TaskReceipt, type TaskReceiptState } from "./receipt-store.js";
+import { boundedReceiptLimit, readReceiptHistory, ReceiptStore, type ReceiptHistoryQuery, type TaskReceipt, type TaskReceiptState } from "./receipt-store.js";
 import { DaemonRequestError, hasCode, PackageRegistry, type ProtocolExposure, type QuarantinedPackage, type StateOptions, type UpdateOptions } from "./registry.js";
 import {
   applyHostLinks, auditFilterSchema, callCapability, deconstructPackage, doctorPackage, doctorPackages, exportPackage,
@@ -81,6 +81,11 @@ export class DaemonClient {
       if (requirePersistent) throw new DaemonRequestError(503, "Persistent task receipts unavailable: " + errorMessage(error));
     }
     return this.receiptStore;
+  }
+
+  private readLocalReceipts(query: ReceiptHistoryQuery): TaskReceipt[] {
+    try { return readReceiptHistory(join(this.stateDir, "receipts.sqlite"), query); }
+    catch (error) { throw new DaemonRequestError(503, "Persistent task receipts unavailable: " + errorMessage(error)); }
   }
 
   private async connection(): Promise<DiscoveryRecord & { port: number }> {
@@ -196,13 +201,13 @@ export class DaemonClient {
   async listReceipts(limit = 50, state?: TaskReceiptState): Promise<TaskReceipt[]> {
     const query = new URLSearchParams({ limit: String(boundedReceiptLimit(limit)) });
     if (state !== undefined) query.set("state", parseRequest(receiptStateSchema, state));
-    return this.apply("/api/receipts?" + query, {}, () => this.ensureLocalReceiptStore(true).list(limit, state));
+    return this.apply("/api/receipts?" + query, {}, () => this.readLocalReceipts({ limit, state }));
   }
 
   async getReceipt(id: string): Promise<TaskReceipt | undefined> {
     try {
       return await this.apply(idPath("receipts", id), {}, () => {
-        const hit = this.ensureLocalReceiptStore(true).get(id);
+        const hit = this.readLocalReceipts({ receiptId: id, limit: 1 })[0];
         if (!hit) throw new DaemonRequestError(404, "Unknown receipt: " + id);
         return hit;
       });

@@ -116,8 +116,10 @@ export function boundedReceiptLimit(limit: number): number {
   return Number.isNaN(limit) ? 50 : Math.max(1, Math.min(500, Math.trunc(limit)));
 }
 
+export interface ReceiptHistoryQuery { receiptId?: string; state?: TaskReceiptState; limit: number }
+
 /** Read a consistent WAL snapshot, including older schemas, without running write-side recovery. */
-export function readReceiptHistory(path: string, query: { receiptId?: string; state?: TaskReceiptState; limit: number }): TaskReceipt[] {
+export function readReceiptHistory(path: string, query: ReceiptHistoryQuery): TaskReceipt[] {
   const info = lstatSync(path, { throwIfNoEntry: false });
   if (!info) return [];
   if (!info.isFile() || info.nlink !== 1 || (process.getuid && info.uid !== process.getuid())) {
