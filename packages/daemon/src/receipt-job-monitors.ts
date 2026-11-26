@@ -67,7 +67,7 @@ export function unpackMonitor(receipt: TaskReceipt, row: MonitorRow, includeResu
 
 export function monitorSummary(bound: BoundJobMonitor): JobMonitorSummary {
   const { packageId, capabilityId, steps, handle, proof } = bound.monitor;
-  const { output: _output, ...observed } = bound.observation ?? {};
+  const { output: _output, error: _error, ...observed } = bound.observation ?? {};
   return { id: bound.id, packageId, capabilityId, steps: [...steps], ...(handle !== undefined && { handle }),
     method: proof.method, address: proof.address, notBefore: proof.notBefore, ...(bound.observation && { observation: observed as JobObservationSummary }) };
 }

@@ -7,12 +7,13 @@ import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
-import { abortKind, deadline, DriverAdmissionError, DriverSessionCapacityError, DriverSessionManager, interruptWith, JobObservationError, untilAborted,
+import { abortKind, deadline, DEFAULT_TIMEOUT, DriverAdmissionError, DriverSessionCapacityError, DriverSessionManager, interruptWith, JobObservationError, untilAborted,
   type DriverErrorKind, type DriverExecutionContext, type DriverExecutionResult, type DriverJobMonitor, type DriverJobReference, type DriverOutcome,
   type JobObservation, type JobObservationContext } from "./core.js";
 import { ExecDriver, OsAutomationDriver, ScriptHookDriver, L4HookDriver, L4PluginRegistry } from "./local.js";
 import { CdpDriver, HttpWsDriver } from "./network.js";
-import { observeHttpJob } from "./http-job.js";
+import { prepareJobObservation, readPreparedJob } from "./http-job.js";
+import { JobReads } from "./job-reads.js";
 import { AcpClientDriver, McpClientDriver } from "./protocol-clients.js";
 import { SqliteDriver } from "./sqlite.js";
 import { PlistDriver } from "./plist.js";
@@ -189,6 +190,7 @@ export class DriverDispatcher {
   private readonly sessionPool = new DriverSessionManager();
   private readonly bulkhead: PackageConcurrencyLimiter;
   private readonly resultCache = new Map<string, CachedOutcomeEntry>();
+  private readonly jobReads = new JobReads();
   private cacheGeneration = 0;
   private readonly cachePoolIds = new WeakMap<DriverSessionManager, string>();
   private readonly maxCacheEntries: number;
@@ -214,25 +216,34 @@ export class DriverDispatcher {
   getLoad(): DriverLoad { return this.bulkhead.load(); }
 
   async observeJob(pkg: ConnectPackage, monitor: DriverJobMonitor, recovery: JobObservationContext = {},
-    ctx: DriverExecutionContext = {}, notBefore = monitor.proof.notBefore): Promise<JobObservation> {
+    ctx: DriverExecutionContext = {}, notBefore = monitor.proof.notBefore, includeOutput = true): Promise<JobObservation> {
     const cap = pkg.capabilities.find(c => c.id === monitor.capabilityId);
     if (pkg.id !== monitor.packageId || !cap || cap.binding.type !== "http" || !cap.binding.job || monitorRevision(pkg, cap) !== monitor.capabilityRevision) {
       throw new JobObservationError(412, "The registered capability no longer matches the accepted job");
     }
-    const binding = cap.binding, signal = interruptWith(deadline(ctx), this.stop.signal);
+    const request = prepareJobObservation(cap.binding, cap.inputSchema, monitor.proof, monitor.handle, recovery);
+    const signal = interruptWith(deadline(ctx), this.stop.signal);
     signal.throwIfAborted(); this.executing++;
     try {
-      return await this.bulkhead.run<JobObservation>(pkg.id, signal, async queued => {
-        if (ctx.beforeDriverStart) await untilAborted(Promise.resolve(ctx.beforeDriverStart({ packageId: pkg.id, capabilityId: cap.id, safetyLevel: "read-only", queued, signal })), signal);
-        return observeHttpJob(binding, cap.inputSchema, monitor.proof, monitor.handle, recovery, signal, notBefore);
-      }, error => ({ state: "unavailable", observedAt: new Date().toISOString(), error }));
+      const admit = async (queued: boolean, current: AbortSignal) => {
+        if (ctx.beforeDriverStart) await untilAborted(Promise.resolve(ctx.beforeDriverStart({ packageId: pkg.id, capabilityId: cap.id,
+          safetyLevel: "read-only", queued, signal: current })), current);
+      };
+      const key = monitor.capabilityRevision + "/" + monitor.proof.nonce + "/" + monitor.proof.requestDigest;
+      return await this.jobReads.read(key, ctx.timeoutMs ?? DEFAULT_TIMEOUT, Math.max(notBefore, monitor.proof.notBefore), signal, includeOutput, () => admit(false, signal), async shared => {
+        const io = interruptWith(deadline({ timeoutMs: ctx.timeoutMs }), shared);
+        return this.bulkhead.run<JobObservation>(pkg.id, io, async queued => {
+          await admit(queued, io);
+          return readPreparedJob(request, io);
+        }, error => ({ state: "unavailable", observedAt: new Date().toISOString(), error }));
+      });
     } finally { if (--this.executing === 0) this.onIdle?.(); }
   }
 
   close(): Promise<void> {
     if (this.closing) return this.closing;
     const idle = this.executing ? new Promise<void>(resolve => { this.onIdle = resolve; }) : Promise.resolve();
-    this.closing = Promise.all([idle, Promise.resolve().then(() => this.sessionPool.close())]).then(() => undefined);
+    this.closing = Promise.all([idle, this.jobReads.close(), Promise.resolve().then(() => this.sessionPool.close())]).then(() => undefined);
     this.stop.abort(new Error("Driver dispatcher is closed"));
     this.clearResultCache();
     return this.closing;

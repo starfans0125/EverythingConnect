@@ -97,6 +97,54 @@ it("keeps a successful original result if its monitor observer fails, and never 
   } finally { await d.close(); }
 });
 
+it("shares one verified GET, isolates caller data and detaches cancelled watchers independently", async ctx => {
+  let posts = 0, reads = 0, received!: () => void, finish!: () => void, disconnected = false;
+  const started = new Promise<void>(resolve => { received = resolve; });
+  const origin = await listener(ctx, (req, res) => {
+    if (req.method === "POST") { posts++; res.writeHead(202).end('{"id":"one"}'); return; }
+    if (++reads === 1) { res.end('{"state":"running"}'); return; }
+    res.on("close", () => { if (!res.writableEnded) disconnected = true; });
+    finish = () => res.end('{"state":"done","result":{"value":17}}'); received();
+  });
+  const base = job(origin), cap = base.capabilities[0]; if (cap.binding.type !== "http") throw new Error("Expected fixture");
+  const pkg = validateConnectPackage({ ...base, capabilities: [{ ...cap, binding: { ...cap.binding, job: { ...cap.binding.job, maxPolls: 1 } } }] });
+  const d = new DriverDispatcher(), stop = new AbortController(); let monitor: DriverJobMonitor | undefined;
+  try {
+    await d.executeCapability(pkg, "start", {}, { onJobMonitor: m => { monitor = m; } });
+    const first = d.observeJob(pkg, monitor!, {}, { signal: stop.signal }).catch(error => error);
+    await started;
+    const peers = Array.from({ length: 12 }, () => d.observeJob(pkg, monitor!));
+    const metadata = d.observeJob(pkg, monitor!, {}, {}, 0, false);
+    await expect(d.observeJob(pkg, monitor!, { statusUrl: origin + "/other" })).rejects.toMatchObject({ status: 412 });
+    await expect(d.observeJob(pkg, monitor!, {}, { beforeDriverStart() { throw new Error("caller no longer admitted"); } })).rejects.toThrow(/no longer admitted/);
+    stop.abort(); expect((await first).name).toBe("AbortError"); expect(disconnected).toBe(false);
+    finish(); const results = await Promise.all(peers);
+    expect(results.every(r => r.state === "completed")).toBe(true);
+    if (results[0].state !== "completed" || results[1].state !== "completed") throw new Error("Missing result");
+    (results[0].output as { value: number }).value = 99;
+    expect(results[1].output).toEqual({ value: 17 });
+    expect(await metadata).toMatchObject({ state: "completed", output: undefined });
+    expect([posts, reads]).toEqual([1,2]); expect(d.getLoad().active).toBe(0);
+  } finally { stop.abort(); await d.close(); }
+});
+
+it("carries a throttled status GET's next check across new observers on the same dispatcher", async ctx => {
+  let gets = 0;
+  const origin = await listener(ctx, (req,res) => {
+    if (req.method === "POST") { res.writeHead(202).end('{"id":"limited"}'); return; }
+    if (++gets === 1) res.end('{"state":"pending"}'); else res.writeHead(429, { "Retry-After": "60" }).end();
+  });
+  const base = job(origin), cap = base.capabilities[0]; if (cap.binding.type !== "http") throw new Error("Expected fixture");
+  const pkg = validateConnectPackage({ ...base, capabilities: [{ ...cap, binding: { ...cap.binding, job: { ...cap.binding.job, maxPolls: 1 } } }] });
+  const d = new DriverDispatcher(); let m: DriverJobMonitor | undefined;
+  try {
+    await d.executeCapability(pkg,"start",{}, { onJobMonitor: monitor => { m = monitor; } });
+    const limited = await d.observeJob(pkg,m!); expect(limited).toMatchObject({state:"unavailable",httpStatus:429});
+    expect(await d.observeJob(pkg,m!)).toMatchObject({state:"deferred",nextCheckAt: "nextCheckAt" in limited ? limited.nextCheckAt : undefined});
+    expect(gets).toBe(2);
+  } finally { await d.close(); }
+});
+
 it("uses an accepted job's response headers before the body ends, relative to the final submission URL", async ctx => {
   let accepted = 0;
   const handles: (string | number)[] = [], queries: string[] = [];

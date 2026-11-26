@@ -57,11 +57,11 @@ function monitorDigest(nonce: string, method: string, target: URL, authorization
 }
 
 export type MonitorAccepted = (proof: HttpMonitorProof, handle?: string | number) => JobObservationListener | void;
+interface PreparedJobRead { url: URL; headers: Headers; job: HttpJobPolling; redirects: "none" | "same-origin" }
 
-/** Reconstruct and verify the accepted GET before contacting the service. No submission request is built or sent. */
-export async function observeHttpJob(binding: Binding<"http">, schema: JsonSchema, proof: HttpMonitorProof, handle: string | number | undefined,
-  context: JobObservationContext, signal: AbortSignal, notBefore = proof.notBefore): Promise<JobObservation> {
-  signal.throwIfAborted();
+/** Verify each caller's context before it can start or join a status GET. */
+export function prepareJobObservation(binding: Binding<"http">, schema: JsonSchema, proof: HttpMonitorProof, handle: string | number | undefined,
+  context: JobObservationContext): PreparedJobRead {
   const job = binding.job;
   if (!job || proof.version !== 1 || proof.method !== "GET" || (job.method ?? "GET") !== "GET") {
     throw new JobObservationError(409, "This job has no recorded GET monitor");
@@ -81,15 +81,17 @@ export async function observeHttpJob(binding: Binding<"http">, schema: JsonSchem
   if (monitorDigest(proof.nonce, "GET", url, auth) !== proof.requestDigest) {
     throw new JobObservationError(412, "Status address or authorization does not match the accepted job");
   }
-  const now = Date.now(), earliest = Math.max(proof.notBefore, notBefore);
-  if (now < earliest) return { state: "deferred", observedAt: new Date(now).toISOString(), nextCheckAt: earliest };
   const headers = new Headers({ accept: "application/json" });
   if (auth) headers.set("authorization", auth);
+  return { url, headers, job, redirects: binding.followRedirects && binding.followRedirects !== "none" ? "same-origin" : "none" };
+}
+
+export async function readPreparedJob({ url, headers, job, redirects }: PreparedJobRead, signal: AbortSignal): Promise<JobObservation> {
   const interval = job.pollIntervalMs ?? 250;
   let res: Response, raw: string;
   try {
     // The accepted monitor establishes its own origin. A later redirect cannot introduce another service.
-    res = await fetchControlled(url, { method: "GET", headers }, binding.followRedirects === "none" || !binding.followRedirects ? "none" : "same-origin", signal);
+    res = await fetchControlled(url, { method: "GET", headers }, redirects, signal);
     raw = await responseText(res);
   } catch {
     signal.throwIfAborted();

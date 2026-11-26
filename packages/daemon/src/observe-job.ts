@@ -56,7 +56,9 @@ export async function observeRecordedJob(registry: PackageRegistry, dispatcher: 
   const base = { receiptId: bound.receiptId, monitorId: bound.id, packageId: monitor.packageId, capabilityId: monitor.capabilityId,
     steps: monitor.steps, ...(monitor.handle !== undefined && { handle: monitor.handle }) };
   if (request.recordedOnly || (!request.refresh && isTerminal(bound.observation?.state))) {
-    return { ...base, source: "recorded", ...(bound.observation ?? { state: "accepted", nextCheckAt: monitor.proof.notBefore }) };
+    const report: ObservedJob = { ...base, source: "recorded", ...(bound.observation ?? { state: "accepted", nextCheckAt: monitor.proof.notBefore }) };
+    if (report.state === "failed" && !include) delete report.error;
+    return report;
   }
   if (monitor.proof.method !== "GET") throw new TaskReceiptError(409, "Live observation requires the accepted job to have a GET monitor", bound.receiptId);
   const timer = request.waitMs ? AbortSignal.timeout(request.waitMs) : undefined;
@@ -74,11 +76,14 @@ export async function observeRecordedJob(registry: PackageRegistry, dispatcher: 
           await context.beforeDriverStart?.(entry);
           await registry.refresh(); currentLeaf(registry, bound); entry.signal.throwIfAborted();
         },
-      }, earliest);
+      }, earliest, include || request.save === true);
       const source = observation.state === "deferred" ? "schedule" : observation.state === "unavailable" && !observation.httpStatus ? "observer" : "service";
       if (observation.state === "completed") {
         last = { ...base, source, state: "completed", observedAt: observation.observedAt, ...(include && { output: observation.output }) };
-      } else last = { ...base, source, ...observation };
+      } else {
+        last = { ...base, source, ...observation };
+        if (last.state === "failed" && !include) delete last.error;
+      }
       if (request.save && observation.state !== "deferred") {
         try {
           store.saveJobObservation(bound.receiptId, bound.id, observation, true, path);
