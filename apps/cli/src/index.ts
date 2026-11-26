@@ -867,7 +867,7 @@ program.command("recover-toolkit <dir>").description("Finish an interrupted publ
     const result = await recoverStandaloneToolkit(dir);
     if (options.json) json(result);
     else {
-      output("Recovered " + result.integrity.packageId + " at " + result.outDir);
+      output((result.alreadyPublished ? "Verified " : "Recovered ") + result.integrity.packageId + " at " + result.outDir);
       if (result.cleanupWarning) process.stderr.write(result.cleanupWarning + "\n");
     }
   });

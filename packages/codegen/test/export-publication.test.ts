@@ -166,7 +166,14 @@ it.for(["link", "copy"])("resumes an interrupted in-place %s without replacing t
   if (method === "copy") expect((await stat(join(outDir, "src/runtime.mjs"))).size).toBe(1024);
   await expect(exportStandalonePackage({ ...pkg, name: "Changed" }, { outDir, target: "cli" })).rejects.toThrow(/different contents/);
   if (method === "link") {
-    await exportStandalonePackage(pkg, { outDir, target: "cli" });
+    await run(process.execPath, ["--input-type=module", "-e", `
+      import fs from 'node:fs/promises';
+      import { syncBuiltinESMExports } from 'node:module';
+      fs.mkdtemp = async () => { throw Object.assign(new Error('no space for a second stage'), { code: 'ENOSPC' }); };
+      syncBuiltinESMExports();
+      const { exportStandalonePackage } = await import(process.argv[1]);
+      await exportStandalonePackage(JSON.parse(process.argv[2]), { outDir: process.argv[3], target: 'cli' });
+    `, codegen, JSON.stringify(pkg), outDir]);
   } else {
     const recover = () => run(process.execPath, [fileURLToPath(new URL("../../../apps/cli/dist/index.js", import.meta.url)), "recover-toolkit", outDir, "--json"]);
     const note = join(outDir, "src", "user-note");
@@ -183,6 +190,10 @@ it.for(["link", "copy"])("resumes an interrupted in-place %s without replacing t
     expect(JSON.parse((await recover()).stdout).integrity).toMatchObject({ packageId: pkg.id, ok: true });
   }
   expect((await verifyStandaloneToolkit(outDir)).packageId).toBe(pkg.id);
+  const manifest = join(outDir, "package-integrity.json"), before = await stat(manifest, { bigint: true });
+  const repeated = await run(process.execPath, [fileURLToPath(new URL("../../../apps/cli/dist/index.js", import.meta.url)), "recover-toolkit", outDir, "--json"]);
+  expect(JSON.parse(repeated.stdout)).toMatchObject({ alreadyPublished: true, integrity: { ok: true, packageId: pkg.id } });
+  expect((await stat(manifest, { bigint: true })).mtimeNs).toBe(before.mtimeNs);
   expect((await stat(outDir)).ino).toBe(initial.ino);
   expect((await readdir(outDir)).filter(name => name.startsWith(".ec-"))).toEqual([]);
 });

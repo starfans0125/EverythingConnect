@@ -18,6 +18,9 @@ const identity = (info: BigIntStats) => [info.dev, info.ino].join("-");
 const buildPrefix = (info: BigIntStats) => ".ec-toolkit-build-" + identity(info) + "-";
 const signature = (m: StandaloneIntegrityManifest) => createHash("sha256").update(JSON.stringify([m.packageId, m.configFingerprint, m.files])).digest("hex");
 const verify = (dir: string) => checkStandaloneIntegrity(pathToFileURL(join(dir, "connect.ir.json")));
+function exportResult(outDir: string, manifest: StandaloneIntegrityManifest, integrity: StandaloneIntegrityResult): StandaloneExport {
+  return { outDir, files: [...Object.keys(manifest.files), "package-integrity.json"], configFingerprint: integrity.configFingerprint, integrity };
+}
 
 function directories(files: string[]): string[] {
   const result = new Set<string>();
@@ -185,16 +188,38 @@ async function finishPending(outDir: string, original: BigIntStats, recovery: bo
   } finally { db.close(); }
 
   const cleanupWarning = await retire(pending, outDir, original, files, dirs);
-  return { outDir, files: [...Object.keys(manifest.files), "package-integrity.json"], configFingerprint: committed.configFingerprint, integrity: committed, ...(cleanupWarning && { cleanupWarning }) };
+  return { ...exportResult(outDir, manifest, committed), ...(cleanupWarning && { cleanupWarning }) };
+}
+
+async function resumePublication(outDir: string, original: BigIntStats, expectedKey?: string, expected?: StandaloneIntegrityManifest): Promise<StandaloneExport> {
+  const root = await infoAt(outDir);
+  if (!root?.isDirectory() || identity(root) !== identity(original)) throw new Error("Standalone output changed during recovery");
+  const pending = join(outDir, pendingName);
+  if (await infoAt(pending)) {
+    try {
+      const key = await pendingReceipt(outDir, original);
+      if (expectedKey && expectedKey !== key) throw new Error("Output contains an interrupted export with different contents");
+      expectedKey = key;
+      return await finishPending(outDir, original, true, expected);
+    } catch (error) {
+      if (await infoAt(pending)) throw error;
+    }
+  }
+  const current = await infoAt(outDir);
+  if (!current?.isDirectory() || identity(current) !== identity(original) || !await infoAt(join(outDir, "package-integrity.json"))) {
+    throw new Error("No interrupted toolkit publication at " + outDir);
+  }
+  const { manifest, integrity } = await inspectStandaloneIntegrity(pathToFileURL(join(outDir, "connect.ir.json")));
+  if (expectedKey && signature(manifest) !== expectedKey) throw new Error("Completed toolkit differs from the interrupted export");
+  return { ...exportResult(outDir, manifest, integrity), alreadyPublished: true };
 }
 
 export async function recoverStandaloneToolkit(requested: string): Promise<StandaloneExport> {
   const absolute = resolve(requested);
   const outDir = join(await realpath(dirname(absolute)), basename(absolute));
   const original = await infoAt(outDir);
-  if (!original?.isDirectory() || !(await infoAt(join(outDir, pendingName)))) throw new Error("No interrupted toolkit publication at " + outDir);
-  await pendingReceipt(outDir, original);
-  return finishPending(outDir, original, true);
+  if (!original?.isDirectory()) throw new Error("No interrupted toolkit publication at " + outDir);
+  return resumePublication(outDir, original);
 }
 
 export async function prepareOutputDirectory(requested: string) {
@@ -205,10 +230,12 @@ export async function prepareOutputDirectory(requested: string) {
   const original = await infoAt(outDir);
   if (original?.isSymbolicLink()) throw new Error("Symbolic standalone output paths are not allowed");
   if (original && !original.isDirectory()) throw new Error(emptyRequired);
-  const wasPending = !!original && (await contents(outDir, original)).length > 0;
-  if (original && wasPending) await pendingReceipt(outDir, original);
+  const entries = original ? await contents(outDir, original) : [];
+  const wasPending = entries.includes(pendingName);
+  if (entries.length && !wasPending) throw new Error(emptyRequired);
 
   async function publish(write: (stage: string) => Promise<StandaloneIntegrityResult>, manifest: StandaloneIntegrityManifest) {
+    if (original && wasPending) return resumePublication(outDir, original, signature(manifest), manifest);
     const stage = await stageFor(parent, outDir, original);
     const pending = join(outDir, pendingName);
     let ownsStage = true;
@@ -219,26 +246,21 @@ export async function prepareOutputDirectory(requested: string) {
       if (!original) {
         await rename(stage, outDir);
         ownsStage = false;
-        return { outDir, files: [...Object.keys(manifest.files), "package-integrity.json"], configFingerprint: prepared.configFingerprint, integrity: prepared };
+        return exportResult(outDir, manifest, prepared);
       }
 
       const key = signature(manifest);
       const names = await contents(outDir, original);
-      const recovery = names.includes(pendingName);
-      if (recovery) {
-        if (!wasPending) throw new Error("Another writer is publishing this toolkit");
-        if (await pendingReceipt(outDir, original) !== key) throw new Error("Output contains an interrupted export with different contents");
-      } else {
-        if (names.length) throw new Error(emptyRequired);
-        await writeFile(join(stage, receiptName), JSON.stringify({ format: "ec-toolkit-publication/1", root: identity(original), signature: key }), { flag: "wx", mode: 0o600 });
-        await writeFile(join(stage, lockName), "", { flag: "wx", mode: 0o600 });
-        await rename(stage, pending);
-        ownsStage = false;
-      }
+      if (names.includes(pendingName)) throw new Error("Another writer is publishing this toolkit");
+      if (names.length) throw new Error(emptyRequired);
+      await writeFile(join(stage, receiptName), JSON.stringify({ format: "ec-toolkit-publication/1", root: identity(original), signature: key }), { flag: "wx", mode: 0o600 });
+      await writeFile(join(stage, lockName), "", { flag: "wx", mode: 0o600 });
+      await rename(stage, pending);
+      ownsStage = false;
 
-      try { return await finishPending(outDir, original, recovery, manifest); }
+      try { return await finishPending(outDir, original, false, manifest); }
       catch (error) {
-        if (!recovery && error instanceof DestinationOccupied) {
+        if (error instanceof DestinationOccupied) {
           const paths = [...Object.keys(manifest.files), "package-integrity.json"];
           const warning = await retire(pending, outDir, original, paths, directories(paths));
           if (warning) throw new Error(emptyRequired + ". " + warning);

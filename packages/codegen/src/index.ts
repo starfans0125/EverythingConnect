@@ -31,6 +31,7 @@ export interface StandaloneExport {
   files: string[];
   configFingerprint: string;
   integrity: StandaloneIntegrityResult;
+  alreadyPublished?: true;
   cleanupWarning?: string;
 }
 
