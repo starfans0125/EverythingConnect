@@ -128,20 +128,38 @@ it("shares one verified GET, isolates caller data and detaches cancelled watcher
   } finally { stop.abort(); await d.close(); }
 });
 
-it("carries a throttled status GET's next check across new observers on the same dispatcher", async ctx => {
-  let gets = 0;
+it("carries a throttled GET's next check across observers even when its error body remains open", async ctx => {
+  let gets = 0, disconnected!: () => void;
+  const closed = new Promise<void>(resolve => { disconnected = resolve; });
   const origin = await listener(ctx, (req,res) => {
     if (req.method === "POST") { res.writeHead(202).end('{"id":"limited"}'); return; }
-    if (++gets === 1) res.end('{"state":"pending"}'); else res.writeHead(429, { "Retry-After": "60" }).end();
+    if (++gets === 1) res.end('{"state":"pending"}');
+    else { res.once("close", disconnected); res.writeHead(429, { "Retry-After": "60" }).flushHeaders(); }
   });
   const base = job(origin), cap = base.capabilities[0]; if (cap.binding.type !== "http") throw new Error("Expected fixture");
   const pkg = validateConnectPackage({ ...base, capabilities: [{ ...cap, binding: { ...cap.binding, job: { ...cap.binding.job, maxPolls: 1 } } }] });
   const d = new DriverDispatcher(); let m: DriverJobMonitor | undefined;
   try {
     await d.executeCapability(pkg,"start",{}, { onJobMonitor: monitor => { m = monitor; } });
-    const limited = await d.observeJob(pkg,m!); expect(limited).toMatchObject({state:"unavailable",httpStatus:429});
+    const limited = await d.observeJob(pkg, m!, {}, { timeoutMs: 1200 });
+    expect(limited).toMatchObject({ state: "unavailable", httpStatus: 429 });
+    await closed;
     expect(await d.observeJob(pkg,m!)).toMatchObject({state:"deferred",nextCheckAt: "nextCheckAt" in limited ? limited.nextCheckAt : undefined});
     expect(gets).toBe(2);
+  } finally { await d.close(); }
+});
+
+it("keeps the known status and does not retry a permanent refusal with an unreadable diagnostic", async ctx => {
+  let reads = 0;
+  const origin = await listener(ctx, (req, res) => {
+    if (req.method === "POST") res.writeHead(202).end('{"id":9}');
+    else { reads++; res.writeHead(404).end(Buffer.from([0xff])); }
+  });
+  const d = new DriverDispatcher();
+  try {
+    const result = await d.executeCapability(job(origin), "start", {});
+    expect(result).toMatchObject({ ok: false, errorKind: "job_unknown", error: expect.stringContaining("HTTP 404") });
+    expect(reads).toBe(1);
   } finally { await d.close(); }
 });
 

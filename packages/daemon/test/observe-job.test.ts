@@ -82,6 +82,25 @@ it("reads an absent monitor without initializing a new state directory", async c
   await expect(readdir(stateDir)).rejects.toMatchObject({ code: "ENOENT" });
 });
 
+it("recovers the server's retry time across restart from an incomplete throttling response", async ctx => {
+  const root = await mkdtemp(join(tmpdir(), "ec-job-rate-headers-")), writer = new DaemonClient({ stateDir: root }), reader = new DaemonClient({ stateDir: root });
+  ctx.onTestFinished(async () => { await reader.close(); await writer.close(); await rm(root, { recursive: true, force: true }); });
+  let submissions = 0, reads = 0;
+  const origin = await service(ctx, (req, res) => {
+    if (req.method === "POST") { submissions++; res.writeHead(202).end('{"id":3}'); }
+    else { reads++; res.writeHead(503, { "Retry-After": "60" }).flushHeaders(); }
+  });
+  await writer.register({ ...base, capabilities: [{ ...cap, id: "report", binding: { type: "http", method: "POST", urlTemplate: origin + "/new",
+    job: { handlePointer: "/id", statusUrlTemplate: origin + "/status/{{handle}}", statePointer: "/state", terminalStates: ["done"], maxPolls: 1, pollIntervalMs: 20 } } }] });
+  const original = await writer.call(receiptKey, AbortSignal.timeout(1500));
+  expect(original.receiptState).toBe("unknown"); await writer.close();
+  const receiptId = original.receiptId!, recorded = await reader.observeJob({ receiptId, recordedOnly: true });
+  expect(recorded).toMatchObject({ state: "unavailable", httpStatus: 503 });
+  expect(recorded.nextCheckAt).toBeGreaterThan(Date.now() + 50_000);
+  expect(await reader.observeJob({ receiptId })).toMatchObject({ state: "deferred", nextCheckAt: recorded.nextCheckAt });
+  expect([submissions, reads]).toEqual([1,1]);
+});
+
 it("archives a previously uncached result and only repairs the body when the service confirms the recorded terminal result", async ctx => {
   const root = await mkdtemp(join(tmpdir(), "ec-observe-archive-")), client = new DaemonClient({ stateDir: root });
   ctx.onTestFinished(async () => { await client.close(); await rm(root, { recursive: true, force: true }); });

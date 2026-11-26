@@ -92,13 +92,17 @@ export async function readPreparedJob({ url, headers, job, redirects }: Prepared
   try {
     // The accepted monitor establishes its own origin. A later redirect cannot introduce another service.
     res = await fetchControlled(url, { method: "GET", headers }, redirects, signal);
+    if (!res.ok) {
+      const observedAt = new Date(), nextCheckAt = observedAt.getTime() + jobPollDelay(res.headers, interval);
+      await res.body?.cancel().catch(() => undefined);
+      return { state: "unavailable", observedAt: observedAt.toISOString(), error: "Job status returned HTTP " + res.status, httpStatus: res.status, nextCheckAt };
+    }
     raw = await responseText(res);
   } catch {
     signal.throwIfAborted();
     return { state: "unavailable", observedAt: new Date().toISOString(), error: "The recorded job status could not be read", nextCheckAt: Date.now() + interval };
   }
   const observedAt = new Date().toISOString(), nextCheckAt = Date.now() + jobPollDelay(res.headers, interval);
-  if (!res.ok) return { state: "unavailable", observedAt, error: "Job status returned HTTP " + res.status, httpStatus: res.status, nextCheckAt };
   const result = classifyJobStatus(raw.trim() ? parseOutput(raw) : null, job);
   if (result.state === "terminal") return { state: "completed", observedAt, output: result.output };
   if (result.state === "failed") return { state: "failed", observedAt, error: result.error };
@@ -193,17 +197,21 @@ export async function pollHttpJob(
       waitMs = intervalMs;
       res = await fetchControlled(pollUrl, { method: pollMethod, headers: pollHeaders }, followMode, signal);
       waitMs = jobPollDelay(res.headers, intervalMs);
+      if (!res.ok) {
+        const httpStatus = res.status, retry = (httpStatus === 429 || httpStatus >= 500) && retryStatusGet();
+        const observedAt = new Date(), nextCheckAt = observedAt.getTime() + waitMs;
+        if (retry) await res.body?.cancel().catch(() => undefined);
+        if (res.headers.has("retry-after")) await observe?.({ state: "unavailable", observedAt: observedAt.toISOString(),
+          error: "Job status returned HTTP " + httpStatus, httpStatus, nextCheckAt });
+        if (retry) continue;
+        // Preserve the diagnostic when available. An incomplete error body cannot turn a known HTTP status into another GET.
+        return unknown("Async job status polling returned HTTP " + httpStatus, await responseText(res).catch(() => undefined));
+      }
       rawText = await responseText(res);
     } catch (err) {
       if (signal.aborted) return unknown("Observation of accepted job stopped: " + errorMessage(signal.reason));
       if (retryStatusGet()) continue;
       return unknown("Async job status became unreachable: " + errorMessage(err));
-    }
-    if (!res.ok) {
-      if (res.headers.has("retry-after")) await observe?.({ state: "unavailable", observedAt: new Date().toISOString(),
-        error: "Job status returned HTTP " + res.status, httpStatus: res.status, nextCheckAt: Date.now() + waitMs });
-      if ((res.status === 429 || res.status >= 500) && retryStatusGet()) continue;
-      return unknown("Async job status polling returned HTTP " + res.status, rawText);
     }
     transientFailures = 0;
     const empty = !rawText.trim() && res.status === 202;
