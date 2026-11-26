@@ -1,0 +1,20 @@
+import { expect, it } from "vitest";
+import { parseStructuredDocument, stringifyStructuredDocument } from "../dist/document.js";
+
+it("preserves generated and compact JSON with escaped keys, Unicode and JSON-looking strings", () => {
+  const nested = JSON.parse('{"__proto__":"data","quoted\\"key":42,"01":"yes"}');
+  const value = [nested, { title: "工具包 🦉", raw: "a\\b\n[true]", lone: "\ud800", tiny: 1e-15 }, null];
+  for (const source of [stringifyStructuredDocument(value, "json"), JSON.stringify(value), JSON.stringify(value) + "\n"]) {
+    const parsed = parseStructuredDocument(source);
+    expect(JSON.stringify(parsed)).toBe(JSON.stringify(value));
+    expect(Object.hasOwn((parsed as typeof value)[0]!, "__proto__")).toBe(true);
+  }
+});
+
+it("retains strict duplicate-key and alias handling for noncanonical JSON and YAML", () => {
+  for (const source of ['{"scope":{"a":1,"a":2}}', '{"a": 1, "\\u0061": 1}', "a: 1\na: 2", "a: &v [1]\nb: *v"]) {
+    expect(() => parseStructuredDocument(source)).toThrow();
+  }
+  expect(parseStructuredDocument('{ "items": [1, 2] }')).toEqual({ items: [1, 2] });
+  expect(parseStructuredDocument("items:\n  - one\n  - two")).toEqual({ items: ["one", "two"] });
+});
