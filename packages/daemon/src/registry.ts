@@ -13,6 +13,7 @@ import { applyImportWrites, hasImportSchema, importedCatalogRevision, importStor
 import { activeInstallation, installationIdPattern, installationPage, installationSummaries, installationSummary, parseInstallationPage,
   recordInstallation, recordRemoval, removalState, withdrawalHeader, type InstallationPage, type InstallationPageQuery, type InstallationSource, type ToolkitInstallation } from "./toolkit-installations.js";
 import { classifyRemoval, removalDigest, type ToolkitRemoval } from "./toolkit-removal.js";
+import { classifyUpgrade, saveUpgrade, storedUpgrade, upgradeDigest, type ToolkitUpgrade } from "./toolkit-upgrade.js";
 import { sqliteBusy } from "./receipt-store.js";
 import { DaemonRequestError } from "./request-error.js";
 export { DaemonRequestError } from "./request-error.js";
@@ -24,6 +25,7 @@ export type ProtocolExposure = Partial<ConnectPackage["exposedProtocols"]>;
 export interface RegisterOptions { createOnly?: boolean; replace?: boolean }
 export interface UpdateOptions { expectedRevision?: string }
 export interface BatchRegisterOptions { preview?: boolean; expectedCatalogRevision?: string; signal?: AbortSignal; source?: InstallationSource }
+export interface InstallationChangeOptions { apply?: boolean; expectedPlanRevision?: string; signal?: AbortSignal }
 export interface BatchRegistration { applied: boolean; beforeRevision: string; revision: string; added: string[]; reused: string[]; installationId?: string }
 export const packageRevision = (pkg: ConnectPackage): string => sha256Hex(JSON.stringify(pkg));
 function encodeRecord(pkg: ConnectPackage): string {
@@ -143,6 +145,17 @@ export function checkPackage(value: unknown): ConnectPackage {
       (issue.path.length ? issue.path.join(".") + ": " : "") + issue.message).join("\n") : errorMessage(error);
     throw new DaemonRequestError(400, message);
   }
+}
+
+function checkBatch(values: readonly unknown[], toolkit?: InstallationSource): ConnectPackage[] {
+  const incoming = values.map(checkPackage);
+  if (!incoming.length || new Set(incoming.map(pkg => pkg.id.toLowerCase())).size !== incoming.length) {
+    throw new DaemonRequestError(400, "Expected a nonempty batch with distinct package IDs");
+  }
+  if (toolkit && (!/^[a-f0-9]{64}$/.test(toolkit.toolkitRevision) || !incoming.some(pkg => pkg.id === toolkit.rootId))) {
+    throw new DaemonRequestError(400, "Invalid toolkit identity for this package group");
+  }
+  return incoming;
 }
 
 async function acquireCatalogWriter(stateDir: string, signal?: AbortSignal) {
@@ -695,7 +708,29 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     return item;
   }
 
-  async uninstallToolkit(id: string, { apply = false, expectedPlanRevision, signal }: { apply?: boolean; expectedPlanRevision?: string; signal?: AbortSignal } = {}): Promise<ToolkitRemoval> {
+  private async changeInstallation<T extends object>(id: string, apply: boolean, signal: AbortSignal | undefined,
+    plan: (db: DatabaseSync) => { result: T; next?: CatalogSnapshot }, commit: (db: DatabaseSync, result: T) => Promise<T>): Promise<T> {
+    if (!apply) return this.serialize(async () => {
+      await this.read(false, undefined, signal, true);
+      const result = await this.readInstallations(undefined, db => {
+        if (transactionRevision(db) !== this.observedImportRevision) throw new DaemonRequestError(412, "Toolkit installations changed during preview");
+        return plan(db).result;
+      }, signal);
+      if (!result) throw new DaemonRequestError(404, "Unknown toolkit installation: " + id);
+      return result;
+    }, signal);
+    return this.mutate(async () => {
+      const options = await this.guardedImportTransaction(signal, true);
+      const { result, next } = await writeImportTransaction(join(this.packagesDir, importStoreName), options, async db => {
+        const planned = plan(db);
+        return { result: await commit(db, planned.result), next: planned.next };
+      });
+      if (next) this.installSnapshot(next);
+      return result;
+    }, undefined, signal, true);
+  }
+
+  async uninstallToolkit(id: string, { apply = false, expectedPlanRevision, signal }: InstallationChangeOptions = {}): Promise<ToolkitRemoval> {
     signal?.throwIfAborted();
     if (!installationIdPattern.test(id)) throw new DaemonRequestError(400, "Invalid toolkit installation ID");
     validateRevision(expectedPlanRevision);
@@ -720,40 +755,83 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
       }
       return { result: checkPlan(result), next };
     };
-    if (!apply) return this.serialize(async () => {
-      await this.read(false, undefined, signal, true);
-      const result = await this.readInstallations(undefined, db => {
-        if (transactionRevision(db) !== this.observedImportRevision) throw new DaemonRequestError(412, "Toolkit installations changed during preview");
-        return plan(db).result;
-      }, signal);
-      if (!result) throw unknown();
+    return this.changeInstallation(id, apply, signal, plan, async (db, result) => {
+      if (!result.alreadyRemoved) {
+        await applyImportWrites(db, result.removed.map(packageId => ({ action: "delete", id: packageId })), signal);
+        recordRemoval(db, result);
+      }
       return result;
-    }, signal);
-    return this.mutate(async () => {
-      const options = await this.guardedImportTransaction(signal, true);
-      const { result, next } = await writeImportTransaction(join(this.packagesDir, importStoreName), options, async db => {
-        const outcome = plan(db);
-        if (!outcome.result.alreadyRemoved) {
-          await applyImportWrites(db, outcome.result.removed.map(packageId => ({ action: "delete", id: packageId })), signal);
-          recordRemoval(db, outcome.result);
-        }
-        return outcome;
+    });
+  }
+
+  async findToolkitUpgrade(id: string, signal?: AbortSignal): Promise<ToolkitUpgrade | undefined> {
+    if (!installationIdPattern.test(id)) throw new DaemonRequestError(400, "Invalid toolkit installation ID");
+    return this.readInstallations(undefined, db => storedUpgrade(db, id), signal);
+  }
+
+  async upgradeBatch(id: string, values: readonly unknown[], source: InstallationSource,
+    { apply = false, expectedPlanRevision, signal }: InstallationChangeOptions = {}): Promise<ToolkitUpgrade> {
+    signal?.throwIfAborted();
+    validateRevision(expectedPlanRevision);
+    const toolkit = { ...source }, incoming = checkBatch(values, toolkit);
+    const byId = new Map(incoming.map(pkg => [pkg.id, pkg]));
+    const definitions = hashCatalog(incoming.map(pkg => [pkg.id, this.hashPackage(pkg)]));
+    const checked = (result: ToolkitUpgrade) => {
+      if (result.toolkitRevision !== toolkit.toolkitRevision || result.rootId !== toolkit.rootId || result.definitionsRevision !== definitions) {
+        throw new DaemonRequestError(409, "Installation was upgraded to a different toolkit");
+      }
+      if (expectedPlanRevision !== undefined && result.planRevision !== expectedPlanRevision) throw new DaemonRequestError(412, "Toolkit upgrade plan changed since preview");
+      return result;
+    };
+    const prior = await this.findToolkitUpgrade(id, signal);
+    if (prior) return checked(prior);
+    const current = await this.getToolkitInstallation(id, signal);
+    if (current.rootId !== toolkit.rootId) throw new DaemonRequestError(409, "Upgrade root must match the installed package: " + current.rootId);
+    if (current.status !== "active") {
+      const raced = await this.findToolkitUpgrade(id, signal);
+      if (raced) return checked(raced);
+      throw new DaemonRequestError(409, "Toolkit installation is " + current.status);
+    }
+    const plan = (db: DatabaseSync): { result: ToolkitUpgrade; next?: CatalogSnapshot } => {
+      const replay = storedUpgrade(db, id);
+      if (replay) return { result: checked(replay) };
+      const old = removalState(db, id);
+      if ("previous" in old) throw new DaemonRequestError(409, "Toolkit installation has been removed");
+      if (old.rootId !== toolkit.rootId) throw new DaemonRequestError(409, "Upgrade root must match the installed package: " + old.rootId);
+      const target = activeInstallation(db, toolkit, definitions);
+      if (target && target !== id) throw new DaemonRequestError(409, "Target toolkit is already installed: " + target);
+      const changes = classifyUpgrade(old.members, incoming, this.parsedFiles, this.quarantined, pkg => this.hashPackage(pkg));
+      const changed = [...changes.added, ...changes.updated.map(item => item.id)];
+      const next = changed.length || changes.removed.length ? this.planChanges([
+        ...changed.map(name => ({ filename: name + ".json", replacement: byId.get(name)!, imported: true as const })),
+        ...changes.removed.map(name => ({ filename: name + ".json" })),
+      ]) : undefined;
+      if (!apply) for (const name of changed) encodeRecord(byId.get(name)!);
+      const beforeRevision = this.hashSnapshot(this.packages);
+      const details = { fromInstallationId: id, rootId: toolkit.rootId, fromToolkitRevision: old.toolkitRevision, toolkitRevision: toolkit.toolkitRevision,
+        definitionsRevision: definitions, beforeRevision, revision: next ? this.hashSnapshot(next.packages) : beforeRevision, ...changes };
+      return { result: checked({ ...details, applied: apply, planRevision: upgradeDigest(details), ...(target === id && !next && { installationId: id }) }), next };
+    };
+    return this.changeInstallation(id, apply, signal, plan, async (db, result) => {
+      if (result.alreadyApplied || result.installationId === id) return result;
+      const added = new Set(result.added), updated = new Set(result.updated.map(item => item.id));
+      const writes: ImportWrite[] = result.removed.map(name => ({ action: "delete", id: name }));
+      const members = incoming.map(pkg => {
+        if (added.has(pkg.id) || updated.has(pkg.id)) writes.push(this.importRecord(added.has(pkg.id) ? "insert" : "update", pkg));
+        return { id: pkg.id, digest: this.hashPackage(pkg), added: added.has(pkg.id), updated: updated.has(pkg.id) };
       });
-      if (next) this.installSnapshot(next);
-      return result;
-    }, undefined, signal, true);
+      if (db.prepare("UPDATE toolkit_installations SET status='superseded' WHERE id=? AND status='active'").run(id).changes !== 1) {
+        throw new DaemonRequestError(412, "Toolkit installation changed before upgrade");
+      }
+      const successor = await recordInstallation(db, toolkit, definitions, members, writes, false, signal);
+      return saveUpgrade(db, result, successor);
+    });
   }
 
   async registerBatch(values: readonly unknown[], { preview, expectedCatalogRevision, signal, source }: BatchRegisterOptions = {}): Promise<BatchRegistration> {
     signal?.throwIfAborted();
     validateRevision(expectedCatalogRevision);
-    const incoming = values.map(checkPackage);
-    const ids = new Set(incoming.map(pkg => pkg.id.toLowerCase()));
-    if (!incoming.length || ids.size !== incoming.length) throw new DaemonRequestError(400, "Expected a nonempty batch with distinct package IDs");
-    const toolkit = source && { ...source };
-    if (toolkit && (!/^[a-f0-9]{64}$/.test(toolkit.toolkitRevision) || !incoming.some(pkg => pkg.id === toolkit.rootId))) {
-      throw new DaemonRequestError(400, "Invalid toolkit identity for this package group");
-    }
+    const toolkit = source && { ...source }, incoming = checkBatch(values, toolkit);
     const apply = async () => {
       signal?.throwIfAborted();
       const beforeRevision = this.hashSnapshot(this.packages);

@@ -14,7 +14,7 @@ export interface ToolkitInstallation extends InstallationSource {
   packageCount: number;
   addedCount: number;
 }
-export interface InstallationMember { id: string; digest: string; added: boolean }
+export interface InstallationMember { id: string; digest: string; added: boolean; updated?: boolean }
 export interface InstallationPageQuery { history?: boolean; limit?: number; cursor?: string }
 export interface InstallationPage { items: ToolkitInstallation[]; nextCursor?: string }
 export const installationIdPattern = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
@@ -89,8 +89,8 @@ export function installationPage(db: DatabaseSync, page: ReturnType<typeof parse
 }
 
 export function withdrawalHeader(db: DatabaseSync, id: string): { previous: ToolkitRemoval } |
-  { rootId: string; definitions: string; packageCount: number; addedCount: number } {
-  const row = tracked(db) && db.prepare("SELECT root_id,status,removal,definitions,package_count,added_count FROM toolkit_installations WHERE id=?").get(id);
+  { rootId: string; toolkitRevision: string; definitions: string; packageCount: number; addedCount: number } {
+  const row = tracked(db) && db.prepare("SELECT root_id,revision,status,removal,definitions,package_count,added_count FROM toolkit_installations WHERE id=?").get(id);
   if (!row) throw new DaemonRequestError(404, "Unknown toolkit installation: " + id);
   if (row.status === "superseded") throw new DaemonRequestError(409, "Installation was superseded by a later import: " + id);
   if (row.status === "removed") {
@@ -100,7 +100,7 @@ export function withdrawalHeader(db: DatabaseSync, id: string): { previous: Tool
       return { previous };
     } catch { throw new DaemonRequestError(503, "Cannot read the committed removal receipt for " + id); }
   }
-  return { rootId: String(row.root_id), definitions: String(row.definitions), packageCount: Number(row.package_count), addedCount: Number(row.added_count) };
+  return { rootId: String(row.root_id), toolkitRevision: String(row.revision), definitions: String(row.definitions), packageCount: Number(row.package_count), addedCount: Number(row.added_count) };
 }
 
 // The ordered member index supplies the first/last possible peer without walking its archived receipts.
@@ -108,7 +108,7 @@ const peerBoundary = (order: "ASC" | "DESC") => `(SELECT edge.installation_id FR
   WHERE edge.package_id=m.package_id AND edge.origin_id=m.origin_id AND edge.installation_id<>m.installation_id
   ORDER BY edge.installation_id ${order} LIMIT 1)`;
 
-export function removalState(db: DatabaseSync, id: string): { previous: ToolkitRemoval } | { rootId: string; members: RemovalMember[] } {
+export function removalState(db: DatabaseSync, id: string): { previous: ToolkitRemoval } | { rootId: string; toolkitRevision: string; members: RemovalMember[] } {
   const header = withdrawalHeader(db, id);
   if ("previous" in header) return header;
   const members = db.prepare(`SELECT m.package_id AS id, m.digest, m.added, m.origin_id AS origin, o.installation_id AS currentOrigin,
@@ -125,7 +125,7 @@ export function removalState(db: DatabaseSync, id: string): { previous: ToolkitR
       sha256Hex(JSON.stringify(members.map(item => [item.id, item.digest]))) !== header.definitions) {
     throw new DaemonRequestError(503, "Incomplete toolkit installation membership: " + id);
   }
-  return { rootId: header.rootId, members };
+  return { rootId: header.rootId, toolkitRevision: header.toolkitRevision, members };
 }
 
 export function recordRemoval(db: DatabaseSync, result: ToolkitRemoval): void {
@@ -152,7 +152,7 @@ export async function recordInstallation(db: DatabaseSync, source: InstallationS
   if (active) db.prepare("UPDATE toolkit_installations SET status='superseded' WHERE id=?").run(active);
   const id = randomUUID();
   db.prepare("INSERT INTO toolkit_installations (id,root_id,revision,definitions,installed_at,status,package_count,added_count) VALUES (?,?,?,?,?,'active',?,?)")
-    .run(id, source.rootId, source.toolkitRevision, definitions, new Date().toISOString(), members.length, writes.length);
+    .run(id, source.rootId, source.toolkitRevision, definitions, new Date().toISOString(), members.length, members.filter(item => item.added).length);
   await applyImportWrites(db, writes, signal);
   const member = db.prepare("INSERT INTO toolkit_members VALUES (?,?,?,?,(SELECT installation_id FROM toolkit_origins WHERE package_id=?))");
   const origin = db.prepare("INSERT INTO toolkit_origins VALUES (?,?)");
@@ -163,7 +163,7 @@ export async function recordInstallation(db: DatabaseSync, source: InstallationS
       lastYield = performance.now();
       signal?.throwIfAborted();
     }
-    if (item.added) origin.run(item.id, id);
+    if (item.added || item.updated) origin.run(item.id, id);
     member.run(id, item.id, item.digest, Number(item.added), item.id);
   }
   return id;
