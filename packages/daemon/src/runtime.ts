@@ -19,6 +19,7 @@ import { applyHostProjectLinks, gatewayCommands, getHubTemplate, ingestAcp, inge
 import type { ClientConfigOptions } from "./client-configs.js";
 import { taskReceiptStates, type ReceiptOutcome, type ReceiptStore } from "./receipt-store.js";
 import { TaskReceiptError } from "./request-error.js";
+import { jobRootRevision } from "./receipt-job-monitors.js";
 import { assertPackageId, checkPackage, DaemonRequestError, PackageRegistry, type QuarantinedPackage } from "./registry.js";
 import { AuditPersistenceError, SafetyGuard } from "./safety-guard.js";
 
@@ -403,6 +404,14 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
           if (receipt) receiptStore?.recordJob(receipt.id, job);
           context.onJobAccepted?.(job);
         },
+        onJobMonitor: (receipt && receiptStore) || context.onJobMonitor ? monitor => {
+          const id = receipt && receiptStore?.recordJobMonitor(receipt, jobRootRevision(pkg.id, pkg.sessionStrategy, fingerprint), monitor);
+          const notified = context.onJobMonitor?.(monitor);
+          return observation => {
+            if (receipt && id) receiptStore?.saveJobObservation(receipt.id, id, observation);
+            notified?.(observation);
+          };
+        } : undefined,
       });
     });
     return receipt ? { ...result, receiptId: receipt.id, receiptState: state } : result;

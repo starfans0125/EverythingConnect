@@ -3,10 +3,12 @@ import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
-import type { DriverJobReference } from "@everything-connect/drivers";
+import type { DriverJobMonitor, DriverJobReference, JobObservation } from "@everything-connect/drivers";
 import { acquireReceiptOwner, receiptOwnerObserver, RetiredReceiptOutcomes, type ReceiptOwnerLease } from "./receipt-owner.js";
 import { DaemonRequestError, TaskReceiptError } from "./request-error.js";
 import { maxResultBytes, prepareOutcome, type DispatchPhase, type PreparedOutcome, type ReceiptOutcome } from "./receipt-outcome.js";
+import { hasJobMonitors, insertMonitor, monitorSummaries, monitorSummary, nextObservation, prepareMonitor, readMonitorRow, selectMonitor,
+  unpackMonitor, updateObservation, type BoundJobMonitor, type JobMonitorSummary, type MonitorRow } from "./receipt-job-monitors.js";
 export type { ReceiptOutcome } from "./receipt-outcome.js";
 
 const require = createRequire(import.meta.url);
@@ -39,6 +41,7 @@ export interface TaskReceipt {
   retriedBy?: string;
   cachedResult?: unknown;
   jobs?: DriverJobReference[];
+  jobMonitors?: JobMonitorSummary[];
   errorKind?: string;
   error?: string;
   durationMs?: number;
@@ -219,7 +222,7 @@ function observeClaim(row: OwnedReceiptRow, path: string | undefined, includeRes
   try { return projectStopped(row, proofs, includeResult)!; } finally { proofs.close(); }
 }
 
-function receiptMetadata({ cachedResult: _, jobs: _jobs, ...metadata }: TaskReceipt): TaskReceipt {
+function receiptMetadata({ cachedResult: _, jobs: _jobs, jobMonitors: _monitors, ...metadata }: TaskReceipt): TaskReceipt {
   return metadata;
 }
 
@@ -373,6 +376,8 @@ function selectHistory(db: DatabaseSync, query: ReceiptHistoryQuery, projection:
   if ((query.receiptId !== undefined || query.byKey) && receipts.length) {
     if (!hasJobs || hasJobs()) withJobDetails(db, receipts[0]);
     readRetryNeighbors(db, receipts[0]);
+    const monitors = monitorSummaries(db, receipts[0]);
+    if (monitors.length) receipts[0].jobMonitors = monitors;
   }
   return receipts;
 }
@@ -407,6 +412,7 @@ export class ReceiptStore {
   private filePath?: string;
   private lease?: ReceiptOwnerLease;
   private readonly memory = new Map<string, TaskReceipt>();
+  private readonly memoryMonitors = new Map<string, Map<string, MonitorRow>>();
   private readonly memoryKeys = new Map<string, string>();
   private readonly memoryRetries = new Map<string, RetryLink>();
   private readonly memoryParents = new Map<string, string>();
@@ -464,6 +470,9 @@ export class ReceiptStore {
             for (const job of receipt.jobs ?? []) {
               if (insertJob.run(receipt.id, JSON.stringify(job)).changes !== 1) throw new Error("Could not persist job for receipt " + receipt.id);
             }
+            for (const row of this.memoryMonitors.get(receipt.id)?.values() ?? []) {
+              unpackMonitor(receipt, row, true); insertMonitor(db, receipt.id, row);
+            }
           }
           for (const [previousId, link] of this.memoryRetries) saveRetry(db, previousId, link);
         });
@@ -473,6 +482,7 @@ export class ReceiptStore {
       liveStatements.set(db, new Map());
       this.fullSync = dbPath !== ":memory:" ? true : undefined;
       this.memory.clear();
+      this.memoryMonitors.clear();
       this.memoryKeys.clear();
       this.memoryRetries.clear();
       this.memoryParents.clear();
@@ -759,6 +769,7 @@ export class ReceiptStore {
         if (oldest === undefined) throw new Error("In-memory task receipt capacity reached; persistent receipt storage is required");
         this.evictable.delete(oldest);
         this.memory.delete(oldest);
+        this.memoryMonitors.delete(oldest);
         const previous = this.memoryParents.get(oldest);
         if (previous !== undefined) this.memoryRetries.delete(previous);
         this.memoryParents.delete(oldest);
@@ -807,6 +818,76 @@ export class ReceiptStore {
     if (receipt?.state !== "dispatched") throw new Error("Task receipt is no longer dispatched by this writer");
     const jobs = receipt.jobs ??= [];
     if (!jobs.some(item => JSON.stringify(item) === reference)) jobs.push(structuredClone(job));
+  }
+
+  recordJobMonitor(receipt: TaskReceipt, rootRevision: string, monitor: DriverJobMonitor): string {
+    const row = prepareMonitor(receipt, rootRevision, monitor), db = this.db;
+    if (db) {
+      this.setWriteDurability(true);
+      writeTransaction(db, () => {
+        const stored = receiptStatement(db, `SELECT ${receiptColumns} FROM task_receipts WHERE id=? AND state='dispatched' AND owner_id=?`)
+          .get(receipt.id, this.ownerId) as unknown as ReceiptRow | undefined;
+        if (!stored) throw new Error("Only the dispatching receipt owner can record a job monitor");
+        unpackMonitor(rowToReceipt(stored), row); insertMonitor(db, receipt.id, row);
+      });
+    } else {
+      const stored = this.memory.get(receipt.id);
+      if (stored?.state !== "dispatched") throw new Error("Only a dispatched receipt can record a job monitor");
+      unpackMonitor(stored, row);
+      const rows = this.memoryMonitors.get(receipt.id) ?? new Map<string, MonitorRow>();
+      if (!rows.has(row.id)) rows.set(row.id, row);
+      this.memoryMonitors.set(receipt.id, rows);
+    }
+    return row.id;
+  }
+
+  private monitorReceipt(db: DatabaseSync, id: string): TaskReceipt {
+    // Original stores may lack fingerprint columns and cannot contain a verified monitor.
+    if (!hasJobMonitors(db)) {
+      if (!db.prepare("SELECT 1 FROM task_receipts WHERE id=?").get(id)) throw new DaemonRequestError(404, "Unknown receipt: " + id);
+      throw new TaskReceiptError(409, "No verified job monitor was recorded for this receipt", id);
+    }
+    const row = receiptStatement(db, `SELECT ${receiptColumns} FROM task_receipts WHERE id=?`).get(id) as unknown as ReceiptRow | undefined;
+    if (!row) throw new DaemonRequestError(404, "Unknown receipt: " + id);
+    return rowToReceipt(row);
+  }
+
+  getJobMonitor(receiptId: string, monitorId?: string, pathIfClosed?: string, includeResult = true): BoundJobMonitor {
+    const read = (db: DatabaseSync) => readSnapshot(db, () => {
+      const receipt = this.monitorReceipt(db, receiptId);
+      return unpackMonitor(receipt, readMonitorRow(db, receipt, monitorId, includeResult), includeResult);
+    });
+    if (this.db) return read(this.db);
+    const receipt = this.memory.get(receiptId);
+    if (receipt) {
+      const monitors = this.memoryMonitors.get(receiptId), id = selectMonitor(receiptId, monitors?.keys() ?? [], monitorId), row = monitors?.get(id);
+      if (!row) throw new TaskReceiptError(404, "Unknown job monitor for this receipt", receiptId);
+      return unpackMonitor(receipt, row, includeResult);
+    }
+    if (!pathIfClosed || !inspectReceiptFiles(pathIfClosed)) throw new DaemonRequestError(404, "Unknown receipt: " + receiptId);
+    const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
+    const db = new DatabaseSync(pathIfClosed, { readOnly: true, timeout: 0 });
+    try { return read(db); } finally { db.close(); }
+  }
+
+  saveJobObservation(receiptId: string, monitorId: string, observation: JobObservation, cache = false, pathIfClosed?: string): void {
+    if (!this.db && !this.memory.has(receiptId) && pathIfClosed) {
+      this.getJobMonitor(receiptId, monitorId, pathIfClosed, false);
+      this.open(pathIfClosed, { recoverRetired: false });
+    }
+    if (this.db) {
+      const db = this.db;
+      this.setWriteDurability(true);
+      writeTransaction(db, () => {
+        const receipt = this.monitorReceipt(db, receiptId), row = readMonitorRow(db, receipt, monitorId, false);
+        const next = nextObservation(receipt, row, observation, cache);
+        if (next !== row) updateObservation(db, receiptId, next);
+      });
+      return;
+    }
+    const receipt = this.memory.get(receiptId), monitors = this.memoryMonitors.get(receiptId), row = monitors?.get(monitorId);
+    if (!receipt || !monitors || !row) throw new TaskReceiptError(404, "Unknown job monitor for this receipt", receiptId);
+    monitors.set(monitorId, nextObservation(receipt, row, observation, cache));
   }
 
   finish(id: string, outcome: ReceiptOutcome): TaskReceipt | undefined {
@@ -1021,7 +1102,9 @@ export class ReceiptStore {
     const mem = typeof selector === "string" ? this.memory.get(selector) : this.memoryByKey(selector);
     if (!mem) return;
     const retryOf = this.memoryParents.get(mem.id), retriedBy = this.memoryRetries.get(mem.id)?.receiptId;
-    return { ...receiptMetadata(mem), ...(mem.jobs && { jobs: structuredClone(mem.jobs) }), ...(retryOf && { retryOf }), ...(retriedBy && { retriedBy }) };
+    const monitors = [...(this.memoryMonitors.get(mem.id)?.values() ?? [])].map(row => monitorSummary(unpackMonitor(mem, row)));
+    return { ...receiptMetadata(mem), ...(mem.jobs && { jobs: structuredClone(mem.jobs) }), ...(monitors.length && { jobMonitors: monitors }),
+      ...(retryOf && { retryOf }), ...(retriedBy && { retriedBy }) };
   }
 
   list(limit = 50, state?: TaskReceiptState): TaskReceipt[] {
