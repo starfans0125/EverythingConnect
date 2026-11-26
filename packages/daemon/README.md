@@ -25,6 +25,11 @@ searches reuse the validated catalog while the registry files have the same
 identity and timestamps. To reread every file explicitly, call
 `ec_list_packages` with `{"refresh":true}`.
 
+To edit a package concurrently, read `GET /api/packages/:id` and retain its
+`X-EC-Package-Revision` response header. Pass that value as `expectedRevision`
+in the query string of the subsequent `PUT`. A stale edit returns HTTP 412.
+The library equivalent is `client.updatePackage(id, draft, { expectedRevision: packageRevision(original) })`.
+
 Destructive calls default to `prompt`. A connected caller waits for a decision,
 cancellation, or timeout. Studio can read the queue at `GET /api/audit` and
 resolve a call at `POST /api/approvals/:id`. Trusted CLI calls can use `--yes`

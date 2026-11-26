@@ -12,7 +12,7 @@ import { generateClientConfigs, type ClientConfigOptions } from "./client-config
 import { processExists, readDiscovery, socketPath, type DiscoveryRecord } from "./discovery.js";
 import { maxRequestBytes } from "./http.js";
 import { boundedReceiptLimit, ReceiptStore, type TaskReceipt, type TaskReceiptState } from "./receipt-store.js";
-import { DaemonRequestError, hasCode, PackageRegistry, type ProtocolExposure, type QuarantinedPackage, type StateOptions } from "./registry.js";
+import { DaemonRequestError, hasCode, PackageRegistry, type ProtocolExposure, type QuarantinedPackage, type StateOptions, type UpdateOptions } from "./registry.js";
 import {
   applyHostLinks, auditFilterSchema, callCapability, deconstructPackage, doctorPackage, doctorPackages, exportPackage,
   getKernelStatus, getRunningApps, ingestPackage, parseRequest, planHostLinks, receiptStateSchema, requirePackage, validateExposures, verifyPackage, verifyPackages,
@@ -229,8 +229,9 @@ export class DaemonClient {
     return this.apply(path, { method: "POST", body: pkg }, () => this.registry.register(pkg, { replace }));
   }
 
-  updatePackage(id: string, pkg: unknown): Promise<ConnectPackage> {
-    return this.apply(idPath("packages", id), { method: "PUT", body: pkg }, () => this.registry.update(id, pkg));
+  updatePackage(id: string, pkg: unknown, options: UpdateOptions = {}): Promise<ConnectPackage> {
+    const query = options.expectedRevision === undefined ? "" : "?expectedRevision=" + encodeURIComponent(options.expectedRevision);
+    return this.apply(idPath("packages", id) + query, { method: "PUT", body: pkg }, () => this.registry.update(id, pkg, options));
   }
 
   doctor(): Promise<DoctorReport> {

@@ -19,7 +19,7 @@ import { generateClientConfigs, type ClientConfigOptions } from "./client-config
 import { claimDiscovery, newToken, socketPath } from "./discovery.js";
 import { closeServer, listen, requestJson, resolveStudioRoot, respond, serveStatic } from "./http.js";
 import { ReceiptStore } from "./receipt-store.js";
-import { DaemonRequestError, hasCode, PackageRegistry, type RegistryChange, type StateOptions } from "./registry.js";
+import { DaemonRequestError, hasCode, PackageRegistry, packageRevision, type RegistryChange, type StateOptions } from "./registry.js";
 import { watchPackageRegistry } from "./registry-watcher.js";
 import {
   applyHostLinks, applyHostLinksSchema, auditFilterSchema, callCapability, callSchema, cdpPreviewSchema, deconstructPackage,
@@ -281,9 +281,11 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       const [, collection, encoded, protocols] = parts;
       const id = decodeURIComponent(encoded);
       if (collection === "packages") {
-        if (!protocols && method === "GET") { respond(res, 200, requirePackage(this.registry, id)); return; }
-        if (!protocols && method === "PUT") {
-          respond(res, 200, await this.registry.update(id, await requestJson(req))); return;
+        if (!protocols && (method === "GET" || method === "PUT")) {
+          const pkg = method === "GET" ? requirePackage(this.registry, id) : await this.registry.update(id, await requestJson(req),
+            { expectedRevision: url.searchParams.get("expectedRevision") ?? undefined });
+          res.setHeader("X-EC-Package-Revision", packageRevision(pkg));
+          respond(res, 200, pkg); return;
         }
         if (!protocols && method === "DELETE") {
           if (!await this.registry.remove(id)) throw new DaemonRequestError(404, "Unknown package: " + id);

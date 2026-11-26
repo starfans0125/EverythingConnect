@@ -7,7 +7,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
-import { errorMessage, parseConnectPackage, validateConnectPackage, validatePackageCatalog, type ConnectPackage } from "@everything-connect/ir";
+import { errorMessage, parseConnectPackage, sha256Hex, validateConnectPackage, validatePackageCatalog, type ConnectPackage } from "@everything-connect/ir";
 import { ZodError } from "zod";
 
 const require = createRequire(import.meta.url);
@@ -15,6 +15,8 @@ const require = createRequire(import.meta.url);
 export interface StateOptions { stateDir?: string; workspaceDir?: string }
 export type ProtocolExposure = Partial<ConnectPackage["exposedProtocols"]>;
 export interface RegisterOptions { createOnly?: boolean; replace?: boolean }
+export interface UpdateOptions { expectedRevision?: string }
+export const packageRevision = (pkg: ConnectPackage): string => sha256Hex(JSON.stringify(pkg));
 export type RegistryChange = { action: "registered" | "updated" | "removed"; packageId: string; package?: ConnectPackage };
 export interface QuarantinedPackage {
   filename: string;
@@ -360,10 +362,17 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     });
   }
 
-  async update(id: string, value: unknown): Promise<ConnectPackage> {
+  async update(id: string, value: unknown, { expectedRevision }: UpdateOptions = {}): Promise<ConnectPackage> {
     assertPackageId(id);
+    if (expectedRevision !== undefined && (typeof expectedRevision !== "string" || !/^[a-f0-9]{64}$/.test(expectedRevision))) {
+      throw new DaemonRequestError(400, "Expected a SHA-256 package revision");
+    }
     return this.mutate(async () => {
-      if (!this.packages.has(id)) throw new DaemonRequestError(404, "Unknown package: " + id);
+      const current = this.packages.get(id);
+      if (expectedRevision !== undefined && (!current || packageRevision(current) !== expectedRevision)) {
+        throw new DaemonRequestError(412, "Package changed or was removed since it was opened: " + id);
+      }
+      if (!current) throw new DaemonRequestError(404, "Unknown package: " + id);
       const pkg = checkPackage(value);
       if (pkg.id !== id) throw new DaemonRequestError(400, "Package ID must match " + id);
       return this.persist(pkg, true);
