@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { constants, existsSync } from "node:fs";
-import { lstat, open, realpath } from "node:fs/promises";
+import { constants, existsSync, type BigIntStats } from "node:fs";
+import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -33,24 +33,23 @@ export interface StandaloneIntegrityResult {
   filesChecked: number;
 }
 
-async function readRegularFileBuffer(filePath: string): Promise<{ buffer: Buffer; mode: number }> {
-  const lst = await lstat(filePath);
+async function withRegularFile<T>(filePath: string, read: (file: FileHandle, info: BigIntStats) => Promise<T>): Promise<T> {
+  const lst = await lstat(filePath, { bigint: true });
   if (lst.isSymbolicLink() || !lst.isFile()) {
     throw new Error("Symbolic or non-regular standalone package files are not allowed: " + filePath);
   }
   const file = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
-    const info = await file.stat();
-    if (!info.isFile()) throw new Error("Expected a regular standalone package file: " + filePath);
-    return { buffer: await file.readFile(), mode: info.mode };
+    const info = await file.stat({ bigint: true });
+    if (!info.isFile() || info.dev !== lst.dev || info.ino !== lst.ino) throw new Error("Standalone package file changed while opening: " + filePath);
+    return await read(file, info);
   } finally {
     await file.close();
   }
 }
 
 async function readExportFile(location: URL): Promise<string> {
-  const { buffer } = await readRegularFileBuffer(fileURLToPath(location));
-  return buffer.toString("utf8");
+  return withRegularFile(fileURLToPath(location), file => file.readFile("utf8"));
 }
 
 function defaultBundledProbePaths(location: URL): Pick<DriverExecutionContext, "axProbeBinaryPath" | "visionOcrBinaryPath"> {
@@ -112,7 +111,7 @@ export async function checkStandaloneIntegrity(location: URL): Promise<Standalon
 
   const entries = Object.entries(manifest.files);
   if (!entries.length) throw new Error("Integrity manifest lists zero files");
-
+  const scratch = Buffer.allocUnsafe(256 * 1024);
   for (const [relPath, expected] of entries) {
     if (!relPath || relPath.includes("\0") || relPath.includes("\\") || isAbsolute(relPath)) {
       throw new Error("Invalid relative path in package-integrity.json: " + relPath);
@@ -122,21 +121,26 @@ export async function checkStandaloneIntegrity(location: URL): Promise<Standalon
     if (!relCheck || relCheck.startsWith("..") || isAbsolute(relCheck)) {
       throw new Error("Path escapes standalone bundle root: " + relPath);
     }
-    const lst = await lstat(resolved).catch(() => undefined);
-    if (!lst || lst.isSymbolicLink() || !lst.isFile()) {
-      throw new Error("Missing or non-regular file in standalone toolkit: " + relPath);
-    }
-    const { buffer, mode } = await readRegularFileBuffer(resolved);
-    if (buffer.byteLength !== expected.bytes) {
-      throw new Error(`Integrity size mismatch for ${relPath}: expected ${expected.bytes} bytes, got ${buffer.byteLength}`);
-    }
-    const actualHash = createHash("sha256").update(buffer).digest("hex");
-    if (actualHash !== expected.sha256) {
-      throw new Error(`Integrity SHA-256 mismatch for ${relPath}: expected ${expected.sha256}, got ${actualHash}`);
-    }
-    if (process.platform !== "win32" && expected.executable && (mode & 0o111) === 0) {
-      throw new Error(`Executable permission bit missing on ${relPath}`);
-    }
+    await withRegularFile(resolved, async (file, info) => {
+      if (!Number.isSafeInteger(expected.bytes) || expected.bytes < 0 || info.size !== BigInt(expected.bytes)) {
+        throw new Error(`Integrity size mismatch for ${relPath}: expected ${expected.bytes} bytes, got ${info.size}`);
+      }
+      if (process.platform !== "win32" && expected.executable && (info.mode & 0o111n) === 0n) {
+        throw new Error(`Executable permission bit missing on ${relPath}`);
+      }
+      const hash = createHash("sha256");
+      for (let offset = 0; offset < expected.bytes;) {
+        const { bytesRead } = await file.read(scratch, 0, Math.min(scratch.length, expected.bytes - offset), null);
+        if (!bytesRead) throw new Error("Standalone package file shortened during verification: " + relPath);
+        hash.update(scratch.subarray(0, bytesRead));
+        offset += bytesRead;
+      }
+      const end = await file.stat({ bigint: true });
+      if (end.size !== info.size || end.mtimeNs !== info.mtimeNs || end.ctimeNs !== info.ctimeNs) {
+        throw new Error("Standalone package file changed during verification: " + relPath);
+      }
+      if (hash.digest("hex") !== expected.sha256) throw new Error("Integrity SHA-256 mismatch for " + relPath);
+    });
   }
 
   return {
