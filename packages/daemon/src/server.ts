@@ -26,12 +26,23 @@ import {
   applyHostLinks, applyHostLinksSchema, auditFilterSchema, callCapability, callSchema, cdpPreviewSchema, deconstructPackage,
   deconstructSchema, doctorPackage, doctorPackages, exportPackage, exportSchema, exposureSchema, getKernelStatus, hostLinksSchema, planHostLinks,
   fingerprintCapability, getRunningApps, hubInstallSchema, ingestPackage, ingestSchema, installHubTemplate, parseRequest,
+  verifyInstallation,
   importToolkit, previewCdpTraffic, receiptKeySchema, receiptStateSchema, recoverToolkit, requirePackage, rollbackToolkit, uninstallToolkit, upgradeToolkit, validateExposures, verifyPackage, verifyPackages, verifyRequestSchema, type CallRequest, type CallResult, type DeconstructProgress,
 } from "./runtime.js";
 import { convertSchema, convertSoftware } from "./convert.js";
 import { executeNativeControl, nativeControlSchema, unpackSchema, unpackSoftware } from "./unpack.js";
 import { enableBuiltinToolkit, enableToolkitSchema, getToolkitCatalog, runBuiltinTool, runBuiltinToolSchema } from "./toolkit.js";
 import { SafetyGuard, type SafetyEvents, type SafetyGuardOptions } from "./safety-guard.js";
+
+const toolkitRoutes = new Map<string, (registry: PackageRegistry, body: unknown, signal?: AbortSignal) => Promise<unknown>>([
+  ["/api/export", (registry, body, signal) => exportPackage(registry, parseRequest(exportSchema, body), signal)],
+  ["/api/toolkits/recover", (_registry, body, signal) => recoverToolkit(body, signal)],
+  ["/api/toolkits/import", importToolkit],
+  ["/api/toolkits/uninstall", uninstallToolkit],
+  ["/api/toolkits/upgrade", upgradeToolkit],
+  ["/api/toolkits/rollback", rollbackToolkit],
+  ["/api/toolkits/verify-installation", verifyInstallation],
+]);
 
 export interface DaemonOptions extends StateOptions, SafetyGuardOptions {
   port?: number;
@@ -459,17 +470,13 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
           event => this.broadcast({ type: "deconstruct:progress", timestamp: new Date().toISOString(), ...event }));
         respond(res, 200, result); return;
       }
-      if (path === "/api/export" || path === "/api/toolkits/recover" || path === "/api/toolkits/import" || path === "/api/toolkits/uninstall" || path === "/api/toolkits/upgrade" || path === "/api/toolkits/rollback") {
+      const toolkitRoute = toolkitRoutes.get(path);
+      if (toolkitRoute) {
         const result = await this.toolkitOperations.run(req.headers["x-ec-toolkit-operation"], auth, context.signal, async signal => {
           const reading = requestJson(req);
           const body = signal ? await untilAborted(reading, signal) : await reading;
           signal?.throwIfAborted();
-          if (path === "/api/export") return exportPackage(this.registry, parseRequest(exportSchema, body), signal);
-          if (path === "/api/toolkits/import") return importToolkit(this.registry, body, signal);
-          if (path === "/api/toolkits/uninstall") return uninstallToolkit(this.registry, body, signal);
-          if (path === "/api/toolkits/upgrade") return upgradeToolkit(this.registry, body, signal);
-          if (path === "/api/toolkits/rollback") return rollbackToolkit(this.registry, body, signal);
-          return recoverToolkit(body, signal);
+          return toolkitRoute(this.registry, body, signal);
         });
         respond(res, 200, result); return;
       }

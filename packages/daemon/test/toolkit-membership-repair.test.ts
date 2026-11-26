@@ -6,7 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it, type TestContext } from "vitest";
-import { PackageRegistry } from "../dist/index.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { EverythingConnectControlMcpServer, PackageRegistry } from "../dist/index.js";
 
 const pkg = (id: string) => ({ irVersion: "2.0", id, name: id, version: "1", description: "", sourceType: "custom", sessionStrategy: "stateless",
   exposedProtocols: { cli: true, mcp: false, acp: false }, capabilities: [] });
@@ -112,4 +114,29 @@ it("preserves all pending corrections if the repairing process dies after its fi
   const cold = new PackageRegistry({ stateDir });
   expect(await cold.verifyToolkitInstallation(id)).toEqual(preview);
   expect(await cold.verifyToolkitInstallation(id, { repair: true, expectedPlanRevision: preview.planRevision })).toMatchObject({ status: "verified", repaired: true });
+});
+
+it("exposes read-only MCP verification and reserves the repair transaction for writable Control MCP", async ctx => {
+  const { id, db, stateDir } = await fixture(ctx);
+  db.prepare("DELETE FROM toolkit_members WHERE installation_id=? AND package_id='alpha'").run(id);
+  for (const readOnly of [true, false]) {
+    const server = new EverythingConnectControlMcpServer({ stateDir, readOnly }), client = new Client({ name: "membership-test", version: "1" });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    try {
+      await server.connect(b); await client.connect(a);
+      const call = async (args: Record<string, unknown>) => {
+        const reply = await client.callTool({ name: "ec_verify_toolkit_installation", arguments: { installationId: id, ...args } });
+        const text = Array.isArray(reply.content) && reply.content.find(item => item.type === "text")?.text;
+        if (reply.isError) throw new Error(text);
+        return JSON.parse(text);
+      };
+      const plan = await call({});
+      expect(plan).toMatchObject({ status: "repairable", repaired: false });
+      const request = { repair: true, expectedPlanRevision: plan.planRevision };
+      if (readOnly) {
+        await expect(call(request)).rejects.toThrow(/read.only/i);
+        expect(await call({})).toEqual(plan);
+      } else expect(await call(request)).toMatchObject({ repaired: true, status: "verified", changes: plan.changes });
+    } finally { await client.close(); await server.close(); }
+  }
 });

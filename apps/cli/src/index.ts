@@ -956,6 +956,21 @@ for (const operation of ["upgrade", "rollback"] as const) {
     })));
 }
 
+program.command("verify-installation <installationId>").description("Verify installation membership and recorded package ownership")
+  .option("--repair", "Apply recoverable membership corrections in one transaction")
+  .option("--if-plan <digest>", "Require the reviewed repair plan")
+  .option("--json", "Print the integrity result and proposed or completed corrections")
+  .action((installationId: string, options: { repair?: boolean; ifPlan?: string; json?: boolean }) => withInterrupts(signal => useClient(async client => {
+    const report = await client.verifyToolkitInstallation({ installationId, repair: options.repair, expectedPlanRevision: options.ifPlan }, signal);
+    if (report.status !== "verified") process.exitCode = 1;
+    if (options.json) { json(report); return; }
+    output(report.rootId + "  " + (report.repaired ? "repaired" : report.status) + "  " + report.observedCount + "/" + report.expectedCount + " members");
+    output("Evidence " + report.verification);
+    for (const item of report.changes) output("  " + item.action + "  " + item.packageId);
+    if (report.detail) output(report.detail);
+    if (report.status === "repairable") output("Apply this preview with --repair --if-plan " + report.planRevision);
+  })));
+
 program.command("rollback-point <installationId>").description("Inspect or release saved predecessor definitions for this installation")
   .option("--discard", "Release this installation's saved definitions")
   .option("--json", "Print predecessor identity and retained size")

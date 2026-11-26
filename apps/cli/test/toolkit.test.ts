@@ -3,6 +3,7 @@ import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { expect, it } from "vitest";
@@ -57,6 +58,36 @@ it.for([false, true])("imports and invokes a relocated toolkit with guarded CLI 
   expect(await remove()).toEqual({ ...withdrawal, applied: true, alreadyRemoved: true });
   expect(await invoke("toolkit-installations")).toEqual([]);
   expect(await invoke("toolkit-installations", "--history")).toMatchObject([{ id: applied.installationId, status: "removed" }]);
+});
+
+it.for([false, true])("reports a broken receipt with a failing exit code and repairs the reviewed metadata (daemon %s)", { timeout: 15_000 }, async (online, ctx) => {
+  const root = await mkdtemp(join(tmpdir(), "ec-cli-repair-")), stateDir = join(root, "state");
+  const daemon = online ? new EverythingConnectDaemon({ stateDir, port: 0 }) : undefined;
+  const client = new DaemonClient({ stateDir, fallback: !online });
+  ctx.onTestFinished(async () => { await client.close(); await daemon?.close(); await rm(root, { recursive: true, force: true }); });
+  await daemon?.start();
+  const dir = join(root, "kit");
+  await exportStandalonePackage(validateConnectPackage(source), { outDir: dir, target: "cli" });
+  const id = (await client.importToolkit({ sourceDir: dir, apply: true })).installationId!;
+  const db = new DatabaseSync(join(stateDir, "packages", ".ec-imports.sqlite"));
+  try { db.prepare("DELETE FROM toolkit_members WHERE installation_id=?").run(id); } finally { db.close(); }
+  if (daemon) {
+    const denied = await fetch(daemon.url + "/api/toolkits/verify-installation", { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ installationId: id, repair: true }) });
+    expect(denied.status).toBe(401); await denied.text();
+  }
+  const invoke = (...args: string[]) => run(process.execPath, [cli, "verify-installation", id, "--json", ...args], {
+    env: { ...process.env, ECONNECT_HOME: stateDir }, cwd: root, timeout: 6000,
+  });
+  const observed = await invoke().then(() => { throw new Error("Damaged receipt returned a successful exit"); }, (error: { code: number; stdout: string }) => {
+    expect(error.code).toBe(1); return JSON.parse(error.stdout);
+  });
+  expect(observed).toMatchObject({ status: "repairable", changes: [{ action: "restore", packageId: source.id }] });
+  await expect(client.verifyToolkitInstallation({ installationId: id, repair: true, expectedPlanRevision: "0".repeat(64) })).rejects.toMatchObject({ status: 412 });
+  const options = ["--repair", "--if-plan", observed.planRevision];
+  expect(JSON.parse((await invoke(...options)).stdout)).toMatchObject({ status: "verified", repaired: true, changes: observed.changes });
+  expect(JSON.parse((await invoke(...options)).stdout)).toMatchObject({ status: "verified", repaired: false, changes: [] });
+  expect((await client.call({ packageId: source.id, capabilityId: "version" })).ok).toBe(true);
 });
 
 it.for([false, true])("upgrades a callable toolkit and retrieves its receipt without the source (daemon %s)", { timeout: 25_000 }, async (online, ctx) => {

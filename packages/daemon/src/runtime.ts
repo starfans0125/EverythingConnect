@@ -66,6 +66,10 @@ const toolkitRecoverySchema = z.strictObject({ sourceDir: filePath, outDir: file
   .refine(request => !request.exact || request.outDir !== undefined, "An exact copy requires a separate destination");
 export type ToolkitRecoveryRequest = z.input<typeof toolkitRecoverySchema>;
 const sha256Digest = z.string().regex(/^[a-f0-9]{64}$/, "Expected a SHA-256 revision");
+export const installationVerificationSchema = z.strictObject({
+  installationId: z.uuid(), repair: z.boolean().optional(), expectedPlanRevision: sha256Digest.optional(),
+});
+export type InstallationVerificationRequest = z.input<typeof installationVerificationSchema>;
 export const toolkitImportSchema = z.strictObject({ sourceDir: filePath, apply: z.boolean().optional(),
   expectedCatalogRevision: sha256Digest.optional(), expectedToolkitRevision: sha256Digest.optional() });
 export type ToolkitImportRequest = z.input<typeof toolkitImportSchema>;
@@ -559,6 +563,11 @@ export async function importToolkit(registry: PackageRegistry, value: unknown, s
 export function uninstallToolkit(registry: PackageRegistry, value: unknown, signal?: AbortSignal) {
   const { installationId, apply, expectedPlanRevision } = parseRequest(toolkitRemovalSchema, value);
   return registry.uninstallToolkit(installationId, { apply, expectedPlanRevision, signal });
+}
+
+export function verifyInstallation(registry: PackageRegistry, value: unknown, signal?: AbortSignal) {
+  const { installationId, repair, expectedPlanRevision } = parseRequest(installationVerificationSchema, value);
+  return registry.verifyToolkitInstallation(installationId, { repair, expectedPlanRevision, signal });
 }
 
 export async function upgradeToolkit(registry: PackageRegistry, value: unknown, signal?: AbortSignal, cwd = process.cwd()) {

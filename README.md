@@ -136,6 +136,10 @@ HTTP 的 `POST /api/toolkits/import` 和 Control MCP 的 `ec_import_toolkit` 接
 
 成功导入会返回本地安装编号 `installationId`。重试同一个已完整安装的工具包会得到原编号。记录随连接定义在同一个事务中提交，包含包标识和摘要。迁移注册表时请一并保留安装记录所在的 SQLite 文件。
 
+用 `ec verify-installation <安装编号> --json` 检查回执中的成员和包归属。新回执通过独立摘要核对引入和复用关系，早期回执会标明 `legacy-membership`。成员有差异时命令退出码为 1。若能从修改前的记录完整还原，结果为 `repairable`，并列出将恢复、更正或移除的成员。加 `--repair --if-plan <planRevision>` 可在一个事务内修复。证据不足时返回 `unrecoverable` 并保留现场。修复只写入活动安装的回执元数据。
+
+HTTP 入口为 `POST /api/toolkits/verify-installation`，Control MCP 对应 `ec_verify_toolkit_installation`。二者接受 `installationId`、`repair` 和 `expectedPlanRevision`。只读模式可取得检查结果和修复预览。
+
 可用 `ec toolkit-installations --json` 找回当前安装编号，加 `--history` 可查历史。运行 `ec uninstall-toolkit <安装编号> --json` 会列出拟撤回的连接、需要保留的连接及原因，即使原工具包目录已移走也可使用。核对后，加 `--apply --if-plan <planRevision>` 一次提交。原有连接、后来编辑或同名重建的连接，以及其他安装和工作流需要的依赖会保留。最后一个安装撤回时可以一并移除由工具包引入且无人使用的依赖。重复撤回同一编号会返回当时的结果。
 
 HTTP 提供 `GET /api/toolkits/installations` 和 `POST /api/toolkits/uninstall`。Control MCP 对应 `ec_list_toolkit_installations` 和 `ec_uninstall_toolkit`，只读模式可以查询和预览。撤回接受 `installationId`、`apply` 和可选的 `expectedPlanRevision`。早期版本导入的包缺少安装回执，继续使用原有的单包管理方式。

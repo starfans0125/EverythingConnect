@@ -36,7 +36,7 @@ import { DaemonRequestError, PackageRegistry, packageRevision, type StateOptions
 import {
   callCapability, doctorPackage, doctorPackages, exportPackage, exposureSchema, findCapabilityOrThrow,
   fingerprintCapability, getRunningApps, hubInstallSchema, installHubTemplate, parseRequest, requirePackage,
-  importToolkit, receiptKeySchema, receiptStateSchema, recoverToolkit, rollbackToolkit, toolkitImportSchema, toolkitRemovalSchema, toolkitUpgradeSchema, uninstallToolkit, upgradeToolkit, validateExposures, verifyPackage, verifyPackages,
+  importToolkit, installationVerificationSchema, receiptKeySchema, receiptStateSchema, recoverToolkit, rollbackToolkit, toolkitImportSchema, toolkitRemovalSchema, toolkitUpgradeSchema, uninstallToolkit, upgradeToolkit, validateExposures, verifyPackage, verifyPackages,
 } from "./runtime.js";
 import { SafetyGuard } from "./safety-guard.js";
 import { unpackSchema, unpackSoftware } from "./unpack.js";
@@ -70,7 +70,7 @@ const toolError = (message: string): CallToolResult => ({ isError: true, content
 const readOnlyAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
 const mutatingAnn = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
 const destructiveAnn = { readOnlyHint: false, destructiveHint: true, openWorldHint: false };
-const independentCatalogReads = new Set(["ec_get_receipt", "ec_recover_toolkit", "ec_import_toolkit", "ec_list_toolkit_installations", "ec_uninstall_toolkit", "ec_upgrade_toolkit", "ec_rollback_toolkit", "ec_toolkit_rollback_point"]);
+const independentCatalogReads = new Set(["ec_get_receipt", "ec_recover_toolkit", "ec_import_toolkit", "ec_list_toolkit_installations", "ec_uninstall_toolkit", "ec_upgrade_toolkit", "ec_rollback_toolkit", "ec_toolkit_rollback_point", "ec_verify_toolkit_installation"]);
 
 const nonEmptyPath = z.string().min(1).max(4096).refine(v => v.trim().length > 0 && !v.includes("\0"), "Invalid path");
 
@@ -567,6 +567,14 @@ const controlTools: Tool[] = [
     inputSchema: { type: "object", properties: { installationId: { type: "string" }, discard: { type: "boolean" } },
       required: ["installationId"], additionalProperties: false },
     annotations: destructiveAnn,
+  },
+  {
+    name: "ec_verify_toolkit_installation",
+    title: "Verify installation membership",
+    description: "Check recorded membership and ownership. Preview recoverable metadata changes or set repair to apply the reviewed plan atomically.",
+    inputSchema: { type: "object", properties: { installationId: { type: "string" }, repair: { type: "boolean" },
+      expectedPlanRevision: { type: "string" } }, required: ["installationId"], additionalProperties: false },
+    annotations: mutatingAnn,
   },
   {
     name: "ec_uninstall_toolkit",
@@ -1277,6 +1285,11 @@ export class EverythingConnectControlMcpServer {
         const request = parseRequest(toolkitRemovalSchema, args);
         if (request.apply) this.assertWritable(name);
         return jsonResult(await uninstallToolkit(this.registry, request, signal));
+      }
+      case "ec_verify_toolkit_installation": {
+        const { installationId, repair, expectedPlanRevision } = parseRequest(installationVerificationSchema, args);
+        if (repair) this.assertWritable(name);
+        return jsonResult(await this.registry.verifyToolkitInstallation(installationId, { repair, expectedPlanRevision, signal }));
       }
       case "ec_upgrade_toolkit": {
         const request = parseRequest(toolkitUpgradeSchema, args);
