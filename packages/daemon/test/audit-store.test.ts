@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it, type TestContext } from "vitest";
-import { AuditStore } from "../src/audit-store.js";
+import { AuditStore, readAuditHistory } from "../src/audit-store.js";
 import type { AuditEntry } from "../dist/index.js";
 
 const entry = (id: string): AuditEntry => ({ id, timestamp: new Date().toISOString(), packageId: "notes", capabilityId: "save", protocol: "cli",
@@ -69,4 +69,47 @@ it("preserves unrelated databases and orphan journals and detects replacement of
     expect(() => store.append(entry("new"))).toThrow(/replaced/);
     expect(await readFile(live, "utf8")).toBe("replacement");
   } finally { store.close(); }
+});
+
+it("reads old audit rows without upgrading them or creating a missing history", async ctx => {
+  const dir = await temporary(ctx), path = join(dir, "audit.sqlite");
+  expect(readAuditHistory(path)).toEqual([]); expect(await readdir(dir)).toEqual([]);
+  const legacy = new DatabaseSync(path), original = entry("original");
+  legacy.exec("CREATE TABLE audit_entries(sequence INTEGER PRIMARY KEY,entry TEXT NOT NULL) STRICT");
+  legacy.prepare("INSERT INTO audit_entries(entry) VALUES(?)").run(JSON.stringify(original)); legacy.close(); await chmod(path, 0o600);
+  const bytes = await readFile(path);
+  expect(readAuditHistory(path, { auditId: "original" })).toEqual([original]);
+  expect(readAuditHistory(path, { receiptId: "no-old-link" })).toEqual([]);
+  expect(await readFile(path)).toEqual(bytes); expect(await readdir(dir)).toEqual(["audit.sqlite"]);
+});
+
+it("applies retention across primary and pending records before filtering, including in a fresh reader", async ctx => {
+  const dir = await temporary(ctx), path = join(dir, "audit.sqlite"), store = new AuditStore(path, 3), db = new DatabaseSync(path);
+  try {
+    store.append({ ...entry("old"), packageId: "archived" }); store.append(entry("keep"));
+    db.exec("CREATE TRIGGER omit_one BEFORE INSERT ON audit_entries WHEN json_extract(NEW.entry,'$.id')='pending' BEGIN SELECT RAISE(IGNORE); END");
+    expect(store.append({ ...entry("pending"), receiptId: "task/8", capabilityId: "write" })).toBe("writer-checkpoint");
+    store.append(entry("new"));
+    db.exec("BEGIN IMMEDIATE");
+    expect(readAuditHistory(path).map(e => e.id)).toEqual(["new","pending","keep"]);
+    expect(store.history({ packageId: "archived" })).toEqual([]);
+    expect(readAuditHistory(path, { packageId: "archived" })).toEqual([]);
+    expect(readAuditHistory(path, { auditId: "pending", receiptId: "task/8", capabilityId: "write" })).toMatchObject([{ id: "pending", auditSource: "writer-checkpoint" }]);
+    expect(readAuditHistory(path, { auditId: "pending", receiptId: "different" })).toEqual([]);
+    expect(db.prepare("SELECT count(*) AS n FROM audit_entries").get()?.n).toBe(3);
+  } finally { db.close(); store.close(); }
+});
+
+it("checks a pending rank without decoding unrelated payloads and reports damaged selected evidence", async ctx => {
+  const dir = await temporary(ctx), path = join(dir, "audit.sqlite"), store = new AuditStore(path, 8), db = new DatabaseSync(path);
+  db.exec("CREATE TRIGGER hold BEFORE INSERT ON audit_entries BEGIN SELECT RAISE(IGNORE); END");
+  store.append({ ...entry("other"), args: { data: "x".repeat(400000) } }); store.append(entry("wanted"));
+  const side = new DatabaseSync(join(path + ".pending", store.storeId + ".sqlite"));
+  try {
+    side.prepare("UPDATE pending_audits SET entry='{}' WHERE id='other'").run();
+    expect(readAuditHistory(path, { auditId: "wanted" })).toMatchObject([{ id: "wanted" }]);
+    expect(() => readAuditHistory(path, { auditId: "other" })).toThrow(/digest/);
+    side.prepare("UPDATE pending_audits SET ordering=0 WHERE id='other'").run();
+    expect(() => readAuditHistory(path)).toThrow(/header mismatch/);
+  } finally { side.close(); db.close(); store.close(); }
 });

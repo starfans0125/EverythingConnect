@@ -84,6 +84,7 @@ export const toolkitUpgradeSchema = toolkitRemovalSchema.extend({ sourceDir: fil
 export type ToolkitUpgradeRequest = z.input<typeof toolkitUpgradeSchema>;
 export type ToolkitRollbackRequest = ToolkitUpgradeRequest;
 export const auditFilterSchema = z.strictObject({
+  auditId: text.max(128).optional(), receiptId: text.max(128).optional(), capabilityId: text.max(256).optional(),
   packageId: text.max(128).optional(),
   protocol: callSchema.shape.protocol,
   status: z.enum(["completed", "failed", "blocked", "pending-approval"]).optional(),

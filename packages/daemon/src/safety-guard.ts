@@ -5,6 +5,7 @@ import type { DriverExecutionResult } from "@everything-connect/drivers";
 import { errorMessage, validateCapabilityInput, type Capability, type Evidence, type Inputs, type SafetyLevel } from "@everything-connect/ir";
 import { AuditStore } from "./audit-store.js";
 import { DaemonRequestError } from "./request-error.js";
+import { matchesAudit } from "./audit-history.js";
 
 export type CallProtocol = "cli" | "mcp" | "acp" | "openapi" | "http" | "studio";
 export type DestructivePolicy = "prompt" | "allow" | "deny";
@@ -14,6 +15,7 @@ export interface AuditEntry {
   /** Source of a terminal observation still awaiting primary audit storage. */
   auditSource?: "writer-checkpoint" | "session";
   timestamp: string;
+  completedAt?: string;
   packageId: string;
   capabilityId: string;
   protocol: CallProtocol;
@@ -27,7 +29,10 @@ export interface AuditEntry {
 }
 
 export interface AuditFilter {
+  auditId?: string;
+  receiptId?: string;
   packageId?: string;
+  capabilityId?: string;
   protocol?: CallProtocol;
   status?: AuditEntry["status"];
   limit?: number;
@@ -120,15 +125,18 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
   }
 
   listAudit(filter: AuditFilter = {}): AuditEntry[] {
-    let final: (AuditEntry | undefined)[];
-    try { final = this.store ? this.store.load() : [...this.audit.slice(this.cursor), ...this.audit.slice(0, this.cursor)]; }
-    catch (error) { throw new DaemonRequestError(503, "Cannot read audit history: " + errorMessage(error)); }
-    const entries = [...final, ...[...this.pending.values()].map(entry => entry.audit)].reverse()
-      .filter((entry): entry is AuditEntry => !!entry &&
-        (filter.packageId === undefined || filter.packageId === entry.packageId) &&
-        (filter.protocol === undefined || filter.protocol === entry.protocol) &&
-        (filter.status === undefined || filter.status === entry.status));
-    return structuredClone(entries.slice(0, filter.limit));
+    const limit = filter.limit ?? this.audit.length + this.pending.size;
+    const entries = structuredClone([...this.pending.values()].reverse().map(p => p.audit).filter(e => matchesAudit(e, filter)).slice(0, limit));
+    if (entries.length >= limit) return entries;
+    if (this.store) {
+      try { return entries.concat(this.store.history({ ...filter, limit: limit - entries.length })); }
+      catch (error) { throw new DaemonRequestError(503, "Cannot read audit history: " + errorMessage(error)); }
+    }
+    for (let i = 1; i <= this.audit.length && entries.length < limit; i++) {
+      const entry = this.audit[(this.cursor - i + this.audit.length) % this.audit.length];
+      if (entry && matchesAudit(entry, filter)) entries.push({ ...structuredClone(entry), auditSource: "session" });
+    }
+    return entries;
   }
 
   get activeApprovals(): number { return this.pending.size; }
@@ -221,6 +229,7 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
       })();
     } catch (error) { result = failure(errorMessage(error)); }
     if (audit.status !== "blocked") audit.status = result.ok ? "completed" : "failed";
+    audit.completedAt = new Date().toISOString();
     audit.durationMs = performance.now() - start;
     audit.resultSummary = result.ok ? (call.dryRun ? "Dry run completed" : "Capability completed") : (result.error ?? "Capability failed").slice(0, 512);
     const observed: AuditedResult = { ...result, auditId: audit.id };

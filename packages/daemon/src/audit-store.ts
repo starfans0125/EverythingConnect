@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
-import type { BigIntStats } from "node:fs";
+import { lstatSync, type BigIntStats } from "node:fs";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
-import type { AuditEntry } from "./safety-guard.js";
+import type { AuditEntry, AuditFilter } from "./safety-guard.js";
 import { auditTransaction, openAuditFile, verifyAuditFile } from "./audit-database.js";
-import { AuditCheckpoints, verifyAuditCheckpoint, type AuditCheckpoint } from "./audit-checkpoint.js";
+import { AuditCheckpoints, verifyAuditCheckpoint, type AuditCheckpoint, type AuditCheckpointView } from "./audit-checkpoint.js";
+import { auditHistoryView } from "./audit-history.js";
 
 const auditFormat = 0x45434131; // ECA1
 const keyMatch = "json_valid(entry) AND json_extract(entry,'$.id')=?";
@@ -37,6 +38,41 @@ export function inspectAuditStore(db: DatabaseSync): AuditMeta | undefined {
       columns[1].name !== "entry" || columns[1].type !== "TEXT" || columns[1].notnull !== 1) {
     throw new Error("Existing database is not a recognized audit history");
   }
+}
+
+function retention(db: DatabaseSync): number | undefined {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='audit_config'").get()) return;
+  const n = db.prepare("SELECT capacity FROM audit_config WHERE singleton=1").get()?.capacity;
+  if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 1 || n > 10_000) throw new Error("Invalid audit retention setting");
+  return n;
+}
+
+function snapshot(db: DatabaseSync, path: string, info: BigIntStats, storeId: string | undefined, capacity: number | undefined,
+  checkpoints: AuditCheckpoints | undefined, memory: ReadonlyMap<string, PreparedAudit>, filter: AuditFilter): AuditEntry[] {
+  const read = (view?: AuditCheckpointView) => {
+    db.exec("BEGIN");
+    try {
+      const meta = storeId ? metadata(db) : undefined;
+      if (meta?.storeId !== storeId) throw new AuditConflict("Audit store identity has changed");
+      const result = auditHistoryView(db, capacity ?? retention(db) ?? 10_000, meta?.floor ?? 0n, view, memory, filter);
+      verifyAuditFile(path, info); return result;
+    } finally { db.exec("END"); }
+  };
+  // Pin the journal first: cleanup follows a confirmed primary commit.
+  return checkpoints ? checkpoints.snapshot(read) : read();
+}
+
+export function readAuditHistory(path: string, filter: AuditFilter = {}): AuditEntry[] {
+  const primary = openAuditFile(path, "read");
+  if (!primary) {
+    if (lstatSync(path + ".pending", { throwIfNoEntry: false })) throw new Error("Audit checkpoint directory exists without its primary history");
+    return [];
+  }
+  try {
+    const meta = inspectAuditStore(primary.db);
+    const checkpoints = meta ? new AuditCheckpoints(path + ".pending", meta.storeId, 10_000) : undefined;
+    return snapshot(primary.db, path, primary.info, meta?.storeId, undefined, checkpoints, new Map(), filter);
+  } finally { primary.db.close(); }
 }
 
 export class AuditStore {
@@ -76,13 +112,24 @@ export class AuditStore {
       this.order = top !== null && top > meta.floor ? top : meta.floor;
       this.cutoff = db.prepare("SELECT sequence FROM audit_entries ORDER BY sequence DESC LIMIT 1 OFFSET ?");
       this.cutoff.setReadBigInts(true);
-      this.existing = db.prepare("SELECT entry=? AS identical FROM audit_entries WHERE " + keyMatch + " LIMIT 2");
+      this.existing = db.prepare("SELECT min(entry=?) AS identical FROM audit_entries WHERE " + keyMatch);
       this.insert = db.prepare("INSERT INTO audit_entries(sequence,entry) VALUES (?,?)");
-      if (this.cutoff.get(capacity)) auditTransaction(db, () => this.prune());
+      if (retention(db) !== capacity) {
+        auditTransaction(db, () => {
+          db.exec(`CREATE TABLE IF NOT EXISTS audit_config(singleton INTEGER PRIMARY KEY CHECK(singleton=1),capacity INTEGER NOT NULL) STRICT;
+            CREATE INDEX IF NOT EXISTS audit_by_receipt ON audit_entries(json_extract(entry,'$.receiptId'),sequence DESC) WHERE json_valid(entry);
+            CREATE INDEX IF NOT EXISTS audit_by_package ON audit_entries(json_extract(entry,'$.packageId'),sequence DESC) WHERE json_valid(entry)`);
+          db.prepare("INSERT INTO audit_config VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET capacity=excluded.capacity").run(capacity);
+          this.prune();
+        });
+      } else if (this.cutoff.get(capacity)) auditTransaction(db, () => this.prune());
       verifyAuditFile(path, info);
       db.exec("PRAGMA busy_timeout=0");
       this.checkpoints = new AuditCheckpoints(path + ".pending", this.storeId, capacity);
-      try { if (this.checkpoints.ids("", 1).length) this.schedule(25); }
+      try {
+        const newest = this.checkpoints.snapshot(view => view?.heads(1)[0]);
+        if (newest) { if (newest.order > this.order) this.order = newest.order; this.schedule(25); }
+      }
       catch { this.schedule(1000); }
     } catch (error) {
       db.close();
@@ -100,35 +147,11 @@ export class AuditStore {
     }
   }
 
-  load(): AuditEntry[] {
-    const pending = this.checkpoints.rows(this.capacity);
-    verifyAuditFile(this.path, this.info);
-    const query = this.db.prepare("SELECT sequence,entry FROM audit_entries ORDER BY sequence DESC LIMIT ?");
-    query.setReadBigInts(true);
-    this.db.exec("BEGIN");
-    try {
-      const primary = query.all(this.capacity);
-      if (!pending.length && !this.volatile.size) return primary.reverse().map(row => JSON.parse(String(row.entry)) as AuditEntry);
-      const meta = metadata(this.db);
-      if (meta.storeId !== this.storeId) throw new AuditConflict("Audit store identity has changed");
-      const seen = new Map<string, string>();
-      const entries = primary.map(row => {
-        const encoded = String(row.entry), item = JSON.parse(encoded) as AuditEntry;
-        seen.set(item.id, encoded);
-        return { order: row.sequence as bigint, item };
-      });
-      const include = (r: PreparedAudit, item: AuditEntry, source: AuditEntry["auditSource"]) => {
-        const original = seen.get(item.id);
-        if (original !== undefined && original !== r.encoded) throw new AuditConflict("Conflicting audit observations for " + item.id);
-        if (original !== undefined || r.order <= meta.floor) return;
-        seen.set(item.id, r.encoded); entries.push({ order: r.order, item: { ...item, auditSource: source } });
-      };
-      for (const r of pending) include(r, verifyAuditCheckpoint(r), "writer-checkpoint");
-      for (const r of this.volatile.values()) include(r, JSON.parse(r.encoded) as AuditEntry, "session");
-      entries.sort((a, b) => a.order < b.order ? -1 : a.order > b.order ? 1 : a.item.id.localeCompare(b.item.id));
-      return entries.slice(-this.capacity).map(r => r.item);
-    } finally { this.db.exec("END"); }
+  history(filter: AuditFilter = {}): AuditEntry[] {
+    return snapshot(this.db, this.path, this.info, this.storeId, this.capacity, this.checkpoints, this.volatile, filter);
   }
+
+  load(): AuditEntry[] { return this.history().reverse(); }
 
   prepare(entry: AuditEntry): PreparedAudit {
     const clock = BigInt(Math.floor((performance.timeOrigin + performance.now()) * 1000));
@@ -142,9 +165,9 @@ export class AuditStore {
     auditTransaction(this.db, () => {
       const meta = metadata(this.db);
       if (meta.storeId !== this.storeId) throw new AuditConflict("Audit store identity has changed");
-      const existing = this.existing.all(record.encoded, record.id);
-      if (existing.length) {
-        if (existing.some(row => row.identical !== 1)) throw new AuditConflict("A different audit entry already owns ID " + record.id);
+      const existing = this.existing.get(record.encoded, record.id)?.identical;
+      if (existing !== null && existing !== undefined) {
+        if (existing !== 1) throw new AuditConflict("A different audit entry already owns ID " + record.id);
         return;
       }
       if (record.order <= meta.floor) return;
@@ -195,7 +218,7 @@ export class AuditStore {
         for (const id of ids) {
           this.after = id;
           try {
-            const record = this.checkpoints.rows(1, id)[0];
+            const record = this.checkpoints.snapshot(view => view?.get(id));
             if (record) { verifyAuditCheckpoint(record); this.commit(record); acknowledged.push({ id, seal: record.seal }); }
           } catch { /* Preserve this record and give other pending IDs a turn. */ }
           if (performance.now() >= deadline) break;

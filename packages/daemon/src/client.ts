@@ -14,6 +14,8 @@ import { maxRequestBytes } from "./http.js";
 import { boundedReceiptLimit, readReceiptHistory, ReceiptStore, sqliteBusy, type ReceiptHistoryQuery, type ReceiptKey, type TaskReceipt, type TaskReceiptState } from "./receipt-store.js";
 import { waitForTerminalReceipt } from "./receipt-wait.js";
 import { TaskReceiptError } from "./request-error.js";
+import { readAuditHistory } from "./audit-store.js";
+import { mergeAuditSnapshot } from "./audit-history.js";
 import { installationIdPattern, type InstallationPageQuery } from "./toolkit-installations.js";
 import { catalogRevision, DaemonRequestError, hasCode, PackageRegistry, type CatalogSyncResult, type ProtocolExposure, type QuarantinedPackage, type StateOptions, type UpdateOptions } from "./registry.js";
 import {
@@ -36,6 +38,7 @@ import { SafetyGuard, type AuditFilter, type AuditSnapshot, type DestructivePoli
 import type { DaemonEvent, DaemonHealth } from "./server.js";
 
 export interface DaemonClientOptions extends StateOptions {
+  auditDbPath?: string;
   fallback?: boolean;
   preferSocket?: boolean;
   requestTimeoutMs?: number;
@@ -499,10 +502,16 @@ export class DaemonClient {
 
   async getAudit(filter: AuditFilter = {}): Promise<AuditSnapshot> {
     const query = new URLSearchParams();
-    for (const [key, value] of Object.entries(parseRequest(auditFilterSchema, filter))) {
+    const checked = parseRequest(auditFilterSchema, filter);
+    for (const [key, value] of Object.entries(checked)) {
       if (value !== undefined) query.set(key, String(value));
     }
-    return this.apply("/api/audit" + (query.size ? "?" + query : ""), {}, () => this.guard.auditSnapshot(filter));
+    return this.apply("/api/audit" + (query.size ? "?" + query : ""), {}, () => {
+      try {
+        const saved = readAuditHistory(this.options.auditDbPath ?? join(this.stateDir, "audit.sqlite"), checked);
+        return mergeAuditSnapshot(this.guard.auditSnapshot(checked), saved, checked.limit);
+      } catch (error) { throw new DaemonRequestError(503, "Cannot read audit history: " + errorMessage(error)); }
+    }, false);
   }
 
   audit(filter?: AuditFilter): Promise<AuditSnapshot> { return this.getAudit(filter); }

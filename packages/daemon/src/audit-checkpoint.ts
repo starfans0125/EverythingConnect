@@ -8,8 +8,14 @@ import type { AuditEntry } from "./safety-guard.js";
 
 const journalFormat = 0x45435031; // ECP1
 export interface AuditCheckpoint extends PreparedAudit { seal: string }
+export interface AuditCheckpointView {
+  heads(limit: number): { id: string; order: bigint }[];
+  get(id: string): AuditCheckpoint | undefined;
+}
 const signature = (record: PreparedAudit) => createHash("sha256").update(JSON.stringify([record.storeId, record.id, String(record.order)]))
   .update("\0").update(record.encoded).digest("hex");
+const headerSignature = (store: string, id: string, order: bigint, seal: string) =>
+  createHash("sha256").update(JSON.stringify([store, id, String(order), seal])).digest("hex");
 
 export function verifyAuditCheckpoint(row: AuditCheckpoint): AuditEntry {
   if (signature(row) !== row.seal) throw new Error("Audit checkpoint digest mismatch for " + row.id);
@@ -73,6 +79,10 @@ export class AuditCheckpoints {
         if (!db.prepare("SELECT 1 FROM pending_audits WHERE id=? AND ordering=? AND seal=? AND entry=?").get(record.id, record.order, seal, record.encoded)) {
           throw new Error("Could not confirm the original audit checkpoint " + record.id);
         }
+        db.exec("CREATE TABLE IF NOT EXISTS pending_headers(id TEXT PRIMARY KEY REFERENCES pending_audits(id) ON DELETE CASCADE,seal TEXT NOT NULL) STRICT, WITHOUT ROWID");
+        const header = headerSignature(this.storeId, record.id, record.order, seal);
+        db.prepare("INSERT INTO pending_headers VALUES (?,?) ON CONFLICT(id) DO NOTHING").run(record.id, header);
+        if (!db.prepare("SELECT 1 FROM pending_headers WHERE id=? AND seal=?").get(record.id, header)) throw new Error("Audit checkpoint header conflicts with the original");
         const older = db.prepare("SELECT ordering,id FROM pending_audits ORDER BY ordering DESC,id DESC LIMIT 1 OFFSET ?");
         older.setReadBigInts(true);
         const cutoff = older.get(this.capacity);
@@ -88,29 +98,41 @@ export class AuditCheckpoints {
     } finally { db.close(); }
   }
 
-  private read<T>(empty: T, read: (db: DatabaseSync) => T): T {
-    if (!this.available()) return empty;
+  private read<T>(read: (db?: DatabaseSync) => T): T {
+    if (!this.available()) return read();
     const opened = openAuditFile(this.path, "read");
-    if (!opened) return empty;
+    if (!opened) return read();
     const { db, info } = opened;
     try {
       db.exec("BEGIN");
-      if (!this.inspect(db)) return empty;
+      if (!this.inspect(db)) return read();
       const value = read(db);
       verifyAuditFile(this.path, info); return value;
     } finally { db.close(); }
   }
 
   ids(after: string, limit: number): string[] {
-    return this.read([], db => db.prepare("SELECT id FROM pending_audits WHERE id>? ORDER BY id LIMIT ?").all(after, limit).map(row => String(row.id)));
+    return this.read(db => db ? db.prepare("SELECT id FROM pending_audits WHERE id>? ORDER BY id LIMIT ?").all(after, limit).map(row => String(row.id)) : []);
   }
 
-  rows(limit: number, id?: string): AuditCheckpoint[] {
-    return this.read([], db => {
-      const query = db.prepare("SELECT id,ordering AS 'order',entry AS encoded,seal FROM pending_audits" +
-        (id === undefined ? "" : " WHERE id=?") + " ORDER BY ordering DESC,id DESC LIMIT ?");
-      query.setReadBigInts(true);
-      return query.all(...(id === undefined ? [limit] : [id, limit])).map(row => ({ ...row, storeId: this.storeId }) as unknown as AuditCheckpoint);
+  snapshot<T>(read: (view?: AuditCheckpointView) => T): T {
+    return this.read(db => {
+      if (!db) return read();
+      const hasHeaders = !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pending_headers'").get();
+      const heads = db.prepare("SELECT p.id,p.ordering AS 'order',p.seal," + (hasHeaders ? "h.seal" : "NULL") + " AS header FROM pending_audits p " +
+        (hasHeaders ? "LEFT JOIN pending_headers h ON h.id=p.id " : "") + "ORDER BY p.ordering DESC,p.id DESC LIMIT ?");
+      const one = db.prepare("SELECT id,ordering AS 'order',entry AS encoded,seal FROM pending_audits WHERE id=?");
+      heads.setReadBigInts(true); one.setReadBigInts(true);
+      const get = (id: string) => {
+        const row = one.get(id);
+        return row && { ...row, storeId: this.storeId } as unknown as AuditCheckpoint;
+      };
+      return read({ get, heads: limit => heads.all(limit).map(row => {
+        const id = String(row.id), order = row.order as bigint;
+        if (row.header === null) verifyAuditCheckpoint(get(id)!); // Older checkpoint records have only a full-payload seal.
+        else if (row.header !== headerSignature(this.storeId, id, order, String(row.seal))) throw new Error("Audit checkpoint header mismatch for " + id);
+        return { id, order };
+      }) });
     });
   }
 
