@@ -47,6 +47,8 @@ it("deduplicates calls across CLI processes and a subsequently started daemon", 
     await expect.poll(() => readFile(join(stateDir, "writes"), "utf8").catch(() => ""), { timeout: 5_000 }).toBe("first\n");
     const [active] = await client.listReceipts();
     expect(active.state).toBe("dispatched");
+    const lookup = (key: string, capability = "append") => run("receipt-key", key, "sink", capability, "--json");
+    expect(JSON.parse((await lookup("import.7")).stdout)).toMatchObject({ id: active.id, state: "dispatched" });
     expect(await client.listReceipts(1, "completed")).toEqual([]);
     await Promise.all([1, 2, 3].map(() => expect(invoke("--value", "first", "--force-retry-unknown"))
       .rejects.toMatchObject({ stderr: expect.stringContaining("already in flight (receipt " + active.id + ")") })));
@@ -59,13 +61,20 @@ it("deduplicates calls across CLI processes and a subsequently started daemon", 
     });
     await expect(invoke("--value", "changed")).rejects.toMatchObject({ stderr: expect.stringContaining("different arguments") });
     expect(JSON.parse((await run("receipt", active.id, "--json")).stdout)).toMatchObject({ state: "completed", id: active.id });
+    const found = JSON.parse((await lookup("import.7")).stdout);
+    expect(found).toMatchObject({ state: "completed", id: active.id });
+    expect(found).not.toHaveProperty("cachedResult");
+    await expect(lookup("import.7", "other")).rejects.toMatchObject({ stderr: expect.stringContaining("Unknown receipt") });
     expect(await readFile(join(stateDir, "writes"), "utf8")).toBe("first\n");
 
     const old = daemon.receiptStore.create({ packageId: "sink", capabilityId: "append", protocol: "cli", idempotencyKey: "import.8" });
     daemon.receiptStore.finish(old.id, { state: "unknown" });
     const second = ["call-once", "import.8", "sink", "append", "--value", "second", "--json"];
     await expect(run(...second)).rejects.toMatchObject({ stderr: expect.stringContaining(old.id) });
-    expect(JSON.parse((await run(...second, "--force-retry-unknown")).stdout)).toMatchObject({ ok: true, output: "second" });
+    const retried = JSON.parse((await run(...second, "--force-retry-unknown")).stdout);
+    expect(retried).toMatchObject({ ok: true, output: "second" });
+    expect(JSON.parse((await lookup("import.8")).stdout)).toMatchObject({ state: "completed", id: retried.receiptId });
+    expect(retried.receiptId).not.toBe(old.id);
     expect(await readFile(join(stateDir, "writes"), "utf8")).toBe("first\nsecond\n");
     const filtered = JSON.parse((await run("receipt", "--state", "unknown", "--limit", "1", "--json")).stdout);
     expect(filtered).toMatchObject([{ id: old.id, state: "unknown" }]);

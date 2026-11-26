@@ -45,6 +45,7 @@ export const callSchema = z.strictObject({
   idempotencyKey: z.string().min(1).max(256).regex(/^[A-Za-z0-9_.:-]+$/).optional(),
   forceRetryUnknown: z.boolean().optional(),
 });
+export const receiptKeySchema = callSchema.pick({ packageId: true, capabilityId: true, idempotencyKey: true }).required();
 export const exposureSchema = z.strictObject({ cli: z.boolean().optional(), mcp: z.boolean().optional(), acp: z.boolean().optional(), openapi: z.boolean().optional() });
 export const hubInstallSchema = z.strictObject({
   templateId: z.string().min(1).max(128), id: z.string().min(1).max(128).optional(),

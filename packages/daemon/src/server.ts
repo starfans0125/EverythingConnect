@@ -25,7 +25,7 @@ import {
   applyHostLinks, applyHostLinksSchema, auditFilterSchema, callCapability, callSchema, cdpPreviewSchema, deconstructPackage,
   deconstructSchema, doctorPackage, doctorPackages, exportPackage, exportSchema, exposureSchema, getKernelStatus, hostLinksSchema, planHostLinks,
   fingerprintCapability, getRunningApps, hubInstallSchema, ingestPackage, ingestSchema, installHubTemplate, parseRequest,
-  previewCdpTraffic, receiptStateSchema, requirePackage, validateExposures, verifyPackage, verifyPackages, verifyRequestSchema, type CallRequest, type CallResult, type DeconstructProgress,
+  previewCdpTraffic, receiptKeySchema, receiptStateSchema, requirePackage, validateExposures, verifyPackage, verifyPackages, verifyRequestSchema, type CallRequest, type CallResult, type DeconstructProgress,
 } from "./runtime.js";
 import { convertSchema, convertSoftware } from "./convert.js";
 import { executeNativeControl, nativeControlSchema, unpackSchema, unpackSoftware } from "./unpack.js";
@@ -337,6 +337,12 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
     if (method === "GET") {
       if (path === "/api/kernel") { respond(res, 200, await getKernelStatus(this.registry, context)); return; }
       if (path === "/api/quarantine") { respond(res, 200, this.registry.listQuarantined()); return; }
+      if (path === "/api/receipt-lookup") {
+        const key = parseRequest(receiptKeySchema, Object.fromEntries(url.searchParams));
+        const receipt = this.receiptStore.get(key);
+        if (!receipt) throw new DaemonRequestError(404, "Unknown receipt for this idempotency key");
+        respond(res, 200, receipt); return;
+      }
       if (path === "/api/receipts") {
         const rawLimit = url.searchParams.get("limit");
         const limit = rawLimit && /^\d+$/.test(rawLimit) ? Number(rawLimit) : 50;

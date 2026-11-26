@@ -37,10 +37,17 @@ it("reads a writer's WAL alongside its own session receipts, including a store c
     const session = observer.store.create(input);
     observer.store.finish(session.id, { state: "completed" });
     writer.open(join(stateDir, "receipts.sqlite"));
-    const live = writer.create(input);
+    const key = { packageId: input.packageId, capabilityId: input.capabilityId, idempotencyKey: "batch.4" };
+    const live = writer.create({ ...input, ...key });
     writer.markDispatched(live.id);
+    writer.recordJob(live.id, { packageId: input.packageId, capabilityId: input.capabilityId, steps: [], handle: "job-4" });
     expect(await observer.query({ receiptId: live.id })).toMatchObject({ id: live.id, state: "dispatched" });
     writer.finish(live.id, { state: "completed", cachedResult: { ok: true, output: "private result" } });
+    const found = await observer.query({ byKey: key });
+    expect(found).toMatchObject({ id: live.id, state: "completed", jobs: [{ handle: "job-4" }] });
+    expect(found).not.toHaveProperty("cachedResult");
+    await expect(observer.query({ byKey: { ...key, packageId: "other" } })).rejects.toThrow(/Unknown receipt/);
+    await expect(observer.query({ byKey: key, limit: 1 })).rejects.toThrow();
     const { receipts } = await observer.query({ state: "completed" });
     expect(receipts.map((r: { id: string }) => r.id).sort()).toEqual([session.id, live.id].sort());
     expect(JSON.stringify(receipts)).not.toContain("private result");
@@ -62,6 +69,7 @@ it("projects interrupted legacy receipts before filtering without migrating or r
   const observer = await control(stateDir);
   try {
     expect(await observer.query({ limit: 1, state: "unknown" })).toMatchObject({ receipts: [{ id: "old", state: "unknown", errorKind: "daemon_restarted" }] });
+    await expect(observer.query({ byKey: { packageId: "p", capabilityId: "read", idempotencyKey: "old" } })).rejects.toThrow(/Unknown receipt/);
     const check = new DatabaseSync(dbPath, { readOnly: true });
     try {
       expect(check.prepare("SELECT state FROM task_receipts WHERE id='old'").get()?.state).toBe("dispatched");

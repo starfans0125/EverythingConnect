@@ -132,7 +132,9 @@ export function boundedReceiptLimit(limit: number): number {
   return Number.isNaN(limit) ? 50 : Math.max(1, Math.min(500, Math.trunc(limit)));
 }
 
-export interface ReceiptHistoryQuery { receiptId?: string; state?: TaskReceiptState; limit: number }
+export type ReceiptKey = Required<Pick<TaskReceipt, "packageId" | "capabilityId" | "idempotencyKey">>;
+export interface ReceiptHistoryQuery { receiptId?: string; byKey?: ReceiptKey; state?: TaskReceiptState; limit: number }
+const keyMatch = "package_id = ? AND capability_id = ? AND idempotency_key = ?";
 
 /** Read a consistent WAL snapshot, including older schemas, without running write-side recovery. */
 export function readReceiptHistory(path: string, query: ReceiptHistoryQuery): TaskReceipt[] {
@@ -155,6 +157,10 @@ export function readReceiptHistory(path: string, query: ReceiptHistoryQuery): Ta
     if (query.receiptId !== undefined) {
       where = "WHERE id = ?";
       params.push(query.receiptId);
+    } else if (query.byKey) {
+      if (!columns.has("idempotency_key")) return [];
+      where = "WHERE " + keyMatch;
+      params.push(query.byKey.packageId, query.byKey.capabilityId, query.byKey.idempotencyKey);
     } else if (query.state === "unknown") {
       where = "WHERE state IN ('unknown', 'accepted', 'dispatched')";
     } else if (query.state !== undefined) {
@@ -181,7 +187,7 @@ export function readReceiptHistory(path: string, query: ReceiptHistoryQuery): Ta
       receipts.push(receipt);
       if (receipts.length === limit) break;
     }
-    if (query.receiptId !== undefined && receipts.length && db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='receipt_jobs'").get()) {
+    if ((query.receiptId !== undefined || query.byKey) && receipts.length && db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='receipt_jobs'").get()) {
       withJobDetails(db, receipts[0]);
     }
     return receipts;
@@ -276,14 +282,17 @@ export class ReceiptStore {
       recoverStoppedOwners(this.db);
       const row = this.db.prepare(`
         SELECT ${receiptColumns}, result_json FROM task_receipts
-        WHERE package_id = ? AND capability_id = ? AND idempotency_key = ?
+        WHERE ${keyMatch}
       `).get(packageId, capabilityId, idempotencyKey) as ReceiptRow | undefined;
       return row ? rowToReceipt(row) : undefined;
     }
+    const entry = this.memoryByKey({ packageId, capabilityId, idempotencyKey });
+    return entry && structuredClone(entry);
+  }
+
+  private memoryByKey(key: ReceiptKey): TaskReceipt | undefined {
     for (const entry of this.memory.values()) {
-      if (entry.packageId === packageId && entry.capabilityId === capabilityId && entry.idempotencyKey === idempotencyKey) {
-        return structuredClone(entry);
-      }
+      if (entry.packageId === key.packageId && entry.capabilityId === key.capabilityId && entry.idempotencyKey === key.idempotencyKey) return entry;
     }
     return undefined;
   }
@@ -453,13 +462,15 @@ export class ReceiptStore {
     return this.get(id);
   }
 
-  get(id: string): TaskReceipt | undefined {
+  get(selector: string | ReceiptKey): TaskReceipt | undefined {
     if (this.db) {
       recoverStoppedOwners(this.db);
-      const row = this.db.prepare(`SELECT ${receiptColumns} FROM task_receipts WHERE id = ?`).get(id) as ReceiptRow | undefined;
+      const select = `SELECT ${receiptColumns} FROM task_receipts WHERE `;
+      const row = (typeof selector === "string" ? this.db.prepare(select + "id = ?").get(selector)
+        : this.db.prepare(select + keyMatch).get(selector.packageId, selector.capabilityId, selector.idempotencyKey)) as ReceiptRow | undefined;
       return row ? withJobDetails(this.db, rowToReceipt(row)) : undefined;
     }
-    const mem = this.memory.get(id);
+    const mem = typeof selector === "string" ? this.memory.get(selector) : this.memoryByKey(selector);
     return mem && { ...receiptMetadata(mem), ...(mem.jobs && { jobs: structuredClone(mem.jobs) }) };
   }
 

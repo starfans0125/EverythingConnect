@@ -7,7 +7,7 @@ import { generateToolkitClientConfig, recoverStandaloneToolkit, verifyStandalone
 import {
   conversionProfiles, DaemonClient, EverythingConnectControlMcpServer, EverythingConnectDaemon, fingerprintCapability, isPackageId,
   hostLinkTargets, type ControlToolMode, type DestructivePolicy, type ExportRequest, type HostLinksRequest, type IngestRequest,
-  taskReceiptStates, type NativeControlRequest, type ProtocolExposure, type TaskReceiptState,
+  taskReceiptStates, type NativeControlRequest, type ProtocolExposure, type TaskReceipt, type TaskReceiptState,
 } from "@everything-connect/daemon";
 import { startSelfHostMcpServer } from "@everything-connect/deconstructor/self-host-mcp";
 import { compileConnectPackage, errorMessage, parseConnectPackage, serializeConnectPackage, type ConnectPackage } from "@everything-connect/ir";
@@ -895,6 +895,22 @@ program.command("kernel").description("Inspect ConnectIR kernel runtime, native 
     }
   }));
 
+function printReceipt(receipt: TaskReceipt, asJson?: boolean): void {
+  if (asJson) { json(receipt); return; }
+  output(`${receipt.id}  ${receipt.state}  ${receipt.packageId}:${receipt.capabilityId} [${receipt.protocol}]${receipt.error ? "  " + receipt.error : ""}`);
+  for (const job of receipt.jobs ?? []) {
+    output(`  ${job.packageId}:${job.capabilityId}  handle=${JSON.stringify(job.handle)}${job.steps.length ? "  steps=" + job.steps.join("/") : ""}`);
+  }
+}
+
+program.command("receipt-key <key> <packageId> <capabilityId>").description("Find the current receipt for a call-once key")
+  .option("--json", "Print JSON")
+  .action((idempotencyKey: string, packageId: string, capabilityId: string, options: { json?: boolean }) => useClient(async client => {
+    const receipt = await client.getReceipt({ packageId, capabilityId, idempotencyKey });
+    if (!receipt) throw new Error("Unknown receipt for this idempotency key");
+    printReceipt(receipt, options.json);
+  }));
+
 program.command("receipt [receiptId]").description("Inspect a Task Receipt by ID or list recent Task Receipts")
   .option("--limit <count>", "Max receipts to list", integer("Limit", 1, 200), 20)
   .addOption(new Option("--state <state>", "Filter the receipt list by execution state").choices([...taskReceiptStates]))
@@ -903,13 +919,7 @@ program.command("receipt [receiptId]").description("Inspect a Task Receipt by ID
     if (receiptId) {
       const receipt = await client.getReceipt(receiptId);
       if (!receipt) throw new Error("Unknown receipt ID: " + receiptId);
-      if (options.json) json(receipt);
-      else {
-        output(`${receipt.id}  ${receipt.state}  ${receipt.packageId}:${receipt.capabilityId} [${receipt.protocol}]${receipt.error ? "  " + receipt.error : ""}`);
-        for (const job of receipt.jobs ?? []) {
-          output(`  ${job.packageId}:${job.capabilityId}  handle=${JSON.stringify(job.handle)}${job.steps.length ? "  steps=" + job.steps.join("/") : ""}`);
-        }
-      }
+      printReceipt(receipt, options.json);
       return;
     }
     const list = await client.listReceipts(options.limit, options.state);

@@ -77,6 +77,7 @@ pnpm ec export macos-version --out ./exports/macos-version --target all
 | 使用幂等键调用 | `pnpm ec call-once <key> <id> <capability> --json`，重试同一次操作时复用相同的键和参数 |
 | 从标准输入传入 JSON | `pnpm --silent ec call <id> <capability> --input-json - --json < input.json`，也适用于 `call-once`。独立工具包使用 `node scripts/invoke.mjs <capability> - < input.json` |
 | 查看任务回执 | `pnpm ec receipt <receiptId> --json`，或用 `pnpm ec receipt --state unknown --json` 列出需要核对结果的调用 |
+| 用原调用的幂等键找回回执 | `pnpm ec receipt-key <key> <id> <capability> --json`，适用于调用方在收到回执 ID 前断开连接的情况 |
 | 导出独立连接包 | `pnpm ec export <id> --out <empty-dir> --target cli\|mcp\|acp\|openapi\|all`（`all` 导出该包已启用的协议） |
 | 从文件直接生成工具包 | `pnpm ec toolkit ./source.json --out ./toolkit --no-save --json` 会导出并校验本次转换结果。省略 `--no-save` 时，成功导出后还会注册该包 |
 | Shell 补全 | 直接执行 `ec completion zsh`、`ec completion bash` 或 `ec completion fish`，并用对应的 shell 加载输出；例如 `source <(ec completion zsh)`，Fish 用 `ec completion fish \| source` |

@@ -11,11 +11,11 @@ import {
 import { generateClientConfigs, type ClientConfigOptions } from "./client-configs.js";
 import { processExists, readDiscovery, socketPath, type DiscoveryRecord } from "./discovery.js";
 import { maxRequestBytes } from "./http.js";
-import { boundedReceiptLimit, readReceiptHistory, ReceiptStore, type ReceiptHistoryQuery, type TaskReceipt, type TaskReceiptState } from "./receipt-store.js";
+import { boundedReceiptLimit, readReceiptHistory, ReceiptStore, type ReceiptHistoryQuery, type ReceiptKey, type TaskReceipt, type TaskReceiptState } from "./receipt-store.js";
 import { DaemonRequestError, hasCode, PackageRegistry, type ProtocolExposure, type QuarantinedPackage, type StateOptions, type UpdateOptions } from "./registry.js";
 import {
   applyHostLinks, auditFilterSchema, callCapability, deconstructPackage, doctorPackage, doctorPackages, exportPackage,
-  getKernelStatus, getRunningApps, ingestPackage, parseRequest, planHostLinks, receiptStateSchema, requirePackage, validateExposures, verifyPackage, verifyPackages,
+  getKernelStatus, getRunningApps, ingestPackage, parseRequest, planHostLinks, receiptKeySchema, receiptStateSchema, requirePackage, validateExposures, verifyPackage, verifyPackages,
   type ApplyHostLinksRequest, type DoctorReport, type HostLinksRequest, type KernelStatus,
   type CallRequest, type CallResult, type CdpPreviewRequest, type CdpTrafficPreview, type DeconstructRequest, type ExportRequest,
   type HubInstallRequest, type IngestRequest, type VerifyReport, type VerifyRequest,
@@ -204,13 +204,12 @@ export class DaemonClient {
     return this.apply("/api/receipts?" + query, {}, () => this.readLocalReceipts({ limit, state }));
   }
 
-  async getReceipt(id: string): Promise<TaskReceipt | undefined> {
+  async getReceipt(selector: string | ReceiptKey): Promise<TaskReceipt | undefined> {
+    const byKey = typeof selector !== "string" ? parseRequest(receiptKeySchema, selector) : undefined;
+    const path = typeof selector === "string" ? idPath("receipts", selector) : "/api/receipt-lookup?" + new URLSearchParams(byKey);
     try {
-      return await this.apply(idPath("receipts", id), {}, () => {
-        const hit = this.readLocalReceipts({ receiptId: id, limit: 1 })[0];
-        if (!hit) throw new DaemonRequestError(404, "Unknown receipt: " + id);
-        return hit;
-      });
+      return await this.apply<TaskReceipt | undefined>(path, {}, () =>
+        this.readLocalReceipts({ receiptId: typeof selector === "string" ? selector : undefined, byKey, limit: 1 })[0]);
     } catch (error) {
       if (error instanceof DaemonRequestError && error.status === 404) return undefined;
       throw error;

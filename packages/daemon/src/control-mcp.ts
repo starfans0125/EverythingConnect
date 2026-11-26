@@ -35,7 +35,7 @@ import { PackageRegistry, type StateOptions } from "./registry.js";
 import {
   callCapability, doctorPackage, doctorPackages, exportPackage, exposureSchema, findCapabilityOrThrow,
   fingerprintCapability, getRunningApps, hubInstallSchema, installHubTemplate, parseRequest, requirePackage,
-  receiptStateSchema, validateExposures, verifyPackage, verifyPackages,
+  receiptKeySchema, receiptStateSchema, validateExposures, verifyPackage, verifyPackages,
 } from "./runtime.js";
 import { SafetyGuard } from "./safety-guard.js";
 import { unpackSchema, unpackSoftware } from "./unpack.js";
@@ -157,9 +157,10 @@ const searchCapabilitiesInput = z.strictObject({
 
 const receiptQueryInput = z.strictObject({
   receiptId: z.string().min(1).max(128).optional(),
+  byKey: receiptKeySchema.optional(),
   state: receiptStateSchema.optional(),
   limit: z.number().int().min(1).max(200).optional(),
-});
+}).refine(q => !q.byKey || !(q.receiptId || q.state || q.limit !== undefined), "Use byKey on its own");
 
 const callCapInput = z.strictObject({
   packageId: z.string().min(1).max(128),
@@ -286,11 +287,14 @@ const controlTools: Tool[] = [
   {
     name: "ec_get_receipt",
     title: "Inspect durable Task Receipt execution state",
-    description: "Query durable Task Receipt state (accepted, dispatched, completed, failed, cancelled, unknown) by receiptId or list recent receipts before retrying any interrupted mutating call.",
+    description: "Look up a task receipt by ID or scoped idempotency key, or list recent receipts to inspect interrupted calls.",
     inputSchema: {
       type: "object",
       properties: {
         receiptId: { type: "string", description: "Specific receipt ID returned by ec_call_capability. Omit to list recent receipts." },
+        byKey: { type: "object", description: "Look up the current receipt for a call-once key. Use this selector on its own.",
+          properties: { packageId: { type: "string" }, capabilityId: { type: "string" }, idempotencyKey: { type: "string" } },
+          required: ["packageId", "capabilityId", "idempotencyKey"], additionalProperties: false },
         state: { type: "string", enum: [...taskReceiptStates], description: "When listing, return only receipts in this state." },
         limit: { type: "integer", minimum: 1, maximum: 200, description: "Max recent receipts when receiptId is omitted (default 20)." },
       },
@@ -1005,10 +1009,11 @@ export class EverythingConnectControlMcpServer {
         const dbPath = join(this.registry.stateDir, "receipts.sqlite");
         const inspectDisk = this.ownsReceiptStore && this.readOnly;
         if (this.ownsReceiptStore && !this.readOnly) this.receiptStore.open(dbPath);
-        if (req.receiptId) {
-          const receipt = this.receiptStore.get(req.receiptId)
-            ?? (inspectDisk ? readReceiptHistory(dbPath, { receiptId: req.receiptId, limit: 1 })[0] : undefined);
-          if (!receipt) throw new Error("Unknown receipt ID: " + req.receiptId);
+        const selector = req.receiptId ?? req.byKey;
+        if (selector) {
+          const receipt = this.receiptStore.get(selector)
+            ?? (inspectDisk ? readReceiptHistory(dbPath, { receiptId: req.receiptId, byKey: req.byKey, limit: 1 })[0] : undefined);
+          if (!receipt) throw new Error(req.receiptId ? "Unknown receipt ID: " + req.receiptId : "Unknown receipt for this idempotency key");
           return jsonResult(receipt);
         }
         const limit = req.limit ?? 20;
