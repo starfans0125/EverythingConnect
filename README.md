@@ -122,6 +122,10 @@ Studio 的「任务回执」会标出来自原执行进程的结果，并刷新�
 
 若服务用响应头返回查询地址，可在 HTTP 绑定的 `job` 中配置 `"statusUrlHeader": "Location"`，也支持 `Operation-Location` 等自定义头。相对地址基于最终提交响应的 URL 解析，查询地址须与该响应同源。任务编号可以来自 JSON 的 `handlePointer` 或专门的响应头，例如 `"handleHeader": "Operation-Id"`。回执保存配置的任务编号。
 
+新回执详情的 `jobMonitors` 会列出已受理的 HTTP 任务、流水线步骤和已记录的远端状态。监视器把实际状态请求的地址与授权绑定到原能力定义。回执保存带随机盐的摘要，状态地址和授权头保留在请求上下文中。对于响应头提供的地址，包作者可用 `job.resumeUrlTemplate` 描述相同的监视地址。再次读取前会核对重建的请求。
+
+向 `POST /api/jobs/observe` 提交 `receiptId` 可查询单个任务，有多个监视器时还需提供 `monitorId`。已记录的终态优先返回。实际访问原服务仅使用核对通过的 GET，允许重定向的绑定在恢复查询时限于监视器的原始同源地址。`recordedOnly` 只读本地证据，`refresh` 主动查询服务，`waitMs` 按原轮询配置及服务的 Retry-After 等待，`save` 保存本次观测。动态地址或授权依赖的输入可通过 `context.args` 和 `context.statusUrl` 提供。观测单个远端步骤不会执行后续步骤，也不会改变原调用回执。升级前只有任务编号的回执仍可用来人工核对。
+
 `hub install` 和 `cdp-capture` 需要运行中的守护进程。模板安装不会覆盖同 ID 的连接包；可用 `--id` 安装另一个实例。新安装默认仅开放 CLI，其他协议可在 Studio 矩阵中分别启用。
 
 `ec link` 的目标必须是已存在的项目目录。它生成 `.mcp.json`、`.cursor/mcp.json`、`.zed/settings.json` 和 `skills/<id>/SKILL.md`；合并保留无关配置，替换已有托管内容需显式加 `--overwrite`。

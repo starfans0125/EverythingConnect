@@ -1,0 +1,82 @@
+import { createServer, type RequestListener } from "node:http";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { expect, it, type TestContext } from "vitest";
+import { DaemonClient, EverythingConnectDaemon } from "../dist/index.js";
+
+async function service(ctx: TestContext, handle: RequestListener) {
+  const s = createServer(handle);
+  await new Promise<void>(resolve => s.listen(0, "127.0.0.1", resolve));
+  ctx.onTestFinished(async () => { s.closeAllConnections(); await new Promise<void>(resolve => s.close(() => resolve())); });
+  const addr = s.address(); if (!addr || typeof addr === "string") throw new Error("Missing fixture port");
+  return "http://127.0.0.1:" + addr.port;
+}
+const cap = { name: "Report", description: "", safetyLevel: "mutating", inputSchema: { type: "object" }, evidence: [] };
+const base = { irVersion: "2.0", id: "reports", name: "Reports", version: "1", description: "", sourceType: "custom", sessionStrategy: "stateless",
+  exposedProtocols: { cli: true, mcp: true, acp: false } };
+const receiptKey = { packageId: base.id, capabilityId: "report", idempotencyKey: "create-once" };
+
+it.for([false,true])("observes an accepted pipeline job after a client restart without continuing its remaining steps (daemon %s)", { timeout: 15_000 }, async (online, ctx) => {
+  const root = await mkdtemp(join(tmpdir(), "ec-observe-service-")), writer = new DaemonClient({ stateDir: root }), reader = new DaemonClient({ stateDir: root, fallback: !online });
+  const daemon = online ? new EverythingConnectDaemon({ stateDir: root, port: 0 }) : undefined;
+  ctx.onTestFinished(async () => { await reader.close(); await writer.close(); await daemon?.close(); await rm(root, { recursive: true, force: true }); });
+  let submits = 0, tail = 0, reads = 0, waiting!: () => void, available = false;
+  const started = new Promise<void>(r => { waiting = r; });
+  const origin = await service(ctx, (req,res) => {
+    if (req.url === "/new") { submits++; res.writeHead(202).end('{"id":"original","state":"queued"}'); }
+    else if (req.url === "/tail") { tail++; res.end("unexpected"); }
+    else { reads++; expect(req.method).toBe("GET"); expect(req.url).toBe("/status/original"); waiting();
+      if (available) res.end('{"state":"done","result":{"saved":17}}'); }
+  });
+  const leaf = { ...cap, id: "start", binding: { type: "http", method: "POST", urlTemplate: origin + "/new",
+    job: { handlePointer: "/id", statusUrlTemplate: origin + "/status/{{handle}}", statePointer: "/state", terminalStates: ["done"], resultPointer: "/result", pollIntervalMs: 20 } } };
+  const registered = await writer.register({ ...base, capabilities: [leaf, { ...cap, id: "tail", binding: { type: "http", method: "POST", urlTemplate: origin+"/tail" } },
+    { ...cap, id: "report", binding: { type: "pipeline", steps: [{ id: "create", capabilityId: "start" }, { id: "publish", capabilityId: "tail" }] } }] });
+  const stop = new AbortController(), call = writer.call(receiptKey, stop.signal).catch(error => error);
+  await started; stop.abort(); await call; await writer.close(); available = true; await daemon?.start();
+  const original = await reader.getReceipt(receiptKey);
+  expect(original).toMatchObject({ state: "unknown", jobMonitors: [{ steps: ["create"], handle: "original", method: "GET" }] });
+  const id = original!.id, job = original!.jobMonitors![0].id;
+  if (daemon) {
+    const unauthorized = await fetch(daemon.url+"/api/jobs/observe", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ receiptId: id }) });
+    expect(unauthorized.status).toBe(401); await unauthorized.text();
+  }
+  expect(await reader.observeJob({ receiptId: id, recordedOnly: true })).toMatchObject({ state: "accepted", source: "recorded" });
+  expect(reads).toBe(1);
+  const live = await reader.observeJob({ receiptId: id, monitorId: job, save: true, waitMs: 1000 });
+  expect(live).toMatchObject({ receiptId: id, monitorId: job, source: "service", state: "completed", steps: ["create"], output: { saved: 17 }, saved: true });
+  expect(await reader.getReceipt(id)).toMatchObject({ state: "unknown", jobMonitors: [{ observation: { state: "completed", outputAvailable: true } }] });
+  await reader.updatePackage(base.id, { ...registered, capabilities: registered.capabilities.map(c => c.id === "tail" ? { ...c, name: "Changed subsequent step" } : c) });
+  expect(await reader.observeJob({ receiptId: id })).toMatchObject({ state: "completed", source: "recorded", output: { saved: 17 } });
+  await expect(reader.observeJob({ receiptId: id, refresh: true })).rejects.toMatchObject({ status: 412 });
+  expect(await reader.observeJob({ receiptId: id, recordedOnly: true, includeOutput: false })).not.toHaveProperty("output");
+  expect([submits, reads, tail]).toEqual([1,2,0]);
+});
+
+it("honors the service delay across restart and bounds waits and cancellation without sending another status or submit", async ctx => {
+  const root = await mkdtemp(join(tmpdir(), "ec-observe-delay-")), client = new DaemonClient({ stateDir: root });
+  ctx.onTestFinished(async () => { await client.close(); await rm(root, { recursive: true, force: true }); });
+  let submits = 0, gets = 0;
+  const origin = await service(ctx, (req,res) => {
+    if (req.method === "POST") { submits++; res.writeHead(202).end('{"id":0}'); }
+    else { gets++; res.writeHead(202, { "Retry-After": "60" }).end('{"state":"active"}'); }
+  });
+  await client.register({ ...base, capabilities: [{ ...cap, id: "report", binding: { type: "http", method: "POST", urlTemplate: origin + "/new",
+    job: { handlePointer: "/id", statusUrlTemplate: origin + "/status/{{jobId}}", statePointer: "/state", terminalStates: ["done"], maxPolls: 1, pollIntervalMs: 20 } } }] });
+  const result = await client.call(receiptKey); expect(result.receiptState).toBe("unknown"); const receiptId = result.receiptId!;
+  expect(await client.observeJob({ receiptId, recordedOnly: true })).toMatchObject({ state: "pending", source: "recorded" });
+  expect(await client.observeJob({ receiptId })).toMatchObject({ state: "deferred", source: "schedule" });
+  expect(await client.observeJob({ receiptId, waitMs: 80 })).toMatchObject({ state: "deferred", waitExpired: true });
+  const stop = new AbortController(), running = client.observeJob({ receiptId, waitMs: 5000 }, stop.signal).catch(error => error);
+  await delay(40); stop.abort();
+  expect((await running).name).toBe("AbortError"); expect([submits,gets]).toEqual([1,1]);
+});
+
+it("reads an absent monitor without initializing a new state directory", async ctx => {
+  const root = await mkdtemp(join(tmpdir(), "ec-observe-empty-")), stateDir = join(root,"empty"), reader = new DaemonClient({ stateDir });
+  ctx.onTestFinished(async () => { await reader.close(); await rm(root, { recursive: true, force: true }); });
+  await expect(reader.observeJob({ receiptId: "absent", recordedOnly: true })).rejects.toMatchObject({ status: 404 });
+  await expect(readdir(stateDir)).rejects.toMatchObject({ code: "ENOENT" });
+});

@@ -88,7 +88,8 @@ export async function observeHttpJob(binding: Binding<"http">, schema: JsonSchem
   const interval = job.pollIntervalMs ?? 250;
   let res: Response, raw: string;
   try {
-    res = await fetchControlled(url, { method: "GET", headers }, binding.followRedirects, signal);
+    // The accepted monitor establishes its own origin. A later redirect cannot introduce another service.
+    res = await fetchControlled(url, { method: "GET", headers }, binding.followRedirects === "none" || !binding.followRedirects ? "none" : "same-origin", signal);
     raw = await responseText(res);
   } catch {
     signal.throwIfAborted();

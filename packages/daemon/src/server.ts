@@ -20,6 +20,7 @@ import { claimDiscovery, newToken, socketPath } from "./discovery.js";
 import { closeServer, listen, requestJson, resolveStudioRoot, respond, serveStatic } from "./http.js";
 import { ReceiptStore } from "./receipt-store.js";
 import { TaskReceiptError } from "./request-error.js";
+import { observeRecordedJob } from "./observe-job.js";
 import { ToolkitOperations } from "./toolkit-operations.js";
 import { DaemonRequestError, hasCode, PackageRegistry, packageRevision, type RegistryChange, type StateOptions } from "./registry.js";
 import { watchPackageRegistry } from "./registry-watcher.js";
@@ -307,6 +308,9 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       const { receiptId } = parseRequest(z.strictObject({ receiptId: z.string().min(1).max(128) }), await requestJson(req));
       context.signal?.throwIfAborted();
       respond(res, 200, this.receiptStore.recoverReceipt(receiptId)); return;
+    }
+    if (method === "POST" && path === "/api/jobs/observe") {
+      respond(res, 200, await observeRecordedJob(this.registry, this.dispatcher, this.receiptStore, await requestJson(req), context)); return;
     }
     const point = /^\/api\/toolkits\/installations\/([^/]+)\/rollback-point$/.exec(path);
     if (point && method === "GET") { respond(res, 200, await this.registry.getRollbackPoint(point[1], context.signal)); return; }

@@ -14,6 +14,7 @@ import { maxRequestBytes } from "./http.js";
 import { boundedReceiptLimit, readReceiptHistory, ReceiptStore, sqliteBusy, type ReceiptHistoryQuery, type ReceiptKey, type TaskReceipt, type TaskReceiptState } from "./receipt-store.js";
 import { waitForTerminalReceipt } from "./receipt-wait.js";
 import { TaskReceiptError } from "./request-error.js";
+import { observeRecordedJob, type ObservedJob, type ObserveJobRequest } from "./observe-job.js";
 import { readAuditHistory } from "./audit-store.js";
 import { mergeAuditSnapshot } from "./audit-history.js";
 import { installationIdPattern, type InstallationPageQuery } from "./toolkit-installations.js";
@@ -240,6 +241,11 @@ export class DaemonClient {
   recoverReceipt(id: string, signal?: AbortSignal): Promise<TaskReceipt> {
     return this.apply("/api/receipts/recover", { method: "POST", body: { receiptId: id }, signal },
       () => this.receiptStore.recoverReceipt(id, join(this.stateDir, "receipts.sqlite")), false);
+  }
+
+  observeJob(body: ObserveJobRequest, signal?: AbortSignal): Promise<ObservedJob> {
+    return this.apply("/api/jobs/observe", { method: "POST", body, signal }, () =>
+      observeRecordedJob(this.registry, this.dispatcher, this.receiptStore, body, { ...this.options.driverContext, signal: this.getSignal(signal) }), false);
   }
 
   private async lookupReceipt(selector: string | ReceiptKey, signal: AbortSignal | undefined, busyTimeoutMs: number): Promise<TaskReceipt | undefined> {
