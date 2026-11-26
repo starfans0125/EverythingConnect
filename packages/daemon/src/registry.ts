@@ -67,6 +67,7 @@ const fileStamp = (info: BigIntStats) => `${info.dev}:${info.ino}:${info.size}:$
 interface CatalogFile { name: string; info: BigIntStats; stamp: string }
 interface CatalogInventory { stamp: string; files: CatalogFile[] }
 type ParsedFile = { stamp: string; pkg: ConnectPackage } | { stamp: string; reason: string };
+interface CatalogSnapshot { parsed: Map<string, ParsedFile>; packages: Map<string, ConnectPackage>; quarantined: Map<string, QuarantinedPackage> }
 class CatalogChangedDuringRead extends Error {}
 
 async function readPackageText(path: string, entry: CatalogFile): Promise<string> {
@@ -271,28 +272,53 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     } catch (error) { return { stamp, reason: errorMessage(error) }; }
   }
 
-  private async readCandidate(inventory: CatalogInventory, force: boolean, verifyFile?: string) {
+  private admitFiles(parsed: Map<string, ParsedFile>): CatalogSnapshot {
     const files = new Map<string, ConnectPackage>();
-    const parsed = new Map<string, ParsedFile>();
     const nextQuarantined = new Map<string, QuarantinedPackage>();
     const quarantine = (filename: string, error: unknown) => {
       nextQuarantined.set(filename, { filename, reason: errorMessage(error),
         quarantinedAt: this.quarantined.get(filename)?.quarantinedAt ?? new Date().toISOString() });
     };
-    for (const entry of inventory.files) {
-      const cached = !force && entry.name !== verifyFile ? this.parsedFiles.get(entry.name) : undefined;
-      const result = cached?.stamp === entry.stamp ? cached : await this.decode(entry);
-      parsed.set(entry.name, result);
+    for (const [filename, result] of parsed) {
       if ("pkg" in result) files.set(result.pkg.id, result.pkg);
-      else quarantine(entry.name, result.reason);
+      else quarantine(filename, result.reason);
     }
     const next = this.restoreCatalog(files, quarantine);
     for (const id of next.keys()) nextQuarantined.delete(id + ".json");
     return { packages: next, quarantined: nextQuarantined, parsed };
   }
 
-  private installSnapshot(next: Map<string, ConnectPackage>, quarantined: Map<string, QuarantinedPackage>, stamp: string): void {
+  private async readCandidate(inventory: CatalogInventory, force: boolean, verifyFile?: string): Promise<CatalogSnapshot> {
+    const parsed = new Map<string, ParsedFile>();
+    for (const entry of inventory.files) {
+      const cached = !force && entry.name !== verifyFile ? this.parsedFiles.get(entry.name) : undefined;
+      parsed.set(entry.name, cached?.stamp === entry.stamp ? cached : await this.decode(entry));
+    }
+    return this.admitFiles(parsed);
+  }
+
+  private planChange(filename: string, replacement?: ConnectPackage): CatalogSnapshot {
+    const parsed = new Map(this.parsedFiles), packages = new Map(this.packages);
+    if (replacement) {
+      // A subsequent disk observation must identify the newly written inode before reusing its decode.
+      parsed.set(filename, { stamp: "", pkg: replacement });
+      packages.set(replacement.id, replacement);
+    } else { parsed.delete(filename); packages.delete(filename.slice(0, -5)); }
+    if (!this.quarantined.size) {
+      this.validateSnapshot(packages);
+      return { parsed, packages, quarantined: new Map() };
+    }
+    const next = this.admitFiles(new Map([...parsed].sort(([left], [right]) => left.localeCompare(right))));
+    for (const id of packages.keys()) {
+      if (!next.packages.has(id)) throw new DaemonRequestError(409, next.quarantined.get(id + ".json")?.reason ?? "Package would be excluded: " + id);
+    }
+    return next;
+  }
+
+  private installSnapshot({ packages: next, quarantined, parsed }: CatalogSnapshot, stamp?: string,
+    mutation?: { id: string; invalidateApprovals: boolean }): void {
     const previous = this.loaded ? this.packages : undefined;
+    this.parsedFiles = parsed;
     this.packages = next;
     this.quarantined = quarantined;
     this.lastStamp = stamp;
@@ -302,12 +328,12 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     if (previous) {
       const changes: RegistryChange[] = [];
       for (const [id, pkg] of next) {
-        if (!isDeepStrictEqual(previous.get(id), pkg)) changes.push({
+        if (id === mutation?.id || !isDeepStrictEqual(previous.get(id), pkg)) changes.push({
           action: previous.has(id) ? "updated" : "registered", packageId: id, package: pkg,
         });
       }
       for (const id of previous.keys()) if (!next.has(id)) changes.push({ action: "removed", packageId: id });
-      this.publishChanges(changes);
+      this.publishChanges(changes, mutation?.invalidateApprovals);
     }
   }
 
@@ -336,8 +362,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
         if (!force && this.loaded && before.stamp === this.lastStamp && !verifyFile) return;
         const next = await this.readCandidate(before, force || this.failedObservation, verifyFile);
         if ((await this.inventory()).stamp !== before.stamp) throw new CatalogChangedDuringRead();
-        this.parsedFiles = next.parsed;
-        this.installSnapshot(next.packages, next.quarantined, before.stamp);
+        this.installSnapshot(next, before.stamp);
         return;
       } catch (error) {
         this.lastStamp = undefined;
@@ -375,10 +400,11 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     }
     return this.mutate(async () => {
       if (!this.quarantined.has(filename)) return false;
+      const next = this.planChange(filename);
       await checkStateDirectory(this.stateDir, true);
       await checkStateDirectory(this.packagesDir, true);
       await unlink(join(this.packagesDir, filename)).catch(error => { if (!hasCode(error, "ENOENT")) throw error; });
-      this.quarantined.delete(filename);
+      this.installSnapshot(next);
       return true;
     }, { filename, missing: () => false });
   }
@@ -392,11 +418,10 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
   }
 
   private async persist(pkg: ConnectPackage, invalidateApprovals = false): Promise<ConnectPackage> {
-    const next = new Map(this.packages).set(pkg.id, pkg);
-    this.validateSnapshot(next);
+    const filename = pkg.id + ".json";
+    const next = this.planChange(filename, pkg);
     await ensureStateDirectory(this.stateDir);
     await ensureStateDirectory(this.packagesDir);
-    const filename = pkg.id + ".json";
     const file = join(this.packagesDir, filename);
     const temporary = join(this.packagesDir, "." + randomUUID() + ".tmp");
     const data = JSON.stringify(pkg) + "\n";
@@ -407,10 +432,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     } finally {
       await unlink(temporary).catch(error => { if (!hasCode(error, "ENOENT")) throw error; });
     }
-    this.quarantined.delete(filename);
-    const action = this.packages.has(pkg.id) ? "updated" : "registered";
-    this.packages = next;
-    this.publishChanges([{ action, packageId: pkg.id, package: pkg }], invalidateApprovals);
+    this.installSnapshot(next, undefined, { id: pkg.id, invalidateApprovals });
     return structuredClone(pkg);
   }
 
@@ -451,14 +473,11 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     validateRevision(expectedRevision);
     return this.mutate(async () => {
       if (!atRevision(id, this.packages.get(id), expectedRevision)) return false;
-      const next = new Map(this.packages);
-      next.delete(id);
-      this.validateSnapshot(next);
+      const next = this.planChange(id + ".json");
       await checkStateDirectory(this.stateDir, true);
       await checkStateDirectory(this.packagesDir, true);
       await unlink(join(this.packagesDir, id + ".json")).catch(error => { if (!hasCode(error, "ENOENT")) throw error; });
-      this.packages = next;
-      this.publishChanges([{ action: "removed", packageId: id }], true);
+      this.installSnapshot(next, undefined, { id, invalidateApprovals: true });
       return true;
     }, { filename: id + ".json", missing: () => { atRevision(id, undefined, expectedRevision); return false; } });
   }

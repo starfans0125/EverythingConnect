@@ -37,6 +37,23 @@ it("restores a valid federated catalog independently of filename order and valid
   expect(validations).toBe(1);
 });
 
+it("admits repaired dependency groups in the same publication as the local write", async ctx => {
+  const stateDir = await state(ctx), registry = new PackageRegistry({ stateDir });
+  await mkdir(registry.packagesDir, { mode: 0o700 });
+  await writeFile(join(registry.packagesDir, "flow.json"), JSON.stringify(pkg("flow", "target")));
+  await registry.loadAll();
+  expect(registry.listQuarantined().map(entry => entry.filename)).toEqual(["flow.json"]);
+  const snapshots: string[][] = [], changes: string[] = [];
+  registry.on("catalogChanged", () => snapshots.push(registry.list().map(p => p.id)));
+  registry.on("change", event => changes.push(event.action + ":" + event.packageId));
+  await registry.register(pkg("target", "flow"));
+  expect(snapshots).toEqual([["flow", "target"]]);
+  expect(changes.sort()).toEqual(["registered:flow", "registered:target"]);
+  expect(registry.listQuarantined()).toEqual([]);
+  await expect(registry.remove("target")).rejects.toMatchObject({ status: 409 });
+  expect((await new PackageRegistry({ stateDir }).loadAll()).map(p => p.id)).toEqual(["flow", "target"]);
+});
+
 it("keeps mutually dependent packages with acyclic capabilities when isolating bad neighbors", async ctx => {
   const stateDir = await state(ctx);
   const dir = join(stateDir, "packages");
