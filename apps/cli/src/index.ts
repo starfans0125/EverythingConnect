@@ -5,7 +5,7 @@ import { delimiter, isAbsolute, resolve } from "node:path";
 import { Argument, Command, InvalidArgumentError, Option } from "commander";
 import { generateToolkitClientConfig, recoverStandaloneToolkit, verifyStandaloneToolkit, type ToolkitClientProtocol } from "@everything-connect/codegen";
 import {
-  conversionProfiles, DaemonClient, DaemonRequestError, EverythingConnectControlMcpServer, EverythingConnectDaemon, fingerprintCapability, isPackageId, packageRevision,
+  conversionProfiles, DaemonClient, DaemonRequestError, TaskReceiptError, EverythingConnectControlMcpServer, EverythingConnectDaemon, fingerprintCapability, isPackageId, packageRevision,
   hostLinkTargets, type ControlToolMode, type DestructivePolicy, type ExportRequest, type HostLinksRequest, type IngestRequest,
   taskReceiptStates, type NativeControlRequest, type ProtocolExposure, type ReceiptKey, type TaskReceipt, type TaskReceiptState,
 } from "@everything-connect/daemon";
@@ -575,7 +575,8 @@ class CapabilityCommand extends Command {
 const call = new CapabilityCommand("call").description("Execute a capability, or preview it without driver side effects");
 const callOnce = new CapabilityCommand("call-once").description("Execute a capability with a persistent idempotency key")
   .argument("<key>", "Stable identifier for this logical request")
-  .option("--force-retry-unknown", "Retry an uncertain write after verifying its external outcome");
+  .option("--retry-of <receiptId>", "Retry the reviewed attempt once, using the same key and arguments")
+  .option("--force-retry-unknown", "Allow the first unscoped retry after verifying an uncertain outcome");
 for (const command of [call, callOnce]) {
   command.argument("<pkgId>").argument("<capabilityId>").argument("[extraFlags...]").allowUnknownOption()
     .option("--input-json <json>", "Provide a JSON object, or - to read UTF-8 JSON from stdin")
@@ -584,7 +585,7 @@ for (const command of [call, callOnce]) {
   program.addCommand(command);
 }
 
-type CallOptions = { inputJson?: string; dryRun?: boolean; yes?: boolean; json?: boolean; forceRetryUnknown?: boolean };
+type CallOptions = { inputJson?: string; dryRun?: boolean; yes?: boolean; json?: boolean; forceRetryUnknown?: boolean; retryOf?: string };
 const runCall = async (id: string, capabilityId: string, flags: string[], options: CallOptions, idempotencyKey?: string) => {
   const status = await withCliSignals(signal => useClient(async client => {
     const { resolvePackage } = await packageCatalog(client, signal);
@@ -598,8 +599,11 @@ const runCall = async (id: string, capabilityId: string, flags: string[], option
     const result = await client.call({
       packageId: id, capabilityId, args, dryRun: options.dryRun, approveDestructive: options.yes, protocol: "cli",
       expectedCapability: fingerprintCapability(cap, pkg, resolvePackage),
-      idempotencyKey, forceRetryUnknown: options.forceRetryUnknown,
-    }, signal);
+      idempotencyKey, forceRetryUnknown: options.forceRetryUnknown, retryOf: options.retryOf,
+    }, signal).catch(error => {
+      if (options.json && error instanceof TaskReceiptError) json({ ok: false, status: error.status, error: error.message, receiptId: error.receiptId });
+      throw error;
+    });
     if (options.json) json(result);
     else if (!result.ok) process.stderr.write((result.error ?? "Capability call failed") + "\n");
     else if (result.rawText !== undefined) output(result.rawText);
@@ -1069,6 +1073,8 @@ program.command("kernel").description("Inspect ConnectIR kernel runtime, native 
 function printReceipt(receipt: TaskReceipt, asJson?: boolean): void {
   if (asJson) { json(receipt); return; }
   output(`${receipt.id}  ${receipt.state}  ${receipt.packageId}:${receipt.capabilityId} [${receipt.protocol}]${receipt.error ? "  " + receipt.error : ""}`);
+  if (receipt.retryOf) output("  Previous attempt " + receipt.retryOf);
+  if (receipt.retriedBy) output("  Next attempt " + receipt.retriedBy);
   for (const job of receipt.jobs ?? []) {
     output(`  ${job.packageId}:${job.capabilityId}  handle=${JSON.stringify(job.handle)}${job.steps.length ? "  steps=" + job.steps.join("/") : ""}`);
   }
@@ -1127,6 +1133,7 @@ program.command("completion").description("Print a shell completion script")
 // Electron's RunAsNode mode supplies Node-style argv, not packaged GUI argv.
 await program.parseAsync(process.argv, { from: "node" }).catch(error => {
   process.stderr.write("ec: " + errorMessage(error) + "\n");
+  if (error instanceof TaskReceiptError) process.stderr.write("Task receipt " + error.receiptId + "\n");
   if (error instanceof DaemonRequestError && error.affectedInstallationId) process.stderr.write("Check with ec verify-installation " + error.affectedInstallationId + "\n");
   process.exitCode = 1;
 });

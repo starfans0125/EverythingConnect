@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -99,3 +100,45 @@ it("deduplicates calls across CLI processes and a subsequently started daemon", 
     await rm(stateDir, { recursive: true, force: true });
   }
 }, 20_000);
+
+it("recovers the exact retry across CLI processes and a daemon restart without repeating the write", async ctx => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-reviewed-cli-")), daemon = new EverythingConnectDaemon({ stateDir: dir, port: 0 });
+  const client = new DaemonClient({ stateDir: dir });
+  let writes = 0;
+  const notes = createServer((_req, res) => {
+    writes++;
+    if (writes < 3) res.writeHead(503).end("fixture reply lost");
+    else res.writeHead(200, { "Content-Type": "application/json" }).end('{"saved":true}');
+  });
+  ctx.onTestFinished(async () => { await client.close(); await daemon.close(); notes.closeAllConnections();
+    await new Promise<void>(resolve => notes.close(() => resolve())); await rm(dir, { recursive: true, force: true }); });
+  await new Promise<void>(resolve => notes.listen(0, "127.0.0.1", resolve));
+  const address = notes.address(); if (!address || typeof address === "string") throw new Error("Missing fixture address");
+  await client.register({ irVersion: "2.0", id: "notes", name: "Notes", version: "1", sourceType: "custom", description: "",
+    sessionStrategy: "stateless", exposedProtocols: { cli: true, acp: false, mcp: true }, capabilities: [
+      { id: "save", name: "Save", description: "Record one note", safetyLevel: "mutating", inputSchema: { type: "object" }, evidence: [],
+        binding: { type: "http", method: "POST", urlTemplate: "http://127.0.0.1:" + address.port + "/save" } },
+    ] });
+  const run = (...args: string[]) => exec(process.execPath, [cli, ...args], { env: { ...process.env, ECONNECT_HOME: dir }, timeout: 8000 });
+  const invoke = (...args: string[]) => run("call-once", "entry", "notes", "save", "--json", ...args);
+  const failed = (promise: ReturnType<typeof invoke>) => promise.then(() => { throw new Error("Expected a nonzero exit"); },
+    (error: { code: number; stdout: string }) => { expect(error.code).toBe(1); return JSON.parse(error.stdout); });
+  await expect(invoke("--retry-of", "missing")).rejects.toMatchObject({ stderr: expect.stringContaining("Reviewed receipt") });
+  expect(writes).toBe(0);
+  const first = await failed(invoke()); expect(first.ok).toBe(false);
+  await daemon.start();
+  const retries = await Promise.all(Array.from({ length: 4 }, () => failed(invoke("--retry-of", first.receiptId))));
+  expect(new Set(retries.map(reply => reply.receiptId)).size).toBe(1);
+  const second = retries[0].receiptId;
+  expect(second).not.toBe(first.receiptId); expect(writes).toBe(2);
+  const request = { packageId: "notes", capabilityId: "save", idempotencyKey: "entry" };
+  await expect(client.call({ ...request, retryOf: first.receiptId })).rejects.toMatchObject({ status: 409, receiptId: second });
+  expect(await failed(invoke("--force-retry-unknown"))).toMatchObject({ ok: false, status: 409, receiptId: second });
+  const third = JSON.parse((await invoke("--retry-of", second)).stdout); expect(third.ok).toBe(true);
+  await daemon.close();
+  expect(JSON.parse((await invoke("--retry-of", second)).stdout)).toMatchObject({ ok: true, deduplicated: true, receiptId: third.receiptId });
+  expect(await failed(invoke("--retry-of", first.receiptId))).toMatchObject({ status: 409, receiptId: second });
+  const middle = (await run("receipt", second)).stdout;
+  expect(middle).toContain("Previous attempt " + first.receiptId); expect(middle).toContain("Next attempt " + third.receiptId);
+  expect(writes).toBe(3);
+}, 15_000);

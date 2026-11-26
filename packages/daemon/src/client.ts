@@ -13,6 +13,7 @@ import { processExists, readDiscovery, socketPath, type DiscoveryRecord } from "
 import { maxRequestBytes } from "./http.js";
 import { boundedReceiptLimit, readReceiptHistory, ReceiptStore, sqliteBusy, type ReceiptHistoryQuery, type ReceiptKey, type TaskReceipt, type TaskReceiptState } from "./receipt-store.js";
 import { waitForTerminalReceipt } from "./receipt-wait.js";
+import { TaskReceiptError } from "./request-error.js";
 import { installationIdPattern, type InstallationPageQuery } from "./toolkit-installations.js";
 import { catalogRevision, DaemonRequestError, hasCode, PackageRegistry, type CatalogSyncResult, type ProtocolExposure, type QuarantinedPackage, type StateOptions, type UpdateOptions } from "./registry.js";
 import {
@@ -145,12 +146,14 @@ export class DaemonClient {
             if (status < 200 || status >= 300) {
               let message = "Daemon request failed (HTTP " + status + ")";
               let affected: string | undefined;
+              let receipt: string | undefined;
               try {
                 const data = JSON.parse(text);
                 if (typeof data?.error === "string") message = data.error;
                 if (typeof data?.affectedInstallationId === "string" && installationIdPattern.test(data.affectedInstallationId)) affected = data.affectedInstallationId;
+                if (typeof data?.receiptId === "string" && data.receiptId.length > 0 && data.receiptId.length <= 128) receipt = data.receiptId;
               } catch { /* No API error body. */ }
-              reject(new DaemonRequestError(status, message, affected));
+              reject(receipt ? new TaskReceiptError(status, message, receipt) : new DaemonRequestError(status, message, affected));
             } else done((options.text ? text : JSON.parse(text)) as T);
           } catch (error) { reject(error); }
         });

@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { expect, it } from "vitest";
-import { DaemonClient, ReceiptStore } from "../dist/index.js";
+import { DaemonClient, EverythingConnectControlMcpServer, ReceiptStore } from "../dist/index.js";
 
 const key = { packageId: "notes", capabilityId: "append", idempotencyKey: "entry-42" };
 const input = { ...key, protocol: "cli", requestFingerprint: "same request" };
@@ -99,4 +101,37 @@ it("arbitrates independent processes replaying one reviewed write and can replay
     expect(store.claim(input, false, first.id)).toMatchObject({ created: false, receipt: { id: claims[0].id, state: "unknown" } });
     expect(store.list()).toHaveLength(2);
   } finally { lock.close(); }
+});
+
+it("publishes conflict receipt IDs and honors read-only MCP when an agent supplies a reviewed retry", async ctx => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-reviewed-mcp-")), client = new DaemonClient({ stateDir: dir });
+  ctx.onTestFinished(async () => { await client.close(); await rm(dir, { recursive: true, force: true }); });
+  await client.register({ irVersion: "2.0", id: key.packageId, name: "Notes", description: "", version: "1", sourceType: "custom",
+    sessionStrategy: "stateless", exposedProtocols: { cli: true, mcp: true, acp: false }, capabilities: [{
+      id: key.capabilityId, name: "Save", description: "Fixture returning an error", safetyLevel: "mutating", inputSchema: { type: "object" },
+      binding: { type: "exec", binary: process.execPath, argsTemplate: ["-e", "process.exit(7)"] }, evidence: [],
+    }] });
+  const first = await client.call(key), call = "ec_call_capability";
+  expect(first.ok).toBe(false);
+  const args = { ...key, retryOf: first.receiptId };
+  for (const readOnly of [true, false]) {
+    const server = new EverythingConnectControlMcpServer({ stateDir: dir, readOnly }), agent = new Client({ name: "receipt-test", version: "1" });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    try {
+      await server.connect(b); await agent.connect(a);
+      const tool = (await agent.listTools()).tools.find(t => t.name === call);
+      expect(tool?.inputSchema.properties).toHaveProperty("retryOf");
+      const result = await agent.callTool({ name: call, arguments: args });
+      expect(result.isError).toBe(true);
+      if (readOnly) {
+        expect(JSON.stringify(result.content)).toMatch(/read.only/i); expect(await client.listReceipts()).toHaveLength(1);
+      } else {
+        const second = await client.getReceipt(key);
+        expect(second).toMatchObject({ state: "unknown", retryOf: first.receiptId });
+        const repeat = await agent.callTool({ name: call, arguments: args });
+        expect(repeat).toMatchObject({ isError: true, structuredContent: { receiptId: second!.id, status: 409 } });
+        expect(await client.listReceipts()).toHaveLength(2);
+      }
+    } finally { await agent.close(); await server.close(); }
+  }
 });

@@ -19,6 +19,7 @@ import { generateClientConfigs, type ClientConfigOptions } from "./client-config
 import { claimDiscovery, newToken, socketPath } from "./discovery.js";
 import { closeServer, listen, requestJson, resolveStudioRoot, respond, serveStatic } from "./http.js";
 import { ReceiptStore } from "./receipt-store.js";
+import { TaskReceiptError } from "./request-error.js";
 import { ToolkitOperations } from "./toolkit-operations.js";
 import { DaemonRequestError, hasCode, PackageRegistry, packageRevision, type RegistryChange, type StateOptions } from "./registry.js";
 import { watchPackageRegistry } from "./registry-watcher.js";
@@ -255,6 +256,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
         if (response.headersSent) { response.destroy(); return; }
         const status = error instanceof DaemonRequestError ? error.status : error instanceof URIError ? 400 : 500;
         respond(response, status, { error: errorMessage(error),
+          ...(error instanceof TaskReceiptError && { receiptId: error.receiptId }),
           ...(error instanceof DaemonRequestError && error.affectedInstallationId && { affectedInstallationId: error.affectedInstallationId }) });
       });
       this.jobs.add(job);

@@ -32,6 +32,7 @@ import { generateClientConfigs, type ClientConfigOptions } from "./client-config
 import { convertSchema, convertSoftware } from "./convert.js";
 import { readReceiptHistory, ReceiptStore, taskReceiptStates, type ReceiptKey } from "./receipt-store.js";
 import { waitForTerminalReceipt } from "./receipt-wait.js";
+import { TaskReceiptError } from "./request-error.js";
 import { DaemonRequestError, PackageRegistry, packageRevision, type StateOptions } from "./registry.js";
 import {
   backupInstallation, callCapability, doctorPackage, doctorPackages, exportPackage, exposureSchema, findCapabilityOrThrow,
@@ -180,6 +181,7 @@ const callCapInput = z.strictObject({
   approveDestructive: z.boolean().optional(),
   idempotencyKey: z.string().min(1).max(256).regex(/^[A-Za-z0-9_.:-]+$/).optional(),
   forceRetryUnknown: z.boolean().optional(),
+  retryOf: z.string().min(1).max(128).optional(),
 });
 
 const controlTools: Tool[] = [
@@ -635,7 +637,8 @@ const controlTools: Tool[] = [
         dryRun: { type: "boolean", description: "Preview without side effects (default false)." },
         approveDestructive: { type: "boolean", description: "Explicitly confirm a destructive capability call (default false)." },
         idempotencyKey: { type: "string", description: "Optional replay-safe idempotency key to deduplicate mutating retries." },
-        forceRetryUnknown: { type: "boolean", description: "Explicitly allow retrying an idempotencyKey whose previous receipt ended in 'unknown'." },
+        retryOf: { type: "string", description: "ID of a reviewed receipt for this key. Repeating this request refers to its same successor." },
+        forceRetryUnknown: { type: "boolean", description: "Allow the first unscoped retry of an uncertain result. For further retries use retryOf." },
       },
       required: ["packageId", "capabilityId"],
       additionalProperties: false,
@@ -1358,6 +1361,7 @@ export class EverythingConnectControlMcpServer {
           approveDestructive: req.approveDestructive,
           idempotencyKey: req.idempotencyKey,
           forceRetryUnknown: req.forceRetryUnknown,
+          retryOf: req.retryOf,
           protocol: "http",
           expectedCapability: fingerprintCapability(cap, pkg, resolvePackage),
         }, ctx, this.receiptStore);
@@ -1440,6 +1444,7 @@ export class EverythingConnectControlMcpServer {
         }
         return jsonResult(result);
       } catch (error) {
+        if (error instanceof TaskReceiptError) return { ...toolError(error.message), structuredContent: { receiptId: error.receiptId, status: error.status } };
         if (error instanceof DaemonRequestError && error.affectedInstallationId) return {
           ...toolError(error.message), structuredContent: { affectedInstallationId: error.affectedInstallationId },
         };

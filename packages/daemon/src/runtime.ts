@@ -18,6 +18,7 @@ import { applyHostProjectLinks, gatewayCommands, getHubTemplate, ingestAcp, inge
   materializeHubTemplate, planHostProjectLinks, type HostProjectLinkPlan } from "@everything-connect/transpilers";
 import type { ClientConfigOptions } from "./client-configs.js";
 import { taskReceiptStates, type ReceiptOutcome, type ReceiptStore } from "./receipt-store.js";
+import { TaskReceiptError } from "./request-error.js";
 import { assertPackageId, checkPackage, DaemonRequestError, PackageRegistry, type QuarantinedPackage } from "./registry.js";
 import { SafetyGuard } from "./safety-guard.js";
 
@@ -329,22 +330,22 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
   if (claim && !claim.created) {
     const prior = claim.receipt;
     if (prior.requestFingerprint && prior.requestFingerprint !== requestFingerprint) {
-      throw new DaemonRequestError(409, "Idempotency key '" + request.idempotencyKey + "' was already used with different arguments or capability definition");
+      throw new TaskReceiptError(409, "Idempotency key '" + request.idempotencyKey + "' was already used with different arguments or capability definition", prior.id);
     }
     if (prior.state === "completed") {
       const cached = prior.cachedResult as DriverExecutionResult | undefined;
       if (cached?.ok === true) return { ...cached, receiptId: prior.id, deduplicated: true };
-      throw new DaemonRequestError(409, "Call already completed (receipt " + prior.id + "); its result is unavailable for replay");
+      throw new TaskReceiptError(409, "Call already completed (receipt " + prior.id + "); its result is unavailable for replay", prior.id);
     }
     if (prior.state === "unknown") {
-      throw new DaemonRequestError(409,
+      throw new TaskReceiptError(409,
         "Previous call with idempotencyKey '" + request.idempotencyKey + "' ended in 'unknown' state (receipt " + prior.id +
-        "); verify external state and set retryOf to that receipt ID. Unscoped forceRetryUnknown is limited to the first retry");
+        "); verify external state and set retryOf to that receipt ID. Unscoped forceRetryUnknown is limited to the first retry", prior.id);
     }
     if (prior.state === "failed" || prior.state === "cancelled") {
-      throw new DaemonRequestError(409, "The reviewed retry already ended in '" + prior.state + "' state (receipt " + prior.id + ")");
+      throw new TaskReceiptError(409, "The reviewed retry already ended in '" + prior.state + "' state (receipt " + prior.id + ")", prior.id);
     }
-    throw new DaemonRequestError(409, "A call with idempotencyKey '" + request.idempotencyKey + "' is already in flight (receipt " + prior.id + ")");
+    throw new TaskReceiptError(409, "A call with idempotencyKey '" + request.idempotencyKey + "' is already in flight (receipt " + prior.id + ")", prior.id);
   }
 
   let checkedVersion = registry.catalogVersion;
@@ -369,7 +370,7 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
       }
     } catch (error) {
       receiptStore.reconcileUnrecorded(receipt.id);
-      throw new DaemonRequestError(503, "Could not record " + outcome.state + " for task receipt " + receipt.id + ": " + errorMessage(error));
+      throw new TaskReceiptError(503, "Could not record " + outcome.state + " for task receipt " + receipt.id + ": " + errorMessage(error), receipt.id);
     }
   };
   let result: DriverExecutionResult;

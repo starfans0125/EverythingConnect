@@ -100,7 +100,7 @@ OpenAPI 监听地址和规范 URL 由启动命令输出；`GET /openapi.json` �
 
 若写操作发出后报错，或执行进程退出时尚未记录结果，回执状态为 `unknown`。先用 `ec receipt <receiptId> --json` 查询并核对目标软件里的实际结果。通过 HTTP 的 `POST /api/call` 重试时，可带上原幂等键、相同参数以及 `retryOf`（已核对的回执 ID）。同一笔回执最多产生一次后续调用。即使这次重试也丢失响应，再次发送相同请求仍会定位到当时的后续回执。已完成且缓存可用时返回原结果。
 
-原有的 `--force-retry-unknown` 可用于首次重试。若重试本身又成为 `unknown`，后续授权需指定新的回执 ID。回执详情中的 `retryOf` 和 `retriedBy` 可向前、向后查询每次调用及其任务编号。升级前未记录的关联不会倒推。
+CLI 可在原 `ec call-once` 命令上加 `--retry-of <已核对的回执ID>`，Control MCP 的 `ec_call_capability` 接受同一个 `retryOf` 字段。遇到已有尝试时，CLI 的 `--json`、HTTP 错误体和 MCP 的 `structuredContent` 会提供对应的 `receiptId`。原有的 `--force-retry-unknown` 可用于首次重试。若重试本身又成为 `unknown`，后续授权需指定新的回执 ID。回执详情中的 `retryOf` 和 `retriedBy` 可向前、向后查询每次调用及其任务编号。升级前未记录的关联不会倒推。
 
 调用结束时若回执库暂时无法写入，调用方会收到带回执 ID 的 503 错误。仍在运行的写入进程会在后台补记状态。存储恢复后，派发前中止的调用记为 `failed`，已经派发且结果无法确认的调用记为 `unknown`。
 
