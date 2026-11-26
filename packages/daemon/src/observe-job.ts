@@ -49,15 +49,10 @@ function recordedReport(bound: BoundJobMonitor, include: boolean): ObservedJob {
   return report;
 }
 
-async function waitForSavedJob(bound: BoundJobMonitor, read: (prior: BoundJobMonitor) => BoundJobMonitor,
+async function waitForSavedJob(bound: BoundJobMonitor, store: ReceiptStore, path: string,
   ready: (value: BoundJobMonitor) => boolean, signal: AbortSignal): Promise<BoundJobMonitor> {
-  let current = bound, interval = 40;
-  while (!ready(current)) {
-    await delay(interval, undefined, { signal });
-    const next = read(current);
-    interval = next.observation?.observedAt === current.observation?.observedAt ? Math.min(500, interval * 2) : 40;
-    current = next;
-  }
+  let current = bound;
+  while (!ready(current)) current = await store.waitForJobChange(current, path, signal);
   return current;
 }
 
@@ -66,7 +61,7 @@ export async function observeRecordedJob(registry: PackageRegistry, dispatcher: 
   context: DriverExecutionContext = {}): Promise<ObservedJob> {
   const request = parseRequest(observeJobSchema, input), path = join(registry.stateDir, "receipts.sqlite");
   const read = (output: boolean, monitorId = request.monitorId, prior?: BoundJobMonitor) => {
-    try { return store.getJobMonitor(request.receiptId, monitorId, path, output); }
+    try { return store.getJobMonitor(request.receiptId, monitorId, path, output, !!request.waitMs); }
     catch (error) {
       if (prior && sqliteBusy(error)) return prior;
       if (error instanceof DaemonRequestError) throw error;
@@ -153,9 +148,9 @@ export async function observeRecordedJob(registry: PackageRegistry, dispatcher: 
     }
   }
   try {
-    if (request.recordedOnly) return fromReceipt(await waitForSavedJob(bound, metadata, ready, signal));
+    if (request.recordedOnly) return fromReceipt(await waitForSavedJob(bound, store, path, ready, signal));
     if (!timer || request.refresh) return await poll();
-    return await Promise.race([poll(), waitForSavedJob(bound, metadata, ready, signal).then(fromReceipt)]);
+    return await Promise.race([poll(), waitForSavedJob(bound, store, path, ready, signal).then(fromReceipt)]);
   } catch (error) {
     context.signal?.throwIfAborted();
     if (timer?.aborted) {

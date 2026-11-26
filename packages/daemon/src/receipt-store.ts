@@ -7,6 +7,7 @@ import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { DriverJobMonitor, DriverJobReference, JobObservation } from "@everything-connect/drivers";
 import { acquireReceiptOwner, receiptOwnerObserver, RetiredReceiptOutcomes, type ReceiptOwnerLease } from "./receipt-owner.js";
 import { DaemonRequestError, TaskReceiptError } from "./request-error.js";
+import { ReceiptJobWatches } from "./receipt-job-watch.js";
 import { maxResultBytes, prepareOutcome, type DispatchPhase, type PreparedOutcome, type ReceiptOutcome } from "./receipt-outcome.js";
 import { hasJobMonitors, insertMonitor, monitorSummaries, monitorSummary, nextObservation, prepareMonitor, readMonitorRow, selectMonitor,
   unpackMonitor, updateObservation, type BoundJobMonitor, type JobMonitorSummary, type MonitorRow, type SavedJobObservation } from "./receipt-job-monitors.js";
@@ -121,6 +122,11 @@ function writeTransaction<T>(db: DatabaseSync, work: () => T): T {
 function readSnapshot<T>(db: DatabaseSync, read: () => T): T {
   db.exec("BEGIN");
   try { return read(); } finally { if (db.isTransaction) db.exec("END"); }
+}
+
+function withoutBusyWait<T>(db: DatabaseSync, work: () => T): T {
+  db.exec("PRAGMA busy_timeout=0");
+  try { return work(); } finally { db.exec("PRAGMA busy_timeout=3000"); }
 }
 
 interface RecoveryScan { cursors: Map<string, string>; afterOwner?: string | null }
@@ -414,6 +420,7 @@ export class ReceiptStore {
   private lease?: ReceiptOwnerLease;
   private readonly memory = new Map<string, TaskReceipt>();
   private readonly memoryMonitors = new Map<string, Map<string, MonitorRow>>();
+  private readonly jobWatches = new ReceiptJobWatches(sqliteBusy);
   private readonly memoryKeys = new Map<string, string>();
   private readonly memoryRetries = new Map<string, RetryLink>();
   private readonly memoryParents = new Map<string, string>();
@@ -828,10 +835,7 @@ export class ReceiptStore {
       signal?.throwIfAborted();
       if (!db) return write();
       if (this.db !== db) throw new Error("Receipt store changed while waiting to record a job");
-      try {
-        db.exec("PRAGMA busy_timeout=0");
-        try { return write(); } finally { db.exec("PRAGMA busy_timeout=3000"); }
-      } catch (error) {
+      try { return withoutBusyWait(db, write); } catch (error) {
         const remaining = end - performance.now();
         if (!sqliteBusy(error) || remaining <= 0) throw error;
         await delay(Math.min(remaining, interval), undefined, { signal }); interval = Math.min(100, interval * 2);
@@ -880,12 +884,13 @@ export class ReceiptStore {
     return rowToReceipt(row);
   }
 
-  getJobMonitor(receiptId: string, monitorId?: string, pathIfClosed?: string, includeResult = true): BoundJobMonitor {
+  getJobMonitor(receiptId: string, monitorId?: string, pathIfClosed?: string, includeResult = true, immediate = false): BoundJobMonitor {
     const read = (db: DatabaseSync) => readSnapshot(db, () => {
       const receipt = this.monitorReceipt(db, receiptId);
       return unpackMonitor(receipt, readMonitorRow(db, receipt, monitorId, includeResult), includeResult);
     });
-    if (this.db) return read(this.db);
+    const opened = this.db;
+    if (opened) return immediate ? withoutBusyWait(opened, () => read(opened)) : read(opened);
     const receipt = this.memory.get(receiptId);
     if (receipt) {
       const monitors = this.memoryMonitors.get(receiptId), id = selectMonitor(receiptId, monitors?.keys() ?? [], monitorId), row = monitors?.get(id);
@@ -896,6 +901,17 @@ export class ReceiptStore {
     const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
     const db = new DatabaseSync(pathIfClosed, { readOnly: true, timeout: 0 });
     try { return read(db); } finally { db.close(); }
+  }
+
+  waitForJobChange(current: BoundJobMonitor, pathIfClosed: string, signal: AbortSignal): Promise<BoundJobMonitor> {
+    const { id, receiptId } = current, path = this.db || this.memory.has(receiptId) ? this.filePath : resolve(pathIfClosed);
+    return this.jobWatches.next(path, current, () => {
+      try { return this.getJobMonitor(receiptId, id, pathIfClosed, false, true); }
+      catch (error) {
+        if (error instanceof DaemonRequestError || sqliteBusy(error)) throw error;
+        throw new TaskReceiptError(503, "Cannot verify the recorded job monitor", receiptId);
+      }
+    }, signal);
   }
 
   private openJobForSave(receiptId: string, monitorId: string, pathIfClosed?: string): void {
@@ -916,17 +932,20 @@ export class ReceiptStore {
     if (this.db) {
       const db = this.db;
       this.setWriteDurability(true);
-      return writeTransaction(db, () => {
+      const confirmed = writeTransaction(db, () => {
         const receipt = this.monitorReceipt(db, receiptId), row = readMonitorRow(db, receipt, monitorId, observation.state === "completed");
         const next = nextObservation(receipt, row, observation, cache);
         if (next !== row) updateObservation(db, receiptId, next);
         return unpackMonitor(receipt, next).observation;
       });
+      this.jobWatches.committed(this.filePath, receiptId, monitorId);
+      return confirmed;
     }
     const receipt = this.memory.get(receiptId), monitors = this.memoryMonitors.get(receiptId), row = monitors?.get(monitorId);
     if (!receipt || !monitors || !row) throw new TaskReceiptError(404, "Unknown job monitor for this receipt", receiptId);
     const next = nextObservation(receipt, row, observation, cache);
     monitors.set(monitorId, next);
+    this.jobWatches.committed(undefined, receiptId, monitorId);
     return unpackMonitor(receipt, next).observation;
   }
 
@@ -1160,6 +1179,7 @@ export class ReceiptStore {
   }
 
   close(): void {
+    this.jobWatches.close();
     clearTimeout(this.retiredTimer); this.retiredTimer = undefined;
     this.retiredScan.cursors.clear(); this.retiredScan.afterOwner = undefined;
     clearTimeout(this.repairTimer);

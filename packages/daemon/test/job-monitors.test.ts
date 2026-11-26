@@ -3,7 +3,7 @@ import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import type { DriverJobMonitor } from "@everything-connect/drivers";
 import { DaemonClient, ReceiptStore } from "../dist/index.js";
 
@@ -91,4 +91,26 @@ it("stores only a result commitment for unkeyed and oversized jobs until an elig
     store.saveJobObservation(r.id, big, { state: "completed", observedAt: time, output: "x".repeat(600000) }, true);
     expect(store.getJobMonitor(r.id, big).observation).toMatchObject({ state: "completed", outputAvailable: false });
   } finally { store.close(); }
+});
+
+it.for(["memory", "SQLite"])("shares one verified probe across job waiters and releases cancelled subscriptions in %s", async (backend, ctx) => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-job-watch-share-")), path = join(dir, "receipts.sqlite"), store = new ReceiptStore();
+  ctx.onTestFinished(async () => { store.close(); await rm(dir, { recursive: true, force: true }); });
+  if (backend === "SQLite") store.open(path);
+  const receipt = store.create(request); store.markDispatched(receipt.id);
+  const id = store.recordJobMonitor(receipt, root, monitor()), current = store.getJobMonitor(receipt.id, id, path, false);
+  const probe = vi.spyOn(store, "getJobMonitor"), stop = new AbortController();
+  const cancelled = store.waitForJobChange(current, path, stop.signal).catch(error => error);
+  const live = new AbortController(), waiting = Array.from({ length: 32 }, () => store.waitForJobChange(current, path, live.signal));
+  stop.abort(); expect((await cancelled).name).toBe("AbortError");
+  const due = Date.now() + 5000;
+  store.saveJobObservation(receipt.id, id, { state: "pending", observedAt: time, nextCheckAt: due });
+  const results = await Promise.all(waiting);
+  expect(probe).toHaveBeenCalledTimes(1);
+  results[0].monitor.steps.push("other"); expect(results[1].monitor.steps).toEqual(current.monitor.steps);
+  const next = store.waitForJobChange(results[1], path, live.signal);
+  store.saveJobObservation(receipt.id, id, { state: "pending", observedAt: time, nextCheckAt: due + 1000 });
+  expect((await next).observation?.nextCheckAt).toBe(due + 1000); expect(probe).toHaveBeenCalledTimes(2);
+  const closed = store.waitForJobChange(await next, path, live.signal).catch(error => error);
+  store.close(); expect((await closed).message).toMatch(/store closed/i);
 });

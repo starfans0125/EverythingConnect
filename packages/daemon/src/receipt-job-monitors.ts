@@ -24,6 +24,7 @@ export interface JobMonitorSummary {
 }
 export interface BoundJobMonitor extends z.infer<typeof definition> {
   id: string; receiptId: string; root: Pick<TaskReceipt, "packageId" | "capabilityId" | "protocol">; observation?: SavedJobObservation;
+  observationRevision?: string;
 }
 export interface MonitorRow { id: string; descriptor: string; observation: string | null; seal: string | null; result: string | null }
 
@@ -56,6 +57,7 @@ export function unpackMonitor(receipt: TaskReceipt, row: MonitorRow, includeResu
     root: { packageId: receipt.packageId, capabilityId: receipt.capabilityId, protocol: receipt.protocol } }, observed = checkedStatus(row, receipt.id);
   if (observed) {
     const { resultDigest, ...metadata } = observed;
+    bound.observationRevision = row.seal!;
     bound.observation = metadata;
     if (includeResult && metadata.outputAvailable) {
       if (row.result === null || sha256Hex(row.result) !== resultDigest) throw invalid(receipt.id);
