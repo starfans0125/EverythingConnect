@@ -52,7 +52,14 @@ export function auditHistoryView(db: DatabaseSync, capacity: number, floor: bigi
   type Extra = { order: bigint; id: string; source: "writer-checkpoint" | "session" };
   const extras = new Map<string, Extra>();
   const primary = db.prepare("SELECT 1 FROM audit_entries WHERE json_valid(entry) AND json_extract(entry,'$.id')=? LIMIT 1");
-  const equal = db.prepare("SELECT entry=? AS same FROM audit_entries WHERE json_valid(entry) AND json_extract(entry,'$.id')=?");
+  const equal = db.prepare("SELECT min(entry=?) AS same FROM audit_entries WHERE json_valid(entry) AND json_extract(entry,'$.id')=?");
+  const copies = db.prepare("SELECT entry FROM audit_entries WHERE json_valid(entry) AND json_extract(entry,'$.id')=?");
+  function conflictingPrimary(id: string, original: string): boolean {
+    if (equal.get(original, id)?.same !== 0) return false;
+    if (matchesAudit(JSON.parse(original), filter)) return true;
+    for (const copy of copies.iterate(id)) if (matchesAudit(JSON.parse(String(copy.entry)), filter)) return true;
+    return false;
+  }
   function include(ref: Extra) {
     if (ref.order <= floor) return;
     const load = () => {
@@ -60,9 +67,16 @@ export function auditHistoryView(db: DatabaseSync, capacity: number, floor: bigi
       const row = pending!.get(ref.id)!; verifyAuditCheckpoint(row); return row.encoded;
     };
     if (primary.get(ref.id)) {
-      if (equal.all(load(), ref.id).some(row => row.same !== 1)) throw new Error("Conflicting audit observations for " + ref.id);
+      if (filter.auditId && filter.auditId !== ref.id) return;
+      if (conflictingPrimary(ref.id, load())) throw new Error("Conflicting audit observations for " + ref.id);
     } else if (!extras.has(ref.id)) extras.set(ref.id, ref);
-    else if (memory.get(ref.id)?.encoded !== pending!.get(ref.id)?.encoded) throw new Error("Conflicting pending audit " + ref.id);
+    else if (!filter.auditId || filter.auditId === ref.id) {
+      const local = memory.get(ref.id)!, checkpoint = pending!.get(ref.id)!;
+      if (local.encoded !== checkpoint.encoded &&
+          (matchesAudit(verifyAuditCheckpoint(checkpoint), filter) || matchesAudit(JSON.parse(local.encoded), filter))) {
+        throw new Error("Conflicting pending audit " + ref.id);
+      }
+    }
   }
   for (const h of heads) include({ ...h, source: "writer-checkpoint" });
   for (const m of memory.values()) include({ id: m.id, order: m.order, source: "session" });

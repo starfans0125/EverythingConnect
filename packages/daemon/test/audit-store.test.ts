@@ -136,8 +136,9 @@ it.for(["primary","checkpoint","partial"])("flushes volatile observations to ava
 
 it("keeps the original checkpoint when the committed primary row changes before cleanup", async ctx => {
   const dir = await temporary(ctx), path = join(dir, "audit.sqlite"), store = new AuditStore(path, 5), db = new DatabaseSync(path);
+  const healthy = { ...entry("healthy"), receiptId: "healthy-task" }; store.append(healthy);
   db.exec("CREATE TRIGGER hold BEFORE INSERT ON audit_entries BEGIN SELECT RAISE(IGNORE); END");
-  const original = entry("observed");
+  const original = { ...entry("observed"), receiptId: "changed-task" };
   expect(store.append(original)).toBe("writer-checkpoint");
   const journal = new DatabaseSync(join(path + ".pending", store.storeId + ".sqlite"));
   const commit = store.commit.bind(store); let edited = false;
@@ -149,10 +150,13 @@ it("keeps the original checkpoint when the committed primary row changes before 
     db.exec("DROP TRIGGER hold");
     await expect.poll(() => edited).toBe(true);
     expect(journal.prepare("SELECT entry FROM pending_audits WHERE id=?").get(original.id)?.entry).toBe(JSON.stringify(original));
-    expect(db.prepare("SELECT json_extract(entry,'$.resultSummary') AS s FROM audit_entries").get()?.s).toBe("external change");
+    expect(db.prepare("SELECT json_extract(entry,'$.resultSummary') AS s FROM audit_entries WHERE json_extract(entry,'$.id')=?").get(original.id)?.s).toBe("external change");
     expect(() => readAuditHistory(path, { auditId: original.id })).toThrow(/Conflicting audit observations/);
+    expect(() => readAuditHistory(path, { receiptId: original.receiptId })).toThrow(/Conflicting audit observations/);
+    expect(readAuditHistory(path, { auditId: healthy.id })).toEqual([healthy]);
+    expect(readAuditHistory(path, { receiptId: healthy.receiptId })).toEqual([healthy]);
     db.prepare("UPDATE audit_entries SET entry=? WHERE json_extract(entry,'$.id')=?").run(JSON.stringify(original), original.id);
     await expect.poll(() => journal.prepare("SELECT count(*) AS n FROM pending_audits").get()?.n, { timeout: 3000 }).toBe(0);
-    expect(readAuditHistory(path)).toEqual([original]);
+    expect(readAuditHistory(path)).toEqual([original, healthy]);
   } finally { journal.close(); db.close(); store.close(); }
 });
