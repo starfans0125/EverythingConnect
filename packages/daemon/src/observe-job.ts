@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { DriverDispatcher, JobObservationError, type DriverExecutionContext, type JobObservation, type JobObservationContext } from "@everything-connect/drivers";
+import { DriverDispatcher, JobObservationError, type DriverExecutionContext, type JobObservation } from "@everything-connect/drivers";
 import type { ConnectPackage } from "@everything-connect/ir";
 import { z } from "zod";
 import { PackageRegistry } from "./registry.js";
@@ -49,6 +49,18 @@ function recordedReport(bound: BoundJobMonitor, include: boolean): ObservedJob {
   return report;
 }
 
+async function waitForSavedJob(bound: BoundJobMonitor, read: (prior: BoundJobMonitor) => BoundJobMonitor,
+  ready: (value: BoundJobMonitor) => boolean, signal: AbortSignal): Promise<BoundJobMonitor> {
+  let current = bound, interval = 40;
+  while (!ready(current)) {
+    await delay(interval, undefined, { signal });
+    const next = read(current);
+    interval = next.observation?.observedAt === current.observation?.observedAt ? Math.min(500, interval * 2) : 40;
+    current = next;
+  }
+  return current;
+}
+
 /** Inspect a job inside a specific receipt. The original task and its idempotency reservation are never transitioned here. */
 export async function observeRecordedJob(registry: PackageRegistry, dispatcher: DriverDispatcher, store: ReceiptStore, input: unknown,
   context: DriverExecutionContext = {}): Promise<ObservedJob> {
@@ -64,37 +76,36 @@ export async function observeRecordedJob(registry: PackageRegistry, dispatcher: 
   context.signal?.throwIfAborted();
   const include = request.includeOutput !== false;
   const bound = read(!request.refresh && (include || request.save === true)), { monitor } = bound;
-  const timer = request.waitMs ? AbortSignal.timeout(request.waitMs) : undefined;
-  const signal = context.signal && timer ? AbortSignal.any([context.signal, timer]) : timer ?? context.signal;
-  if (request.recordedOnly) {
-    let current = bound, interval = 40;
-    while (timer && !isTerminal(current.observation?.state) && !timer.aborted) {
-      try { await delay(interval, undefined, { signal }); }
-      catch (error) { context.signal?.throwIfAborted(); if (!timer.aborted) throw error; }
-      const next = read(include, bound.id, current);
-      interval = next.observation?.observedAt === current.observation?.observedAt ? Math.min(500, interval * 2) : 40;
-      current = next;
+  const metadata = (prior: BoundJobMonitor) => read(false, bound.id, prior);
+  const ready = (snapshot: BoundJobMonitor) => isTerminal(snapshot.observation?.state) &&
+    !(request.save && monitor.proof.method === "GET" && snapshot.observation?.state === "completed" && !snapshot.observation.outputAvailable);
+  const fromReceipt = (snapshot: BoundJobMonitor) => {
+    // A shared metadata read does not include the body. Verify it on demand before returning a saved result.
+    if ((include || request.save) && snapshot.observation?.outputAvailable && !Object.hasOwn(snapshot.observation, "output")) {
+      snapshot = read(true, bound.id);
     }
-    return { ...recordedReport(current, include), ...(timer?.aborted && !isTerminal(current.observation?.state) && { waitExpired: true }) };
+    return { ...recordedReport(snapshot, include), ...(request.save && { saved: true }) };
+  };
+  if (!request.refresh && ready(bound)) return fromReceipt(bound);
+  if (request.recordedOnly && !request.waitMs) return fromReceipt(bound);
+  if (!request.recordedOnly && monitor.proof.method !== "GET") {
+    throw new TaskReceiptError(409, "Live observation requires the accepted job to have a GET monitor", bound.receiptId);
   }
+
+  const timer = request.waitMs ? AbortSignal.timeout(request.waitMs) : undefined;
+  const stop = new AbortController();
+  const signal = AbortSignal.any([stop.signal, ...(context.signal ? [context.signal] : []), ...(timer ? [timer] : [])]);
   const base = { receiptId: bound.receiptId, monitorId: bound.id, packageId: monitor.packageId, capabilityId: monitor.capabilityId,
     steps: monitor.steps, ...(monitor.handle !== undefined && { handle: monitor.handle }) };
-  const needsBody = request.save && monitor.proof.method === "GET" && bound.observation?.state === "completed" && !bound.observation.outputAvailable;
-  if (!request.refresh && !needsBody && isTerminal(bound.observation?.state)) {
-    const report = recordedReport(bound, include);
-    if (request.save) report.saved = true;
-    return report;
-  }
-  if (monitor.proof.method !== "GET") throw new TaskReceiptError(409, "Live observation requires the accepted job to have a GET monitor", bound.receiptId);
-  const recovery: JobObservationContext = request.context ?? {};
   let last: ObservedJob = { ...base, source: "observer", state: "unavailable", error: "No job status response was received" };
-  let earliest = Math.max(monitor.proof.notBefore, bound.observation?.nextCheckAt ?? 0), polls = 0, transient = 0;
-  try {
-    await registry.refresh(); signal?.throwIfAborted();
+  async function poll(): Promise<ObservedJob> {
+    let earliest = Math.max(monitor.proof.notBefore, bound.observation?.nextCheckAt ?? 0), polls = 0, transient = 0;
+    let previous = bound;
+    await registry.refresh(); signal.throwIfAborted();
     for (;;) {
       const leaf = currentLeaf(registry, bound), cap = leaf.capabilities.find(c => c.id === monitor.capabilityId);
       const maxPolls = cap?.binding.type === "http" ? cap.binding.job?.maxPolls ?? 60 : 1;
-      const observation = await dispatcher.observeJob(leaf, monitor, recovery, { ...context, signal,
+      const observation = await dispatcher.observeJob(leaf, monitor, request.context ?? {}, { ...context, signal,
         async beforeDriverStart(entry) {
           await context.beforeDriverStart?.(entry);
           await registry.refresh(); currentLeaf(registry, bound); entry.signal.throwIfAborted();
@@ -111,6 +122,10 @@ export async function observeRecordedJob(registry: PackageRegistry, dispatcher: 
         try {
           const stored = await store.retainJobObservation(bound.receiptId, bound.id, observation, true, path, signal);
           if (!stored || stored.state !== observation.state || (!isTerminal(stored.state) && stored.observedAt !== observation.observedAt)) {
+            if (timer && !request.refresh && isTerminal(stored?.state) && !isTerminal(observation.state)) {
+              const latest = metadata(previous);
+              if (ready(latest)) return fromReceipt(latest);
+            }
             return { ...last, saved: false, saveStatus: 409, saveError: "A newer or terminal job observation is already recorded" };
           }
           last.saved = true;
@@ -131,12 +146,28 @@ export async function observeRecordedJob(registry: PackageRegistry, dispatcher: 
       } else if (observation.state === "pending") transient = 0;
       earliest = Math.max(earliest, last.nextCheckAt ?? Date.now() + 250);
       await delay(Math.min(2_147_483_647, Math.max(1, earliest - Date.now())), undefined, { signal });
+      // Another process may have archived the result or received a longer Retry-After while this reader was asleep.
+      previous = metadata(previous);
+      if (!request.refresh && ready(previous)) return fromReceipt(previous);
+      earliest = Math.max(earliest, previous.observation?.nextCheckAt ?? 0);
     }
+  }
+  try {
+    if (request.recordedOnly) return fromReceipt(await waitForSavedJob(bound, metadata, ready, signal));
+    if (!timer || request.refresh) return await poll();
+    return await Promise.race([poll(), waitForSavedJob(bound, metadata, ready, signal).then(fromReceipt)]);
   } catch (error) {
     context.signal?.throwIfAborted();
-    if (timer?.aborted) return { ...last, waitExpired: true };
+    if (timer?.aborted) {
+      if (!request.refresh) {
+        const latest = metadata(bound);
+        if (ready(latest)) return fromReceipt(latest);
+        if (request.recordedOnly) last = fromReceipt(latest);
+      }
+      return { ...last, waitExpired: true };
+    }
     if (error instanceof JobObservationError) throw new TaskReceiptError(error.status, error.message, bound.receiptId);
     if (error instanceof Error && error.name === "TimeoutError") return { ...base, source: "observer", state: "unavailable", error: "Job status read timed out" };
     throw error;
-  }
+  } finally { stop.abort(); }
 }

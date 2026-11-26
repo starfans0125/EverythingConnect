@@ -82,6 +82,51 @@ it("reads an absent monitor without initializing a new state directory", async c
   await expect(readdir(stateDir)).rejects.toMatchObject({ code: "ENOENT" });
 });
 
+it.for(["held", "retry-after"])("returns another writer's verified result while the live status GET is %s", async (mode, ctx) => {
+  const root = await mkdtemp(join(tmpdir(), "ec-wait-other-writer-")), writer = new DaemonClient({ stateDir: root }), reader = new DaemonClient({ stateDir: root });
+  ctx.onTestFinished(async () => { await reader.close(); await writer.close(); await rm(root, { recursive: true, force: true }); });
+  let submissions = 0, reads = 0, start!: () => void, observe!: () => void, closed!: () => void, complete!: () => void;
+  const originalReading = new Promise<void>(r => { start = r; }), observerReading = new Promise<void>(r => { observe = r; });
+  const disconnected = new Promise<void>(r => { closed = r; });
+  const origin = await service(ctx, (req, res) => {
+    if (req.method === "POST") { submissions++; res.writeHead(202).end('{"id":17}'); }
+    else if (++reads === 1) { complete = () => res.end('{"phase":"done","result":false}'); start(); }
+    else { res.once("close", closed); if (mode === "retry-after") res.writeHead(202, { "Retry-After": "60" }).end('{"phase":"running"}'); observe(); }
+  });
+  await writer.register({ ...base, capabilities: [{ ...cap, id: "report", binding: { type: "http", method: "POST", urlTemplate: origin + "/submit",
+    job: { handlePointer: "/id", statusUrlTemplate: origin + "/status/{{handle}}", statePointer: "/phase", terminalStates: ["done"], resultPointer: "/result", pollIntervalMs: 20 } } }] });
+  const call = writer.call(receiptKey); await originalReading;
+  const receiptId = (await reader.getReceipt(receiptKey))!.id, watching = reader.observeJob({ receiptId, waitMs: 2000, save: true });
+  await observerReading; complete(); expect(await call).toMatchObject({ ok: true });
+  const result = await watching;
+  expect(result).toMatchObject({ state: "completed", source: "recorded", output: false, saved: true }); expect(result.waitExpired).toBeUndefined();
+  await disconnected;
+  if (mode === "retry-after") {
+    expect(await reader.observeJob({ receiptId, refresh: true, waitMs: 80 })).toMatchObject({ state: "deferred", waitExpired: true });
+  }
+  expect([submissions, reads]).toEqual([1,2]);
+});
+
+it("adopts a longer retry time recorded by a second writer before sending another live GET", async ctx => {
+  const root = await mkdtemp(join(tmpdir(), "ec-cross-process-cooldown-")), writer = new DaemonClient({ stateDir: root }), reader = new DaemonClient({ stateDir: root });
+  const stop = new AbortController();
+  ctx.onTestFinished(async () => { stop.abort(); await writer.close(); await reader.close(); await rm(root, { recursive: true, force: true }); });
+  let reads = 0, begun!: () => void, release!: () => void;
+  const originalReading = new Promise<void>(r => { begun = r; });
+  const origin = await service(ctx, (req, res) => {
+    if (req.method === "POST") res.writeHead(202).end('{"id":3}');
+    else if (++reads === 1) { release = () => res.writeHead(429, { "Retry-After": "60" }).end(); begun(); }
+    else { res.writeHead(202).end('{"state":"running"}'); release(); }
+  });
+  await writer.register({ ...base, capabilities: [{ ...cap, id: "report", binding: { type: "http", method: "POST", urlTemplate: origin + "/submit",
+    job: { handlePointer: "/id", statusUrlTemplate: origin + "/status/{{handle}}", statePointer: "/state", terminalStates: ["done"], pollIntervalMs: 100 } } }] });
+  const call = writer.call(receiptKey, stop.signal).catch(error => error); await originalReading;
+  const receiptId = (await reader.getReceipt(receiptKey))!.id;
+  const seen = await reader.observeJob({ receiptId, refresh: true, waitMs: 500 });
+  expect(seen).toMatchObject({ state: "deferred", waitExpired: true }); expect(seen.nextCheckAt).toBeGreaterThan(Date.now() + 50_000);
+  stop.abort(); await call; expect(reads).toBe(2);
+});
+
 it("recovers the server's retry time across restart from an incomplete throttling response", async ctx => {
   const root = await mkdtemp(join(tmpdir(), "ec-job-rate-headers-")), writer = new DaemonClient({ stateDir: root }), reader = new DaemonClient({ stateDir: root });
   ctx.onTestFinished(async () => { await reader.close(); await writer.close(); await rm(root, { recursive: true, force: true }); });
