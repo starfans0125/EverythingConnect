@@ -142,7 +142,7 @@ HTTP 的 `POST /api/toolkits/import` 和 Control MCP 的 `ec_import_toolkit` 接
 
 HTTP 入口为 `POST /api/toolkits/verify-installation`，Control MCP 对应 `ec_verify_toolkit_installation`。二者接受 `installationId`、可选的原版目录 `sourceDir`、`repair` 和 `expectedPlanRevision`。只读模式可取得检查结果和修复预览。
 
-Studio 的「工具包安装记录」可直接「校验成员记录」。如果另一份安装的回执阻碍操作，选择「检查受影响的回执」会打开对应安装。核对差异后点击「按预览修复回执」，再返回原操作重新预览。
+Studio 的「工具包安装记录」可直接「校验成员记录」。如果另一份安装的回执阻碍操作，选择「检查受影响的回执」会打开对应安装。本地证据不足时可填写「原版工具包目录」并校验。核对差异后点击「按预览修复回执」，再返回原操作重新预览。
 
 恢复的状态库如果缺少记录成员改写的 SQLite 触发器，或触发器定义有变化，撤回和升级会重新核对可能受影响的活动安装。下一次成功写入工具包变更时会在事务内恢复这些触发器。新格式回执能独立证明当前成员完全正确时，修复预览也会明确列出只需清除的失效差异标记。
 

@@ -2,7 +2,8 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { LoaderCircle } from "lucide-react";
 import type { ToolkitInstallation, ToolkitRollbackPoint, ToolkitUpgrade, ToolkitUpgradeRequest } from "@everything-connect/daemon";
 import { api, ApiError, message } from "./api.js";
-import { DirectoryField, retainedPackageReason } from "./ToolkitTransfer.js";
+import { DirectoryField } from "./ToolkitDirectoryField.js";
+import { retainedPackageReason } from "./ToolkitTransfer.js";
 import { useToolkitOperation } from "./useToolkitOperation.js";
 import { AffectedReceiptButton, ToolkitMembership } from "./ToolkitMembership.js";
 

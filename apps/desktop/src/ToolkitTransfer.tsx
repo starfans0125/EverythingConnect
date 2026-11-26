@@ -3,6 +3,7 @@ import { ArrowDownToLine, FolderOpen, LoaderCircle, RotateCcw } from "lucide-rea
 import type { ExportRequest, ToolkitImportRequest, ToolkitImportResult, ToolkitRecoveryRequest, ToolkitRemoval } from "@everything-connect/daemon";
 import type { ConnectPackage } from "@everything-connect/ir";
 import { ApiError, message, type ExportResult } from "./api.js";
+import { DirectoryField } from "./ToolkitDirectoryField.js";
 import { useToolkitOperation } from "./useToolkitOperation.js";
 import { AffectedReceiptButton, ToolkitMembership } from "./ToolkitMembership.js";
 import { Badge, protocols } from "./ui.js";
@@ -15,17 +16,6 @@ export function retainedPackageReason(item: ToolkitRemoval["retained"][number], 
     case "dependency": return "工作流依赖 · " + item.requiredBy;
     case "shared": return "其他安装仍在使用 · " + (installations?.get(item.requiredBy ?? "") ?? item.requiredBy);
   }
-}
-
-export function DirectoryField({ label, value, source, required = true, busy, change, report }: { label: string; value: string; source?: boolean; required?: boolean; busy: boolean;
-  change: (value: string) => void; report: (problem: string) => void }) {
-  return <div className="toolkit-path"><label className="field">{label}<input value={value} required={required} disabled={busy}
-    onChange={event => change(event.target.value)} spellCheck={false} /></label>
-    {window.ecDesktop && <button type="button" className="button compact" disabled={busy} aria-label={"选择" + label} onClick={async () => {
-      try { const selected = await window.ecDesktop?.pickExportDirectory(source ? "source" : "destination"); if (selected) change(selected); }
-      catch (error) { report(message(error)); }
-    }}><FolderOpen size={15} />选择目录</button>}
-  </div>;
 }
 
 export function ToolkitImport({ installed, showInstallation }: { installed: () => Promise<void>; showInstallation: (id: string) => void }) {
