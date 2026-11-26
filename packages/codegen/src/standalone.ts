@@ -1,14 +1,15 @@
 import { createHash } from "node:crypto";
 import { constants, existsSync, type BigIntStats } from "node:fs";
 import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { basename, dirname, join, win32 } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   compileConnectPackage, errorMessage, parseConnectPackage, validateConnectPackage, validatePackageCatalog,
   type ConnectPackage, type Inputs,
 } from "@everything-connect/ir";
 import { DriverDispatcher, type DriverExecutionContext, type DriverExecutionResult } from "@everything-connect/drivers";
 import { AcpGatewayAgent, McpGatewayServer, OpenApiGatewayServer, parseFlagArguments, parseJsonObject } from "@everything-connect/transpilers";
+import { protocolEntries, protocols, sharedFiles } from "./layout.js";
 
 export interface StandaloneIntegrityFileEntry {
   sha256: string;
@@ -33,7 +34,11 @@ export interface StandaloneIntegrityResult {
   filesChecked: number;
 }
 
-async function withRegularFile<T>(filePath: string, read: (file: FileHandle, info: BigIntStats) => Promise<T>): Promise<T> {
+type Revisions = Map<string, BigIntStats>;
+const sameRevision = (a: BigIntStats, b: BigIntStats) =>
+  a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+
+async function withRegularFile<T>(filePath: string, read: (file: FileHandle, info: BigIntStats) => Promise<T>, revisions?: Revisions): Promise<T> {
   const lst = await lstat(filePath, { bigint: true });
   if (lst.isSymbolicLink() || !lst.isFile()) {
     throw new Error("Symbolic or non-regular standalone package files are not allowed: " + filePath);
@@ -42,14 +47,19 @@ async function withRegularFile<T>(filePath: string, read: (file: FileHandle, inf
   try {
     const info = await file.stat({ bigint: true });
     if (!info.isFile() || info.dev !== lst.dev || info.ino !== lst.ino) throw new Error("Standalone package file changed while opening: " + filePath);
+    if (revisions) {
+      const previous = revisions.get(filePath);
+      if (previous && !sameRevision(previous, info)) throw new Error("Standalone package file changed during verification: " + filePath);
+      revisions.set(filePath, info);
+    }
     return await read(file, info);
   } finally {
     await file.close();
   }
 }
 
-async function readExportFile(location: URL): Promise<string> {
-  return withRegularFile(fileURLToPath(location), file => file.readFile("utf8"));
+async function readExportFile(location: URL, revisions?: Revisions): Promise<string> {
+  return withRegularFile(fileURLToPath(location), file => file.readFile("utf8"), revisions);
 }
 
 function defaultBundledProbePaths(location: URL): Pick<DriverExecutionContext, "axProbeBinaryPath" | "visionOcrBinaryPath"> {
@@ -69,9 +79,8 @@ function defaultBundledProbePaths(location: URL): Pick<DriverExecutionContext, "
   };
 }
 
-async function readExport(location: URL) {
-  const pkg = parseConnectPackage(await readExportFile(location));
-  const bundledFile = await readExportFile(new URL("./bundled-packages.json", location)).catch(error => {
+async function readCatalog(location: URL, pkg: ConnectPackage, revisions?: Revisions) {
+  const bundledFile = await readExportFile(new URL("./bundled-packages.json", location), revisions).catch(error => {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     return "[]";
   });
@@ -79,6 +88,12 @@ async function readExport(location: URL) {
   if (!Array.isArray(bundled)) throw new Error("bundled-packages.json must contain an array of packages");
   const catalog = [pkg, ...bundled.map(validateConnectPackage)];
   validatePackageCatalog(catalog);
+  return catalog;
+}
+
+async function readExport(location: URL) {
+  const pkg = parseConnectPackage(await readExportFile(location));
+  const catalog = await readCatalog(location, pkg);
   const byId = new Map(catalog.map(item => [item.id, item]));
   const context: DriverExecutionContext = {
     ...defaultBundledProbePaths(location),
@@ -87,21 +102,35 @@ async function readExport(location: URL) {
   return { pkg, context };
 }
 
+function parseManifest(text: string): StandaloneIntegrityManifest {
+  const manifest = JSON.parse(text) as StandaloneIntegrityManifest;
+  if (!manifest || manifest.schemaVersion !== "1.0" || !manifest.files || typeof manifest.files !== "object" || Array.isArray(manifest.files)
+    || typeof manifest.packageId !== "string" || typeof manifest.generatedAt !== "string" || !Number.isFinite(Date.parse(manifest.generatedAt))) {
+    throw new Error("Invalid package-integrity.json manifest");
+  }
+  for (const [path, entry] of Object.entries(manifest.files)) {
+    if (win32.parse(path).root || path.includes("\0") || path.includes("\\") || path.split("/").some(part => !part || part === "." || part === "..")) {
+      throw new Error("Invalid relative path in package-integrity.json: " + path);
+    }
+    if (!entry || typeof entry.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(entry.sha256) || !Number.isSafeInteger(entry.bytes)
+      || entry.bytes < 0 || typeof entry.executable !== "boolean") throw new Error("Invalid integrity entry for " + path);
+  }
+  return manifest;
+}
+
 export async function checkStandaloneIntegrity(location: URL): Promise<StandaloneIntegrityResult> {
   const rawDir = dirname(fileURLToPath(location));
-  const dirStat = await lstat(rawDir);
+  const dirStat = await lstat(rawDir, { bigint: true });
   if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
     throw new Error("Symbolic standalone package directory is not allowed");
   }
   const rootDir = await realpath(rawDir);
-  const manifestRaw = await readExportFile(new URL("./package-integrity.json", location));
-  const manifest = JSON.parse(manifestRaw) as StandaloneIntegrityManifest;
-  if (!manifest || typeof manifest !== "object" || manifest.schemaVersion !== "1.0" || !manifest.files || typeof manifest.files !== "object") {
-    throw new Error("Invalid package-integrity.json manifest");
-  }
-
-  const pkg = parseConnectPackage(await readExportFile(location));
+  const ir = pathToFileURL(join(rootDir, basename(fileURLToPath(location))));
+  const revisions: Revisions = new Map([[rootDir, dirStat]]);
+  const manifest = parseManifest(await readExportFile(new URL("./package-integrity.json", ir), revisions));
+  const pkg = parseConnectPackage(await readExportFile(ir, revisions));
   const compiled = compileConnectPackage(pkg);
+  if (manifest.irVersion !== compiled.package.irVersion) throw new Error("Integrity mismatch: compiled IR version differs from the manifest");
   if (manifest.packageId !== pkg.id) {
     throw new Error(`Integrity mismatch: expected packageId '${manifest.packageId}', got '${pkg.id}'`);
   }
@@ -109,20 +138,33 @@ export async function checkStandaloneIntegrity(location: URL): Promise<Standalon
     throw new Error("Integrity mismatch: connect.ir.json canonical fingerprint does not match package-integrity.json");
   }
 
+  const launchers = protocols.filter(protocol => pkg.exposedProtocols[protocol]).map(protocol => protocolEntries[protocol]);
+  for (const path of [...sharedFiles, ...launchers]) {
+    if (!Object.hasOwn(manifest.files, path)) throw new Error("Integrity manifest is missing required file: " + path);
+  }
+  for (const path of ["scripts/invoke.mjs", "scripts/invoke.py", "scripts/invoke.sh", ...launchers]) {
+    if (!manifest.files[path].executable) throw new Error("Integrity manifest must mark launcher executable: " + path);
+  }
+  for (const path of ["bundled-packages.json", "bin/ec-ax-probe", "bin/ec-vision-ocr", "bin/ec-win-probe.ps1"]) {
+    if (!Object.hasOwn(manifest.files, path)) {
+      const info = await lstat(join(rootDir, path)).catch(error => { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; });
+      if (info) throw new Error("Integrity manifest omits installed runtime input: " + path);
+    }
+  }
   const entries = Object.entries(manifest.files);
-  if (!entries.length) throw new Error("Integrity manifest lists zero files");
   const scratch = Buffer.allocUnsafe(256 * 1024);
   for (const [relPath, expected] of entries) {
-    if (!relPath || relPath.includes("\0") || relPath.includes("\\") || isAbsolute(relPath)) {
-      throw new Error("Invalid relative path in package-integrity.json: " + relPath);
+    let parent = rootDir;
+    for (const segment of relPath.split("/").slice(0, -1)) {
+      parent = join(parent, segment);
+      if (!revisions.has(parent)) {
+        const info = await lstat(parent, { bigint: true });
+        if (!info.isDirectory()) throw new Error("Expected a regular standalone package directory: " + parent);
+        revisions.set(parent, info);
+      }
     }
-    const resolved = resolve(rootDir, relPath);
-    const relCheck = relative(rootDir, resolved);
-    if (!relCheck || relCheck.startsWith("..") || isAbsolute(relCheck)) {
-      throw new Error("Path escapes standalone bundle root: " + relPath);
-    }
-    await withRegularFile(resolved, async (file, info) => {
-      if (!Number.isSafeInteger(expected.bytes) || expected.bytes < 0 || info.size !== BigInt(expected.bytes)) {
+    await withRegularFile(join(rootDir, relPath), async (file, info) => {
+      if (info.size !== BigInt(expected.bytes)) {
         throw new Error(`Integrity size mismatch for ${relPath}: expected ${expected.bytes} bytes, got ${info.size}`);
       }
       if (process.platform !== "win32" && expected.executable && (info.mode & 0o111n) === 0n) {
@@ -135,12 +177,12 @@ export async function checkStandaloneIntegrity(location: URL): Promise<Standalon
         hash.update(scratch.subarray(0, bytesRead));
         offset += bytesRead;
       }
-      const end = await file.stat({ bigint: true });
-      if (end.size !== info.size || end.mtimeNs !== info.mtimeNs || end.ctimeNs !== info.ctimeNs) {
-        throw new Error("Standalone package file changed during verification: " + relPath);
-      }
       if (hash.digest("hex") !== expected.sha256) throw new Error("Integrity SHA-256 mismatch for " + relPath);
-    });
+    }, revisions);
+  }
+  await readCatalog(ir, pkg, revisions);
+  for (const [path, previous] of revisions) {
+    if (!sameRevision(previous, await lstat(path, { bigint: true }))) throw new Error("Standalone package file changed during verification: " + path);
   }
 
   return {

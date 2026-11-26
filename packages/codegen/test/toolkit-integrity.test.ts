@@ -1,12 +1,12 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { expect, it, type TestContext } from "vitest";
 import { validateConnectPackage } from "@everything-connect/ir";
-import { exportStandalonePackage, type StandaloneIntegrityManifest } from "../dist/index.js";
+import { exportStandalonePackage, verifyStandaloneToolkit, type StandaloneIntegrityManifest } from "../dist/index.js";
 
 const pkg = validateConnectPackage({ irVersion: "2.0", id: "check", name: "Check", version: "1.0.0", description: "Offline fixture",
   sourceType: "custom", sessionStrategy: "stateless", exposedProtocols: { cli: true, mcp: true, acp: false }, capabilities: [] });
@@ -56,4 +56,65 @@ it("hashes large assets incrementally and rejects a mismatched size before readi
   expect(report.success).toMatchObject({ whole: 0, bytes: data.length });
   expect(report.success.largest).toBeLessThan(data.length);
   expect(report).toMatchObject({ failure: expect.stringContaining("size mismatch"), whole: 0, bytes: 0 });
+});
+
+it.for(["src/mcp-server.mjs", "src/runtime.mjs", "TOOLS.md"])("rejects an incomplete file inventory missing %s", async (name, ctx) => {
+  const { outDir, manifest, save } = await toolkit(ctx);
+  delete manifest.files[name];
+  await unlink(join(outDir, name));
+  await save();
+  await expect(verifyStandaloneToolkit(outDir)).rejects.toThrow(name);
+});
+
+it("rejects inconsistent IR version and malformed executable metadata", async ctx => {
+  const { outDir, manifest, save } = await toolkit(ctx);
+  const version = manifest.irVersion;
+  manifest.irVersion = "1.0";
+  await save();
+  await expect(verifyStandaloneToolkit(outDir)).rejects.toThrow(/IR version/i);
+  manifest.irVersion = version;
+  Object.assign(manifest.files["scripts/invoke.mjs"], { executable: "yes" });
+  await save();
+  await expect(verifyStandaloneToolkit(outDir)).rejects.toThrow("scripts/invoke.mjs");
+});
+
+it("checks that a byte-valid bundled catalog supplies every reachable pipeline dependency", async ctx => {
+  const root = await mkdtemp(join(tmpdir(), "ec-bundle-dependency-"));
+  ctx.onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const cap = { id: "read", name: "Read", description: "Read", safetyLevel: "read-only", inputSchema: { type: "object" }, evidence: [] };
+  const dependency = validateConnectPackage({ ...pkg, id: "leaf", capabilities: [{ ...cap, binding: { type: "exec", binary: process.execPath, argsTemplate: ["--version"] } }] });
+  const workflow = validateConnectPackage({ ...pkg, capabilities: [{ ...cap, binding: {
+    type: "pipeline", steps: [{ id: "first", packageId: "leaf", capabilityId: "read" }],
+  } }] });
+  const { outDir } = await exportStandalonePackage(workflow, { outDir: join(root, "kit"), target: "cli", bundlePackages: [dependency] });
+  const path = join(outDir, "package-integrity.json");
+  const manifest: StandaloneIntegrityManifest = JSON.parse(await readFile(path, "utf8"));
+  const empty = "[]\n";
+  await writeFile(join(outDir, "bundled-packages.json"), empty);
+  manifest.files["bundled-packages.json"] = { bytes: Buffer.byteLength(empty), sha256: createHash("sha256").update(empty).digest("hex"), executable: false };
+  await writeFile(path, JSON.stringify(manifest));
+  await expect(verifyStandaloneToolkit(outDir)).rejects.toThrow(/Missing pipeline package: leaf/);
+});
+
+it("rejects a file edited after its hash was read but before the check finishes", async ctx => {
+  const { outDir } = await toolkit(ctx);
+  const check = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", `
+    import fs from 'node:fs/promises';
+    import { basename, join } from 'node:path';
+    import { syncBuiltinESMExports } from 'node:module';
+    const open = fs.open;
+    let edited = false;
+    fs.open = async (p, ...args) => {
+      if (!edited && basename(p) === 'package.json') {
+        edited = true;
+        await fs.appendFile(join(process.argv[2], 'README.md'), 'New revision');
+      }
+      return open(p, ...args);
+    };
+    syncBuiltinESMExports();
+    const { verifyStandaloneToolkit } = await import(process.argv[1]);
+    const error = await verifyStandaloneToolkit(process.argv[2]).then(() => '', e => e.message);
+    console.log(JSON.stringify({ edited, error }));
+  `, new URL("../dist/index.js", import.meta.url).href, outDir]);
+  expect(JSON.parse(check.stdout)).toMatchObject({ edited: true, error: expect.stringContaining("changed during verification") });
 });

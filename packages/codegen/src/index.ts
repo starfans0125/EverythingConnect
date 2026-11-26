@@ -15,9 +15,10 @@ import {
 } from "@everything-connect/transpilers";
 import { checkStandaloneIntegrity, type StandaloneIntegrityManifest, type StandaloneIntegrityResult } from "./standalone.js";
 import { prepareOutputDirectory } from "./output-directory.js";
+import { protocolEntries, protocols, type Protocol } from "./layout.js";
 
 export type { StandaloneIntegrityManifest, StandaloneIntegrityResult };
-export type ExportTarget = "cli" | "mcp" | "acp" | "openapi" | "all";
+export type ExportTarget = Protocol | "all";
 export interface StandaloneExportOptions {
   outDir: string;
   target: ExportTarget;
@@ -30,9 +31,6 @@ export interface StandaloneExport {
   configFingerprint: string;
   integrity: StandaloneIntegrityResult;
 }
-
-type Protocol = Exclude<ExportTarget, "all">;
-const protocols = ["cli", "mcp", "acp", "openapi"] as const;
 
 async function versionOf(from: string, name: string, specifier = name): Promise<string> {
   const local = createRequire(from);
@@ -443,10 +441,10 @@ export async function exportStandalonePackage(value: ConnectPackage, options: St
   add("SKILL.md", exportSkillMarkdown(visiblePackage));
   add("TOOLS.md", exportToolsManualMarkdown(visiblePackage));
 
-  if (selected.includes("cli")) add("bin/cli.mjs", launcher("runStandaloneCli", "cli"), 0o700);
-  if (selected.includes("mcp")) add("src/mcp-server.mjs", launcher("serveStandaloneMcp"), 0o700);
-  if (selected.includes("acp")) add("src/acp-agent.mjs", launcher("serveStandaloneAcp"), 0o700);
-  if (selected.includes("openapi")) add("src/openapi-server.mjs", launcher("serveStandaloneOpenApi", "http"), 0o700);
+  if (selected.includes("cli")) add(protocolEntries.cli, launcher("runStandaloneCli", "cli"), 0o700);
+  if (selected.includes("mcp")) add(protocolEntries.mcp, launcher("serveStandaloneMcp"), 0o700);
+  if (selected.includes("acp")) add(protocolEntries.acp, launcher("serveStandaloneAcp"), 0o700);
+  if (selected.includes("openapi")) add(protocolEntries.openapi, launcher("serveStandaloneOpenApi", "http"), 0o700);
 
   if (needsProbes) {
     if (process.platform === "darwin") {
@@ -507,8 +505,7 @@ export async function exportStandalonePackage(value: ConnectPackage, options: St
     },
   }, null, 2) + "\n");
 
-  const scriptsObj: Record<string, string> = Object.fromEntries(selected.map(protocol => [protocol, "node " +
-    ({ cli: "./bin/cli.mjs", mcp: "./src/mcp-server.mjs", acp: "./src/acp-agent.mjs", openapi: "./src/openapi-server.mjs" } as const)[protocol]]));
+  const scriptsObj = Object.fromEntries(selected.map(protocol => [protocol, "node ./" + protocolEntries[protocol]]));
 
   add("package.json", JSON.stringify({
     name,
