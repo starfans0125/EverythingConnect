@@ -406,7 +406,7 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
     return receipt ? { ...result, receiptId: receipt.id, receiptState: state } : result;
   } catch (error) {
     if (state !== undefined) {
-      if (receipt && error instanceof AuditPersistenceError) throw new TaskReceiptError(error.status, error.message, receipt.id, state);
+      if (receipt && error instanceof AuditPersistenceError) throw new TaskReceiptError(error.status, error.message, receipt.id, state, error.auditId);
       throw error;
     }
     const cancelled = Boolean(context.signal?.aborted);

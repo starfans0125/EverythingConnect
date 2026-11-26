@@ -151,6 +151,7 @@ export class DaemonClient {
               let message = "Daemon request failed (HTTP " + status + ")";
               let affected: string | undefined;
               let receipt: string | undefined;
+              let auditId: string | undefined;
               let receiptState: TaskReceiptState | undefined;
               try {
                 const data = JSON.parse(text);
@@ -159,9 +160,10 @@ export class DaemonClient {
                 if (typeof data?.receiptId === "string" && data.receiptId.length > 0 && data.receiptId.length <= 128) {
                   receipt = data.receiptId;
                   receiptState = receiptStateSchema.safeParse(data.receiptState).data;
+                  if (typeof data.auditId === "string" && data.auditId.length > 0 && data.auditId.length <= 128) auditId = data.auditId;
                 }
               } catch { /* No API error body. */ }
-              reject(receipt ? new TaskReceiptError(status, message, receipt, receiptState) : new DaemonRequestError(status, message, affected));
+              reject(receipt ? new TaskReceiptError(status, message, receipt, receiptState, auditId) : new DaemonRequestError(status, message, affected));
             } else done((options.text ? text : JSON.parse(text)) as T);
           } catch (error) { reject(error); }
         });
@@ -500,13 +502,13 @@ export class DaemonClient {
     }));
   }
 
-  async getAudit(filter: AuditFilter = {}): Promise<AuditSnapshot> {
+  async getAudit(filter: AuditFilter = {}, signal?: AbortSignal): Promise<AuditSnapshot> {
     const query = new URLSearchParams();
     const checked = parseRequest(auditFilterSchema, filter);
     for (const [key, value] of Object.entries(checked)) {
       if (value !== undefined) query.set(key, String(value));
     }
-    return this.apply("/api/audit" + (query.size ? "?" + query : ""), {}, () => {
+    return this.apply("/api/audit" + (query.size ? "?" + query : ""), { signal }, () => {
       try {
         const saved = readAuditHistory(this.options.auditDbPath ?? join(this.stateDir, "audit.sqlite"), checked);
         return mergeAuditSnapshot(this.guard.auditSnapshot(checked), saved, checked.limit);

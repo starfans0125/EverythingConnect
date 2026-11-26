@@ -148,7 +148,9 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
   }
 
   auditSnapshot(filter?: AuditFilter): AuditSnapshot {
-    return { entries: this.listAudit(filter), pendingApprovals: [...this.pending.values()].map(({ summary }) => structuredClone(summary)) };
+    const pending = [...this.pending.values()];
+    const approvals = filter && (filter.auditId || filter.receiptId) ? pending.filter(p => matchesAudit(p.audit, filter)) : pending;
+    return { entries: this.listAudit(filter), pendingApprovals: approvals.map(({ summary }) => structuredClone(summary)) };
   }
 
   invalidateStaleApprovals(packageId?: string, includeOwnPackage = true): void {

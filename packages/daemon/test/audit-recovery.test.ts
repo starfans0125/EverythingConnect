@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { once } from "node:events";
 import { createServer } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -9,9 +10,9 @@ import { expect, it, type TestContext } from "vitest";
 import { DaemonClient, EverythingConnectDaemon } from "../dist/index.js";
 
 const key = { packageId: "notes", capabilityId: "save", idempotencyKey: "note" };
-async function fixture(ctx: TestContext) {
+async function fixture(ctx: TestContext, destructivePolicy: "deny" | "prompt" = "deny") {
   const dir = await mkdtemp(join(tmpdir(), "ec-audit-recovery-")), path = join(dir, "audit.sqlite");
-  const daemon = new EverythingConnectDaemon({ stateDir: dir, port: 0, destructivePolicy: "deny" }), client = new DaemonClient({ stateDir: dir, fallback: false });
+  const daemon = new EverythingConnectDaemon({ stateDir: dir, port: 0, destructivePolicy }), client = new DaemonClient({ stateDir: dir, fallback: false });
   const writes: string[] = [];
   const service = createServer((req, res) => {
     writes.push(req.url!);
@@ -75,10 +76,11 @@ it("returns a confirmed task state and reports the audit failure if neither data
   const pending = new DatabaseSync(journalPath);
   try {
     pending.exec("CREATE TRIGGER checkpoint_fault BEFORE INSERT ON pending_audits BEGIN SELECT RAISE(IGNORE); END");
-    await expect(client.call(key)).rejects.toMatchObject({ status: 503, receiptState: "completed", message: expect.stringContaining("Checkpoint write failed") });
+    const error = await client.call(key).catch(reason => reason);
+    expect(error).toMatchObject({ status: 503, receiptState: "completed", message: expect.stringContaining("Checkpoint write failed") });
     const receipt = await client.getReceipt(key);
     const live = (await client.getAudit()).entries.find(e => e.receiptId === receipt!.id);
-    expect(live).toMatchObject({ status: "completed", auditSource: "session" });
+    expect(live).toMatchObject({ id: error.auditId, status: "completed", auditSource: "session" });
     pending.exec("DROP TRIGGER checkpoint_fault"); db.exec("DROP TRIGGER audit_fault");
     await expect.poll(() => db.prepare("SELECT count(*) AS n FROM audit_entries").get()?.n, { timeout: 3000 }).toBe(2);
     expect(await client.call(key)).toMatchObject({ auditId: live!.id, deduplicated: true, output: { saved: 1 } });
@@ -133,3 +135,15 @@ it("recovers after writer death on both sides of the primary audit commit and ke
     } finally { await fresh.close(); }
   } finally { journal.close(); }
 }, 15_000);
+
+it("keeps the approval queue scoped when looking up one receipt or audit ID", async ctx => {
+  const { daemon, client, writes } = await fixture(ctx, "prompt"), waiting = once(daemon.safetyGuard, "approval:pending");
+  const request = { ...key, capabilityId: "delete" }, call = client.call({ ...request, args: { note: "private approval" } });
+  const [approval] = await waiting;
+  try {
+    const receipt = await client.getReceipt(request);
+    expect((await client.getAudit({ receiptId: receipt!.id })).pendingApprovals).toMatchObject([{ id: approval.id }]);
+    expect(await client.getAudit({ auditId: "different" })).toEqual({ entries: [], pendingApprovals: [] });
+  } finally { await client.resolveApproval(approval.id, false); await call; }
+  expect(writes).toEqual([]);
+});

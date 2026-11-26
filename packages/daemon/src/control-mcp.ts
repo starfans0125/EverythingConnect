@@ -33,6 +33,8 @@ import { convertSchema, convertSoftware } from "./convert.js";
 import { readReceiptHistory, ReceiptStore, taskReceiptStates, type ReceiptKey } from "./receipt-store.js";
 import { waitForTerminalReceipt } from "./receipt-wait.js";
 import { TaskReceiptError } from "./request-error.js";
+import { readAuditHistory } from "./audit-store.js";
+import { mergeAuditSnapshot, summarizeAudit } from "./audit-history.js";
 import { DaemonRequestError, PackageRegistry, packageRevision, type StateOptions } from "./registry.js";
 import {
   backupInstallation, callCapability, doctorPackage, doctorPackages, exportPackage, exposureSchema, findCapabilityOrThrow,
@@ -45,6 +47,7 @@ import { unpackSchema, unpackSoftware } from "./unpack.js";
 export type ControlToolMode = "hybrid" | "router" | "flat";
 
 export interface ControlMcpOptions extends StateOptions {
+  auditDbPath?: string;
   cliLaunch?: ClientConfigOptions["cliLaunch"];
   driverContext?: Pick<DriverExecutionContext, "axProbeBinaryPath" | "visionOcrBinaryPath" | "cwd" | "timeoutMs">;
   /** Allow destructive capabilities to execute directly without per-call approveDestructive. Default: false. */
@@ -71,7 +74,7 @@ const toolError = (message: string): CallToolResult => ({ isError: true, content
 const readOnlyAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
 const mutatingAnn = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
 const destructiveAnn = { readOnlyHint: false, destructiveHint: true, openWorldHint: false };
-const independentCatalogReads = new Set(["ec_get_receipt", "ec_recover_task_receipt", "ec_recover_toolkit", "ec_import_toolkit", "ec_list_toolkit_installations", "ec_uninstall_toolkit", "ec_upgrade_toolkit", "ec_rollback_toolkit", "ec_toolkit_rollback_point", "ec_verify_toolkit_installation", "ec_backup_toolkit_installation", "ec_get_installation_repair"]);
+const independentCatalogReads = new Set(["ec_get_receipt", "ec_get_call_audit", "ec_recover_task_receipt", "ec_recover_toolkit", "ec_import_toolkit", "ec_list_toolkit_installations", "ec_uninstall_toolkit", "ec_upgrade_toolkit", "ec_rollback_toolkit", "ec_toolkit_rollback_point", "ec_verify_toolkit_installation", "ec_backup_toolkit_installation", "ec_get_installation_repair"]);
 
 const nonEmptyPath = z.string().min(1).max(4096).refine(v => v.trim().length > 0 && !v.includes("\0"), "Invalid path");
 
@@ -294,6 +297,14 @@ const controlTools: Tool[] = [
       },
       additionalProperties: false,
     },
+    annotations: readOnlyAnn,
+  },
+  {
+    name: "ec_get_call_audit",
+    title: "Read call audit metadata",
+    description: "Look up retained call metadata by a known audit or task receipt ID. Returns identifiers, status, protocol, timing and evidence count.",
+    inputSchema: { type: "object", properties: { auditId: { type: "string" }, receiptId: { type: "string" } },
+      anyOf: [{ required: ["auditId"] }, { required: ["receiptId"] }], additionalProperties: false },
     annotations: readOnlyAnn,
   },
   {
@@ -1134,6 +1145,14 @@ export class EverythingConnectControlMcpServer {
           matches,
         });
       }
+      case "ec_get_call_audit": {
+        const selector = parseRequest(z.strictObject({ auditId: z.string().min(1).max(128).optional(), receiptId: z.string().min(1).max(128).optional() })
+          .refine(q => !!(q.auditId || q.receiptId), "Provide an audit or receipt ID"), args);
+        const filter = { ...selector, limit: 20 };
+        const saved = readAuditHistory(this.options.auditDbPath ?? join(this.registry.stateDir, "audit.sqlite"), filter);
+        const snapshot = mergeAuditSnapshot({ entries: this.guard.listAudit(filter), pendingApprovals: [] }, saved, filter.limit);
+        return jsonResult({ entries: snapshot.entries.map(summarizeAudit) });
+      }
       case "ec_recover_task_receipt": {
         this.assertWritable(name);
         const { receiptId } = parseRequest(z.strictObject({ receiptId: z.string().min(1).max(128) }), args);
@@ -1378,7 +1397,8 @@ export class EverythingConnectControlMcpServer {
           expectedCapability: fingerprintCapability(cap, pkg, resolvePackage),
         }, ctx, this.receiptStore);
         if (!result.ok) return { isError: true, content: [textBlock(JSON.stringify(result, null, 2))],
-          ...(result.receiptId && { structuredContent: { receiptId: result.receiptId, receiptState: result.receiptState } }) };
+          ...(result.receiptId && { structuredContent: { receiptId: result.receiptId, receiptState: result.receiptState, auditId: result.auditId,
+            ...(result.auditSource && { auditSource: result.auditSource }) } }) };
         return jsonResult(result);
       }
       default:
@@ -1458,7 +1478,7 @@ export class EverythingConnectControlMcpServer {
         return jsonResult(result);
       } catch (error) {
         if (error instanceof TaskReceiptError) return { ...toolError(error.message), structuredContent: {
-          receiptId: error.receiptId, status: error.status, ...(error.receiptState && { receiptState: error.receiptState }),
+          receiptId: error.receiptId, status: error.status, ...(error.receiptState && { receiptState: error.receiptState }), ...(error.auditId && { auditId: error.auditId }),
         } };
         if (error instanceof DaemonRequestError && error.affectedInstallationId) return {
           ...toolError(error.message), structuredContent: { affectedInstallationId: error.affectedInstallationId },

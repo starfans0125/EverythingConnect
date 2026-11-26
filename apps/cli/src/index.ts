@@ -7,7 +7,7 @@ import { generateToolkitClientConfig, recoverStandaloneToolkit, verifyStandalone
 import {
   conversionProfiles, DaemonClient, DaemonRequestError, TaskReceiptError, EverythingConnectControlMcpServer, EverythingConnectDaemon, fingerprintCapability, isPackageId, packageRevision,
   hostLinkTargets, type ControlToolMode, type DestructivePolicy, type ExportRequest, type HostLinksRequest, type IngestRequest,
-  taskReceiptStates, type NativeControlRequest, type ProtocolExposure, type ReceiptKey, type TaskReceipt, type TaskReceiptState,
+  summarizeAudit, taskReceiptStates, type AuditFilter, type NativeControlRequest, type ProtocolExposure, type ReceiptKey, type TaskReceipt, type TaskReceiptState,
 } from "@everything-connect/daemon";
 import { startSelfHostMcpServer } from "@everything-connect/deconstructor/self-host-mcp";
 import { compileConnectPackage, errorMessage, parseConnectPackage, serializeConnectPackage, type ConnectPackage } from "@everything-connect/ir";
@@ -601,7 +601,8 @@ const runCall = async (id: string, capabilityId: string, flags: string[], option
       expectedCapability: fingerprintCapability(cap, pkg, resolvePackage),
       idempotencyKey, forceRetryUnknown: options.forceRetryUnknown, retryOf: options.retryOf,
     }, signal).catch(error => {
-      if (options.json && error instanceof TaskReceiptError) json({ ok: false, status: error.status, error: error.message, receiptId: error.receiptId, receiptState: error.receiptState });
+      if (options.json && error instanceof TaskReceiptError) json({ ok: false, status: error.status, error: error.message, receiptId: error.receiptId,
+        receiptState: error.receiptState, auditId: error.auditId });
       throw error;
     });
     if (options.json) json(result);
@@ -1094,6 +1095,26 @@ async function inspectReceipt(client: DaemonClient, selector: string | ReceiptKe
   });
   if (code) process.exitCode = code;
 }
+
+program.command("audit [auditId]").description("List audit metadata or retrieve a retained audit entry by ID")
+  .option("--receipt <id>", "Find entries linked to this task receipt")
+  .option("--package <id>", "Filter by package").option("--capability <id>", "Filter by capability")
+  .addOption(new Option("--protocol <name>", "Filter by protocol").choices(["cli","mcp","acp","openapi","http","studio"]))
+  .addOption(new Option("--status <state>", "Filter by audit status").choices(["completed","failed","blocked","pending-approval"]))
+  .option("--limit <n>", "Maximum list length", integer("Limit", 1, 200), 20)
+  .option("--json", "Print structured metadata, or the full entry when an audit ID is supplied")
+  .action((id: string | undefined, options: { receipt?: string; package?: string; capability?: string; protocol?: AuditFilter["protocol"];
+    status?: AuditFilter["status"]; limit: number; json?: boolean }) => withInterrupts(signal => useClient(async client => {
+    const { entries } = await client.getAudit({ auditId: id, receiptId: options.receipt, packageId: options.package,
+      capabilityId: options.capability, protocol: options.protocol, status: options.status, limit: id ? 1 : options.limit }, signal);
+    if (id && !entries.length) throw new Error("No retained audit matches " + id);
+    if (options.json) { json(id ? entries[0] : entries.map(summarizeAudit)); return; }
+    for (const item of entries) {
+      output(item.id + "  " + item.status + "  " + item.packageId + ":" + item.capabilityId + "  " + item.protocol.toUpperCase() +
+        (item.auditSource ? "  " + item.auditSource : "") + (item.receiptId ? "  receipt=" + item.receiptId : ""));
+      if (id) { output(item.resultSummary); json({ args: item.args, evidenceUsed: item.evidenceUsed }); }
+    }
+  })));
 
 program.command("recover-receipt <receiptId>").description("Settle one task receipt in the primary database")
   .option("--json", "Print the stored receipt")

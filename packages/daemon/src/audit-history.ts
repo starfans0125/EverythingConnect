@@ -3,6 +3,12 @@ import { verifyAuditCheckpoint, type AuditCheckpointView } from "./audit-checkpo
 import type { PreparedAudit } from "./audit-store.js";
 import type { AuditEntry, AuditFilter, AuditSnapshot } from "./safety-guard.js";
 
+export function summarizeAudit(entry: AuditEntry) {
+  return { id: entry.id, receiptId: entry.receiptId, packageId: entry.packageId, capabilityId: entry.capabilityId,
+    protocol: entry.protocol, safetyLevel: entry.safetyLevel, dryRun: entry.dryRun, status: entry.status, timestamp: entry.timestamp,
+    completedAt: entry.completedAt, durationMs: entry.durationMs, evidenceCount: entry.evidenceUsed.length, auditSource: entry.auditSource };
+}
+
 const fields = { auditId: "id", receiptId: "receiptId", packageId: "packageId", capabilityId: "capabilityId", protocol: "protocol", status: "status" } as const;
 export function matchesAudit(entry: AuditEntry, filter: AuditFilter): boolean {
   return Object.entries(fields).every(([key, field]) => {
