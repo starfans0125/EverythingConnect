@@ -23,3 +23,51 @@ export function prepareOutcome(outcome: ReceiptOutcome) {
     finishedAt: new Date().toISOString(), resultJson };
 }
 export type PreparedOutcome = ReturnType<typeof prepareOutcome>;
+import { createHash } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import type { TaskReceipt } from "./receipt-store.js";
+
+
+const hash = (text: string) => createHash("sha256").update(text).digest("hex");
+const reservation = (r: TaskReceipt) => hash(JSON.stringify([r.id, r.packageId, r.capabilityId, r.protocol, r.dryRun,
+  r.idempotencyKey ?? null, r.requestFingerprint ?? null, r.createdAt]));
+const outcomeSeal = (owner: string, id: string, anchor: string, phase: DispatchPhase, value: Omit<PreparedOutcome, "resultJson">, resultHash: string | null) =>
+  hash(JSON.stringify([owner, id, anchor, phase, value.state, value.errorKind, value.error, value.durationMs, value.finishedAt, resultHash]));
+
+export function saveObservedOutcome(db: DatabaseSync, owner: string, receipt: TaskReceipt, phase: DispatchPhase, value: PreparedOutcome): void {
+  const anchor = reservation(receipt), resultHash = value.resultJson === null ? null : hash(value.resultJson);
+  const seal = outcomeSeal(owner, receipt.id, anchor, phase, value, resultHash);
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.exec(`CREATE TABLE IF NOT EXISTS terminal_outcomes (
+      id TEXT PRIMARY KEY, anchor TEXT NOT NULL, phase TEXT NOT NULL, state TEXT NOT NULL, error_kind TEXT, error TEXT,
+      duration_ms INTEGER, finished_at TEXT NOT NULL, result_hash TEXT, seal TEXT NOT NULL, result_json TEXT
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS terminal_outcomes_updated ON terminal_outcomes(finished_at DESC,id);
+    PRAGMA user_version=1`);
+    const written = db.prepare("INSERT INTO terminal_outcomes VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")
+      .run(receipt.id, anchor, phase, value.state, value.errorKind, value.error, value.durationMs, value.finishedAt, resultHash, seal, value.resultJson);
+    if (!written.changes && db.prepare("SELECT seal FROM terminal_outcomes WHERE id=?").get(receipt.id)?.seal !== seal) {
+      throw new Error("A different terminal outcome is already recorded for this receipt");
+    }
+    db.exec("COMMIT");
+  } catch (error) {
+    if (db.isTransaction) db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+type Saved = PreparedOutcome & { phase: DispatchPhase; anchor: string; resultHash: string | null; seal: string };
+export function readObservedOutcome(db: DatabaseSync, owner: string, receipt: TaskReceipt, phase: DispatchPhase, includeResult: boolean): PreparedOutcome | undefined {
+  const row = db.prepare(`SELECT anchor,phase,state,error_kind AS errorKind,error,duration_ms AS durationMs,finished_at AS finishedAt,
+    result_hash AS resultHash,seal,${includeResult ? "result_json" : "NULL"} AS resultJson FROM terminal_outcomes WHERE id=?`).get(receipt.id) as unknown as Saved | undefined;
+  if (!row) return;
+  if (row.phase !== phase || row.anchor !== reservation(receipt) || !["completed","failed","cancelled","unknown"].includes(row.state) ||
+      row.seal !== outcomeSeal(owner, receipt.id, row.anchor, row.phase, row, row.resultHash)) {
+    throw new Error("Deferred outcome does not match the original receipt " + receipt.id);
+  }
+  if (includeResult && (row.resultJson === null ? null : hash(row.resultJson)) !== row.resultHash) {
+    throw new Error("Deferred result does not match the recorded digest for receipt " + receipt.id);
+  }
+  return { state: row.state, errorKind: row.errorKind, error: row.error, durationMs: row.durationMs, finishedAt: row.finishedAt, resultJson: row.resultJson };
+}

@@ -1,10 +1,12 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it, type TestContext } from "vitest";
 import { DaemonClient, EverythingConnectDaemon, ReceiptStore } from "../dist/index.js";
 import { createServer } from "node:http";
+import { promisify } from "node:util";
 
 const input = { packageId: "notes", capabilityId: "save", protocol: "cli", requestFingerprint: "same" };
 async function fixture(ctx: TestContext) {
@@ -12,7 +14,7 @@ async function fixture(ctx: TestContext) {
   store.open(path);
   const db = new DatabaseSync(path);
   ctx.onTestFinished(async () => { store.close(); db.close(); await rm(dir, { recursive: true, force: true }); });
-  return { store, db, path };
+  return { store, db, path, dir };
 }
 const blockTerminal = `CREATE TRIGGER blocked_terminal BEFORE UPDATE OF state ON task_receipts
   WHEN NEW.state NOT IN ('accepted','dispatched') BEGIN SELECT RAISE(IGNORE); END`;
@@ -93,4 +95,136 @@ it("keeps the loopback API responsive while another connection holds the complet
   expect(healthStatus).toBe(200);
   expect(await client.call(request)).toMatchObject({ receiptId: result.receiptId, deduplicated: true });
   expect(writes).toBe(1);
+});
+
+const run = promisify(execFile), lib = new URL("../dist/index.js", import.meta.url).href;
+it.for(["close", "crash"])("preserves an observed response after writer %s and replays while the main database is still locked", async (exit, ctx) => {
+  const { store, db, path, dir } = await fixture(ctx);
+  const client = new DaemonClient({ stateDir: dir });
+  ctx.onTestFinished(() => client.close());
+  let writes = 0;
+  const service = createServer((_req, res) => { writes++; res.writeHead(200, { "Content-Type": "application/json" }).end('{"note":"saved"}'); });
+  await new Promise<void>(resolve => service.listen(0, "127.0.0.1", resolve));
+  ctx.onTestFinished(async () => { service.closeAllConnections(); await new Promise<void>(resolve => service.close(() => resolve())); });
+  const address = service.address(); if (!address || typeof address === "string") throw new Error("Missing fixture address");
+  await client.register({ irVersion: "2.0", id: "notes", name: "Notes", version: "1", description: "", sourceType: "custom", sessionStrategy: "stateless",
+    exposedProtocols: { cli: true, acp: false, mcp: true }, capabilities: [{
+      id: "save", name: "Save", description: "", safetyLevel: "mutating", inputSchema: { type: "object" }, evidence: [],
+      binding: { type: "http", method: "POST", urlTemplate: "http://127.0.0.1:" + address.port + "/save" },
+    }] });
+  const key = { packageId: "notes", capabilityId: "save", idempotencyKey: "restart" };
+  const unrelated = store.create(input); store.markDispatched(unrelated.id);
+  db.exec(blockTerminal);
+  const writer = run(process.execPath, ["--input-type=module", "-e", `
+    const [lib, stateDir, key, mode] = process.argv.slice(1), { DaemonClient } = await import(lib), client = new DaemonClient({ stateDir });
+    const result = await client.call(JSON.parse(key)).catch(error => error);
+    if (result.status !== 503 || !result.receiptId) process.exit(81);
+    if (mode === "crash") { if (process.platform === "win32") process.exit(71); process.kill(process.pid, "SIGKILL"); }
+    await client.close();
+  `, lib, dir, JSON.stringify(key), exit], { timeout: 9000 });
+  if (exit === "crash") await expect(writer).rejects.toMatchObject(process.platform === "win32" ? { code: 71 } : { signal: "SIGKILL" }); else await writer;
+  const raw = () => db.prepare("SELECT id,state,owner_id FROM task_receipts WHERE idempotency_key='restart'").get()!;
+  const id = String(raw().id);
+  expect(raw().state).toBe("dispatched");
+  expect(await client.getReceipt(key)).toMatchObject({ id, state: "completed" });
+  expect(await client.getReceipt(id)).not.toHaveProperty("cachedResult");
+  expect(await client.listReceipts(1, "completed")).toMatchObject([{ id }]);
+  expect(await client.listReceipts(10, "dispatched")).toMatchObject([{ id: unrelated.id }]);
+  expect(await client.listReceipts(10, "unknown")).toEqual([]);
+  db.exec("BEGIN IMMEDIATE");
+  try { expect(await client.call({ ...key, retryOf: id })).toMatchObject({ ok: true, deduplicated: true, receiptState: "completed", receiptId: id }); }
+  finally { db.exec("COMMIT"); }
+  expect(raw().state).toBe("dispatched");
+  db.exec("DROP TRIGGER blocked_terminal");
+  const reopened = new ReceiptStore();
+  try {
+    reopened.open(path);
+    expect(raw()).toMatchObject({ state: "completed", owner_id: null });
+    expect(reopened.findByIdempotencyKey("notes", "save", "restart")?.cachedResult).toMatchObject({ ok: true, output: { note: "saved" } });
+    expect(reopened.get(unrelated.id)?.state).toBe("dispatched");
+    const cleanup = reopened.create(input); reopened.finish(cleanup.id, { state: "completed" });
+  } finally { reopened.close(); }
+  expect(await readdir(path + ".owners")).toHaveLength(1); // Only the still-active writer.
+  expect(writes).toBe(1);
+});
+
+it.for(["before", "after"])("only recovers a committed terminal observation when the writer exits %s the witness commit", async (phase, ctx) => {
+  const { db, dir, path } = await fixture(ctx), key = { ...input, idempotencyKey: "boundary" };
+  db.exec(blockTerminal);
+  const writer = run(process.execPath, ["--input-type=module", "-e", `
+    import { StatementSync, DatabaseSync } from "node:sqlite";
+    const [lib, path, json, phase] = process.argv.slice(1), { ReceiptStore } = await import(lib), store = new ReceiptStore();
+    store.open(path); const receipt = store.claim(JSON.parse(json)).receipt; store.markDispatched(receipt.id);
+    const stop = () => { if (process.platform === "win32") process.exit(71); process.kill(process.pid, "SIGKILL"); };
+    const execute = DatabaseSync.prototype.exec, run = StatementSync.prototype.run;
+    let saving = false;
+    StatementSync.prototype.run = function(...args) {
+      const info = run.apply(this, args);
+      if (this.sourceSQL.startsWith("INSERT INTO terminal_outcomes")) { saving = true; if (phase === "before") stop(); }
+      return info;
+    };
+    DatabaseSync.prototype.exec = function(sql) { const r = execute.call(this, sql); if (saving && sql === "COMMIT") stop(); return r; };
+    store.finishExecution(receipt, "dispatched", { state: "completed", cachedResult: { ok: true, output: "saved" } });
+  `, lib, path, JSON.stringify(key), phase], { timeout: 8000 });
+  await expect(writer).rejects.toMatchObject(process.platform === "win32" ? { code: 71 } : { signal: "SIGKILL" });
+  const raw = () => db.prepare("SELECT state FROM task_receipts WHERE idempotency_key='boundary'").get()?.state;
+  expect(raw()).toBe("dispatched");
+  const observer = new DaemonClient({ stateDir: dir });
+  ctx.onTestFinished(() => observer.close());
+  const expected = phase === "after" ? "completed" : "unknown";
+  expect(await observer.getReceipt({ packageId: key.packageId, capabilityId: key.capabilityId, idempotencyKey: key.idempotencyKey })).toMatchObject({ state: expected });
+  expect(raw()).toBe("dispatched");
+  db.exec("DROP TRIGGER blocked_terminal");
+  const cold = new ReceiptStore();
+  try {
+    cold.open(path); expect(raw()).toBe(expected);
+    const replay = cold.claim(key); expect(replay).toMatchObject({ created: false, receipt: { state: expected } });
+    if (phase === "after") expect(replay.receipt.cachedResult).toEqual({ ok: true, output: "saved" });
+    else expect(replay.receipt).not.toHaveProperty("cachedResult");
+  } finally { cold.close(); }
+});
+
+it("preserves inconsistent checkpoint evidence and never converts it into permission to send a new write", async ctx => {
+  const { store, db, dir, path } = await fixture(ctx), key = { ...input, idempotencyKey: "tamper-check" };
+  const receipt = store.claim(key).receipt; store.markDispatched(receipt.id);
+  const done = store.create(input); store.finish(done.id, { state: "completed" });
+  db.prepare("UPDATE task_receipts SET updated_at='2000-01-01T00:00:00.000Z' WHERE id=?").run(receipt.id);
+  db.prepare("UPDATE task_receipts SET updated_at='2001-01-01T00:00:00.000Z' WHERE id=?").run(done.id);
+  db.exec(blockTerminal);
+  expect(() => store.finishExecution(receipt, "dispatched", { state: "completed", cachedResult: { ok: true, output: "original" } })).toThrow();
+  const owner = String(db.prepare("SELECT owner_id FROM task_receipts WHERE id=?").get(receipt.id)?.owner_id);
+  store.close();
+  const witness = new DatabaseSync(join(path + ".owners", owner.split(":")[1] + ".sqlite"));
+  const reader = new DaemonClient({ stateDir: dir }), live = new ReceiptStore();
+  ctx.onTestFinished(async () => { await reader.close(); live.close(); witness.close(); });
+  const bytes = witness.prepare("SELECT result_json,seal FROM terminal_outcomes WHERE id=?").get(receipt.id)!;
+  witness.prepare("UPDATE terminal_outcomes SET result_json='{}' WHERE id=?").run(receipt.id);
+  db.exec("DROP TRIGGER blocked_terminal"); live.open(path);
+  expect(await reader.listReceipts(1, "completed")).toMatchObject([{ id: receipt.id, state: "completed" }]);
+  expect(() => live.claim(key, true, receipt.id)).toThrow(/digest/);
+  expect(live.claim({ ...key, requestFingerprint: "different" })).toMatchObject({ created: false, receipt: { state: "completed" } });
+  expect(db.prepare("SELECT state FROM task_receipts WHERE id=?").get(receipt.id)?.state).toBe("dispatched");
+  witness.prepare("UPDATE terminal_outcomes SET result_json=?,seal='invalid' WHERE id=?").run(bytes.result_json, receipt.id);
+  await expect(reader.getReceipt(receipt.id)).rejects.toMatchObject({ status: 503 });
+  expect(() => live.claim(key, true, receipt.id)).toThrow(/original receipt/);
+  expect(db.prepare("SELECT count(*) AS n FROM task_receipts").get()?.n).toBe(2);
+  witness.prepare("UPDATE terminal_outcomes SET seal=? WHERE id=?").run(bytes.seal, receipt.id);
+  expect(live.claim(key)).toMatchObject({ created: false, receipt: { cachedResult: { output: "original" } } });
+});
+
+it("commits a retired writer's failure before granting a new attempt on the same key", async ctx => {
+  const { store, db, path } = await fixture(ctx), key = { ...input, idempotencyKey: "repair-then-retry" };
+  const receipt = store.claim(key).receipt;
+  db.exec(blockTerminal);
+  expect(() => store.finishExecution(receipt, "accepted", { state: "failed", errorKind: "invalid_input", error: "original reason" })).toThrow();
+  store.close();
+  const cold = new ReceiptStore(); cold.open(path); ctx.onTestFinished(() => cold.close());
+  expect(cold.get(receipt.id)).toMatchObject({ state: "failed", error: "original reason" });
+  expect(() => cold.claim(key, false, receipt.id)).toThrow(/commit the prior/);
+  expect(db.prepare("SELECT count(*) AS n FROM task_receipts").get()?.n).toBe(1);
+  db.exec("DROP TRIGGER blocked_terminal");
+  const next = cold.claim(key, false, receipt.id);
+  expect(next.created).toBe(true);
+  expect(cold.get(receipt.id)).toMatchObject({ state: "failed", errorKind: "invalid_input", error: "original reason", retriedBy: next.receipt.id });
+  expect(cold.claim(key, false, receipt.id)).toMatchObject({ created: false, receipt: { id: next.receipt.id } });
 });

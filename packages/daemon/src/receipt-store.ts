@@ -4,7 +4,7 @@ import { dirname, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { DriverJobReference } from "@everything-connect/drivers";
-import { acquireReceiptOwner, receiptOwnerObserver, type ReceiptOwnerLease } from "./receipt-owner.js";
+import { acquireReceiptOwner, receiptOwnerObserver, RetiredReceiptOutcomes, type ReceiptOwnerLease } from "./receipt-owner.js";
 import { DaemonRequestError } from "./request-error.js";
 import { maxResultBytes, prepareOutcome, type DispatchPhase, type PreparedOutcome, type ReceiptOutcome } from "./receipt-outcome.js";
 export type { ReceiptOutcome } from "./receipt-outcome.js";
@@ -75,7 +75,7 @@ const interruptReceipt = `
     updated_at = ?, owner_pid = NULL, owner_id = NULL
   WHERE ${inFlight}`;
 
-interface PendingOutcome { phase: DispatchPhase; value: PreparedOutcome; bytes: number; acknowledge?: (written: boolean) => void }
+interface PendingOutcome { phase: DispatchPhase; value: PreparedOutcome; bytes: number; checkpointed?: boolean; acknowledge?: (written: boolean) => void }
 function writeOutcome(db: DatabaseSync, id: string, ownerId: string, value: PreparedOutcome, phase?: DispatchPhase): ReceiptRow | undefined {
   const predicate = phase ? "state=?" : inFlight;
   return receiptStatement(db, `UPDATE task_receipts SET state=?,result_json=COALESCE(?,result_json),error_kind=?,error=?,duration_ms=?,updated_at=?,
@@ -124,7 +124,26 @@ function recoverStoppedOwners(db: DatabaseSync, path?: string, opportunistic = f
   if (!stopped.length) return;
   const recover = () => {
     const settle = db.prepare(interruptReceipt + " AND owner_pid IS ? AND owner_id IS ?");
-    for (const { owner_pid, owner_id } of stopped) settle.run(new Date().toISOString(), owner_pid, owner_id);
+    const active = db.prepare(`SELECT ${receiptColumns} FROM task_receipts WHERE id=? AND owner_pid IS ? AND owner_id=? AND ${inFlight}`);
+    const proofs = new RetiredReceiptOutcomes(path);
+    try {
+      for (const { owner_pid, owner_id } of stopped) {
+        let incomplete = false;
+        try {
+          for (const { id } of proofs.candidates(owner_id)) {
+            const row = active.get(id, owner_pid, owner_id) as unknown as ReceiptRow | undefined;
+            if (!row || !owner_id) continue;
+            const phase = row.state as DispatchPhase;
+            try {
+              const value = proofs.get(owner_id, rowToReceipt(row), phase, true);
+              if (!value || !writeOutcome(db, id, owner_id, value, phase)) incomplete = true;
+            } catch (error) { if (!db.isTransaction) throw error; incomplete = true; }
+          }
+        } catch (error) { if (!db.isTransaction) throw error; incomplete = true; }
+        // Preserve the owner's reference if reading or applying its evidence failed.
+        if (!incomplete) settle.run(new Date().toISOString(), owner_pid, owner_id);
+      }
+    } finally { proofs.close(); }
   };
   if (!opportunistic) { recover(); return; }
   db.exec("PRAGMA busy_timeout = 0");
@@ -159,14 +178,21 @@ function rowToReceipt(row: ReceiptRow): TaskReceipt {
 }
 
 type OwnedReceiptRow = ReceiptRow & { owner_pid: number | null; owner_id: string | null };
-function observeReceipt(row: OwnedReceiptRow, alive: ReturnType<typeof receiptOwnerObserver>): TaskReceipt {
-  const receipt = rowToReceipt(row);
-  if ((receipt.state === "accepted" || receipt.state === "dispatched") && (row.owner_pid === null || !alive(row.owner_pid, row.owner_id))) {
-    receipt.state = "unknown";
-    receipt.errorKind = "daemon_restarted";
-    receipt.error = interruptedMessage;
-  }
-  return receipt;
+function stoppedReceipt(row: OwnedReceiptRow, alive: ReturnType<typeof receiptOwnerObserver>): boolean {
+  return (row.state === "accepted" || row.state === "dispatched") && (row.owner_pid === null || !alive(row.owner_pid, row.owner_id));
+}
+
+function projectStopped(row: OwnedReceiptRow, proofs: RetiredReceiptOutcomes, includeResult: boolean, skipCheckpoint = false): TaskReceipt | undefined {
+  const saved = proofs.get(row.owner_id, rowToReceipt(row), row.state as DispatchPhase, includeResult);
+  if (!saved) return rowToReceipt({ ...row, state: "unknown", error_kind: "daemon_restarted", error: interruptedMessage });
+  if (!skipCheckpoint) return rowToReceipt({ ...row, state: saved.state, error_kind: saved.errorKind, error: saved.error,
+    duration_ms: saved.durationMs, updated_at: saved.finishedAt, result_json: saved.resultJson });
+}
+
+function observeClaim(row: OwnedReceiptRow, path: string | undefined, includeResult: boolean): TaskReceipt {
+  if (!stoppedReceipt(row, receiptOwnerObserver(path))) return rowToReceipt(row);
+  const proofs = new RetiredReceiptOutcomes(path);
+  try { return projectStopped(row, proofs, includeResult)!; } finally { proofs.close(); }
 }
 
 function receiptMetadata({ cachedResult: _, jobs: _jobs, ...metadata }: TaskReceipt): TaskReceipt {
@@ -263,7 +289,7 @@ function enableReceiptWal(db: DatabaseSync): void {
   }
 }
 
-function selectHistory(db: DatabaseSync, query: ReceiptHistoryQuery, projection: string, path?: string, hasJobs?: () => boolean): TaskReceipt[] {
+function selectHistory(db: DatabaseSync, query: ReceiptHistoryQuery, projection: string, path?: string, hasJobs?: () => boolean, canHaveOwners = true): TaskReceipt[] {
   const select = `SELECT ${projection} FROM task_receipts`;
   let sql = select;
   const params: string[] = [];
@@ -288,12 +314,38 @@ function selectHistory(db: DatabaseSync, query: ReceiptHistoryQuery, projection:
   const alive = receiptOwnerObserver(path);
   const receipts: TaskReceipt[] = [];
   const limit = boundedReceiptLimit(query.limit);
-  for (const raw of rows.iterate(...params)) {
-    const receipt = observeReceipt(raw as unknown as OwnedReceiptRow, alive);
-    if (query.receiptId === undefined && query.state !== undefined && receipt.state !== query.state) continue;
-    receipts.push(receipt);
-    if (receipts.length === limit) break;
-  }
+  const listing = query.receiptId === undefined && !query.byKey;
+  const proofs = new RetiredReceiptOutcomes(path);
+  try {
+    for (const raw of rows.iterate(...params)) {
+      const row = raw as unknown as OwnedReceiptRow;
+      const receipt = stoppedReceipt(row, alive) ? projectStopped(row, proofs, false, listing) : rowToReceipt(row);
+      if (!receipt || (listing && query.state !== undefined && receipt.state !== query.state)) continue;
+      receipts.push(receipt);
+      if (receipts.length === limit) break;
+    }
+    if (listing && path && canHaveOwners && query.state !== "accepted" && query.state !== "dispatched") {
+      const owners = receiptStatement(db, `SELECT DISTINCT owner_pid,owner_id FROM task_receipts WHERE ${inFlight} AND owner_id IS NOT NULL`);
+      const rowById = receiptStatement(db, select + ` WHERE id=? AND owner_id=? AND ${inFlight}`);
+      for (const owner of owners.iterate()) {
+        const id = String(owner.owner_id);
+        if (owner.owner_pid !== null && alive(Number(owner.owner_pid), id)) continue;
+        let added = 0;
+        for (const candidate of proofs.candidates(id)) {
+          const row = rowById.get(candidate.id, id) as unknown as OwnedReceiptRow | undefined;
+          if (!row) continue;
+          const item = projectStopped(row, proofs, false)!;
+          if (query.state && item.state !== query.state) continue;
+          receipts.push(item);
+          if (++added === limit) break;
+        }
+        if (added) {
+          receipts.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
+          receipts.length = Math.min(limit, receipts.length);
+        }
+      }
+    }
+  } finally { proofs.close(); }
   if ((query.receiptId !== undefined || query.byKey) && receipts.length) {
     if (!hasJobs || hasJobs()) withJobDetails(db, receipts[0]);
     readRetryNeighbors(db, receipts[0]);
@@ -316,7 +368,7 @@ export function readReceiptHistory(path: string, query: ReceiptHistoryQuery, bus
     projection.push(columns.has("owner_id") ? "owner_id" : "NULL AS owner_id");
     if (query.byKey && !columns.has("idempotency_key")) return [];
     return selectHistory(db, query, projection.join(", "), path, () =>
-      !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='receipt_jobs'").get());
+      !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='receipt_jobs'").get(), columns.has("owner_id") && columns.has("owner_pid"));
   } finally { db.close(); }
 }
 
@@ -489,7 +541,7 @@ export class ReceiptStore {
         SELECT ${receiptColumns}, result_json, owner_pid, owner_id FROM task_receipts
         WHERE ${keyMatch}
       `).get(packageId, capabilityId, idempotencyKey) as OwnedReceiptRow | undefined;
-      return row ? observeReceipt(row, receiptOwnerObserver(this.filePath)) : undefined;
+      return row ? observeClaim(row, this.filePath, true) : undefined;
     }
     const entry = this.memoryByKey({ packageId, capabilityId, idempotencyKey });
     return entry && structuredClone(entry);
@@ -525,7 +577,7 @@ export class ReceiptStore {
       const row = receiptStatement(this.db, `SELECT ${receiptColumns},owner_pid,owner_id,
         CASE WHEN state='completed' AND (NULLIF(request_fingerprint,'') IS NULL OR request_fingerprint=?) THEN result_json END AS result_json
         FROM task_receipts WHERE ${byId ? "id=?" : keyMatch}`).get(fingerprint ?? null, ...values) as OwnedReceiptRow | undefined;
-      return row && observeReceipt(row, receiptOwnerObserver(this.filePath));
+      return row && observeClaim(row, this.filePath, !row.request_fingerprint || row.request_fingerprint === fingerprint);
     }
     const stored = typeof selector === "string" ? this.memory.get(selector) : this.memoryByKey(selector);
     if (!stored) return;
@@ -581,9 +633,19 @@ export class ReceiptStore {
       if ("reuse" in decision) return { created: false, receipt: decision.reuse };
       const prior = decision.previous;
       if (!prior) return { created: true, receipt: this.create(input) };
-      if (this.db && prior.state === "unknown") {
-        // The owner may have stopped since its last committed transition.
-        this.db.prepare(interruptReceipt + " AND id = ?").run(new Date().toISOString(), prior.id);
+      if (this.db) {
+        const row = receiptStatement(this.db, `SELECT ${receiptColumns},owner_pid,owner_id FROM task_receipts WHERE id=? AND ${inFlight}`)
+          .get(prior.id) as unknown as OwnedReceiptRow | undefined;
+        if (row) {
+          if (!stoppedReceipt(row, receiptOwnerObserver(this.filePath))) throw new Error("Task receipt is still owned by a running writer");
+          const proofs = new RetiredReceiptOutcomes(this.filePath);
+          try {
+            const phase = row.state as DispatchPhase, value = proofs.get(row.owner_id, rowToReceipt(row), phase, true);
+            if (value && row.owner_id) {
+              if (value.state !== prior.state || !writeOutcome(this.db, prior.id, row.owner_id, value, phase)) throw new Error("Could not commit the prior receipt outcome");
+            } else this.db.prepare(interruptReceipt + " AND id = ?").run(new Date().toISOString(), prior.id);
+          } finally { proofs.close(); }
+        }
       }
       const original = this.db ? undefined : this.memory.get(prior.id);
       this.releaseIdempotencyKey(prior.id);
@@ -733,17 +795,28 @@ export class ReceiptStore {
     }
     const db = this.db, value = prepareOutcome(outcome);
     if (this.pendingRepairs.get(receipt.id)) throw new Error("A terminal observation is already pending for this receipt");
+    let ownsPhase = true;
     try {
       if (options.waitForWriter) db.exec("PRAGMA busy_timeout = 0");
       try {
         this.setReceiptDurability(receipt.id);
-        if (!writeOutcome(db, receipt.id, this.ownerId, value, phase)) throw new Error("Could not confirm the task receipt transition");
+        if (!writeOutcome(db, receipt.id, this.ownerId, value, phase)) {
+          ownsPhase = !!receiptStatement(db, "SELECT 1 FROM task_receipts WHERE id=? AND owner_id=? AND state=?").get(receipt.id, this.ownerId, phase);
+          throw new Error("Could not confirm the task receipt transition");
+        }
       } finally { if (options.waitForWriter) db.exec("PRAGMA busy_timeout = 3000"); }
     } catch (error) {
+      if (!ownsPhase) throw error;
       let bytes = value.resultJson === null ? 0 : Buffer.byteLength(value.resultJson);
       if (this.pendingResultBytes + bytes > 16 * maxResultBytes) { value.resultJson = null; bytes = 0; }
       this.pendingResultBytes += bytes;
       const pending: PendingOutcome = { phase, value, bytes };
+      if (this.lease) {
+        try {
+          this.lease.record(receipt, phase, value);
+          pending.checkpointed = true;
+        } catch { /* Retain the observed result in memory while the independent store is unavailable. */ }
+      }
       this.pendingRepairs.set(receipt.id, pending);
       if (options.waitForWriter && sqliteBusy(error)) {
         // Preserve the existing three-second foreground wait while allowing the daemon to serve other requests.
@@ -806,6 +879,9 @@ export class ReceiptStore {
             const remaining = written ? undefined : pending.get(id, this.ownerId);
             if (written || !remaining || (proof && remaining.state !== proof.phase)) {
               this.pendingResultBytes -= proof?.bytes ?? 0;
+              if (proof?.checkpointed && written) {
+                try { this.lease?.forget(id); } catch { /* A committed receipt takes precedence; retirement releases the witness. */ }
+              }
               proof?.acknowledge?.(Boolean(written));
               continue;
             }
@@ -861,7 +937,9 @@ export class ReceiptStore {
         const remaining = this.db.prepare("SELECT 1 FROM task_receipts WHERE " + inFlight + own + " LIMIT 1");
         if (remaining.get(process.pid, this.ownerId)) {
           this.setWriteDurability(true);
-          this.db.prepare(interruptReceipt + own).run(new Date().toISOString(), process.pid, this.ownerId);
+          if (![...this.pendingRepairs.values()].some(pending => pending?.checkpointed)) {
+            this.db.prepare(interruptReceipt + own).run(new Date().toISOString(), process.pid, this.ownerId);
+          }
           settled = !remaining.get(process.pid, this.ownerId);
         } else settled = true;
       } catch (error) {
