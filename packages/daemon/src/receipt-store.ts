@@ -6,6 +6,8 @@ import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { DriverJobReference } from "@everything-connect/drivers";
 import { acquireReceiptOwner, receiptOwnerObserver, type ReceiptOwnerLease } from "./receipt-owner.js";
 import { DaemonRequestError } from "./request-error.js";
+import { maxResultBytes, prepareOutcome, type DispatchPhase, type PreparedOutcome, type ReceiptOutcome } from "./receipt-outcome.js";
+export type { ReceiptOutcome } from "./receipt-outcome.js";
 
 const require = createRequire(import.meta.url);
 const liveStatements = new WeakMap<DatabaseSync, Map<string, StatementSync>>();
@@ -45,14 +47,6 @@ export interface TaskReceipt {
 type ReceiptInput = Pick<TaskReceipt, "packageId" | "capabilityId" | "protocol">
   & Partial<Pick<TaskReceipt, "id" | "dryRun" | "idempotencyKey" | "requestFingerprint">>;
 
-export interface ReceiptOutcome {
-  state: "completed" | "failed" | "cancelled" | "unknown";
-  errorKind?: string;
-  error?: string;
-  durationMs?: number;
-  cachedResult?: unknown;
-}
-
 interface ReceiptRow {
   id: string;
   package_id: string;
@@ -70,7 +64,6 @@ interface ReceiptRow {
   updated_at: string;
 }
 
-const MAX_RESULT_JSON_BYTES = 512 * 1024;
 const metadataColumns = ["id", "package_id", "capability_id", "protocol", "dry_run", "state", "idempotency_key",
   "request_fingerprint", "error_kind", "error", "duration_ms", "created_at", "updated_at"];
 const receiptColumns = metadataColumns.join(", ");
@@ -81,6 +74,14 @@ const interruptReceipt = `
     error = '${interruptedMessage}',
     updated_at = ?, owner_pid = NULL, owner_id = NULL
   WHERE ${inFlight}`;
+
+interface PendingOutcome { phase: DispatchPhase; value: PreparedOutcome; bytes: number }
+function writeOutcome(db: DatabaseSync, id: string, ownerId: string, value: PreparedOutcome, phase?: DispatchPhase): ReceiptRow | undefined {
+  const predicate = phase ? "state=?" : inFlight;
+  return receiptStatement(db, `UPDATE task_receipts SET state=?,result_json=COALESCE(?,result_json),error_kind=?,error=?,duration_ms=?,updated_at=?,
+    owner_pid=NULL,owner_id=NULL WHERE id=? AND owner_id=? AND ${predicate} RETURNING ${receiptColumns}`)
+    .get(value.state, value.resultJson, value.errorKind, value.error, value.durationMs, value.finishedAt, id, ownerId, ...(phase ? [phase] : [])) as unknown as ReceiptRow | undefined;
+}
 
 const insertReceipt = `INSERT INTO task_receipts
   (id, package_id, capability_id, protocol, dry_run, state, idempotency_key, request_fingerprint,
@@ -335,7 +336,8 @@ export class ReceiptStore {
   private readonly memoryParents = new Map<string, string>();
   private readonly evictable = new Set<string>();
   private readonly maxMemoryEntries = 2048;
-  private readonly pendingRepairs = new Set<string>();
+  private readonly pendingRepairs = new Map<string, PendingOutcome | null>();
+  private pendingResultBytes = 0;
   private repairTimer?: NodeJS.Timeout;
 
   open(dbPath: string): void {
@@ -697,34 +699,10 @@ export class ReceiptStore {
   }
 
   finish(id: string, outcome: ReceiptOutcome): TaskReceipt | undefined {
-    const now = new Date().toISOString();
-    let resultJson: string | null = null;
-    if (outcome.cachedResult !== undefined) {
-      try {
-        const serialized = JSON.stringify(outcome.cachedResult);
-        if (Buffer.byteLength(serialized, "utf8") <= MAX_RESULT_JSON_BYTES) {
-          resultJson = serialized;
-        }
-      } catch { /* Omit non-serializable payloads safely. */ }
-    }
+    const value = prepareOutcome(outcome);
     if (this.db) {
       this.setReceiptDurability(id);
-      const row = receiptStatement(this.db, `
-        UPDATE task_receipts
-        SET state = ?, result_json = COALESCE(?, result_json), error_kind = ?, error = ?, duration_ms = ?, updated_at = ?,
-            owner_pid = NULL, owner_id = NULL
-        WHERE id = ? AND ${inFlight} AND owner_id = ?
-        RETURNING ${receiptColumns}
-      `).get(
-        outcome.state,
-        resultJson,
-        outcome.errorKind ?? null,
-        outcome.error ? outcome.error.slice(0, 4096) : null,
-        typeof outcome.durationMs === "number" ? Math.round(outcome.durationMs) : null,
-        now,
-        id,
-        this.ownerId,
-      ) as unknown as ReceiptRow | undefined;
+      const row = writeOutcome(this.db, id, this.ownerId, value);
       if (row) return withJobDetails(this.db, rowToReceipt(row));
       const existing = this.get(id);
       if (existing?.state === "accepted" || existing?.state === "dispatched") {
@@ -739,12 +717,33 @@ export class ReceiptStore {
     existing.errorKind = outcome.errorKind;
     existing.error = outcome.error ? outcome.error.slice(0, 4096) : undefined;
     existing.durationMs = outcome.durationMs;
-    if (resultJson !== null) {
-      existing.cachedResult = JSON.parse(resultJson);
+    if (value.resultJson !== null) {
+      existing.cachedResult = JSON.parse(value.resultJson);
     }
-    existing.updatedAt = now;
+    existing.updatedAt = value.finishedAt;
     if (!existing.idempotencyKey) this.evictable.add(id);
     return this.get(id);
+  }
+
+  finishExecution(receipt: TaskReceipt, phase: DispatchPhase, outcome: ReceiptOutcome): void {
+    if (!this.db) {
+      if (this.finish(receipt.id, outcome)?.state !== outcome.state) throw new Error("Stored receipt does not match the execution outcome");
+      return;
+    }
+    const value = prepareOutcome(outcome);
+    try {
+      this.setReceiptDurability(receipt.id);
+      if (!writeOutcome(this.db, receipt.id, this.ownerId, value, phase)) throw new Error("Could not confirm the task receipt transition");
+    } catch (error) {
+      if (!this.pendingRepairs.get(receipt.id)) {
+        let bytes = value.resultJson === null ? 0 : Buffer.byteLength(value.resultJson);
+        if (this.pendingResultBytes + bytes > 16 * maxResultBytes) { value.resultJson = null; bytes = 0; }
+        this.pendingResultBytes += bytes;
+        this.pendingRepairs.set(receipt.id, { phase, value, bytes });
+      }
+      if (!this.repairTimer) this.repairOutcomes(100);
+      throw error;
+    }
   }
 
   /** The call has ended. Record only what its last confirmed dispatch transition proves. */
@@ -756,11 +755,11 @@ export class ReceiptStore {
       }
       return;
     }
-    this.pendingRepairs.add(id);
+    if (!this.pendingRepairs.has(id)) this.pendingRepairs.set(id, null);
     if (!this.repairTimer) this.repairOutcomes(100);
   }
 
-  private repairOutcomes(delay: number): void {
+  private repairOutcomes(delay: number, closing = false): void {
     const db = this.db;
     if (!db || !this.pendingRepairs.size) return;
     const previousCount = this.pendingRepairs.size;
@@ -777,18 +776,22 @@ export class ReceiptStore {
             ELSE 'Execution ended before its outcome could be recorded. Verify external state before retrying.' END,
           updated_at = ?, owner_id = NULL, owner_pid = NULL ${owned}`);
         const pending = db.prepare("SELECT 1 FROM task_receipts " + owned);
-        const count = Math.min(8, previousCount);
+        const count = closing ? previousCount : Math.min(8, previousCount);
         for (let i = 0; i < count; i++) {
-          const id = this.pendingRepairs.values().next().value!;
+          const [id, proof] = this.pendingRepairs.entries().next().value!;
           this.pendingRepairs.delete(id);
           try {
-            if (update.run(new Date().toISOString(), id, this.ownerId).changes || !pending.get(id, this.ownerId)) continue;
+            const written = proof ? writeOutcome(db, id, this.ownerId, proof.value, proof.phase) : update.run(new Date().toISOString(), id, this.ownerId).changes;
+            if (written || !pending.get(id, this.ownerId)) {
+              this.pendingResultBytes -= proof?.bytes ?? 0;
+              continue;
+            }
           } catch { /* Retry this receipt after giving other receipts a turn. */ }
-          this.pendingRepairs.add(id);
+          this.pendingRepairs.set(id, proof);
         }
       } finally { db.exec("PRAGMA busy_timeout = 3000"); }
     } catch { /* Storage remains unavailable. The durable reservation still belongs to this writer. */ }
-    if (this.pendingRepairs.size) {
+    if (!closing && this.pendingRepairs.size) {
       const next = this.pendingRepairs.size < previousCount ? 100 : Math.min(5000, delay * 2);
       this.repairTimer = setTimeout(() => {
         this.repairTimer = undefined;
@@ -832,6 +835,7 @@ export class ReceiptStore {
     if (this.db) {
       let settled = false;
       try {
+        this.repairOutcomes(0, true);
         this.db.exec("PRAGMA busy_timeout = 0");
         const own = " AND owner_pid = ? AND owner_id = ?";
         const remaining = this.db.prepare("SELECT 1 FROM task_receipts WHERE " + inFlight + own + " LIMIT 1");
@@ -851,6 +855,7 @@ export class ReceiptStore {
         this.filePath = undefined;
         this.fullSync = undefined;
         this.pendingRepairs.clear();
+        this.pendingResultBytes = 0;
       }
     }
   }

@@ -102,7 +102,7 @@ OpenAPI 监听地址和规范 URL 由启动命令输出；`GET /openapi.json` �
 
 CLI 可在原 `ec call-once` 命令上加 `--retry-of <已核对的回执ID>`，Control MCP 的 `ec_call_capability` 接受同一个 `retryOf` 字段。遇到已有尝试时，CLI 的 `--json`、HTTP 错误体和 MCP 的 `structuredContent` 会提供对应的 `receiptId`。原有的 `--force-retry-unknown` 可用于首次重试。若重试本身又成为 `unknown`，后续授权需指定新的回执 ID。回执详情中的 `retryOf` 和 `retriedBy` 可向前、向后查询每次调用及其任务编号。升级前未记录的关联不会倒推。
 
-调用结果中的 `receiptId` 和 `receiptState` 可以直接定位已记录的执行状态。普通 CLI 调用报错时也会打印回执编号和状态。调用结束时若回执库暂时无法写入，调用方会收到带回执 ID 的 503 错误。仍在运行的写入进程会在后台补记状态。存储恢复后，派发前中止的调用记为 `failed`，已经派发且结果无法确认的调用记为 `unknown`。
+调用结果中的 `receiptId` 和 `receiptState` 可以直接定位已记录的执行状态。普通 CLI 调用报错时也会打印回执编号和状态。调用结束时若回执库暂时无法写入，调用方会收到带回执 ID 的 503 错误。仍在运行的执行进程会保留已收到的结果，存储恢复后补记原状态、错误、耗时和完成时间。带幂等键的成功调用可重放保留的结果。单个结果最多缓存 512 KiB，进程内等待补记的结果正文合计最多 8 MiB，超过预算的成功回执仍会阻止重复执行。
 
 首次创建持久回执时，写入方在 `receipts.sqlite.owners` 中持有独立的 SQLite 锁。主库被别的事务占用时，关闭写入方也能释放这把锁。其他进程据此识别已经停止的调用，即使同一 PID 仍然存在。旧回执继续按原有的 PID 信息判断。
 

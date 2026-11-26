@@ -365,11 +365,8 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
   const recordOutcome = (outcome: ReceiptOutcome) => {
     if (!receipt || !receiptStore) return;
     try {
-      if (receiptStore.finish(receipt.id, outcome)?.state !== outcome.state) {
-        throw new Error("Stored receipt does not match the execution outcome");
-      }
+      receiptStore.finishExecution(receipt, dispatched ? "dispatched" : "accepted", outcome);
     } catch (error) {
-      receiptStore.reconcileUnrecorded(receipt.id);
       throw new TaskReceiptError(503, "Could not record " + outcome.state + " for task receipt " + receipt.id + ": " + errorMessage(error), receipt.id);
     }
   };

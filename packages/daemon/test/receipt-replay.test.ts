@@ -217,10 +217,13 @@ it.each(["accepted", "dispatched", "completed"] as const)("checks that SQLite re
       if (state === "completed") {
         const error = await client.call(request).catch(cause => cause);
         const [receipt] = observer.list(1);
-        expect(receipt).toMatchObject({ state: "unknown", idempotencyKey: request.idempotencyKey });
+        expect(receipt).toMatchObject({ state: "dispatched", idempotencyKey: request.idempotencyKey });
         expect(error).toMatchObject({ status: 503, receiptId: receipt.id, message: expect.stringContaining(receipt.id) });
         expect(error.receiptState).toBeUndefined();
         await expect(client.call(request)).rejects.toMatchObject({ status: 409 });
+        db.exec("DROP TRIGGER skip_transition");
+        expect(await client.waitForReceipt(receipt.id, { timeoutMs: 3000 })).toMatchObject({ state: "completed" });
+        expect(await client.call(request)).toMatchObject({ ok: true, receiptId: receipt.id, deduplicated: true });
         expect(await readFile(join(dir, "writes"), "utf8")).toBe("written\n");
       } else {
         if (state === "accepted") await expect(client.call(request)).rejects.toThrow(/receipt/i);
@@ -257,11 +260,10 @@ it.each(["before dispatch", "after dispatch"])("repairs a live writer's receipt 
       expect(pending?.state).toBe(phase === "after dispatch" ? "dispatched" : "accepted");
       await expect(client.call({ ...request, forceRetryUnknown: true })).rejects.toMatchObject({ status: 409 });
       db.exec("DROP TRIGGER skip_state");
-      await expect.poll(() => observer.get(request), { timeout: 3000 }).toMatchObject({
-        id: pending!.id, state: phase === "after dispatch" ? "unknown" : "failed", errorKind: "receipt_unavailable",
-      });
+      await expect.poll(() => observer.get(request), { timeout: 3000 }).toMatchObject(phase === "after dispatch"
+        ? { id: pending!.id, state: "completed" } : { id: pending!.id, state: "failed", errorKind: "admission_rejected" });
       expect(observer.get(other.id)?.state).toBe("dispatched");
-      if (phase === "after dispatch") await expect(client.call(request)).rejects.toMatchObject({ status: 409 });
+      if (phase === "after dispatch") expect(await client.call(request)).toMatchObject({ ok: true, receiptId: pending!.id, deduplicated: true, output: true });
       else expect(await client.call(request)).toMatchObject({ ok: true });
       expect(await readFile(join(dir, "writes"), "utf8")).toBe("written\n");
     } finally { db.close(); }
