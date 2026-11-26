@@ -57,6 +57,33 @@ async function waitForSavedJob(bound: BoundJobMonitor, store: ReceiptStore, path
   return current;
 }
 
+function jobReadError(error: unknown, receiptId: string): DaemonRequestError {
+  if (error instanceof DaemonRequestError) return error;
+  return new TaskReceiptError(503, sqliteBusy(error) ? "Receipt storage is busy" : "Cannot verify the recorded job monitor", receiptId);
+}
+
+async function selectRecordedJob(store: ReceiptStore, path: string, request: ObserveJobRequest, include: boolean,
+  timer?: AbortSignal, caller?: AbortSignal): Promise<BoundJobMonitor> {
+  const { receiptId, monitorId } = request;
+  const read = () => store.getJobMonitor(receiptId, monitorId, path, !request.refresh && (include || request.save === true), !!timer);
+  try { return read(); }
+  catch (error) {
+    if (!timer || !(sqliteBusy(error) || (error instanceof MissingJobMonitor && error.activePhase))) throw jobReadError(error, receiptId);
+  }
+  const signal = caller ? AbortSignal.any([caller, timer]) : timer;
+  try { return await store.waitForJobRegistration(receiptId, monitorId, path, signal); }
+  catch (error) {
+    caller?.throwIfAborted();
+    if (!timer.aborted) throw jobReadError(error, receiptId);
+  }
+  try { return read(); }
+  catch (error) {
+    if (error instanceof MissingJobMonitor && error.activePhase) throw new TaskReceiptError(408, "Timed out waiting for an accepted job monitor", receiptId, error.activePhase);
+    if (sqliteBusy(error)) throw new TaskReceiptError(503, "Receipt storage remained busy through the job wait", receiptId);
+    throw jobReadError(error, receiptId);
+  }
+}
+
 /** Inspect a job inside a specific receipt. The original task and its idempotency reservation are never transitioned here. */
 export async function observeRecordedJob(registry: PackageRegistry, dispatcher: DriverDispatcher, store: ReceiptStore, input: unknown,
   context: DriverExecutionContext = {}): Promise<ObservedJob> {
@@ -65,28 +92,14 @@ export async function observeRecordedJob(registry: PackageRegistry, dispatcher: 
     try { return store.getJobMonitor(request.receiptId, monitorId, path, output, immediate); }
     catch (error) {
       if (prior && sqliteBusy(error)) return prior;
-      if (error instanceof DaemonRequestError) throw error;
-      throw new TaskReceiptError(503, "Cannot verify the recorded job monitor", request.receiptId);
+      throw jobReadError(error, request.receiptId);
     }
   };
   context.signal?.throwIfAborted();
   const include = request.includeOutput !== false;
   const timer = request.waitMs ? AbortSignal.timeout(request.waitMs) : undefined;
-  const parentSignal = context.signal && timer ? AbortSignal.any([context.signal, timer]) : timer ?? context.signal;
-  const initial = () => read(!request.refresh && (include || request.save === true));
-  let bound: BoundJobMonitor;
-  try { bound = initial(); }
-  catch (error) {
-    if (!timer || !parentSignal || !(error instanceof MissingJobMonitor) || !error.activePhase) throw error;
-    try { bound = await store.waitForJobRegistration(request.receiptId, request.monitorId, path, parentSignal); }
-    catch (err) {
-      context.signal?.throwIfAborted(); if (!timer.aborted) throw err;
-      try { bound = initial(); } catch (final) {
-        if (!(final instanceof MissingJobMonitor) || !final.activePhase) throw final;
-        throw new TaskReceiptError(408, "Timed out waiting for an accepted job monitor", request.receiptId, final.activePhase);
-      }
-    }
-  }
+  const bound = await selectRecordedJob(store, path, request, include, timer, context.signal);
+  context.signal?.throwIfAborted();
   const { monitor } = bound;
   const metadata = (prior: BoundJobMonitor) => read(false, bound.id, prior);
   const ready = (snapshot: BoundJobMonitor) => isTerminal(snapshot.observation?.state) &&
@@ -105,7 +118,7 @@ export async function observeRecordedJob(registry: PackageRegistry, dispatcher: 
   }
 
   const stop = new AbortController();
-  const signal = parentSignal ? AbortSignal.any([stop.signal, parentSignal]) : stop.signal;
+  const signal = AbortSignal.any([stop.signal, ...(context.signal ? [context.signal] : []), ...(timer ? [timer] : [])]);
   const base = { receiptId: bound.receiptId, monitorId: bound.id, packageId: monitor.packageId, capabilityId: monitor.capabilityId,
     steps: monitor.steps, ...(monitor.handle !== undefined && { handle: monitor.handle }) };
   let last: ObservedJob = { ...base, source: "observer", state: "unavailable", error: "No job status response was received" };

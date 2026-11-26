@@ -160,3 +160,26 @@ it("pins a selected monitor, rejects ambiguous registration and stops when a wri
   await expect(cold.observeJob({ receiptId: ordinary.id, recordedOnly: true, waitMs: 1000 })).rejects.toMatchObject({ status: 409 });
   await expect(cold.observeJob({ receiptId: "absent", recordedOnly: true, waitMs: 1000 })).rejects.toMatchObject({ status: 404 });
 });
+
+it("keeps an initial job lookup responsive under an exclusive lock and verifies the output when storage returns", async ctx => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-job-wait-busy-")), path = join(dir, "receipts.sqlite");
+  const writer = new ReceiptStore(), client = new DaemonClient({ stateDir: dir });
+  ctx.onTestFinished(async () => { writer.close(); await client.close(); await rm(dir, { recursive: true, force: true }); });
+  writer.open(path); const r = writer.create(request); writer.markDispatched(r.id);
+  const monitorId = writer.recordJobMonitor(r, root, monitor()); writer.saveJobObservation(r.id, monitorId, { state: "completed", observedAt: time, output: 0 });
+  writer.finish(r.id, { state: "completed" }); writer.close();
+  const blocker = new DatabaseSync(path), options = { receiptId: r.id, monitorId, recordedOnly: true, waitMs: 1000 };
+  let responsive = false;
+  try {
+    blocker.exec("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE");
+    const tick = setTimeout(() => { responsive = true; }, 15);
+    try { await expect(client.observeJob({ ...options, waitMs: 80 })).rejects.toMatchObject({ status: 503, receiptId: r.id, message: expect.stringContaining("remained busy") }); }
+    finally { clearTimeout(tick); }
+    expect(responsive).toBe(true);
+    const reading = client.observeJob(options), unlock = setTimeout(() => blocker.exec("COMMIT"), 60);
+    try { expect(await reading).toMatchObject({ state: "completed", source: "recorded", monitorId, output: 0 }); }
+    finally { clearTimeout(unlock); }
+    blocker.prepare("UPDATE receipt_job_monitors SET result='1' WHERE receipt_id=? AND id=?").run(r.id, monitorId);
+    await expect(client.observeJob(options)).rejects.toMatchObject({ status: 503, message: expect.stringContaining("verify") });
+  } finally { blocker.close(); }
+});
