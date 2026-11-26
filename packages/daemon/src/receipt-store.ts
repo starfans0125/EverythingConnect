@@ -9,7 +9,7 @@ import { acquireReceiptOwner, receiptOwnerObserver, RetiredReceiptOutcomes, type
 import { DaemonRequestError, TaskReceiptError } from "./request-error.js";
 import { maxResultBytes, prepareOutcome, type DispatchPhase, type PreparedOutcome, type ReceiptOutcome } from "./receipt-outcome.js";
 import { hasJobMonitors, insertMonitor, monitorSummaries, monitorSummary, nextObservation, prepareMonitor, readMonitorRow, selectMonitor,
-  unpackMonitor, updateObservation, type BoundJobMonitor, type JobMonitorSummary, type MonitorRow } from "./receipt-job-monitors.js";
+  unpackMonitor, updateObservation, type BoundJobMonitor, type JobMonitorSummary, type MonitorRow, type SavedJobObservation } from "./receipt-job-monitors.js";
 export type { ReceiptOutcome } from "./receipt-outcome.js";
 
 const require = createRequire(import.meta.url);
@@ -906,26 +906,28 @@ export class ReceiptStore {
   }
 
   retainJobObservation(receiptId: string, monitorId: string, observation: JobObservation, cache = false,
-    pathIfClosed?: string, signal?: AbortSignal): Promise<void> {
+    pathIfClosed?: string, signal?: AbortSignal): Promise<SavedJobObservation | undefined> {
     signal?.throwIfAborted(); this.openJobForSave(receiptId, monitorId, pathIfClosed);
     return this.waitForJobWrite(() => this.saveJobObservation(receiptId, monitorId, observation, cache), signal);
   }
 
-  saveJobObservation(receiptId: string, monitorId: string, observation: JobObservation, cache = false, pathIfClosed?: string): void {
+  saveJobObservation(receiptId: string, monitorId: string, observation: JobObservation, cache = false, pathIfClosed?: string): SavedJobObservation | undefined {
     this.openJobForSave(receiptId, monitorId, pathIfClosed);
     if (this.db) {
       const db = this.db;
       this.setWriteDurability(true);
-      writeTransaction(db, () => {
-        const receipt = this.monitorReceipt(db, receiptId), row = readMonitorRow(db, receipt, monitorId, false);
+      return writeTransaction(db, () => {
+        const receipt = this.monitorReceipt(db, receiptId), row = readMonitorRow(db, receipt, monitorId, observation.state === "completed");
         const next = nextObservation(receipt, row, observation, cache);
         if (next !== row) updateObservation(db, receiptId, next);
+        return unpackMonitor(receipt, next).observation;
       });
-      return;
     }
     const receipt = this.memory.get(receiptId), monitors = this.memoryMonitors.get(receiptId), row = monitors?.get(monitorId);
     if (!receipt || !monitors || !row) throw new TaskReceiptError(404, "Unknown job monitor for this receipt", receiptId);
-    monitors.set(monitorId, nextObservation(receipt, row, observation, cache));
+    const next = nextObservation(receipt, row, observation, cache);
+    monitors.set(monitorId, next);
+    return unpackMonitor(receipt, next).observation;
   }
 
   finish(id: string, outcome: ReceiptOutcome): TaskReceipt | undefined {

@@ -133,6 +133,7 @@ function CapabilityForm({ pkg, cap, update }: { pkg: ConnectPackage; cap: Capabi
         {outcome.ok ? "调用成功" : outcome.receiptState === "unknown" ? "结果待核对" : "调用未完成"}</Badge>{outcome.dryRun && <Badge tone="cyan">安全预演</Badge>}<Badge><Clock3 size={13} />{Math.round(outcome.durationMs)} ms</Badge>
         {outcome.deduplicated && <Badge>已复用原结果</Badge>}{outcome.receiptId && <button className="button compact" onClick={() => inspect(outcome.receiptId!)}>查看本次回执</button>}</div>
       {outcome.error && <p className="error">{outcome.error}</p>}
+      {outcome.jobMonitorWarning && <p className="warning">回执未能完整记录异步任务的观测信息。</p>}
       {outcome.auditSource === "writer-checkpoint" && <p className="muted">本次调用的审计已写入独立记录。</p>}
       {cap.binding.type === "pipeline" && outcome.output !== null ? <PipelineOutput binding={cap.binding} output={outcome.output} /> :
         <><CopyButton value={json(outcome.output)} label="复制输出" /><pre>{json(outcome.output)}</pre></>}

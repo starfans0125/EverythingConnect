@@ -613,6 +613,7 @@ const runCall = async (id: string, capabilityId: string, flags: string[], option
     else if (result.rawText !== undefined) output(result.rawText);
     else if (typeof result.output === "string") output(result.output);
     else json(result.output);
+    if (!options.json && result.jobMonitorWarning) process.stderr.write(result.jobMonitorWarning + "\n");
     return result.ok ? 0 : 1;
   }));
   if (status) process.exitCode = status;
@@ -1137,10 +1138,11 @@ program.command("observe-job <receiptId> [monitorId]").description("Observe one 
       if (seen.observedAt) output("  Observed " + seen.observedAt);
       if (seen.nextCheckAt !== undefined) output("  Next check " + new Date(seen.nextCheckAt).toISOString());
       if (seen.error) process.stderr.write(seen.error + "\n");
+      if (seen.saveError) process.stderr.write("Observation not saved (" + seen.saveStatus + "): " + seen.saveError + "\n");
       if (Object.hasOwn(seen, "output")) json(seen.output);
       else if (seen.outputAvailable === false) output("  The result body was not retained");
     }
-    if (seen.state === "failed" || seen.state === "unavailable" || seen.waitExpired || seen.pollLimitReached) process.exitCode = 1;
+    if (seen.state === "failed" || seen.state === "unavailable" || seen.waitExpired || seen.pollLimitReached || seen.saveError) process.exitCode = 1;
   })));
 
 program.command("recover-receipt <receiptId>").description("Settle one task receipt in the primary database")

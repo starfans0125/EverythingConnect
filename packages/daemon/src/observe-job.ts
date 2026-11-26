@@ -20,6 +20,7 @@ export interface ObservedJob {
   receiptId: string; monitorId: string; packageId: string; capabilityId: string; steps: string[]; handle?: string | number;
   state: "accepted" | JobObservation["state"]; source: "recorded" | "service" | "schedule" | "observer"; observedAt?: string;
   output?: unknown; outputAvailable?: boolean; error?: string; httpStatus?: number; nextCheckAt?: number; waitExpired?: true; pollLimitReached?: true; saved?: boolean;
+  saveStatus?: number; saveError?: string;
 }
 
 function currentLeaf(registry: PackageRegistry, bound: BoundJobMonitor): ConnectPackage {
@@ -52,11 +53,14 @@ export async function observeRecordedJob(registry: PackageRegistry, dispatcher: 
   };
   context.signal?.throwIfAborted();
   const include = request.includeOutput !== false;
-  const bound = read(include && (request.recordedOnly || !request.refresh)), { monitor } = bound;
+  const bound = read(!request.refresh && (include || request.save === true)), { monitor } = bound;
   const base = { receiptId: bound.receiptId, monitorId: bound.id, packageId: monitor.packageId, capabilityId: monitor.capabilityId,
     steps: monitor.steps, ...(monitor.handle !== undefined && { handle: monitor.handle }) };
-  if (request.recordedOnly || (!request.refresh && isTerminal(bound.observation?.state))) {
+  const needsBody = request.save && monitor.proof.method === "GET" && bound.observation?.state === "completed" && !bound.observation.outputAvailable;
+  if (request.recordedOnly || (!request.refresh && !needsBody && isTerminal(bound.observation?.state))) {
     const report: ObservedJob = { ...base, source: "recorded", ...(bound.observation ?? { state: "accepted", nextCheckAt: monitor.proof.notBefore }) };
+    if (request.save) report.saved = true;
+    if (!include) delete report.output;
     if (report.state === "failed" && !include) delete report.error;
     return report;
   }
@@ -86,13 +90,17 @@ export async function observeRecordedJob(registry: PackageRegistry, dispatcher: 
       }
       if (request.save && observation.state !== "deferred") {
         try {
-          await store.retainJobObservation(bound.receiptId, bound.id, observation, true, path, signal);
-          const stored = store.getJobMonitor(bound.receiptId, bound.id, path, false).observation;
-          last.saved = stored?.state === observation.state;
-          if (observation.state === "completed") last.outputAvailable = stored?.outputAvailable;
+          const stored = await store.retainJobObservation(bound.receiptId, bound.id, observation, true, path, signal);
+          if (!stored || stored.state !== observation.state || (!isTerminal(stored.state) && stored.observedAt !== observation.observedAt)) {
+            return { ...last, saved: false, saveStatus: 409, saveError: "A newer or terminal job observation is already recorded" };
+          }
+          last.saved = true;
+          if (observation.state === "completed") last.outputAvailable = stored.outputAvailable;
         } catch (error) {
-          if (error instanceof DaemonRequestError) throw error;
-          throw new TaskReceiptError(503, "Could not record the job observation", bound.receiptId);
+          context.signal?.throwIfAborted();
+          return { ...last, saved: false, ...(timer?.aborted && { waitExpired: true }),
+            saveStatus: error instanceof DaemonRequestError ? error.status : 503,
+            saveError: error instanceof DaemonRequestError ? error.message : "Could not confirm the observation in receipt storage" };
         }
       }
       if (observation.state !== "deferred") polls++;

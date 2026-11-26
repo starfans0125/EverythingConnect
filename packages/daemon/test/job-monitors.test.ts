@@ -67,6 +67,11 @@ it("refuses to reuse a copied or damaged monitor and never guesses one for legac
     db.prepare("UPDATE receipt_job_monitors SET result=? WHERE receipt_id=?").run('"changed"', a.id);
     expect(store.get(a.id)?.jobMonitors?.[0].observation?.state).toBe("completed");
     expect(() => store.getJobMonitor(a.id, id)).toThrow(/verify job/);
+    const original = { state: "completed" as const, observedAt: new Date().toISOString(), output: "proof" };
+    expect(() => store.saveJobObservation(a.id, id, original)).toThrow(/verify job/);
+    expect(() => store.saveJobObservation(a.id, id, { ...original, output: "changed" }, true)).toThrow(/different terminal/);
+    store.saveJobObservation(a.id, id, original, true);
+    expect(store.getJobMonitor(a.id, id).observation).toMatchObject({ observedAt: time, output: "proof", outputAvailable: true });
     db.prepare("UPDATE receipt_job_monitors SET observation='{}' WHERE receipt_id=?").run(a.id);
     expect(() => store.get(a.id)).toThrow(/verify job/);
   } finally { db.close(); }

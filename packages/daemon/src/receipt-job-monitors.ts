@@ -140,7 +140,12 @@ export function nextObservation(receipt: TaskReceipt, row: MonitorRow, value: Jo
     if (prior.state !== next.state || prior.resultDigest !== next.resultDigest || prior.error !== next.error) {
       throw new TaskReceiptError(409, "A different terminal job observation is already recorded", receipt.id);
     }
-    if (prior.outputAvailable || result === null) return row;
+    if (prior.outputAvailable) {
+      if (row.result !== null && sha256Hex(row.result) === prior.resultDigest) return row;
+      if (cache && result !== null) return { ...row, result };
+      throw invalid(receipt.id);
+    }
+    if (result === null) return row;
     next = { ...prior, outputAvailable: true };
   } else if (prior && next.state !== "completed" && next.state !== "failed") {
     const later = next.observedAt < prior.observedAt ? prior : next;

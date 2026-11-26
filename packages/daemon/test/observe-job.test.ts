@@ -2,6 +2,7 @@ import { createServer, type RequestListener } from "node:http";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { expect, it, type TestContext } from "vitest";
 import { DaemonClient, EverythingConnectDaemon } from "../dist/index.js";
@@ -79,4 +80,36 @@ it("reads an absent monitor without initializing a new state directory", async c
   ctx.onTestFinished(async () => { await reader.close(); await rm(root, { recursive: true, force: true }); });
   await expect(reader.observeJob({ receiptId: "absent", recordedOnly: true })).rejects.toMatchObject({ status: 404 });
   await expect(readdir(stateDir)).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it("archives a previously uncached result and only repairs the body when the service confirms the recorded terminal result", async ctx => {
+  const root = await mkdtemp(join(tmpdir(), "ec-observe-archive-")), client = new DaemonClient({ stateDir: root });
+  ctx.onTestFinished(async () => { await client.close(); await rm(root, { recursive: true, force: true }); });
+  let submissions = 0, reads = 0, phase = "done", pages = 2;
+  const origin = await service(ctx, (req, res) => {
+    if (req.method === "POST") { submissions++; res.writeHead(202).end('{"id":17}'); }
+    else { reads++; res.end(JSON.stringify({ phase, result: { pages } })); }
+  });
+  await client.register({ ...base, capabilities: [{ ...cap, id: "report", binding: { type: "http", method: "POST", urlTemplate: origin + "/new",
+    job: { handlePointer: "/id", statusUrlTemplate: origin + "/status/{{handle}}", statePointer: "/phase", terminalStates: ["done"], resultPointer: "/result" } } }] });
+  const result = await client.call({ packageId: base.id, capabilityId: "report" }), receiptId = result.receiptId!;
+  const recorded = await client.observeJob({ receiptId, recordedOnly: true });
+  expect(recorded).toMatchObject({ state: "completed", source: "recorded", outputAvailable: false });
+  expect(await client.observeJob({ receiptId, save: true })).toMatchObject({ state: "completed", source: "service", output: { pages: 2 }, saved: true });
+  const db = new DatabaseSync(join(root, "receipts.sqlite"));
+  try { db.prepare("UPDATE receipt_job_monitors SET result=? WHERE receipt_id=?").run("null", receiptId); } finally { db.close(); }
+  await expect(client.observeJob({ receiptId, recordedOnly: true })).rejects.toMatchObject({ status: 503 });
+  expect(await client.observeJob({ receiptId, refresh: true })).toMatchObject({ state: "completed", source: "service", output: { pages: 2 } });
+  await expect(client.observeJob({ receiptId, recordedOnly: true })).rejects.toMatchObject({ status: 503 });
+  expect(await client.observeJob({ receiptId, refresh: true, save: true, includeOutput: false }))
+    .toMatchObject({ state: "completed", saved: true, outputAvailable: true });
+  pages = 3;
+  expect(await client.observeJob({ receiptId, refresh: true, save: true }))
+    .toMatchObject({ state: "completed", source: "service", output: { pages: 3 }, saved: false, saveStatus: 409, saveError: expect.any(String) });
+  phase = "running";
+  expect(await client.observeJob({ receiptId, refresh: true, save: true }))
+    .toMatchObject({ state: "pending", saved: false, saveStatus: 409 });
+  expect(await client.observeJob({ receiptId, recordedOnly: true }))
+    .toMatchObject({ state: "completed", observedAt: recorded.observedAt, source: "recorded", output: { pages: 2 } });
+  expect([submissions, reads]).toEqual([1,6]);
 });

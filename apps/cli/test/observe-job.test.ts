@@ -3,6 +3,7 @@ import { createServer } from "node:http";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { expect, it } from "vitest";
@@ -14,7 +15,7 @@ it("uses sensitive observation context from stdin and reads the same result afte
   const run = (...args: string[]) => promisify(execFile)(process.execPath, [cli,...args], options);
   const fromInput = (args: string[], input: unknown) => new Promise<string>((resolve, reject) => {
     const child = execFile(process.execPath, [cli,...args,"--context-json","-","--json"], options,
-      (error, stdout, stderr) => error ? reject(new Error(stderr)) : resolve(stdout));
+      (error, stdout, stderr) => error ? reject(Object.assign(new Error(stderr || error.message), { code: error.code, stdout })) : resolve(stdout));
     child.stdin!.end(JSON.stringify(input));
   });
   const client = new DaemonClient({ stateDir }), daemon = new EverythingConnectDaemon({ stateDir, port: 0 }); let done = false;
@@ -45,10 +46,20 @@ it("uses sensitive observation context from stdin and reads the same result afte
   await daemon.start(); done = true;
   await expect(fromInput(args,{statusUrl,args:{token:"wrong"}})).rejects.toThrow(/does not match/);
   expect(requests).toEqual(["POST","GET"]);
+  const db = new DatabaseSync(join(stateDir, "receipts.sqlite"));
+  try {
+    db.exec("CREATE TRIGGER refuse_observation BEFORE UPDATE OF observation ON receipt_job_monitors BEGIN SELECT RAISE(IGNORE); END");
+    const failure = await fromInput([...args, "--save", "--wait", "1000"], { statusUrl, args: { token: "fixture-secret" } }).catch(error => error);
+    expect(failure.code).toBe(1);
+    expect(JSON.parse(failure.stdout)).toMatchObject({ state: "completed", source: "service", output: ["result"], saved: false, saveStatus: 503 });
+    expect(JSON.parse((await run(...args, "--recorded-only", "--json")).stdout)).toMatchObject({ state: "pending", source: "recorded" });
+    db.exec("DROP TRIGGER refuse_observation");
+  } finally { db.close(); }
   expect(JSON.parse(await fromInput([...args,"--save","--wait","1000"],{statusUrl,args:{token:"fixture-secret"}})))
     .toMatchObject({ state:"completed",source:"service",output:["result"],saved:true });
   await daemon.close(); service.closeAllConnections(); await new Promise<void>(resolve=>service.close(()=>resolve()));
   expect(JSON.parse((await run(...args,"--json")).stdout)).toMatchObject({state:"completed",source:"recorded",output:["result"]});
-  expect(JSON.parse((await run(...args,"--metadata-only","--json")).stdout)).not.toHaveProperty("output");
-  expect(JSON.parse((await run("receipt",id,"--json")).stdout).state).toBe("unknown"); expect(requests).toEqual(["POST","GET","GET"]);
+  const metadata = JSON.parse((await run(...args, "--metadata-only", "--save", "--json")).stdout);
+  expect(metadata).toMatchObject({ source: "recorded", saved: true }); expect(metadata).not.toHaveProperty("output");
+  expect(JSON.parse((await run("receipt",id,"--json")).stdout).state).toBe("unknown"); expect(requests).toEqual(["POST","GET","GET","GET"]);
 }, 15_000);
