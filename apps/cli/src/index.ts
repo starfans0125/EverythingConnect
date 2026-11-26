@@ -11,7 +11,7 @@ import {
 } from "@everything-connect/daemon";
 import { startSelfHostMcpServer } from "@everything-connect/deconstructor/self-host-mcp";
 import { compileConnectPackage, errorMessage, parseConnectPackage, serializeConnectPackage, type ConnectPackage } from "@everything-connect/ir";
-import { AcpGatewayAgent, McpGatewayServer, OpenApiGatewayServer, parseFlagArguments, parseJsonObject, startMcpStdioBridge } from "@everything-connect/transpilers";
+import { AcpGatewayAgent, McpGatewayServer, OpenApiGatewayServer, parseFlagArguments, readCliJsonObject, startMcpStdioBridge, withCliSignals } from "@everything-connect/transpilers";
 import { completionScript, completionShells, type CompletionShell } from "./completion.js";
 
 const program = new Command().name("ec").description("Discover, inspect and connect local capabilities across CLI, MCP, ACP and OpenAPI.")
@@ -44,8 +44,8 @@ async function getPackage(client: DaemonClient, id: string): Promise<ConnectPack
   return requirePackage(await client.getPackage(id), id);
 }
 
-async function packageCatalog(client: DaemonClient) {
-  const packages = await client.listPackages();
+async function packageCatalog(client: DaemonClient, signal?: AbortSignal) {
+  const packages = await client.listPackages(signal);
   const byId = new Map(packages.map(pkg => [pkg.id, pkg]));
   return { packages, resolvePackage: (id: string) => byId.get(id) };
 }
@@ -551,34 +551,37 @@ const callOnce = new CapabilityCommand("call-once").description("Execute a capab
   .option("--force-retry-unknown", "Retry an uncertain write after verifying its external outcome");
 for (const command of [call, callOnce]) {
   command.argument("<pkgId>").argument("<capabilityId>").argument("[extraFlags...]").allowUnknownOption()
-    .option("--input-json <json>", "Provide an object matching the capability input schema")
+    .option("--input-json <json>", "Provide a JSON object, or - to read UTF-8 JSON from stdin")
     .option("--dry-run", "Preview without executing").option("--yes", "Approve this destructive call once")
     .option("--json", "Print the full driver result as JSON");
   program.addCommand(command);
 }
 
 type CallOptions = { inputJson?: string; dryRun?: boolean; yes?: boolean; json?: boolean; forceRetryUnknown?: boolean };
-const runCall = (id: string, capabilityId: string, flags: string[], options: CallOptions, idempotencyKey?: string) => useClient(async client => {
-  const { resolvePackage } = await packageCatalog(client);
-  const pkg = requirePackage(resolvePackage(id), id);
-  const cap = pkg.capabilities.find(item => item.id === capabilityId);
-  if (!cap) throw new Error("Unknown capability: " + capabilityId);
-  const args = {
-    ...(options.inputJson === undefined ? {} : parseJsonObject(options.inputJson)),
-    ...parseFlagArguments(flags, cap.inputSchema),
-  };
-  const result = await client.call({
-    packageId: id, capabilityId, args, dryRun: options.dryRun, approveDestructive: options.yes, protocol: "cli",
-    expectedCapability: fingerprintCapability(cap, pkg, resolvePackage),
-    idempotencyKey, forceRetryUnknown: options.forceRetryUnknown,
-  });
-  if (options.json) json(result);
-  else if (!result.ok) process.stderr.write((result.error ?? "Capability call failed") + "\n");
-  else if (result.rawText !== undefined) output(result.rawText);
-  else if (typeof result.output === "string") output(result.output);
-  else json(result.output);
-  if (!result.ok) process.exitCode = 1;
-});
+const runCall = async (id: string, capabilityId: string, flags: string[], options: CallOptions, idempotencyKey?: string) => {
+  const status = await withCliSignals(signal => useClient(async client => {
+    const { resolvePackage } = await packageCatalog(client, signal);
+    const pkg = requirePackage(resolvePackage(id), id);
+    const cap = pkg.capabilities.find(item => item.id === capabilityId);
+    if (!cap) throw new Error("Unknown capability: " + capabilityId);
+    const args = {
+      ...(options.inputJson === undefined ? {} : await readCliJsonObject(options.inputJson, signal)),
+      ...parseFlagArguments(flags, cap.inputSchema),
+    };
+    const result = await client.call({
+      packageId: id, capabilityId, args, dryRun: options.dryRun, approveDestructive: options.yes, protocol: "cli",
+      expectedCapability: fingerprintCapability(cap, pkg, resolvePackage),
+      idempotencyKey, forceRetryUnknown: options.forceRetryUnknown,
+    }, signal);
+    if (options.json) json(result);
+    else if (!result.ok) process.stderr.write((result.error ?? "Capability call failed") + "\n");
+    else if (result.rawText !== undefined) output(result.rawText);
+    else if (typeof result.output === "string") output(result.output);
+    else json(result.output);
+    return result.ok ? 0 : 1;
+  }));
+  if (status) process.exitCode = status;
+};
 call.action((id, capabilityId, flags, options) => runCall(id, capabilityId, flags, options));
 callOnce.action((key, id, capabilityId, flags, options) => runCall(id, capabilityId, flags, options, key));
 

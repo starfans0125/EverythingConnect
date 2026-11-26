@@ -2,6 +2,7 @@ export * from "./ingest.js";
 export * from "./openapi.js";
 export * from "./openapi-gateway.js";
 export * from "./commands.js";
+export * from "./cli-io.js";
 export * from "./mcp-gateway.js";
 export * from "./mcp-bridge.js";
 export * from "./acp-gateway.js";

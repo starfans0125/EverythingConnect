@@ -217,8 +217,8 @@ export class DaemonClient {
     }
   }
 
-  listPackages(): Promise<ConnectPackage[]> {
-    return this.apply("/api/packages", {}, () => this.registry.list());
+  listPackages(signal?: AbortSignal): Promise<ConnectPackage[]> {
+    return this.apply("/api/packages", { signal }, () => this.registry.list());
   }
 
   async getPackage(id: string): Promise<ConnectPackage | undefined> {

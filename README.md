@@ -75,6 +75,7 @@ pnpm ec export macos-version --out ./exports/macos-version --target all
 | 启动浏览器 Studio | `pnpm ec serve studio --port 0` |
 | 调用能力 | `pnpm ec call <id> <capability> --input-json '<object>' --json`；也可传能力所定义的命令行参数 |
 | 使用幂等键调用 | `pnpm ec call-once <key> <id> <capability> --json`，重试同一次操作时复用相同的键和参数 |
+| 从标准输入传入 JSON | `pnpm --silent ec call <id> <capability> --input-json - --json < input.json`，也适用于 `call-once`。独立工具包使用 `node scripts/invoke.mjs <capability> - < input.json` |
 | 查看任务回执 | `pnpm ec receipt <receiptId> --json`，或用 `pnpm ec receipt --state unknown --json` 列出需要核对结果的调用 |
 | 导出独立连接包 | `pnpm ec export <id> --out <empty-dir> --target cli\|mcp\|acp\|openapi\|all`（`all` 导出该包已启用的协议） |
 | 从文件直接生成工具包 | `pnpm ec toolkit ./source.json --out ./toolkit --no-save --json` 会导出并校验本次转换结果。省略 `--no-save` 时，成功导出后还会注册该包 |
@@ -85,6 +86,8 @@ pnpm ec export macos-version --out ./exports/macos-version --target all
 OpenAPI 监听地址和规范 URL 由启动命令输出；`GET /openapi.json` 返回实际路由和 JSON Schema，调用使用其中的 `POST /capabilities/…`，带 `X-EC-Dry-Run: true` 可预演。守护进程托管的网关会随注册表更新，并把调用记入本地审计；可通过 `GET /api/audit?protocol=openapi` 查询。Studio 的客户端配置显示在线规范地址，若没有在线网关则提供启动命令。
 
 `call-once` 把幂等键按连接包和能力存入状态目录中的 `receipts.sqlite`。守护进程和直接执行的 CLI 共享同一目录时会识别同一次调用。首次调用仍在执行时，重复请求会报告其回执 ID。已完成的调用优先返回缓存结果。结果超过 512 KiB 或无法序列化时，重试会报告原回执 ID 并跳过执行。
+
+标准输入接收一个 UTF-8 JSON 对象，读到 EOF 后开始调用。输入上限为 8 MiB，经过守护进程时整个 HTTP 请求体也须在 8 MiB 内。Python SDK 自动通过标准输入传参。
 
 若写操作发出后报错，或执行进程退出时尚未记录结果，回执状态为 `unknown`。先用 `ec receipt <receiptId> --json` 查询并核对目标软件里的实际结果。确认需要再次执行时，原命令可加 `--force-retry-unknown`。已完成的回执始终保留原来的幂等键。
 

@@ -8,7 +8,7 @@ import {
   type ConnectPackage, type Inputs,
 } from "@everything-connect/ir";
 import { DriverDispatcher, type DriverExecutionContext, type DriverExecutionResult } from "@everything-connect/drivers";
-import { AcpGatewayAgent, McpGatewayServer, OpenApiGatewayServer, parseFlagArguments, parseJsonObject } from "@everything-connect/transpilers";
+import { AcpGatewayAgent, McpGatewayServer, OpenApiGatewayServer, parseFlagArguments, readCliJsonObject, withCliSignals } from "@everything-connect/transpilers";
 import { protocolEntries, protocols, sharedFiles, toolkitClientConfig, type Protocol, type ToolkitClientProtocol } from "./layout.js";
 
 export interface StandaloneIntegrityFileEntry {
@@ -247,18 +247,6 @@ export async function invokeStandaloneCapability(
   }
 }
 
-async function withCliSignals(run: (signal: AbortSignal) => Promise<number>): Promise<number> {
-  const controller = new AbortController();
-  let signalExitCode: number | undefined;
-  const interrupt = () => { signalExitCode = 130; controller.abort(new Error("Interrupted by SIGINT")); };
-  const terminate = () => { signalExitCode = 143; controller.abort(new Error("Interrupted by SIGTERM")); };
-  process.once("SIGINT", interrupt).once("SIGTERM", terminate);
-  try {
-    const code = await run(controller.signal);
-    return signalExitCode ?? code;
-  } finally { process.off("SIGINT", interrupt).off("SIGTERM", terminate); }
-}
-
 function printInvocation(value: unknown): Promise<void> {
   const text = JSON.stringify(value, null, 2) + "\n";
   return new Promise((done, fail) => process.stdout.write(text, error => error ? fail(error) : done()));
@@ -283,11 +271,11 @@ export async function runStandaloneInvocation(location: URL, argv: readonly stri
       return 0;
     }
     const positional = argv.filter(arg => arg !== "--dry-run" && arg !== "--json");
-    const unknown = positional.find(arg => arg.startsWith("-"));
+    const unknown = positional.find((arg, index) => arg.startsWith("-") && !(index === 1 && arg === "-"));
     if (unknown) throw new Error("Unknown invocation option: " + unknown);
-    if (!positional.length || positional.length > 2) throw new Error("Usage: invoke.mjs <capabilityId> [jsonObject] [--dry-run]");
-    const args = parseJsonObject(positional[1] ?? "{}");
+    if (!positional.length || positional.length > 2) throw new Error("Usage: invoke.mjs <capabilityId> [jsonObject | -] [--dry-run]");
     return await withCliSignals(async signal => {
+      const args = await readCliJsonObject(positional[1] ?? "{}", signal);
       const result = await invokeStandaloneCapability(location, positional[0], args, { dryRun: argv.includes("--dry-run"), signal });
       await printInvocation(result);
       return result.ok ? 0 : 1;
@@ -302,7 +290,7 @@ function usage(pkg: ConnectPackage, capability?: string): string {
   const match = pkg.capabilities.find(cap => cap.id === capability);
   return [
     pkg.name + " " + pkg.version,
-    "Usage: ec [capability] [--key value ... | --input-json '<object>'] [--json] [--dry-run] [--schema] [--check]",
+    "Usage: ec [capability] [--key value ... | --input-json '<object>' | --input-json -] [--json] [--dry-run] [--schema] [--check]",
     "", match ? match.id + ": " + match.description + " (" + match.safetyLevel + ")" : "Capabilities:",
     ...(match ? [] : pkg.capabilities.map(cap => "  " + cap.id + "  " + cap.description)), "",
   ].join("\n");
@@ -361,11 +349,11 @@ export async function runStandaloneCli(location: URL, argv: readonly string[]): 
     const capability = pkg.capabilities.find(cap => cap.id === options.capability);
     if (!capability) throw new Error(options.capability ? "Unknown capability: " + options.capability : "Missing capability; see --help");
     if (options.schema) { process.stdout.write(JSON.stringify(capability.inputSchema, null, 2) + "\n"); return 0; }
-    const args: Inputs = options.inputJson === undefined ? parseFlagArguments(options.flags, capability.inputSchema) :
-      parseJsonObject(options.inputJson);
     const dispatcher = new DriverDispatcher();
     try {
       return await withCliSignals(async signal => {
+        const args: Inputs = options.inputJson === undefined ? parseFlagArguments(options.flags, capability.inputSchema) :
+          await readCliJsonObject(options.inputJson, signal);
         const result = await dispatcher.executeCapability(pkg, capability.id, args, { ...context, dryRun: options.dryRun, signal });
         if (options.json) await printInvocation(result);
         else if (result.ok) {
