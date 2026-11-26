@@ -122,6 +122,18 @@ it.for([false, true])("recovers from the relocated original toolkit and rechecks
   const done = JSON.parse((await invoke("--source", "archive", "--repair", "--if-plan", plan.planRevision)).stdout);
   expect(done).toMatchObject({ status: "verified", repaired: true, changes: plan.changes, planRevision: plan.planRevision });
   expect((await client.call({ packageId: source.id, capabilityId: "version" })).ok).toBe(true);
+  await rename(moved, join(root, "disconnected"));
+  expect(JSON.parse((await invoke("--source", "archive", "--repair", "--if-plan", plan.planRevision)).stdout))
+    .toMatchObject({ status: "verified", repaired: false, alreadyRepaired: true, repairReceipt: done.repairReceipt });
+  const saved = JSON.parse((await run(process.execPath, [cli, "repair-receipt", id, plan.planRevision, "--json"], {
+    cwd: root, env: { ...process.env, ECONNECT_HOME: stateDir }, timeout: 6000,
+  })).stdout);
+  expect(saved).toMatchObject({ ...done.repairReceipt, changes: plan.changes, originalToolkit: plan.originalToolkit, beforeCount: 0, afterCount: 1 });
+  const damage = new DatabaseSync(join(stateDir, "packages", ".ec-imports.sqlite"));
+  try { damage.prepare("DELETE FROM toolkit_members WHERE installation_id=?").run(id); } finally { damage.close(); }
+  await expect(client.verifyToolkitInstallation({ installationId: id, sourceDir: moved, repair: true, expectedPlanRevision: plan.planRevision }))
+    .rejects.toMatchObject({ status: 412, affectedInstallationId: id });
+  expect(await client.getInstallationRepair(id)).toEqual(saved);
 });
 
 it.for([false, true])("upgrades a callable toolkit and retrieves its receipt without the source (daemon %s)", { timeout: 25_000 }, async (online, ctx) => {

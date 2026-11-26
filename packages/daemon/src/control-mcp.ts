@@ -70,7 +70,7 @@ const toolError = (message: string): CallToolResult => ({ isError: true, content
 const readOnlyAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
 const mutatingAnn = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
 const destructiveAnn = { readOnlyHint: false, destructiveHint: true, openWorldHint: false };
-const independentCatalogReads = new Set(["ec_get_receipt", "ec_recover_toolkit", "ec_import_toolkit", "ec_list_toolkit_installations", "ec_uninstall_toolkit", "ec_upgrade_toolkit", "ec_rollback_toolkit", "ec_toolkit_rollback_point", "ec_verify_toolkit_installation"]);
+const independentCatalogReads = new Set(["ec_get_receipt", "ec_recover_toolkit", "ec_import_toolkit", "ec_list_toolkit_installations", "ec_uninstall_toolkit", "ec_upgrade_toolkit", "ec_rollback_toolkit", "ec_toolkit_rollback_point", "ec_verify_toolkit_installation", "ec_get_installation_repair"]);
 
 const nonEmptyPath = z.string().min(1).max(4096).refine(v => v.trim().length > 0 && !v.includes("\0"), "Invalid path");
 
@@ -567,6 +567,13 @@ const controlTools: Tool[] = [
     inputSchema: { type: "object", properties: { installationId: { type: "string" }, discard: { type: "boolean" } },
       required: ["installationId"], additionalProperties: false },
     annotations: destructiveAnn,
+  },
+  {
+    name: "ec_get_installation_repair",
+    title: "Read a committed membership repair",
+    description: "Get the latest repair receipt or look up a reviewed plan. The receipt records the changes at commit and links to the previous repair.",
+    inputSchema: { type: "object", properties: { installationId: { type: "string" }, planRevision: { type: "string" } }, required: ["installationId"], additionalProperties: false },
+    annotations: readOnlyAnn,
   },
   {
     name: "ec_verify_toolkit_installation",
@@ -1290,6 +1297,10 @@ export class EverythingConnectControlMcpServer {
         const request = parseRequest(installationVerificationSchema, args);
         if (request.repair) this.assertWritable(name);
         return jsonResult(await verifyInstallation(this.registry, request, signal, cwd));
+      }
+      case "ec_get_installation_repair": {
+        const { installationId, planRevision } = parseRequest(z.strictObject({ installationId: z.uuid(), planRevision: z.string().regex(/^[a-f0-9]{64}$/).optional() }), args);
+        return jsonResult(await this.registry.getInstallationRepair(installationId, planRevision, signal));
       }
       case "ec_upgrade_toolkit": {
         const request = parseRequest(toolkitUpgradeSchema, args);

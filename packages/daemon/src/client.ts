@@ -428,6 +428,12 @@ export class DaemonClient {
     return this.apply("/api/toolkits/verify-installation", { method: "POST", body, signal }, () => verifyInstallation(this.registry, body, this.getSignal(signal)), false);
   }
 
+  getInstallationRepair(id: string, planRevision?: string, signal?: AbortSignal) {
+    const suffix = planRevision === undefined ? "" : "?" + new URLSearchParams({ planRevision });
+    return this.apply("/api/toolkits/installations/" + encodeURIComponent(id) + "/repair-receipt" + suffix, { signal },
+      () => this.registry.getInstallationRepair(id, planRevision, this.getSignal(signal)), false);
+  }
+
   uninstallToolkit(body: ToolkitRemovalRequest, signal?: AbortSignal) {
     return this.apply("/api/toolkits/uninstall", { method: "POST", body, signal }, () => uninstallToolkit(this.registry, body, this.getSignal(signal)), false);
   }

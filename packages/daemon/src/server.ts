@@ -302,6 +302,10 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
     const point = /^\/api\/toolkits\/installations\/([^/]+)\/rollback-point$/.exec(path);
     if (point && method === "GET") { respond(res, 200, await this.registry.getRollbackPoint(point[1], context.signal)); return; }
     if (point && method === "DELETE") { respond(res, 200, await this.registry.discardRollbackPoint(point[1], context.signal)); return; }
+    const repairReceipt = method === "GET" && /^\/api\/toolkits\/installations\/([^/]+)\/repair-receipt$/.exec(path);
+    if (repairReceipt) {
+      respond(res, 200, await this.registry.getInstallationRepair(repairReceipt[1], url.searchParams.get("planRevision") ?? undefined, context.signal)); return;
+    }
     if (path === "/api/studio/launch" && method === "POST") {
       if (auth !== "control") throw new DaemonRequestError(403, "Studio launch requires daemon control credentials");
       const url = this.createStudioLaunchUrl();

@@ -969,9 +969,23 @@ program.command("verify-installation <installationId>").description("Verify inst
     output(report.rootId + "  " + (report.repaired ? "repaired" : report.status) + "  " + report.observedCount + "/" + report.expectedCount + " members");
     output("Evidence " + report.verification);
     if (report.originalToolkit) output("Original toolkit matched " + report.originalToolkit.matchedDefinitions + " package definitions");
+    if (report.repairReceipt) output((report.alreadyRepaired ? "Previously committed repair " : "Committed repair ") + report.repairReceipt.sequence + "  " + report.repairReceipt.planRevision);
     for (const item of report.changes) output("  " + item.action + "  " + item.packageId);
     if (report.detail) output(report.detail);
     if (report.status === "repairable") output((report.originalToolkit ? "Rerun with the same --source directory and " : "Apply this preview with ") + "--repair --if-plan " + report.planRevision);
+  })));
+
+program.command("repair-receipt <installationId> [planRevision]").description("Read the latest or a specific committed membership repair")
+  .option("--json", "Print the verified repair record")
+  .action((id: string, plan: string | undefined, options: { json?: boolean }) => withInterrupts(signal => useClient(async client => {
+    const receipt = await client.getInstallationRepair(id, plan, signal);
+    if (options.json) { json(receipt); return; }
+    output("Repair " + receipt.sequence + "  " + receipt.rootId + "  " + receipt.completedAt);
+    output("Members " + receipt.beforeCount + " -> " + receipt.afterCount);
+    output("Reviewed plan " + receipt.planRevision);
+    if (receipt.originalToolkit) output("Original toolkit " + receipt.originalToolkit.toolkitRevision);
+    for (const change of receipt.changes) output("  " + change.action + "  " + change.packageId);
+    if (receipt.previousPlanRevision) output("Previous repair plan " + receipt.previousPlanRevision);
   })));
 
 program.command("rollback-point <installationId>").description("Inspect or release saved predecessor definitions for this installation")

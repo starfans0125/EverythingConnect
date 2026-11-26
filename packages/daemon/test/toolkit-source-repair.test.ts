@@ -171,11 +171,18 @@ it("lets read-only Control MCP check an original in its own working directory an
     source: { rootId: "report", toolkitRevision: saved.toolkitRevision },
   }));
   const db = open(); loseMembers(db, id);
-  for (const readOnly of [true, false]) {
-    const server = new EverythingConnectControlMcpServer({ stateDir: r.stateDir, readOnly, driverContext: { cwd: r.stateDir } });
+  for (const mode of ["preview", "repair", "receipt"]) {
+    const server = new EverythingConnectControlMcpServer({ stateDir: r.stateDir, readOnly: mode !== "repair", driverContext: { cwd: r.stateDir } });
     const client = new Client({ name: "source-repair", version: "1" }), [a, b] = InMemoryTransport.createLinkedPair();
     try {
       await server.connect(b); await client.connect(a);
+      if (mode === "receipt") {
+        const reply = await client.callTool({ name: "ec_get_installation_repair", arguments: { installationId: id } });
+        expect(reply.isError).not.toBe(true);
+        const text = Array.isArray(reply.content) && reply.content.find(item => item.type === "text")?.text;
+        expect(JSON.parse(text)).toMatchObject({ sequence: 1, originalToolkit: { usedForRepair: true }, changes: [{ packageId: "report", action: "restore" }] });
+        continue;
+      }
       const call = async (args: Record<string, unknown>) => {
         const reply = await client.callTool({ name: "ec_verify_toolkit_installation", arguments: { installationId: id, sourceDir: "original", ...args } });
         const text = Array.isArray(reply.content) && reply.content.find(item => item.type === "text")?.text;
@@ -185,7 +192,7 @@ it("lets read-only Control MCP check an original in its own working directory an
       const plan = await call({});
       expect(plan).toMatchObject({ status: "repairable", originalToolkit: { usedForRepair: true } });
       const request = { repair: true, expectedPlanRevision: plan.planRevision };
-      if (readOnly) {
+      if (mode === "preview") {
         await expect(call(request)).rejects.toThrow(/read.only/i);
         expect(members(db, id)).toHaveLength(0);
       } else expect(await call(request)).toMatchObject({ repaired: true, status: "verified" });

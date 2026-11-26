@@ -569,6 +569,11 @@ export async function verifyInstallation(registry: PackageRegistry, value: unkno
   const { installationId, sourceDir, repair, expectedPlanRevision } = parseRequest(installationVerificationSchema, value);
   const options = { repair, expectedPlanRevision, signal };
   if (!sourceDir) return registry.verifyToolkitInstallation(installationId, options);
+  if (repair && expectedPlanRevision) {
+    // A retry identifies an already committed transaction before trying to open the original directory again.
+    const committed = await registry.replayInstallationRepair(installationId, expectedPlanRevision, signal);
+    if (committed) return committed;
+  }
   const installation = await registry.getToolkitInstallation(installationId, signal);
   const { integrity, toolkitRevision, packages } = await verifiedSource(resolve(cwd, sourceDir), undefined, signal);
   if (toolkitRevision !== installation.toolkitRevision) {
