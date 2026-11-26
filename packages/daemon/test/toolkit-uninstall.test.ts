@@ -100,6 +100,38 @@ it("refuses incomplete membership and leaves a nonexistent registry untouched", 
   expect(await r.listToolkitInstallations()).toMatchObject([{ id, status: "active" }]);
 });
 
+it("checks the stored bytes of surviving managed packages before removing dependencies", async ctx => {
+  const r = await registry(ctx), id = await install(r, [pkg("mine")]);
+  await r.registerBatch([pkg("other")]);
+  const plan = await r.uninstallToolkit(id);
+  const db = new DatabaseSync(join(r.packagesDir, ".ec-imports.sqlite"));
+  // Simulate a damaged data record whose saved digest still matches the warm decoder cache.
+  try { db.prepare("UPDATE packages SET definition=? WHERE id='other'").run(JSON.stringify(pkg("other", ["mine"]))); }
+  finally { db.close(); }
+  await expect(r.uninstallToolkit(id, { apply: true, expectedPlanRevision: plan.planRevision })).rejects.toMatchObject({ status: 503 });
+  expect((await r.getToolkitInstallation(id)).status).toBe("active");
+  const records = new DatabaseSync(join(r.packagesDir, ".ec-imports.sqlite"), { readOnly: true });
+  try { expect(records.prepare("SELECT id FROM packages ORDER BY id").all().map(row => row.id)).toEqual(["mine", "other"]); }
+  finally { records.close(); }
+});
+
+it("replays only the committed receipt when the live catalog is unavailable and the writer is reserved", async ctx => {
+  const r = await registry(ctx), id = await install(r, [pkg("past")]);
+  const first = await r.uninstallToolkit(id, { apply: true });
+  await r.registerBatch([pkg("duplicate")]);
+  await writeFile(join(r.packagesDir, "duplicate.json"), JSON.stringify(pkg("duplicate")));
+  const cold = new PackageRegistry({ stateDir: r.stateDir });
+  await expect(cold.loadAll()).rejects.toMatchObject({ status: 503 });
+  const reservation = new DatabaseSync(join(r.stateDir, "registry-lock.sqlite"));
+  try {
+    reservation.exec("BEGIN IMMEDIATE");
+    const result = await cold.uninstallToolkit(id, { apply: true, expectedPlanRevision: first.planRevision, signal: AbortSignal.timeout(1000) });
+    expect(result).toEqual({ ...first, alreadyRemoved: true });
+    await expect(cold.uninstallToolkit(id, { apply: true, expectedPlanRevision: "0".repeat(64) })).rejects.toMatchObject({ status: 412 });
+    expect(cold.observation.state).toBe("unavailable");
+  } finally { reservation.close(); }
+});
+
 it("pages tied timestamps without skipping older receipts when the boundary installation is withdrawn", async ctx => {
   const r = await registry(ctx);
   expect(await r.pageToolkitInstallations({ limit: 2 })).toEqual({ items: [] });

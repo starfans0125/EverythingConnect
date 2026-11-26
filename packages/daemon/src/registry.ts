@@ -10,8 +10,8 @@ import { untilAborted } from "@everything-connect/drivers";
 import { errorMessage, parseConnectPackage, sha256Hex, validateConnectPackage, validatePackageCatalog, type ConnectPackage } from "@everything-connect/ir";
 import { ZodError } from "zod";
 import { applyImportWrites, hasImportSchema, importedCatalogRevision, importStoreName, importStoreStamp, readImportStore, retryRegistryBusy, transactionRevision, visitImportedPackages, writeImportedPackages, writeImportTransaction, type ImportTransactionOptions, type ImportWrite } from "./registry-imports.js";
-import { activeInstallation, hasInstallation, installationIdPattern, installationPage, installationSummaries, installationSummary, parseInstallationPage,
-  recordInstallation, recordRemoval, removalState, type InstallationPage, type InstallationPageQuery, type InstallationSource, type ToolkitInstallation } from "./toolkit-installations.js";
+import { activeInstallation, installationIdPattern, installationPage, installationSummaries, installationSummary, parseInstallationPage,
+  recordInstallation, recordRemoval, removalState, withdrawalHeader, type InstallationPage, type InstallationPageQuery, type InstallationSource, type ToolkitInstallation } from "./toolkit-installations.js";
 import { classifyRemoval, removalDigest, type ToolkitRemoval } from "./toolkit-removal.js";
 import { sqliteBusy } from "./receipt-store.js";
 import { DaemonRequestError } from "./request-error.js";
@@ -184,6 +184,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
   private lastStamp?: string;
   private lastFlatStamp?: string;
   private lastImportStamp?: string;
+  private verifiedImportStamp?: string;
   private observedImportRevision = "empty";
 
   get catalogVersion(): number { return this.version; }
@@ -250,7 +251,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     return signal ? untilAborted(previous, signal).then(() => operation) : operation;
   }
 
-  private mutate<T>(work: () => Promise<T>, target?: { filename: string; missing?: () => T }, signal?: AbortSignal, verifyFlatContent = false): Promise<T> {
+  private mutate<T>(work: () => Promise<T>, target?: { filename: string; missing?: () => T }, signal?: AbortSignal, verifyContents = false): Promise<T> {
     this.pendingRead = undefined; // A read requested after this writer must wait for its result.
     return this.serialize(async () => {
       if (target?.missing) {
@@ -267,7 +268,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
       const writer = await acquireCatalogWriter(this.stateDir, signal);
       try {
         signal?.throwIfAborted();
-        await this.read(false, target?.filename, signal, verifyFlatContent);
+        await this.read(false, target?.filename, signal, verifyContents);
         return await work();
       } finally { writer.close(); }
     }, signal);
@@ -364,7 +365,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     return { packages: next, quarantined: nextQuarantined, parsed };
   }
 
-  private async readCandidate(inventory: CatalogInventory, force: boolean, verifyFile?: string, signal?: AbortSignal): Promise<CatalogSnapshot> {
+  private async readCandidate(inventory: CatalogInventory, force: boolean, verifyFile?: string, signal?: AbortSignal, verifyImports = false): Promise<CatalogSnapshot> {
     const parsed = new Map<string, ParsedFile>();
     for (const entry of inventory.files) {
       const cached = !force && entry.name !== verifyFile ? this.parsedFiles.get(entry.name) : undefined;
@@ -377,14 +378,17 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
       parsed.set(filename, entry);
     };
     try {
-      if (!force && inventory.importStamp === this.lastImportStamp && !(verifyFile && this.parsedFiles.get(verifyFile)?.imported)) {
+      if (!force && !verifyImports && inventory.importStamp === this.lastImportStamp && !(verifyFile && this.parsedFiles.get(verifyFile)?.imported)) {
         for (const [filename, record] of this.parsedFiles) if (record.imported) addImported(filename, record);
       } else visitImportedPackages(join(this.packagesDir, importStoreName), (id, digest, load) => {
         assertPackageId(id);
         const filename = id + ".json";
         const stamp = "import:" + digest;
         const cached = !force && filename !== verifyFile ? this.parsedFiles.get(filename) : undefined;
-        if (cached?.stamp === stamp) { addImported(filename, cached); return; }
+        if (cached?.stamp === stamp) {
+          if (verifyImports) load(); // Recheck the stored bytes before reusing a validated dependency graph for removal.
+          addImported(filename, cached); return;
+        }
         const pkg = checkPackage(JSON.parse(load()));
         if (pkg.id !== id) throw new Error("Imported package ID does not match its record: " + id);
         addImported(filename, { stamp, imported: true, pkg });
@@ -490,13 +494,16 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     return { stamp: importStamp ? flatStamp + "\0imports\0" + importStamp : flatStamp, flatStamp, files, importStamp, importRevision };
   }
 
-  private async read(force: boolean, verifyFile?: string, signal?: AbortSignal, verifyFlatContent = false): Promise<void> {
+  private async read(force: boolean, verifyFile?: string, signal?: AbortSignal, verifyContents = false): Promise<void> {
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        const before = await this.inventory(false, signal, verifyFlatContent);
-        if (!force && this.loaded && before.stamp === this.lastStamp && !verifyFile) return;
-        const next = await retryRegistryBusy(() => this.readCandidate(before, force || this.failedObservation, verifyFile, signal), signal);
-        if ((await this.inventory(false, signal, verifyFlatContent)).stamp !== before.stamp) throw new CatalogChangedDuringRead();
+        const before = await this.inventory(false, signal, verifyContents);
+        const verifyImports = verifyContents && before.importStamp !== this.verifiedImportStamp;
+        if (!force && this.loaded && before.stamp === this.lastStamp && !verifyFile && !verifyImports) return;
+        const full = force || this.failedObservation;
+        const next = await retryRegistryBusy(() => this.readCandidate(before, full, verifyFile, signal, verifyImports), signal);
+        if ((await this.inventory(false, signal, verifyContents)).stamp !== before.stamp) throw new CatalogChangedDuringRead();
+        if (full || verifyImports || !before.importStamp) this.verifiedImportStamp = before.importStamp;
         this.installSnapshot(next, before);
         return;
       } catch (error) {
@@ -691,6 +698,13 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     if (!installationIdPattern.test(id)) throw new DaemonRequestError(400, "Invalid toolkit installation ID");
     validateRevision(expectedPlanRevision);
     const unknown = () => new DaemonRequestError(404, "Unknown toolkit installation: " + id);
+    const checkPlan = (result: ToolkitRemoval) => {
+      if (expectedPlanRevision !== undefined && result.planRevision !== expectedPlanRevision) throw new DaemonRequestError(412, "Toolkit removal plan changed since preview");
+      return result;
+    };
+    const header = await this.readInstallations(undefined, db => withdrawalHeader(db, id), signal);
+    if (!header) throw unknown();
+    if ("previous" in header) return checkPlan({ ...header.previous, applied: apply, alreadyRemoved: true });
     const plan = (db: DatabaseSync): { result: ToolkitRemoval; next?: CatalogSnapshot } => {
       const state = removalState(db, id);
       let result: ToolkitRemoval, next: CatalogSnapshot | undefined;
@@ -702,8 +716,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
         const details = { installationId: id, rootId: state.rootId, beforeRevision, revision: next ? this.hashSnapshot(next.packages) : beforeRevision, ...decisions };
         result = { ...details, applied: apply, planRevision: removalDigest(details) };
       }
-      if (expectedPlanRevision !== undefined && result.planRevision !== expectedPlanRevision) throw new DaemonRequestError(412, "Toolkit removal plan changed since preview");
-      return { result, next };
+      return { result: checkPlan(result), next };
     };
     if (!apply) return this.serialize(async () => {
       await this.read(false, undefined, signal, true);
@@ -714,7 +727,6 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
       if (!result) throw unknown();
       return result;
     }, signal);
-    if (!await this.readInstallations(false, db => hasInstallation(db, id), signal)) throw unknown();
     return this.mutate(async () => {
       const options = await this.guardedImportTransaction(signal, true);
       const { result, next } = await writeImportTransaction(join(this.packagesDir, importStoreName), options, async db => {
