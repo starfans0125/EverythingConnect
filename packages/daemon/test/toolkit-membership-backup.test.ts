@@ -93,3 +93,25 @@ it("reads only the receipt database, leaves absent registrations untouched and r
   await expect(cold.verifyToolkitInstallation(id, { backup: original, repair: true })).rejects.toMatchObject({ status: 409 });
   expect((await cold.verifyToolkitInstallation(id)).verification).toBe("legacy-membership");
 });
+
+it("aligns mixed-case rows across binary sort boundaries and follows SQLite case matching for damaged names", async ctx => {
+  const { r, open } = await fixture(ctx);
+  const members = ["Anchor", "Beta", "k", "tango", "zed"].map(id => pkg(id));
+  const id = (await r.registerBatch(members, { source: source("Anchor", "b") })).installationId!;
+  const backup = await r.exportInstallationMembership(id), db = open();
+  const rename = db.prepare("UPDATE toolkit_members SET package_id=? WHERE installation_id=? AND package_id=?");
+  rename.run("beta", id, "Beta"); rename.run("TANGO", id, "tango"); rename.run("K", id, "k");
+  db.prepare("UPDATE toolkit_members SET digest=? WHERE installation_id=? AND package_id='Anchor'").run("0".repeat(64), id);
+  db.prepare("INSERT INTO toolkit_members VALUES (?,'extra',?,0,NULL)").run(id, "1".repeat(64));
+  db.prepare("DELETE FROM toolkit_member_edits WHERE installation_id=?").run(id);
+  db.prepare("INSERT INTO toolkit_member_edits SELECT installation_id,package_id,?,added,origin_id FROM toolkit_members WHERE installation_id=? AND package_id='zed'")
+    .run("2".repeat(64), id);
+  const plan = await r.verifyToolkitInstallation(id, { backup });
+  expect(plan.membershipBackup?.usedForRepair).toBe(true);
+  expect(plan.changes.map(c => [c.packageId, c.action])).toEqual([
+    ["Anchor", "correct"], ["Beta", "correct"], ["extra", "remove"], ["k", "restore"],
+    ["tango", "correct"], ["zed", "clear"], ["K", "remove"],
+  ]);
+  expect((await r.verifyToolkitInstallation(id, { backup, repair: true, expectedPlanRevision: plan.planRevision })).repaired).toBe(true);
+  expect(await r.exportInstallationMembership(id)).toEqual(backup);
+});

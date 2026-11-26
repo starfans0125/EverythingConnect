@@ -13,6 +13,7 @@ const sameFile = (a: BigIntStats, b: BigIntStats) => a.dev === b.dev && a.ino ==
 const sameRevision = (a: BigIntStats, b: BigIntStats) => sameFile(a, b) && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 const linkUnavailable = (error: unknown) => ["EPERM", "EACCES", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EXDEV", "EMLINK"].includes(code(error) ?? "");
 const invalidFile = () => new DaemonRequestError(422, "Invalid or incomplete installation membership backup file");
+interface FileDigest { bytes: number; sha256: string }
 
 export interface MembershipBackupFileResult {
   installationId: string; rootId: string; backupRevision: string; packageCount: number; bytes: number; sha256: string; filePath: string; alreadyPresent: boolean;
@@ -31,12 +32,25 @@ async function withRegularFile<T>(path: string, read: (file: FileHandle, size: b
   } finally { await file.close(); }
 }
 
+async function readBlocks(file: FileHandle, size: bigint, visit: (chunk: Buffer) => void | Promise<void>, signal?: AbortSignal) {
+  const buffer = Buffer.allocUnsafe(Math.min(blockSize, Number(size)));
+  let remaining = size;
+  while (remaining > 0n) {
+    signal?.throwIfAborted();
+    const { bytesRead } = await file.read(buffer, 0, Math.min(buffer.length, Number(remaining)), null);
+    if (!bytesRead) throw invalidFile();
+    await visit(buffer.subarray(0, bytesRead));
+    remaining -= BigInt(bytesRead);
+  }
+  signal?.throwIfAborted();
+}
+
 /** The last line commits the complete logical document. Partial files are never valid repair evidence. */
 export async function readMembershipBackupFile(path: string, expected: MembershipBackupHeader, signal?: AbortSignal): Promise<InstallationMembershipBackup> {
   signal?.throwIfAborted();
   try {
-    return await withRegularFile(resolve(path), async file => {
-      const buffer = Buffer.allocUnsafe(blockSize), decoder = new TextDecoder("utf-8", { fatal: true });
+    return await withRegularFile(resolve(path), async (file, size) => {
+      const decoder = new TextDecoder("utf-8", { fatal: true });
       let header: MembershipBackupHeader | undefined, check: ReturnType<typeof checkBackupRows> | undefined;
       let carry = "", complete = false;
       const members: InstallationMembershipBackup["members"] = [], expectedRevision = backupRevision(expected);
@@ -53,16 +67,13 @@ export async function readMembershipBackupFile(path: string, expected: Membershi
           complete = true;
         }
       }
-      for (;;) {
-        signal?.throwIfAborted();
-        const { bytesRead } = await file.read(buffer, 0, buffer.length, null);
-        if (!bytesRead) break;
-        const text = carry + decoder.decode(buffer.subarray(0, bytesRead), { stream: true });
+      await readBlocks(file, size, chunk => {
+        const text = carry + decoder.decode(chunk, { stream: true });
         let from = 0;
         for (let next = text.indexOf("\n"); next >= 0; next = text.indexOf("\n", from)) { line(text.slice(from, next)); from = next + 1; }
         carry = text.slice(from);
         if (carry.length > blockSize) throw invalidFile();
-      }
+      }, signal);
       carry += decoder.decode();
       if (carry) line(carry);
       if (!header || !complete) throw invalidFile();
@@ -92,17 +103,13 @@ async function encodeBackup(backup: InstallationMembershipBackup, file?: FileHan
   return { bytes, sha256: hash.digest("hex") };
 }
 
-async function targetState(path: string, bytes: number, sha256: string, signal?: AbortSignal): Promise<"identical" | "occupied" | "absent"> {
+async function targetState(path: string, digest: () => Promise<FileDigest>, signal?: AbortSignal): Promise<"identical" | "occupied" | "absent"> {
   try {
     const equal = await withRegularFile(path, async (file, size) => {
+      const { bytes, sha256 } = await digest();
       if (size !== BigInt(bytes)) return false;
-      const buffer = Buffer.allocUnsafe(blockSize), hash = createHash("sha256");
-      for (;;) {
-        signal?.throwIfAborted();
-        const { bytesRead } = await file.read(buffer, 0, buffer.length, null);
-        if (!bytesRead) break;
-        hash.update(buffer.subarray(0, bytesRead));
-      }
+      const hash = createHash("sha256");
+      await readBlocks(file, size, chunk => { hash.update(chunk); }, signal);
       return hash.digest("hex") === sha256;
     });
     return equal ? "identical" : "occupied";
@@ -112,6 +119,21 @@ async function targetState(path: string, bytes: number, sha256: string, signal?:
     if (error instanceof DaemonRequestError || ["ELOOP", "EACCES", "EPERM"].includes(code(error) ?? "")) return "occupied";
     throw error;
   }
+}
+
+async function copyStage(path: string, staged: BigIntStats, destination: FileHandle, signal?: AbortSignal) {
+  const source = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+  try {
+    if (!sameRevision(staged, await source.stat({ bigint: true })) || !sameRevision(staged, await lstat(path, { bigint: true }))) {
+      throw new DaemonRequestError(409, "Staged membership backup changed");
+    }
+    // Read from the open handle so an interruption during the copy leaves no named staging file.
+    // Filesystems that cannot unlink an open file use the normal cleanup after close.
+    try { await unlink(path); }
+    catch (error) { if (!["EBUSY", "EPERM", "EACCES"].includes(code(error) ?? "")) throw error; }
+    await readBlocks(source, staged.size, chunk => destination.writeFile(chunk), signal);
+    await destination.sync();
+  } finally { await source.close(); }
 }
 
 async function syncDirectory(path: string) {
@@ -128,7 +150,8 @@ export async function publishMembershipBackup(backup: InstallationMembershipBack
   const requested = resolve(outDir);
   await mkdir(requested, { recursive: true, mode: 0o700 });
   const dir = await realpath(requested), directory = await lstat(dir, { bigint: true });
-  const { bytes, sha256 } = await encodeBackup(backup, undefined, signal);
+  let fingerprint: FileDigest | undefined;
+  const digest = async () => fingerprint ??= await encodeBackup(backup, undefined, signal);
   const stage = join(dir, ".ec-membership-" + randomUUID() + ".tmp");
   let staged: BigIntStats | undefined, hardLinked = false;
   async function checkDirectory() {
@@ -140,13 +163,13 @@ export async function publishMembershipBackup(backup: InstallationMembershipBack
     for (let suffix = 0; ; ) {
       signal?.throwIfAborted(); await checkDirectory();
       const filePath = join(dir, base + (suffix ? "-" + suffix : "") + ".jsonl");
-      const result = { installationId, rootId, packageCount, backupRevision: revision, filePath, bytes, sha256 };
-      const state = await targetState(filePath, bytes, sha256, signal);
-      if (state === "identical") { await checkDirectory(); return { ...result, alreadyPresent: true }; }
+      const result = { installationId, rootId, packageCount, backupRevision: revision, filePath };
+      const state = await targetState(filePath, digest, signal);
+      if (state === "identical") { await checkDirectory(); return { ...result, ...await digest(), alreadyPresent: true }; }
       if (state === "occupied") { suffix++; continue; }
       if (!staged) {
         const file = await open(stage, "wx", 0o600);
-        try { await encodeBackup(backup, file, signal); }
+        try { fingerprint = await encodeBackup(backup, file, signal); }
         finally {
           try { staged = await file.stat({ bigint: true }); } finally { await file.close(); }
         }
@@ -167,18 +190,18 @@ export async function publishMembershipBackup(backup: InstallationMembershipBack
             if (code(occupied) !== "EEXIST") throw occupied;
             continue;
           }
-          try { await encodeBackup(backup, copy, signal); } finally { await copy.close(); }
+          try { await copyStage(stage, staged, copy, signal); } finally { await copy.close(); }
         }
       }
       await checkDirectory();
-      if (await targetState(filePath, bytes, sha256) !== "identical") throw new DaemonRequestError(409, "Published membership backup changed before verification");
+      if (await targetState(filePath, digest) !== "identical") throw new DaemonRequestError(409, "Published membership backup changed before verification");
       await syncDirectory(dir);
-      return { ...result, alreadyPresent: false };
+      return { ...result, ...await digest(), alreadyPresent: false };
     }
   } finally {
     if (staged) {
       const current = await lstat(stage, { bigint: true }).catch(error => { if (code(error) !== "ENOENT") throw error; });
-      if (current && (sameRevision(staged, current) || (hardLinked && sameFile(staged, current) && await targetState(stage, bytes, sha256) === "identical"))) await unlink(stage);
+      if (current && (sameRevision(staged, current) || (hardLinked && sameFile(staged, current) && await targetState(stage, digest) === "identical"))) await unlink(stage);
     }
   }
 }

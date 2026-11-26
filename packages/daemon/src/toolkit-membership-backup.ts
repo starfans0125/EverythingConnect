@@ -89,24 +89,38 @@ export async function prepareMembershipBackup(value: unknown, id: string, signal
   return { header, members, backupRevision: claimed };
 }
 
+/** Both inputs use binary ordering. Yield every row so a long span of matches or missing rows remains cancellable. */
+function* alignMembers(expected: readonly RecordedMember[], stored: Iterable<RecordedMember>): Generator<[RecordedMember | undefined, RecordedMember | undefined]> {
+  let at = 0;
+  for (const row of stored) {
+    while (at < expected.length && expected[at].id < row.id) yield [expected[at++], undefined];
+    yield [expected[at]?.id === row.id ? expected[at++] : undefined, row];
+  }
+  while (at < expected.length) yield [expected[at++], undefined];
+}
+
+// Match SQLite NOCASE for stored names, including damaged names outside the package ID alphabet.
+const registryKey = (id: string) => id.replace(/[A-Z]/g, c => c.toLowerCase());
+
 export async function backupCorrections(db: DatabaseSync, id: string, backup: InstallationMembershipBackup, signal?: AbortSignal): Promise<MemberEdit[]> {
-  const expected = new Map<string, RecordedMember>();
-  await scanMembershipRows(backup.members, row => expected.set(row.id.toLowerCase(), row), signal);
-  const edits: MemberEdit[] = [];
-  await scanMembershipRows(membershipRows(db, id), row => {
-    const key = row.id.toLowerCase(), before = expected.get(key);
-    if (!before) edits.push({ packageId: row.id, action: "remove" });
-    else {
-      expected.delete(key);
-      if (row.id !== before.id || row.digest !== before.digest || row.added !== before.added || row.origin !== before.origin) {
-        edits.push({ packageId: before.id, action: "correct", before });
+  const edits = new Map<string, MemberEdit>();
+  await scanMembershipRows(alignMembers(backup.members, membershipRows(db, id)), ([before, row]) => {
+    if (before && row) {
+      if (row.digest !== before.digest || row.added !== before.added || row.origin !== before.origin) {
+        edits.set(registryKey(before.id), { packageId: before.id, action: "correct", before });
       }
+    } else if (before) {
+      const key = registryKey(before.id);
+      edits.set(key, { packageId: before.id, action: edits.get(key)?.action === "remove" ? "correct" : "restore", before });
+    } else if (row) {
+      const key = registryKey(row.id), previous = edits.get(key);
+      if (previous?.action === "restore") previous.action = "correct";
+      else edits.set(key, { packageId: row.id, action: "remove" });
     }
   }, signal);
-  await scanMembershipRows(expected.values(), before => edits.push({ packageId: before.id, action: "restore", before }), signal);
-  const changed = new Set(edits.map(edit => edit.packageId.toLowerCase()));
   await scanMembershipRows(observedMemberEdits(db, id), row => {
-    if (row.id && !changed.has(row.id.toLowerCase())) edits.push({ packageId: row.id, action: "clear" });
+    const key = registryKey(row.id);
+    if (row.id && !edits.has(key)) edits.set(key, { packageId: row.id, action: "clear" });
   }, signal);
-  return edits.sort((a, b) => a.packageId < b.packageId ? -1 : a.packageId > b.packageId ? 1 : 0);
+  return [...edits.values()].sort((a, b) => a.packageId < b.packageId ? -1 : a.packageId > b.packageId ? 1 : 0);
 }

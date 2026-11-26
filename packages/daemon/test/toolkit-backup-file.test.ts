@@ -94,24 +94,26 @@ it("checks the complete moved file against this installation before repair and r
   expect((await cold.getInstallationRepair(id)).membershipBackup).toEqual(plan.membershipBackup);
 });
 
-it("rejects a file replaced during a bounded read and observes cancellation before the next block", async ctx => {
+it("rejects replacement and growth during a bounded read and observes cancellation before the next block", async ctx => {
   const { registry, id, dir, stateDir } = await fixture(ctx, 520);
   const saved = await registry.backupToolkitInstallation(id, dir);
   expect(saved.bytes).toBeGreaterThan(65536);
-  for (const mode of ["replace", "abort"]) {
+  for (const mode of ["replace", "abort", "append"]) {
     const { stdout } = await run(process.execPath, ["--input-type=module", "-e", `
       import fs from "node:fs/promises";
       import { syncBuiltinESMExports } from "node:module";
       const [lib, stateDir, id, path, mode] = process.argv.slice(1), original = fs.open, stop = new AbortController();
-      let reads = 0;
+      let reads = 0, bytes = 0;
       fs.open = async (p, ...args) => {
         const handle = await original(p, ...args);
         if (p === path) {
           const read = handle.read.bind(handle);
           handle.read = async (...args) => {
             const result = await read(...args);
+            bytes += result.bytesRead;
             if (++reads === 1 && mode === "replace") { await fs.rename(path, path + ".old"); await fs.copyFile(path + ".old", path); }
             if (reads === 1 && mode === "abort") stop.abort();
+            if (reads === 1 && mode === "append") await fs.appendFile(path, Buffer.alloc(65536, 32));
             return result;
           };
         }
@@ -120,9 +122,9 @@ it("rejects a file replaced during a bounded read and observes cancellation befo
       syncBuiltinESMExports();
       const { PackageRegistry } = await import(lib);
       await new PackageRegistry({ stateDir }).verifyToolkitInstallation(id, { backupFile: path, signal: stop.signal })
-        .then(() => console.log("accepted"), e => console.log(JSON.stringify({ error: e.status ?? e.name, reads })));
+        .then(() => console.log("accepted"), e => console.log(JSON.stringify({ error: e.status ?? e.name, reads, bytes })));
     `, lib, stateDir, id, saved.filePath, mode]);
-    expect(JSON.parse(stdout)).toMatchObject(mode === "abort" ? { error: "AbortError", reads: 1 } : { error: 422 });
+    expect(JSON.parse(stdout)).toMatchObject(mode === "abort" ? { error: "AbortError", reads: 1 } : { error: 422, bytes: saved.bytes });
   }
 });
 
@@ -154,6 +156,7 @@ it("preserves an interrupted exclusive copy and retries without the native helpe
   await expect(invoke("interrupt")).rejects.toMatchObject({ code: 73 });
   const partial = join(dir, (await readdir(dir)).find(p => p.endsWith(".jsonl"))!);
   expect((await stat(partial)).size).toBe(97);
+  if (process.platform !== "win32") expect(await readdir(dir)).toEqual([basename(partial)]);
   await expect(registry.verifyToolkitInstallation(id, { backupFile: partial })).rejects.toMatchObject({ status: 422 });
   const retry = JSON.parse((await invoke("retry")).stdout);
   expect(retry).toMatchObject({ alreadyPresent: false, filePath: partial.replace(/\.jsonl$/, "-1.jsonl") });
