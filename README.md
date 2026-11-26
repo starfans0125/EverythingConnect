@@ -134,6 +134,8 @@ OpenAPI 监听地址和规范 URL 由启动命令输出；`GET /openapi.json` �
 
 Control MCP 的 `ec_recover_toolkit` 和本地守护进程的 `POST /api/toolkits/recover` 接受 `sourceDir`、可选的 `outDir` 和 `exact`。恢复可以使用目录中的数据独立完成，源连接包可以已经从注册表移除。只读 Control MCP 不能调用此写入工具。
 
+连接包文件暂时无法读取时，守护进程仍提供回执查询和工具包恢复。Control MCP 暂停发布依赖注册表的动态工具，概览会标记 `registryObservation.state: "unavailable"`，包数量返回 `null`。重新取得完整快照后恢复工具发现。
+
 需要单独取消 HTTP 导出或恢复时，可先用 `POST /api/toolkits/operations` 取得一次性 ID，随后通过 `X-EC-Toolkit-Operation` 请求头传入。用相同授权方式发送 `DELETE /api/toolkits/operations/<id>` 会取消预约或通知正在运行的任务。尚未开始的预约 60 秒后失效。
 
 原地发布保留独立的暂存原件。进程中断后，编辑目标目录中已经出现的文件，仍可用 `--to` 从原件恢复到其他位置。旧版暂存数据按原格式读取，已损坏的源文件会报告校验失败。

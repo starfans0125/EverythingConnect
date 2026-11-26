@@ -1,4 +1,4 @@
-import { access, mkdtemp, readFile, rm } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { once } from "node:events";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
@@ -8,7 +8,47 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { exportStandalonePackage, verifyStandaloneToolkit } from "@everything-connect/codegen";
 import { validateConnectPackage } from "@everything-connect/ir";
 import { expect, it } from "vitest";
-import { DaemonClient, EverythingConnectControlMcpServer, EverythingConnectDaemon } from "../dist/index.js";
+import { DaemonClient, EverythingConnectControlMcpServer, EverythingConnectDaemon, ReceiptStore } from "../dist/index.js";
+
+it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("keeps recovery and receipts available on cold start while catalog files cannot be read", async () => {
+  const root = await mkdtemp(join(tmpdir(), "ec-degraded-recovery-")), stateDir = join(root, "state"), source = join(root, "source");
+  const dir = join(stateDir, "packages"), file = join(dir, "portable.json");
+  const daemon = new EverythingConnectDaemon({ stateDir, port: 0 }), http = new DaemonClient({ stateDir, fallback: false });
+  const mcp = new EverythingConnectControlMcpServer({ stateDir }), agent = new Client({ name: "observer", version: "1" });
+  const store = new ReceiptStore();
+  const pkg = validateConnectPackage({ irVersion: "2.0", id: "portable", name: "Portable", description: "", version: "1", sourceType: "custom",
+    sessionStrategy: "stateless", exposedProtocols: { cli: true, mcp: true, acp: false }, capabilities: [{ id: "read", name: "read", description: "",
+      safetyLevel: "read-only", inputSchema: { type: "object" }, evidence: [], binding: { type: "exec", binary: process.execPath, argsTemplate: ["--version"] } }] });
+  try {
+    await mkdir(dir, { recursive: true, mode: 0o700 }); await writeFile(file, JSON.stringify(pkg)); await chmod(file, 0);
+    await exportStandalonePackage(pkg, { outDir: source, target: "cli" });
+    store.open(join(stateDir, "receipts.sqlite"));
+    const receipt = store.create({ packageId: "portable", capabilityId: "read", protocol: "cli" }); store.finish(receipt.id, { state: "completed" });
+    await daemon.start();
+    expect((await http.health())?.registryObservation?.state).toBe("unavailable");
+    await expect(http.listPackages()).rejects.toMatchObject({ status: 503 });
+    await expect(http.verify()).rejects.toMatchObject({ status: 503 });
+    expect(await http.recoverToolkit({ sourceDir: source })).toMatchObject({ alreadyPublished: true });
+    const [a, b] = InMemoryTransport.createLinkedPair(); await mcp.connect(b); await agent.connect(a);
+    const names = async () => (await agent.listTools()).tools.map(t => t.name);
+    expect(await names()).toContain("ec_recover_toolkit"); expect(await names()).not.toContain("portable.read");
+    const overview = await agent.readResource({ uri: "econnect://control/overview" });
+    const content = overview.contents[0];
+    if (!("text" in content)) throw new Error("Missing overview text");
+    expect(JSON.parse(content.text)).toMatchObject({ packageCount: null, registryObservation: { state: "unavailable" } });
+    expect((await agent.callTool({ name: "ec_list_packages", arguments: {} })).isError).toBe(true);
+    const detail = await agent.callTool({ name: "ec_get_receipt", arguments: { receiptId: receipt.id } });
+    expect(JSON.stringify(detail.content)).toContain(receipt.id);
+    expect((await agent.callTool({ name: "ec_recover_toolkit", arguments: { sourceDir: source, outDir: join(root, "copy") } })).isError).not.toBe(true);
+    await chmod(file, 0o600);
+    expect(await names()).toContain("portable.read");
+    await expect.poll(async () => (await http.health())?.registryObservation?.state, { timeout: 7000 }).toBe("ready");
+    expect((await http.listPackages()).map(p => p.id)).toEqual(["portable"]);
+  } finally {
+    await chmod(file, 0o600).catch(() => undefined); await agent.close(); await mcp.close(); await http.close(); await daemon.close(); store.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 12_000);
 
 it("recovers a toolkit through HTTP and Control MCP without its registry entry", async () => {
   const root = await mkdtemp(join(tmpdir(), "ec-remote-recovery-")), stateDir = join(root, "state");

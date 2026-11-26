@@ -194,6 +194,7 @@ export function validateExposures(packages: readonly ConnectPackage[]): void {
 }
 
 export async function doctorPackages(registry: PackageRegistry, options?: PackageHealthOptions, signal?: AbortSignal): Promise<DoctorReport> {
+  if (registry.needsRefresh) await registry.refresh();
   const packages: PackageHealthReport[] = [];
   const catalog = registry.list();
   for (const pkg of catalog) {
@@ -210,6 +211,7 @@ export function doctorPackage(registry: PackageRegistry, id: string, options?: P
 
 export async function verifyPackages(registry: PackageRegistry, request?: VerifyRequest, context?: DriverExecutionContext,
   signal = context?.signal): Promise<VerifyReport> {
+  if (registry.needsRefresh) await registry.refresh();
   const { liveReadOnly } = parseRequest(verifyRequestSchema, request === undefined ? {} : request);
   const catalog = registry.list();
   const packages: PackageVerificationReport[] = [];
@@ -228,6 +230,7 @@ export async function verifyPackage(registry: PackageRegistry, id: string, reque
 }
 
 export function planHostLinks(registry: PackageRegistry, value: HostLinksRequest, cliLaunch?: ClientConfigOptions["cliLaunch"]) {
+  if (registry.needsRefresh) throw new DaemonRequestError(503, "The package registry could not be refreshed");
   const { targetDir, targets, packageIds } = parseRequest(hostLinksSchema, value);
   const packages = packageIds ? [...new Set(packageIds)].map(id => requirePackage(registry, id)) : registry.list();
   try {

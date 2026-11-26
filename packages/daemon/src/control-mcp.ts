@@ -32,7 +32,7 @@ import { generateClientConfigs, type ClientConfigOptions } from "./client-config
 import { convertSchema, convertSoftware } from "./convert.js";
 import { readReceiptHistory, ReceiptStore, taskReceiptStates, type ReceiptKey } from "./receipt-store.js";
 import { waitForTerminalReceipt } from "./receipt-wait.js";
-import { PackageRegistry, packageRevision, type StateOptions } from "./registry.js";
+import { DaemonRequestError, PackageRegistry, packageRevision, type StateOptions } from "./registry.js";
 import {
   callCapability, doctorPackage, doctorPackages, exportPackage, exposureSchema, findCapabilityOrThrow,
   fingerprintCapability, getRunningApps, hubInstallSchema, installHubTemplate, parseRequest, requirePackage,
@@ -813,6 +813,7 @@ export class EverythingConnectControlMcpServer {
   private stopped = false;
   private initialized = false;
   private readonly onCatalogChanged = () => this.refreshConvertedCatalog(true);
+  private convertedVersion?: string;
 
   constructor(private readonly options: ControlMcpOptions = {}) {
     this.registry = options.registry ?? new PackageRegistry({ ...options, validateSnapshot: validateExposures });
@@ -829,11 +830,17 @@ export class EverythingConnectControlMcpServer {
     this.readOnly = options.readOnly === true;
     this.converted = convertedCatalog([], this.toolMode, this.maxFlatTools);
     this.registry.on("catalogChanged", this.onCatalogChanged);
+    this.registry.on("observation", this.onCatalogChanged);
   }
 
-  private async ensureLoaded(force = false): Promise<void> {
+  private async ensureLoaded(force = false, allowUnavailable = false): Promise<void> {
     if (this.stopped) throw new Error("Control MCP server is closed");
-    await this.registry.refresh(force);
+    try { await this.registry.refresh(force); }
+    catch (error) {
+      if (!(allowUnavailable && this.registry.needsRefresh && error instanceof DaemonRequestError && error.status === 503)) throw error;
+      if (this.stopped) throw new Error("Control MCP server is closed");
+      return;
+    }
     if (this.stopped) throw new Error("Control MCP server is closed");
     if (!this.initialized) {
       if (this.ownsReceiptStore && !this.readOnly) {
@@ -849,7 +856,10 @@ export class EverythingConnectControlMcpServer {
   }
 
   private refreshConvertedCatalog(notify: boolean): void {
-    this.converted = this.exposeConverted
+    const version = this.registry.catalogVersion + ":" + this.registry.observation.state;
+    if (version === this.convertedVersion) return;
+    this.convertedVersion = version;
+    this.converted = this.exposeConverted && !this.registry.needsRefresh
       ? convertedCatalog(this.registry.list(), this.toolMode, this.maxFlatTools)
       : convertedCatalog([], this.toolMode, this.maxFlatTools);
     if (!notify || this.stopped) return;
@@ -875,6 +885,7 @@ export class EverythingConnectControlMcpServer {
 
   private overviewResource(): { resource: Resource; content: string } {
     const packages = this.registry.list();
+    const available = !this.registry.needsRefresh;
     return {
       resource: {
         uri: "econnect://control/overview",
@@ -894,12 +905,13 @@ export class EverythingConnectControlMcpServer {
         routerActive: this.converted.routerActive,
         visibleConvertedToolCount: this.converted.visibleTools.size,
         collapsedConvertedToolCount: this.converted.collapsedCount,
-        packageCount: packages.length,
-        quarantinedPackages: this.registry.listQuarantined(),
-        packages: packages.map(pkg => ({
+        registryObservation: this.registry.observation,
+        packageCount: available ? packages.length : null,
+        quarantinedPackages: available ? this.registry.listQuarantined() : null,
+        packages: available ? packages.map(pkg => ({
           id: pkg.id, name: pkg.name, irVersion: pkg.irVersion, sourceType: pkg.sourceType, pinned: pkg.pinned === true,
           capabilities: pkg.capabilities.length, exposedProtocols: pkg.exposedProtocols,
-        })),
+        })) : null,
       }, null, 2),
     };
   }
@@ -923,7 +935,10 @@ export class EverythingConnectControlMcpServer {
 
   private async handleControlTool(name: string, rawArgs: unknown, signal: AbortSignal, pool: DriverSessionManager): Promise<CallToolResult> {
     const args = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs : {};
-    await this.ensureLoaded(name === "ec_list_packages" && parseRequest(listPackagesInput, args).refresh === true);
+    if (this.stopped) throw new Error("Control MCP server is closed");
+    if (name !== "ec_get_receipt" && name !== "ec_recover_toolkit") {
+      await this.ensureLoaded(name === "ec_list_packages" && parseRequest(listPackagesInput, args).refresh === true);
+    }
     const ctx = this.context(signal, pool);
     const cwd = ctx.cwd ?? process.cwd();
 
@@ -1233,14 +1248,14 @@ export class EverythingConnectControlMcpServer {
     const pool = new DriverSessionManager();
 
     server.setRequestHandler(ListResourcesRequestSchema, async () => {
-      await this.ensureLoaded();
+      await this.ensureLoaded(false, true);
       return {
         resources: [this.overviewResource().resource, ...[...this.converted.resources.values()].map(entry => entry.resource)],
       };
     });
 
     server.setRequestHandler(ReadResourceRequestSchema, async ({ params: { uri } }) => {
-      await this.ensureLoaded();
+      await this.ensureLoaded(false, uri === "econnect://control/overview");
       if (uri === "econnect://control/overview") {
         const overview = this.overviewResource();
         return { contents: [{ uri, mimeType: overview.resource.mimeType, text: overview.content }] };
@@ -1259,7 +1274,7 @@ export class EverythingConnectControlMcpServer {
     });
 
     server.setRequestHandler(ListToolsRequestSchema, async () => {
-      await this.ensureLoaded();
+      await this.ensureLoaded(false, true);
       return {
         tools: [...controlTools, ...[...this.converted.visibleTools.values()].map(entry => entry.tool)],
       };
@@ -1306,7 +1321,7 @@ export class EverythingConnectControlMcpServer {
   }
 
   async connect(transport: Transport = new StdioServerTransport()): Promise<Server> {
-    await this.ensureLoaded();
+    await this.ensureLoaded(false, true);
     const server = this.createServer();
     try { await server.connect(transport); return server; }
     catch (error) { await server.close(); throw error; }
@@ -1314,7 +1329,7 @@ export class EverythingConnectControlMcpServer {
 
   async listen(options: McpHttpOptions = {}): Promise<McpHttpListener> {
     if (this.stopped) throw new Error("Control MCP server is closed");
-    await this.ensureLoaded();
+    await this.ensureLoaded(false, true);
     const path = options.path ?? "/mcp", max = options.maxSessions ?? 64;
     if (!/^\/[a-z0-9_/-]*$/i.test(path) || !Number.isSafeInteger(max) || max < 1 || max > 1024) {
       throw new Error("Invalid Control MCP HTTP listener configuration");
@@ -1419,6 +1434,7 @@ export class EverythingConnectControlMcpServer {
   async close(): Promise<void> {
     this.stopped = true;
     this.registry.off("catalogChanged", this.onCatalogChanged);
+    this.registry.off("observation", this.onCatalogChanged);
     await Promise.allSettled([...this.listeners].map(listener => listener.close()));
     await Promise.allSettled([...this.servers].map(server => server.close()));
     await Promise.allSettled([this.guard.close(), this.dispatcher.close()]);

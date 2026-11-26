@@ -23,6 +23,7 @@ export interface QuarantinedPackage {
   reason: string;
   quarantinedAt: string;
 }
+export interface RegistryObservation { state: "ready" | "unavailable" | "unloaded"; snapshotAt?: string }
 export interface RegistryOptions extends StateOptions {
   validateSnapshot?: (packages: readonly ConnectPackage[]) => void;
 }
@@ -147,7 +148,7 @@ async function acquireCatalogWriter(stateDir: string) {
   } catch (error) { db.close(); throw error; }
 }
 
-export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, invalidateApprovals?: boolean]; catalogChanged: [] }> {
+export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, invalidateApprovals?: boolean]; catalogChanged: []; observation: [RegistryObservation] }> {
   readonly stateDir: string;
   readonly packagesDir: string;
   private packages = new Map<string, ConnectPackage>();
@@ -162,8 +163,14 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
 
   get catalogVersion(): number { return this.version; }
   get needsRefresh(): boolean { return this.failedObservation; }
-  get observation(): { state: "ready" | "unavailable" | "unloaded"; snapshotAt?: string } {
+  get observation(): RegistryObservation {
     return { state: this.failedObservation ? "unavailable" : this.loaded ? "ready" : "unloaded", snapshotAt: this.snapshotAt };
+  }
+
+  private unavailable(): void {
+    if (this.failedObservation) return;
+    this.failedObservation = true;
+    this.emit("observation", this.observation);
   }
 
   constructor(private readonly options: RegistryOptions = {}) {
@@ -318,6 +325,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
   private installSnapshot({ packages: next, quarantined, parsed }: CatalogSnapshot, stamp?: string,
     mutation?: { id: string; invalidateApprovals: boolean }): void {
     const previous = this.loaded ? this.packages : undefined;
+    const recovered = this.failedObservation;
     this.parsedFiles = parsed;
     this.packages = next;
     this.quarantined = quarantined;
@@ -335,6 +343,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
       for (const id of previous.keys()) if (!next.has(id)) changes.push({ action: "removed", packageId: id });
       this.publishChanges(changes, mutation?.invalidateApprovals);
     }
+    if (recovered) this.emit("observation", this.observation);
   }
 
   private async inventory(): Promise<CatalogInventory> {
@@ -367,12 +376,12 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
       } catch (error) {
         this.lastStamp = undefined;
         if (error instanceof CatalogChangedDuringRead || hasCode(error, "ENOENT", "ENOTDIR", "ESTALE")) continue;
-        this.failedObservation = true;
+        this.unavailable();
         if (error instanceof Error && "code" in error) throw new DaemonRequestError(503, "Cannot inspect package registry: " + errorMessage(error));
         throw error;
       }
     }
-    this.failedObservation = true;
+    this.unavailable();
     throw new DaemonRequestError(503, "Package registry changed during refresh; retry the operation");
   }
 

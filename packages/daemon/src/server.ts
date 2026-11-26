@@ -58,6 +58,7 @@ export interface DaemonHealth {
 
 export type DaemonEvent =
   { type: "package:updated"; timestamp: string } & Omit<RegistryChange, "package"> |
+  { type: "registry:observation"; timestamp: string; observation: PackageRegistry["observation"] } |
   { type: "deconstruct:progress"; timestamp: string } & DeconstructProgress |
   { [K in keyof SafetyEvents]: { type: K; timestamp: string } & SafetyEvents[K][0] }[keyof SafetyEvents];
 
@@ -133,13 +134,17 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
   private openapiUrl?: string;
   private readonly onCatalogChanged = () => {
     if (this.stop.signal.aborted || (!this.gateway && !this.openapiGateway)) return;
-    const packages = this.registry.list();
+    const packages = this.registry.needsRefresh ? [] : this.registry.list();
     this.gateway?.updatePackages(packages);
     this.openapiGateway?.updatePackages(packages);
   };
   private readonly onPackageChange = ({ action, packageId }: RegistryChange, invalidateApprovals?: boolean) => {
     this.safetyGuard.invalidateStaleApprovals(packageId, invalidateApprovals === true);
     this.broadcast({ type: "package:updated", timestamp: new Date().toISOString(), action, packageId });
+  };
+  private readonly onObservation = (observation: PackageRegistry["observation"]) => {
+    this.onCatalogChanged();
+    this.broadcast({ type: "registry:observation", timestamp: new Date().toISOString(), observation });
   };
 
   constructor(private readonly options: DaemonOptions = {}) {
@@ -148,6 +153,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
     this.registry = new PackageRegistry({ ...options, validateSnapshot: validateExposures });
     this.safetyGuard = new SafetyGuard({ ...options, auditDbPath: undefined });
     this.registry.on("catalogChanged", this.onCatalogChanged);
+    this.registry.on("observation", this.onObservation);
     this.registry.on("change", this.onPackageChange);
     this.safetyGuard.on("call:started", event => this.broadcast({ type: "call:started", ...event }));
     this.safetyGuard.on("call:finished", event => this.broadcast({ type: "call:finished", ...event }));
@@ -456,7 +462,10 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
   private async open(): Promise<this> {
     this.discovery = await claimDiscovery(this.stateDir);
     this.stopRegistryWatcher = await watchPackageRegistry(this.registry);
-    await this.registry.loadAll();
+    try { await this.registry.loadAll(); }
+    catch (error) {
+      if (!(error instanceof DaemonRequestError && error.status === 503 && this.registry.needsRefresh)) throw error;
+    }
     this.safetyGuard.openAudit(this.options.auditDbPath ?? join(this.stateDir, "audit.sqlite"));
     this.receiptStore.open(join(this.stateDir, "receipts.sqlite"));
     this.studioRoot = await findStudio(this.options);
@@ -531,6 +540,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
     return this.stopped ??= (async () => {
       this.stop.abort(new Error("Daemon is shutting down"));
       this.registry.off("catalogChanged", this.onCatalogChanged);
+      this.registry.off("observation", this.onObservation);
       this.registry.off("change", this.onPackageChange);
       const audit = this.safetyGuard.close();
       clearInterval(this.heartbeat);
