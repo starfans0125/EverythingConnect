@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { promisify } from "node:util";
 import { expect, it, type TestContext } from "vitest";
 import { validateConnectPackage } from "@everything-connect/ir";
 import { PackageRegistry } from "../dist/index.js";
@@ -160,4 +161,61 @@ it("rolls back the entire upgrade if the writer exits while attaching checkpoint
   expect(await cold.findToolkitUpgrade(first)).toBeUndefined();
   const next = await cold.upgradeBatch(first, newKit.packages, newKit.source, { keepPrevious: true, apply: true });
   expect((await cold.rollbackToolkit(next.installationId!)).restoresInstallationId).toBe(first);
+});
+
+it("releases saved definitions independently of catalog health while preserving the installation and its audit receipt", async ctx => {
+  const r = await registry(ctx), first = (await r.registerBatch(oldKit.packages, { source: oldKit.source })).installationId!;
+  const next = (await r.upgradeBatch(first, newKit.packages, newKit.source, { keepPrevious: true, apply: true })).installationId!;
+  const shadow = join(r.packagesDir, "report.json");
+  await writeFile(shadow, JSON.stringify(pkg("report", "external")));
+  await expect(r.loadAll()).rejects.toMatchObject({ status: 503 });
+  const point = await r.getRollbackPoint(next);
+  expect(point).toMatchObject({ previousInstallationId: first, packageCount: 2, retained: true, status: "active" });
+  expect(point.definitionBytes).toBe(oldKit.packages.reduce((sum, item) => sum + Buffer.byteLength(JSON.stringify(item)), 0));
+  const other = new PackageRegistry({ stateDir: r.stateDir });
+  const results = await Promise.all([r.discardRollbackPoint(next), other.discardRollbackPoint(next)]);
+  expect(results.map(item => item.discarded).sort()).toEqual([false, true]);
+  expect(await other.getRollbackPoint(next)).toMatchObject({ retained: false, definitionBytes: 0, status: "active" });
+  expect((await other.findToolkitUpgrade(first))?.rollbackPoint?.previousInstallationId).toBe(first);
+  await unlink(shadow);
+  await expect(r.rollbackToolkit(next)).rejects.toMatchObject({ status: 409 });
+  expect((await r.rollbackToolkit(next, oldKit, { apply: true })).restoresInstallationId).toBe(first);
+});
+
+it("rechecks a saved point under the data reservation before using its previously read bytes", async ctx => {
+  const r = await registry(ctx), first = (await r.registerBatch(oldKit.packages, { source: oldKit.source })).installationId!;
+  const id = (await r.upgradeBatch(first, newKit.packages, newKit.source, { keepPrevious: true, apply: true })).installationId!;
+  const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", `
+    import { DatabaseSync } from 'node:sqlite'; import { basename, join } from 'node:path';
+    import { PackageRegistry } from ${JSON.stringify(new URL("../dist/index.js", import.meta.url).href)};
+    const [stateDir,id]=process.argv.slice(1),r=new PackageRegistry({stateDir}),exec=DatabaseSync.prototype.exec;
+    let released=false;
+    DatabaseSync.prototype.exec=function(sql){
+      if(!released && sql==='BEGIN IMMEDIATE' && basename(this.prepare('PRAGMA database_list').get().file)==='registry-lock.sqlite'){
+        const db=new DatabaseSync(join(stateDir,'packages','.ec-imports.sqlite'));
+        try{released=db.prepare('DELETE FROM toolkit_rollback_points WHERE installation_id=?').run(id).changes===1;}finally{db.close();}
+      }
+      return exec.call(this,sql);
+    };
+    const status=await r.rollbackToolkit(id,undefined,{apply:true}).then(()=>200,e=>e.status);
+    console.log(JSON.stringify({status,released,live:(await r.getToolkitInstallation(id)).status}));
+  `, r.stateDir, id]);
+  expect(JSON.parse(stdout)).toEqual({ status: 412, released: true, live: "active" });
+});
+
+it("cancels a large checkpoint read before all definitions are decoded", async ctx => {
+  const r = await registry(ctx), packages = Array.from({ length: 160 }, (_, i) => pkg("p" + i, "1"));
+  const first = (await r.registerBatch(packages, { source: { rootId: "p0", toolkitRevision: "a".repeat(64) } })).installationId!;
+  const id = (await r.upgradeBatch(first, [pkg("p0", "2")], { rootId: "p0", toolkitRevision: "b".repeat(64) }, { keepPrevious: true, apply: true })).installationId!;
+  const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", `
+    import { StatementSync } from 'node:sqlite'; import { PackageRegistry } from ${JSON.stringify(new URL("../dist/index.js", import.meta.url).href)};
+    const [stateDir,id]=process.argv.slice(1),r=new PackageRegistry({stateDir}),controller=new AbortController(),get=StatementSync.prototype.get;
+    let reads=0;StatementSync.prototype.get=function(...args){if(this.sourceSQL.includes('JOIN toolkit_rollback_blobs') && ++reads===1)setImmediate(()=>controller.abort());
+      return get.apply(this,args);};
+    const error=await r.rollbackToolkit(id,undefined,{apply:true,signal:controller.signal}).then(()=>'',e=>e.name);
+    console.log(JSON.stringify({reads,error,active:(await r.getToolkitInstallation(id)).status}));
+  `, r.stateDir, id]);
+  const evidence = JSON.parse(stdout);
+  expect(evidence).toMatchObject({ error: "AbortError", active: "active" });
+  expect(evidence.reads).toBeGreaterThan(0); expect(evidence.reads).toBeLessThan(packages.length);
 });

@@ -66,22 +66,27 @@ export function checkpointBytes(db: DatabaseSync, id: string, target: Checkpoint
   return row.bytes;
 }
 
-export function retainedDefinitions(db: DatabaseSync, id: string, target: CheckpointTarget): ConnectPackage[] | undefined {
+export async function retainedDefinitions(db: DatabaseSync, id: string, target: CheckpointTarget, signal?: AbortSignal): Promise<ConnectPackage[] | undefined> {
   const expectedBytes = checkpointBytes(db, id, target);
   if (expectedBytes === undefined) return;
   const load = db.prepare(`SELECT CASE WHEN length(CAST(b.definition AS BLOB))<=8388608 THEN b.definition END AS definition
     FROM toolkit_rollback_refs r JOIN toolkit_rollback_blobs b ON b.digest=r.digest WHERE r.installation_id=? AND r.digest=?`);
-  let bytes = 0;
-  const packages = target.members.map(member => {
+  let bytes = 0, lastYield = performance.now();
+  const packages: ConnectPackage[] = [];
+  for (const member of target.members) {
+    if ((packages.length > 0 && packages.length % 64 === 0) || performance.now() - lastYield >= 12) {
+      await yieldToLoop(); lastYield = performance.now();
+    }
+    signal?.throwIfAborted();
     const data = load.get(id, member.digest)?.definition;
     try {
       if (typeof data !== "string" || sha256Hex(data) !== member.digest) throw new Error();
       bytes += Buffer.byteLength(data);
       const pkg = validateConnectPackage(JSON.parse(data));
       if (pkg.id !== member.id) throw new Error();
-      return pkg;
+      packages.push(pkg);
     } catch { throw new DaemonRequestError(503, "Damaged rollback definition: " + member.id); }
-  });
+  }
   if (bytes !== expectedBytes) throw new DaemonRequestError(503, "Rollback point byte count differs from its recorded contents");
   return packages;
 }

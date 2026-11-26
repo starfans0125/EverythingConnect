@@ -52,15 +52,25 @@ export function hasImportSchema(db: DatabaseSync): boolean {
   throw new Error("Unrecognized imported-package database format");
 }
 
-export function readImportStore<T>(path: string, work: (db: DatabaseSync) => T): T {
+function openImportSnapshot(path: string): DatabaseSync {
   const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
   // A surviving rollback journal may require SQLite to recover a departed writer.
   const journal = lstatSync(path + "-journal", { throwIfNoEntry: false });
   const db = new DatabaseSync(path, { readOnly: !journal, timeout: 0 });
   try {
     db.exec("PRAGMA trusted_schema = OFF; BEGIN");
-    return work(db);
-  } finally { db.close(); }
+    return db;
+  } catch (error) { db.close(); throw error; }
+}
+
+export function readImportStore<T>(path: string, work: (db: DatabaseSync) => T): T {
+  const db = openImportSnapshot(path);
+  try { return work(db); } finally { db.close(); }
+}
+
+export async function readImportSnapshot<T>(path: string, work: (db: DatabaseSync) => T | Promise<T>): Promise<T> {
+  const db = openImportSnapshot(path);
+  try { return await work(db); } finally { db.close(); }
 }
 
 const hasRevision = (db: DatabaseSync) => Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'catalog_revision'").get());
