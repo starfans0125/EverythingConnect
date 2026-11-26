@@ -776,10 +776,10 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     return receipt;
   }
 
-  async replayInstallationRepair(id: string, planRevision: string, signal?: AbortSignal) {
+  async replayInstallationRepair(id: string, planRevision: string, signal?: AbortSignal, verifyAbsence = false) {
     if (!installationIdPattern.test(id)) throw new DaemonRequestError(400, "Invalid toolkit installation ID");
     validateRevision(planRevision);
-    return this.readInstallations(undefined, db => replayMembershipRepair(db, id, planRevision, signal), signal);
+    return this.readInstallations(undefined, db => replayMembershipRepair(db, id, planRevision, signal, verifyAbsence), signal);
   }
 
   private async changeInstallation<T extends object>(id: string, apply: boolean, signal: AbortSignal | undefined,

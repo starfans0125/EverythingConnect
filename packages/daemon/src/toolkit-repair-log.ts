@@ -35,11 +35,14 @@ export const repairReference = ({ sequence, planRevision, receiptRevision, compl
   ({ sequence, planRevision, receiptRevision, completedAt });
 
 function repairHead(db: DatabaseSync, id: string) {
-  if (!exists(db, "toolkit_installations")) throw new DaemonRequestError(404, "Unknown toolkit installation: " + id);
+  const hasLog = exists(db, "toolkit_membership_repairs");
   const anchored = !!db.prepare("SELECT 1 FROM pragma_table_info('toolkit_installations') WHERE name='last_membership_repair'").get();
-  const installation = db.prepare(`SELECT root_id,${anchored ? "last_membership_repair" : "NULL"} AS head FROM toolkit_installations WHERE id=?`).get(id);
-  if (!installation) throw new DaemonRequestError(404, "Unknown toolkit installation: " + id);
-  const root = String(installation.root_id), hasLog = exists(db, "toolkit_membership_repairs");
+  const installation = exists(db, "toolkit_installations") && db.prepare(`SELECT root_id,${anchored ? "last_membership_repair" : "NULL"} AS head FROM toolkit_installations WHERE id=?`).get(id);
+  if (!installation) {
+    if (hasLog && db.prepare("SELECT 1 FROM toolkit_membership_repairs WHERE installation_id=? LIMIT 1").get(id)) throw invalid(id);
+    throw new DaemonRequestError(404, "Unknown toolkit installation: " + id);
+  }
+  const root = String(installation.root_id);
   const latest = hasLog ? db.prepare("SELECT " + columns + " FROM toolkit_membership_repairs WHERE installation_id=? ORDER BY sequence DESC LIMIT 1")
     .get(id) as unknown as Header | undefined : undefined;
   if ((latest?.receiptRevision ?? null) !== installation.head || (latest && !validHeader(id, root, latest))) throw invalid(id);
@@ -68,23 +71,28 @@ export function recordSuccessfulRepair(db: DatabaseSync, before: InstallationVer
 }
 
 /** Walk only header hashes down to the requested event. Decode exactly the requested body. */
-export async function readRepairReceipt(db: DatabaseSync, id: string, plan?: string, signal?: AbortSignal): Promise<InstallationRepairReceipt | undefined> {
+export async function readRepairReceipt(db: DatabaseSync, id: string, plan?: string, signal?: AbortSignal,
+  onIndexMiss: "verify-absence" | "continue-with-live-check" = "verify-absence"): Promise<InstallationRepairReceipt | undefined> {
   const { root, latest } = repairHead(db, id);
   if (!latest) return;
   let wanted = latest;
   if (plan !== undefined && plan !== latest.planRevision) {
     const target = db.prepare("SELECT sequence FROM toolkit_membership_repairs WHERE installation_id=? AND plan_revision=?").get(id, plan);
-    if (!target) return;
-    const sequence = Number(target.sequence);
+    if (!target && latest.previousPlan === plan) throw invalid(id);
+    if (!target && (latest.sequence === 1 || onIndexMiss === "continue-with-live-check")) return;
+    // A definitive miss needs an unbroken chain to genesis. A fresh repair instead proceeds to an independent live check.
+    const sequence = target ? Number(target.sequence) : 1;
     if (!Number.isSafeInteger(sequence) || sequence < 1 || sequence >= latest.sequence) throw invalid(id);
     let expectedSequence = latest.sequence - 1, expectedDigest = latest.previousDigest, expectedPlan = latest.previousPlan;
     const rows = db.prepare("SELECT " + columns + " FROM toolkit_membership_repairs WHERE installation_id=? AND sequence>=? AND sequence<? ORDER BY sequence DESC")
       .iterate(id, sequence, latest.sequence) as unknown as Iterable<Header>;
     await scanMembershipRows(rows, row => {
       if (row.sequence !== expectedSequence || row.receiptRevision !== expectedDigest || row.planRevision !== expectedPlan || !validHeader(id, root, row)) throw invalid(id);
+      if (!target && row.planRevision === plan) throw invalid(id);
       wanted = row; expectedSequence--; expectedDigest = row.previousDigest; expectedPlan = row.previousPlan;
     }, signal);
-    if (wanted.sequence !== sequence || wanted.planRevision !== plan) throw invalid(id);
+    if (wanted.sequence !== sequence || (target && wanted.planRevision !== plan)) throw invalid(id);
+    if (!target) return;
   }
   signal?.throwIfAborted();
   const text = db.prepare("SELECT body FROM toolkit_membership_repairs WHERE installation_id=? AND sequence=?").get(id, wanted.sequence)?.body;

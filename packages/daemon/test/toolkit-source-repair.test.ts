@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync, StatementSync } from "node:sqlite";
@@ -7,7 +7,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { exportStandalonePackage, readVerifiedToolkitCatalog } from "@everything-connect/codegen";
 import { validateConnectPackage } from "@everything-connect/ir";
-import { EverythingConnectControlMcpServer, PackageRegistry, type BatchRegistration } from "../dist/index.js";
+import { DaemonClient, EverythingConnectControlMcpServer, EverythingConnectDaemon, PackageRegistry, type BatchRegistration } from "../dist/index.js";
 
 const pkg = (id: string, version = "1") => ({ irVersion: "2.0", id, name: id, version, description: "", sourceType: "custom", sessionStrategy: "stateless",
   exposedProtocols: { cli: true, mcp: false, acp: false }, capabilities: [] });
@@ -237,4 +237,31 @@ it("can cancel while validating the supplied definitions, before reading the res
   await expect(r.verifyToolkitInstallation(id, { original: { ...original, packages: inputs }, repair: true, signal: controller.signal })).rejects.toMatchObject({ name: "AbortError" });
   expect(inspected).toBeGreaterThan(0); expect(inspected).toBeLessThanOrEqual(128);
   expect((await r.verifyToolkitInstallation(id)).observedCount).toBe(group.length);
+});
+
+it("returns the other writer's committed result when the artifact moves after the first HTTP receipt lookup", async ctx => {
+  const { registry: r, open } = await fixture(ctx), dir = join(r.stateDir, "kit");
+  await exportStandalonePackage(validateConnectPackage(pkg("portable")), { outDir: dir, target: "cli" });
+  const snapshot = await readVerifiedToolkitCatalog(dir), original = { source: { rootId: "portable", toolkitRevision: snapshot.toolkitRevision }, packages: snapshot.packages };
+  const id = installation(await r.registerBatch(original.packages, { source: original.source }));
+  loseMembers(open(), id);
+  const daemon = new EverythingConnectDaemon({ stateDir: r.stateDir, port: 0 }), client = new DaemonClient({ stateDir: r.stateDir, fallback: false });
+  try {
+    await daemon.start();
+    const plan = await client.verifyToolkitInstallation({ installationId: id, sourceDir: dir });
+    const lookup = daemon.registry.replayInstallationRepair.bind(daemon.registry);
+    const gate = vi.spyOn(daemon.registry, "replayInstallationRepair").mockImplementationOnce(async (...args) => {
+      const before = await lookup(...args);
+      expect(before).toBeUndefined();
+      await r.verifyToolkitInstallation(id, { original, repair: true, expectedPlanRevision: plan.planRevision });
+      await rename(dir, join(r.stateDir, "relocated"));
+      return before;
+    });
+    try {
+      const outcome = await client.verifyToolkitInstallation({ installationId: id, sourceDir: dir, repair: true, expectedPlanRevision: plan.planRevision });
+      expect(outcome).toMatchObject({ repaired: false, alreadyRepaired: true, repairReceipt: { sequence: 1, planRevision: plan.planRevision } });
+      expect(gate).toHaveBeenCalledTimes(2);
+      expect((await client.getInstallationRepair(id)).sequence).toBe(1);
+    } finally { gate.mockRestore(); }
+  } finally { await client.close(); await daemon.close(); }
 });

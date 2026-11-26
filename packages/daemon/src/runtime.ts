@@ -575,10 +575,22 @@ export async function verifyInstallation(registry: PackageRegistry, value: unkno
     if (committed) return committed;
   }
   const installation = await registry.getToolkitInstallation(installationId, signal);
-  const { integrity, toolkitRevision, packages } = await verifiedSource(resolve(cwd, sourceDir), undefined, signal);
-  if (toolkitRevision !== installation.toolkitRevision) {
-    throw new DaemonRequestError(expectedPlanRevision === undefined ? 409 : 412, "Original toolkit manifest does not match this installation");
+  let snapshot: Awaited<ReturnType<typeof verifiedSource>>;
+  try {
+    snapshot = await verifiedSource(resolve(cwd, sourceDir), undefined, signal);
+    if (snapshot.toolkitRevision !== installation.toolkitRevision) {
+      throw new DaemonRequestError(expectedPlanRevision === undefined ? 409 : 412, "Original toolkit manifest does not match this installation");
+    }
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (repair && expectedPlanRevision) {
+      // Another writer can commit and the source can move between the first receipt lookup and this file read.
+      const committed = await registry.replayInstallationRepair(installationId, expectedPlanRevision, signal, true);
+      if (committed) return committed;
+    }
+    throw error;
   }
+  const { integrity, toolkitRevision, packages } = snapshot;
   return registry.verifyToolkitInstallation(installationId, { ...options, original: { source: { rootId: integrity.packageId, toolkitRevision }, packages } });
 }
 

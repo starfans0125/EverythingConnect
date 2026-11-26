@@ -200,13 +200,25 @@ it("reads only the requested repair body and rejects a broken header link or mis
   await expect(r.getInstallationRepair(id, plans[1])).rejects.toMatchObject({ status: 503 });
   expect(await r.getInstallationRepair(id, plans[0])).toEqual(first);
   expect((await r.getInstallationRepair(id)).sequence).toBe(3);
+  await expect(r.getInstallationRepair(id, "0".repeat(64))).rejects.toMatchObject({ status: 404 });
   db.prepare("DELETE FROM toolkit_membership_repairs WHERE installation_id=? AND sequence=2").run(id);
   await expect(r.getInstallationRepair(id, plans[0])).rejects.toMatchObject({ status: 503 });
+  await expect(r.getInstallationRepair(id, plans[1])).rejects.toMatchObject({ status: 503 });
+  await expect(r.getInstallationRepair(id, "0".repeat(64))).rejects.toMatchObject({ status: 503 });
   db.prepare("UPDATE toolkit_installations SET last_membership_repair=NULL WHERE id=?").run(id);
   await expect(r.getInstallationRepair(id)).rejects.toMatchObject({ status: 503 });
   db.prepare("DELETE FROM toolkit_members WHERE installation_id=? AND package_id='gamma'").run(id);
   await expect(r.verifyToolkitInstallation(id, { repair: true })).rejects.toMatchObject({ status: 503 });
   expect(db.prepare("SELECT count(*) AS n FROM toolkit_members WHERE installation_id=?").get(id)?.n).toBe(2);
+});
+
+it("reports orphaned history as unavailable and still distinguishes a genuinely absent installation", async ctx => {
+  const { registry: r, id, db } = await fixture(ctx);
+  db.prepare("DELETE FROM toolkit_members WHERE installation_id=? AND package_id='alpha'").run(id);
+  const done = await r.verifyToolkitInstallation(id, { repair: true });
+  db.prepare("DELETE FROM toolkit_installations WHERE id=?").run(id);
+  await expect(r.getInstallationRepair(id, done.planRevision)).rejects.toMatchObject({ status: 503 });
+  await expect(r.getInstallationRepair(randomUUID())).rejects.toMatchObject({ status: 404 });
 });
 
 it("recovers the original repair result if the writer dies just after commit", async ctx => {

@@ -151,8 +151,9 @@ export async function repairMembership(db: DatabaseSync, id: string, expected: s
     ...(report.originalToolkit && { originalToolkit: report.originalToolkit }) };
 }
 
-export async function replayMembershipRepair(db: DatabaseSync, id: string, plan: string, signal?: AbortSignal): Promise<InstallationVerification | undefined> {
-  const committed = await readRepairReceipt(db, id, plan, signal);
+export async function replayMembershipRepair(db: DatabaseSync, id: string, plan: string, signal?: AbortSignal,
+  verifyAbsence = false): Promise<InstallationVerification | undefined> {
+  const committed = await readRepairReceipt(db, id, plan, signal, verifyAbsence ? "verify-absence" : "continue-with-live-check");
   if (!committed) return;
   const { report } = await inspectMembership(db, id, signal);
   if (report.status !== "verified") throw new DaemonRequestError(412, "Earlier repair committed; the current membership requires a new preview", id);
