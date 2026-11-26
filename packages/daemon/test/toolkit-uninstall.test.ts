@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { promisify } from "node:util";
 import { expect, it, type TestContext } from "vitest";
 import { PackageRegistry } from "../dist/index.js";
 
@@ -97,6 +98,34 @@ it("refuses incomplete membership and leaves a nonexistent registry untouched", 
   await expect(r.uninstallToolkit(id, { apply: true })).rejects.toMatchObject({ status: 503 });
   expect((await r.loadAll()).map(p => p.id)).toEqual(["leaf", "root"]);
   expect(await r.listToolkitInstallations()).toMatchObject([{ id, status: "active" }]);
+});
+
+it.for(["before", "during"])("retains a newly referenced package after a same-size flat edit %s withdrawal with coarse timestamps", async (when, ctx) => {
+  const r = await registry(ctx);
+  await r.register(pkg("peer"));
+  const id = await install(r, [pkg("mine")]);
+  await r.register(pkg("flow", ["peer"]));
+  const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", `
+    import fs from 'node:fs/promises'; import { readFileSync, writeFileSync } from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module'; import { join } from 'node:path'; import { StatementSync } from 'node:sqlite';
+    const [stateDir,id,when]=process.argv.slice(1), file=join(stateDir,'packages','flow.json'), stat=fs.lstat, open=fs.open;
+    const round=info=>{if(typeof info.ctimeNs==='bigint'){info.ctimeNs=1000000000n;info.mtimeNs=1000000000n;}return info};
+    fs.lstat=async(p,...a)=>{const info=await stat(p,...a);return p===file?round(info):info};
+    fs.open=async(p,...a)=>{const f=await open(p,...a);if(p===file){const check=f.stat.bind(f);f.stat=async(...args)=>round(await check(...args));}return f};
+    syncBuiltinESMExports();const {PackageRegistry}=await import(${JSON.stringify(new URL("../dist/index.js", import.meta.url).href)});
+    const reg=new PackageRegistry({stateDir}), plan=await reg.uninstallToolkit(id);
+    const edit=()=>{const prior=readFileSync(file,'utf8');writeFileSync(file,prior.replace('"packageId":"peer"','"packageId":"mine"'));};
+    if(when==='before') edit();
+    else{
+      const run=StatementSync.prototype.run;StatementSync.prototype.run=function(...a){
+        const value=run.apply(this,a); if(this.sourceSQL==='DELETE FROM packages WHERE id = ?') edit();return value;
+      };
+    }
+    const status=await reg.uninstallToolkit(id,{apply:true,expectedPlanRevision:plan.planRevision}).then(()=>200,e=>e.status);
+    const current=await reg.uninstallToolkit(id);
+    console.log(JSON.stringify({status,removed:current.removed,retained:current.retained,quarantined:reg.quarantinedCount}));
+  `, r.stateDir, id, when]);
+  expect(JSON.parse(stdout)).toEqual({ status: 412, removed: [], retained: [{ id: "mine", reason: "dependency", requiredBy: "flow" }], quarantined: 0 });
 });
 
 it("rolls back the whole removal if its process stops after the first row", async ctx => {

@@ -81,27 +81,31 @@ async function checkStateDirectory(dir: string, optional = false) {
 
 const fileStamp = (info: BigIntStats) => `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
 
-interface CatalogFile { name: string; info: BigIntStats; stamp: string }
+interface CatalogFile { name: string; info: BigIntStats; stamp: string; digest?: string }
 interface CatalogInventory { stamp: string; flatStamp: string; files: CatalogFile[]; importStamp?: string; importRevision?: string }
-type ParsedFile = { stamp: string; imported?: true } & ({ pkg: ConnectPackage } | { reason: string });
+type ParsedFile = { stamp: string; digest?: string; imported?: true } & ({ pkg: ConnectPackage } | { reason: string });
 interface CatalogSnapshot { parsed: Map<string, ParsedFile>; packages: Map<string, ConnectPackage>; quarantined: Map<string, QuarantinedPackage> }
 class CatalogChangedDuringRead extends Error {}
 
-async function readPackageText(path: string, entry: CatalogFile): Promise<string> {
+const readablePackage = (info: BigIntStats) => info.isFile() && info.size <= 8n * 1024n * 1024n;
+
+async function readPackageBytes(path: string, entry: CatalogFile, signal?: AbortSignal): Promise<Buffer> {
   try {
     const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       if (fileStamp(await file.stat({ bigint: true })) !== entry.stamp) throw new CatalogChangedDuringRead();
       const bytes = Buffer.allocUnsafe(Number(entry.info.size));
       for (let offset = 0; offset < bytes.length;) {
-        const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
+        signal?.throwIfAborted();
+        const { bytesRead } = await file.read(bytes, offset, Math.min(bytes.length - offset, 256 * 1024), offset);
         if (!bytesRead) throw new CatalogChangedDuringRead();
         offset += bytesRead;
       }
       if (fileStamp(await file.stat({ bigint: true })) !== entry.stamp) throw new CatalogChangedDuringRead();
-      return bytes.toString("utf8");
+      return bytes;
     } finally { await file.close(); }
   } catch (error) {
+    signal?.throwIfAborted();
     if (error instanceof CatalogChangedDuringRead || hasCode(error, "ENOENT", "ENOTDIR", "ELOOP", "ESTALE")) throw new CatalogChangedDuringRead();
     throw new DaemonRequestError(503, "Cannot read registered file " + entry.name + ": " + errorMessage(error));
   }
@@ -246,7 +250,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     return signal ? untilAborted(previous, signal).then(() => operation) : operation;
   }
 
-  private mutate<T>(work: () => Promise<T>, target?: { filename: string; missing?: () => T }, signal?: AbortSignal): Promise<T> {
+  private mutate<T>(work: () => Promise<T>, target?: { filename: string; missing?: () => T }, signal?: AbortSignal, verifyFlatContent = false): Promise<T> {
     this.pendingRead = undefined; // A read requested after this writer must wait for its result.
     return this.serialize(async () => {
       if (target?.missing) {
@@ -263,7 +267,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
       const writer = await acquireCatalogWriter(this.stateDir, signal);
       try {
         signal?.throwIfAborted();
-        await this.read(false, target?.filename, signal);
+        await this.read(false, target?.filename, signal, verifyFlatContent);
         return await work();
       } finally { writer.close(); }
     }, signal);
@@ -331,15 +335,17 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     return accepted;
   }
 
-  private async decode(entry: CatalogFile): Promise<ParsedFile> {
+  private async decode(entry: CatalogFile, signal?: AbortSignal): Promise<ParsedFile> {
     const stamp = entry.stamp;
-    if (!entry.info.isFile() || entry.info.size > 8n * 1024n * 1024n) return { stamp, reason: "Expected a regular package file of at most 8 MiB" };
-    const data = await readPackageText(join(this.packagesDir, entry.name), entry);
+    if (!readablePackage(entry.info)) return { stamp, reason: "Expected a regular package file of at most 8 MiB" };
+    const data = await readPackageBytes(join(this.packagesDir, entry.name), entry, signal);
+    const digest = sha256Hex(data);
+    if (entry.digest !== undefined && entry.digest !== digest) throw new CatalogChangedDuringRead();
     try {
-      const pkg = checkPackage(JSON.parse(data));
+      const pkg = checkPackage(JSON.parse(data.toString("utf8")));
       if (entry.name !== pkg.id + ".json") throw new Error("Filename does not match the package ID");
-      return { stamp, pkg };
-    } catch (error) { return { stamp, reason: errorMessage(error) }; }
+      return { stamp, digest, pkg };
+    } catch (error) { return { stamp, digest, reason: errorMessage(error) }; }
   }
 
   private admitFiles(parsed: Map<string, ParsedFile>): CatalogSnapshot {
@@ -358,11 +364,11 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     return { packages: next, quarantined: nextQuarantined, parsed };
   }
 
-  private async readCandidate(inventory: CatalogInventory, force: boolean, verifyFile?: string): Promise<CatalogSnapshot> {
+  private async readCandidate(inventory: CatalogInventory, force: boolean, verifyFile?: string, signal?: AbortSignal): Promise<CatalogSnapshot> {
     const parsed = new Map<string, ParsedFile>();
     for (const entry of inventory.files) {
       const cached = !force && entry.name !== verifyFile ? this.parsedFiles.get(entry.name) : undefined;
-      parsed.set(entry.name, cached?.stamp === entry.stamp ? cached : await this.decode(entry));
+      parsed.set(entry.name, cached?.stamp === entry.stamp && (!entry.digest || entry.digest === cached.digest) ? cached : await this.decode(entry, signal));
     }
     if (!inventory.importStamp) return this.admitFiles(parsed);
     const flatNames = new Set([...parsed.keys()].map(name => name.toLowerCase()));
@@ -442,7 +448,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     if (recovered) this.emit("observation", this.observation);
   }
 
-  private async inventory(flatOnly = false, signal?: AbortSignal): Promise<CatalogInventory> {
+  private async inventory(flatOnly = false, signal?: AbortSignal, verifyFlatContent = false): Promise<CatalogInventory> {
     await checkStateDirectory(this.stateDir, true);
     const dir = await checkStateDirectory(this.packagesDir, true);
     if (!dir) return { stamp: "missing", flatStamp: "missing", files: [] };
@@ -466,23 +472,31 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     const files: CatalogFile[] = [];
     const parts = [`${dir.dev}:${dir.ino}:${dir.birthtimeNs}`];
     for (let i = 0; i < names.length; i += 32) {
-      const batch = await Promise.all(names.slice(i, i + 32).map(async name => {
+      const batch: CatalogFile[] = await Promise.all(names.slice(i, i + 32).map(async name => {
         const info = await lstat(join(this.packagesDir, name), { bigint: true });
         return { name, info, stamp: fileStamp(info) };
       }));
-      for (const entry of batch) { files.push(entry); parts.push(entry.name, entry.stamp); }
+      for (const entry of batch) {
+        files.push(entry); parts.push(entry.name, entry.stamp);
+        // A coarse change time can hide a same-size rewrite. Withdrawals always bind the surviving flat files by content.
+        if (readablePackage(entry.info) && (verifyFlatContent || entry.info.ctimeNs % 1_000_000n === 0n)) {
+          signal?.throwIfAborted();
+          entry.digest = sha256Hex(await readPackageBytes(join(this.packagesDir, entry.name), entry, signal));
+          parts.push(entry.digest);
+        }
+      }
     }
     const flatStamp = parts.join("\0");
     return { stamp: importStamp ? flatStamp + "\0imports\0" + importStamp : flatStamp, flatStamp, files, importStamp, importRevision };
   }
 
-  private async read(force: boolean, verifyFile?: string, signal?: AbortSignal): Promise<void> {
+  private async read(force: boolean, verifyFile?: string, signal?: AbortSignal, verifyFlatContent = false): Promise<void> {
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        const before = await this.inventory(false, signal);
+        const before = await this.inventory(false, signal, verifyFlatContent);
         if (!force && this.loaded && before.stamp === this.lastStamp && !verifyFile) return;
-        const next = await retryRegistryBusy(() => this.readCandidate(before, force || this.failedObservation, verifyFile), signal);
-        if ((await this.inventory(false, signal)).stamp !== before.stamp) throw new CatalogChangedDuringRead();
+        const next = await retryRegistryBusy(() => this.readCandidate(before, force || this.failedObservation, verifyFile, signal), signal);
+        if ((await this.inventory(false, signal, verifyFlatContent)).stamp !== before.stamp) throw new CatalogChangedDuringRead();
         this.installSnapshot(next, before);
         return;
       } catch (error) {
@@ -622,17 +636,21 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     }, { filename: pkg.id + ".json" });
   }
 
-  private async guardedImportTransaction(signal?: AbortSignal): Promise<ImportTransactionOptions> {
+  private async guardedImportTransaction(signal?: AbortSignal, verifyFlatContent = false): Promise<ImportTransactionOptions> {
     await ensureStateDirectory(this.packagesDir);
     const changed = () => new DaemonRequestError(412, "Package files changed during the operation; retry from the current catalog");
     let expected = this.lastFlatStamp;
     if (expected === "missing") {
-      const created = await this.inventory(false, signal);
+      const created = await this.inventory(false, signal, verifyFlatContent);
       if (created.files.length || created.importStamp) throw changed();
       expected = created.flatStamp;
     }
     return { expectedRevision: this.observedImportRevision, signal, beforeCommit: async () => {
-      if ((await this.inventory(true, signal)).flatStamp !== expected) throw changed();
+      try { if ((await this.inventory(true, signal, verifyFlatContent)).flatStamp !== expected) throw changed(); }
+      catch (error) {
+        if (error instanceof CatalogChangedDuringRead || hasCode(error, "ENOENT", "ENOTDIR", "ESTALE")) throw changed();
+        throw error;
+      }
     } };
   }
 
@@ -674,7 +692,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
       return { result, next };
     };
     if (!apply) return this.serialize(async () => {
-      await this.read(false, undefined, signal);
+      await this.read(false, undefined, signal, true);
       const result = await this.readInstallations(undefined, db => {
         if (transactionRevision(db) !== this.observedImportRevision) throw new DaemonRequestError(412, "Toolkit installations changed during preview");
         return plan(db).result;
@@ -684,7 +702,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     }, signal);
     if (!await this.readInstallations(false, db => hasInstallation(db, id), signal)) throw unknown();
     return this.mutate(async () => {
-      const options = await this.guardedImportTransaction(signal);
+      const options = await this.guardedImportTransaction(signal, true);
       const { result, next } = await writeImportTransaction(join(this.packagesDir, importStoreName), options, async db => {
         const outcome = plan(db);
         if (!outcome.result.alreadyRemoved) {
@@ -695,7 +713,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
       });
       if (next) this.installSnapshot(next);
       return result;
-    }, undefined, signal);
+    }, undefined, signal, true);
   }
 
   async registerBatch(values: readonly unknown[], { preview, expectedCatalogRevision, signal, source }: BatchRegisterOptions = {}): Promise<BatchRegistration> {
