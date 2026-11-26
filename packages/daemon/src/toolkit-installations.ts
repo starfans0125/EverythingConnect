@@ -89,7 +89,8 @@ function ensureInstallationIndexes(db: DatabaseSync): void {
   db.exec(`CREATE INDEX IF NOT EXISTS toolkit_history_page ON toolkit_installations(installed_at DESC,id DESC);
     CREATE INDEX IF NOT EXISTS toolkit_active_page ON toolkit_installations(installed_at DESC,id DESC) WHERE status='active';
     CREATE INDEX IF NOT EXISTS toolkit_active_ids ON toolkit_installations(id) WHERE status='active';
-    CREATE INDEX IF NOT EXISTS toolkit_receipt_member_order ON toolkit_members(installation_id,package_id COLLATE BINARY)`);
+    CREATE INDEX IF NOT EXISTS toolkit_receipt_member_order ON toolkit_members(installation_id,package_id COLLATE BINARY);
+    CREATE INDEX IF NOT EXISTS toolkit_historical_origins ON toolkit_members(package_id,digest,installation_id) WHERE origin_id=installation_id`);
 }
 
 function ensureInstallations(db: DatabaseSync): void {

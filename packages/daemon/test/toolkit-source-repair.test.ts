@@ -92,6 +92,60 @@ it("uses a committed upgrade's added and updated allocation even after live defi
   expect((await r.loadAll()).map(p => [p.id, p.version])).toEqual([["app", "user"]]);
 });
 
+it("recovers the unique archived origin of a reused package without reclaiming its edited live generation", async ctx => {
+  const { registry: r, open } = await fixture(ctx), shared = pkg("shared");
+  const owner = installation(await r.registerBatch([shared], { source: { rootId: "shared", toolkitRevision: "3".repeat(64) } }));
+  const original = kit("root", "4", [pkg("root"), shared]);
+  const id = installation(await r.registerBatch(original.packages, { source: original.source })), db = open(), expected = members(db, id);
+  await r.uninstallToolkit(owner, { apply: true });
+  await r.update("shared", pkg("shared", "user"));
+  loseMembers(db, id);
+  expect((await r.verifyToolkitInstallation(id, { original, repair: true })).repaired).toBe(true);
+  expect(members(db, id)).toEqual(expected);
+  expect((await r.uninstallToolkit(id)).retained).toEqual([{ id: "shared", reason: "changed" }]);
+  expect((await r.loadAll()).find(p => p.id === "shared")?.version).toBe("user");
+});
+
+it("uses the direct predecessor to disambiguate identical historical definitions and refuses an unlinked choice", async ctx => {
+  const { registry: r, open } = await fixture(ctx), shared = pkg("shared");
+  const owner = async (letter: string) => installation(await r.registerBatch([shared], { source: { rootId: "shared", toolkitRevision: letter.repeat(64) } }));
+  const oldest = await owner("1");
+  await r.uninstallToolkit(oldest, { apply: true });
+  const later = await owner("2");
+  const v1 = kit("root", "3", [pkg("root"), shared]), v2 = kit("root", "4", [pkg("root", "2"), shared]);
+  const first = installation(await r.registerBatch(v1.packages, { source: v1.source }));
+  const current = installation(await r.upgradeBatch(first, v2.packages, v2.source, { apply: true })), db = open();
+  const other = kit("unlinked", "5", [pkg("unlinked"), shared]);
+  const unlinked = installation(await r.registerBatch(other.packages, { source: other.source }));
+  await r.uninstallToolkit(later, { apply: true }); await r.update("shared", pkg("shared", "later edit"));
+  for (const id of [current, unlinked]) {
+    db.prepare("DELETE FROM toolkit_members WHERE installation_id=? AND package_id='shared'").run(id);
+    db.prepare("DELETE FROM toolkit_member_edits WHERE installation_id=?").run(id);
+  }
+  const plan = await r.verifyToolkitInstallation(current, { original: v2 });
+  expect(plan).toMatchObject({ status: "repairable", changes: [{ packageId: "shared", action: "restore" }] });
+  await r.verifyToolkitInstallation(current, { original: v2, repair: true, expectedPlanRevision: plan.planRevision });
+  expect(members(db, current).find(m => m.package_id === "shared")?.origin_id).toBe(later);
+  expect((await r.verifyToolkitInstallation(unlinked, { original: other })).status).toBe("unrecoverable");
+  await expect(r.verifyToolkitInstallation(unlinked, { original: other, repair: true })).rejects.toMatchObject({ status: 409 });
+  expect(members(db, unlinked).some(m => m.package_id === "shared")).toBe(false);
+});
+
+it("uses the exact remaining addition count even when a missing member's live ID has since been reinstalled", async ctx => {
+  const { registry: r, open } = await fixture(ctx), local = pkg("local"), replaced = pkg("replaced");
+  await r.register(local);
+  const original = kit("root", "6", [pkg("root"), local, replaced]);
+  const id = installation(await r.registerBatch(original.packages, { source: original.source })), db = open(), expected = members(db, id);
+  await r.remove("replaced");
+  const newer = installation(await r.registerBatch([replaced], { source: { rootId: replaced.id, toolkitRevision: "7".repeat(64) } }));
+  db.prepare("DELETE FROM toolkit_members WHERE installation_id=? AND package_id='replaced'").run(id);
+  db.prepare("DELETE FROM toolkit_member_edits WHERE installation_id=?").run(id);
+  expect((await r.verifyToolkitInstallation(id, { original, repair: true })).repaired).toBe(true);
+  expect(members(db, id)).toEqual(expected);
+  expect((await r.getToolkitInstallation(newer)).status).toBe("active");
+  expect((await r.uninstallToolkit(id)).retained).toContainEqual({ id: "replaced", reason: "changed" });
+});
+
 it("leaves an unknown historical owner unassigned and limits legacy verification to its recorded evidence", async ctx => {
   const { registry: r, open } = await fixture(ctx), shared = pkg("shared");
   const seed = kit("shared", "a", [shared]), peer = installation(await r.registerBatch(seed.packages, { source: seed.source }));

@@ -22,7 +22,23 @@ function upgradeAllocations(db: DatabaseSync, id: string) {
   if (!links.length) return;
   const receipt = links.length === 1 && storedUpgrade(db, String(links[0].previous_id));
   if (!receipt || receipt.installationId !== id) throw new DaemonRequestError(503, "Cannot verify the upgrade that created installation " + id);
-  return { added: new Set(receipt.added), updated: new Set(receipt.updated.map(p => p.id)) };
+  return { previousId: receipt.fromInstallationId, added: new Set(receipt.added), updated: new Set(receipt.updated.map(p => p.id)) };
+}
+
+interface UnknownAddition { index: number; originKnown: boolean }
+function allocateRemainder(rows: RecordedMember[], unknown: UnknownAddition[], remaining: number, installationId: string): boolean {
+  if (remaining < 0 || remaining > unknown.length) return false;
+  if (remaining > 0 && remaining < unknown.length) {
+    const undecided: UnknownAddition[] = [];
+    for (const item of unknown) {
+      if (!item.originKnown) undecided.push(item);
+      else if (rows[item.index].origin === installationId) { rows[item.index].added = 1; remaining--; }
+    }
+    unknown = undecided;
+  }
+  if (remaining !== 0 && remaining !== unknown.length) return false;
+  if (remaining) for (const item of unknown) { rows[item.index].added = 1; rows[item.index].origin = installationId; }
+  return true;
 }
 
 /** The artifact establishes the definitions. Local hints are usable only if the complete original ownership digest matches. */
@@ -41,7 +57,10 @@ export async function sourceCorrections(db: DatabaseSync, id: string, header: Me
   const upgrade = allAdded ? undefined : upgradeAllocations(db, id);
   const live = db.prepare(`SELECT o.installation_id AS origin FROM packages p LEFT JOIN toolkit_origins o ON o.package_id=p.id
     WHERE p.id=? AND p.digest=?`);
-  const liveHints = new Map<string, string | null | undefined>();
+  const predecessorMember = upgrade && db.prepare("SELECT origin_id AS origin FROM toolkit_members WHERE installation_id=? AND package_id=? AND digest=?");
+  const origins = db.prepare(`SELECT m.installation_id AS origin FROM toolkit_members m JOIN toolkit_installations i ON i.id=m.installation_id
+    WHERE m.package_id=? AND m.digest=? AND m.origin_id=m.installation_id AND m.installation_id<>? ORDER BY m.installation_id LIMIT 2`);
+  const liveHints = new Map<string, string | null | undefined>(), historyHints = new Map<string, string | null | undefined>();
   function liveOrigin(name: string, digest: string) {
     if (!liveHints.has(name)) {
       const origin = live.get(name, digest)?.origin;
@@ -49,32 +68,43 @@ export async function sourceCorrections(db: DatabaseSync, id: string, header: Me
     }
     return liveHints.get(name);
   }
+  function historicalOrigin(name: string, digest: string) {
+    if (!historyHints.has(name)) {
+      let found = upgrade && predecessorMember?.get(upgrade.previousId, name, digest)?.origin;
+      if (found === undefined) {
+        const matches = origins.all(name, digest, id);
+        if (matches.length === 1) found = matches[0].origin;
+      }
+      historyHints.set(name, found === null || (typeof found === "string" && installationIdPattern.test(found)) ? found : undefined);
+    }
+    return historyHints.get(name);
+  }
   const recordedIds = new Set(source.members.map(member => member.id.toLowerCase()));
-  // Prefer the observed allocation, then try one independent reconstruction using the matching live generations.
-  // Never enumerate ownership combinations. An ambiguous remainder or a digest mismatch leaves the receipt untouched.
-  for (const useRecorded of allAdded ? [true] : [true, false]) {
-    const candidate: RecordedMember[] = [], unknown: number[] = [];
+  // Try a bounded set of evidence orderings. Ambiguous historical owners never become candidates by enumeration.
+  for (const mode of allAdded ? ["recorded"] : ["recorded", "live", "historical"]) {
+    const candidate: RecordedMember[] = [], unknown: UnknownAddition[] = [];
     let additions = 0;
     await scanMembershipRows(source.members, member => {
       const key = member.id.toLowerCase(), prior = before.get(key), current = actual.get(key);
-      const hint = useRecorded ? (prior && prior.digest === member.digest && validAllocation(prior, id) ? prior :
-        current && validAllocation(current, id) ? current : undefined) : undefined;
+      const hint = prior && prior.digest === member.digest && validAllocation(prior, id) ? prior :
+        current && validAllocation(current, id) ? current : undefined;
       let added: number | undefined, origin: string | null | undefined;
       if (allAdded || upgrade?.added.has(member.id)) { added = 1; origin = id; }
       else if (upgrade?.updated.has(member.id)) { added = 0; origin = id; }
       else {
-        origin = hint ? hint.origin : liveOrigin(member.id, member.digest);
+        if (mode === "recorded" && hint) origin = hint.origin;
+        if (origin === undefined && mode === "historical") origin = historicalOrigin(member.id, member.digest);
+        if (origin === undefined) origin = liveOrigin(member.id, member.digest);
+        if (origin === undefined && mode !== "live") origin = historicalOrigin(member.id, member.digest);
+        if (origin === undefined && mode === "historical" && hint) origin = hint.origin;
         if (upgrade || header.addedCount === 0) added = 0;
-        else if (hint) added = hint.added;
-        else if (origin !== undefined) added = Number(origin === id);
+        else if (mode === "recorded" && hint) added = hint.added;
       }
-      if (added === undefined) unknown.push(candidate.length);
+      if (added === undefined) unknown.push({ index: candidate.length, originKnown: origin !== undefined });
       additions += added ?? 0;
       candidate.push({ ...member, added: added ?? 0, origin: added === 1 ? id : origin ?? null });
     }, signal);
-    const remainder = header.addedCount - additions;
-    if (remainder !== 0 && remainder !== unknown.length) continue;
-    if (remainder) for (const index of unknown) { candidate[index].added = 1; candidate[index].origin = id; }
+    if (!allocateRemainder(candidate, unknown, header.addedCount - additions, id)) continue;
     const check = membershipCheck(id, header), edits: MemberEdit[] = [];
     await scanMembershipRows(candidate, member => {
       check.add(member);

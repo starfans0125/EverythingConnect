@@ -140,6 +140,8 @@ HTTP 的 `POST /api/toolkits/import` 和 Control MCP 的 `ec_import_toolkit` 接
 
 若本地成员行和修改前的记录同时缺失，可运行 `ec verify-installation <安装编号> --source ./原版工具包 --json`。清单版本、主包和整组定义均须与原安装匹配。只有整组归属也能通过原回执摘要时，才会生成额外的修复项。确认时沿用同一目录并加 `--repair --if-plan <planRevision>`。新生成的同名工具包会按其自己的清单版本处理，旧格式回执缺少原始归属证据时会保留现场。
 
+连接后来被编辑或同名重建时，还可核对直接上一版的复用记录、原回执的新增数量，以及该定义唯一的历史引入记录。若有多份同内容的历史安装且无法区分其归属，校验会说明证据不足。
+
 HTTP 入口为 `POST /api/toolkits/verify-installation`，Control MCP 对应 `ec_verify_toolkit_installation`。二者接受 `installationId`、可选的原版目录 `sourceDir`、`repair` 和 `expectedPlanRevision`。只读模式可取得检查结果和修复预览。
 
 Studio 的「工具包安装记录」可直接「校验成员记录」。如果另一份安装的回执阻碍操作，选择「检查受影响的回执」会打开对应安装。本地证据不足时可填写「原版工具包目录」并校验。核对差异后点击「按预览修复回执」，再返回原操作重新预览。
