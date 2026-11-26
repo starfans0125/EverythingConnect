@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
-import { abortKind, deadline, DriverSessionCapacityError, DriverSessionManager, interruptWith, untilAborted, type DriverErrorKind, type DriverExecutionContext, type DriverExecutionResult, type DriverJobReference, type DriverOutcome } from "./core.js";
+import { abortKind, deadline, DriverAdmissionError, DriverSessionCapacityError, DriverSessionManager, interruptWith, untilAborted, type DriverErrorKind, type DriverExecutionContext, type DriverExecutionResult, type DriverJobReference, type DriverOutcome } from "./core.js";
 import { ExecDriver, OsAutomationDriver, ScriptHookDriver, L4HookDriver, L4PluginRegistry } from "./local.js";
 import { CdpDriver, HttpWsDriver } from "./network.js";
 import { AcpClientDriver, McpClientDriver } from "./protocol-clients.js";
@@ -310,27 +310,35 @@ export class DriverDispatcher {
 
       const runLeaf = async (queued = false): Promise<DriverOutcome> => {
         context.signal?.throwIfAborted();
-        if (context.beforeDriverStart) {
-          const signal = context.signal ?? deadline(context);
-          try {
-            const authorized = context.beforeDriverStart({ packageId: pkg.id, capabilityId: cap.id, safetyLevel: cap.safetyLevel, queued, signal });
-            if (authorized) await untilAborted(authorized, signal);
-          } catch (error) {
-            if (signal.aborted) throw error;
-            return { ok: false, output: null, errorKind: "admission_rejected", error: errorMessage(error) };
-          }
-          signal.throwIfAborted();
+        let sessionContext = context;
+        const beforeStart = context.beforeDriverStart;
+        if (beforeStart) {
+          const admit = async (sessionStage: "connect" | "request" | undefined, waited: boolean, signal: AbortSignal) => {
+            signal.throwIfAborted();
+            try {
+              const check = beforeStart({ packageId: pkg.id, capabilityId: cap.id, safetyLevel: cap.safetyLevel,
+                queued: queued || waited, sessionStage, signal });
+              if (check) await untilAborted(check, signal);
+            } catch (error) {
+              signal.throwIfAborted();
+              throw new DriverAdmissionError(errorMessage(error));
+            }
+            signal.throwIfAborted();
+          };
+          if (!context.dryRun && ["ws", "cdp", "mcp-client", "acp-client"].includes(binding.type)) {
+            sessionContext = { ...context, sessionAdmission: admit };
+          } else await admit(undefined, false, context.signal ?? deadline(context));
         }
         switch (binding.type) {
           case "exec": return this.exec.execute(binding, input, context, cap.inputSchema);
           case "http": return this.net.execute(binding, input, context, cap.inputSchema,
             handle => context.onJobAccepted?.({ packageId: pkg.id, capabilityId: cap.id, steps: jobSteps, handle }));
-          case "ws": return this.net.execute(binding, input, context, cap.inputSchema);
-          case "cdp": return this.cdp.execute(binding, input, context);
+          case "ws": return this.net.execute(binding, input, sessionContext, cap.inputSchema);
+          case "cdp": return this.cdp.execute(binding, input, sessionContext);
           case "applescript":
           case "os-ax": return this.os.execute(binding, input, context, cap.inputSchema);
-          case "mcp-client": return this.mcp.execute(binding, input, context);
-          case "acp-client": return this.acp.execute(binding, input, context);
+          case "mcp-client": return this.mcp.execute(binding, input, sessionContext);
+          case "acp-client": return this.acp.execute(binding, input, sessionContext);
           case "jsonl": return this.jsonl.execute(binding, input, context);
           case "pty": return this.pty.execute(binding, input, context);
           case "script": return this.script.execute(binding, input, context);
@@ -360,6 +368,7 @@ export class DriverDispatcher {
       if (cacheKey) this.storeCachedOutcome(generation, cacheKey, ttlMs, enriched);
       return enriched;
     } catch (error) {
+      if (error instanceof DriverAdmissionError) return { ok: false, output: null, errorKind: "admission_rejected", error: error.message };
       if (unresolved.length && binding.type !== "pipeline" && !context.signal?.aborted) {
         return { ok: true, output: { driver: binding.type, deferred: true, unresolved, message: errorMessage(error) } };
       }

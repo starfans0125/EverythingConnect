@@ -8,6 +8,8 @@ export interface DriverJobReference {
   handle: string | number;
 }
 
+type SessionAdmissionStage = "connect" | "request";
+
 export interface DriverExecutionContext {
   dryRun?: boolean;
   cwd?: string;
@@ -19,8 +21,11 @@ export interface DriverExecutionContext {
   resolvePackage?: (packageId: string) => ConnectPackage | undefined;
   bypassCache?: boolean;
   onJobAccepted?: (job: DriverJobReference) => void;
-  /** Final check after queue admission and before entering a leaf driver. */
-  beforeDriverStart?: (entry: { packageId: string; capabilityId: string; safetyLevel: SafetyLevel; queued: boolean; signal: AbortSignal }) => void | Promise<void>;
+  /** Session transports also check before setup and immediately before sending each request. */
+  beforeDriverStart?: (entry: { packageId: string; capabilityId: string; safetyLevel: SafetyLevel; queued: boolean;
+    sessionStage?: SessionAdmissionStage; signal: AbortSignal }) => void | Promise<void>;
+  /** @internal Per-leaf admission after session queueing, discovery or connection setup. */
+  sessionAdmission?: (stage: SessionAdmissionStage, queued: boolean, signal: AbortSignal) => Promise<void>;
 }
 
 export type DriverErrorKind =
@@ -255,13 +260,15 @@ interface SessionSlot {
 }
 
 export class DriverSessionCapacityError extends Error {}
+export class DriverAdmissionError extends Error {}
 
 function closeSession(session: DriverSession): Promise<void> {
   return Promise.resolve().then(() => session.close());
 }
 
 async function runSession<T extends DriverSession, R>(owner: { session?: DriverSession },
-  open: (signal: AbortSignal) => Promise<T>, task: (session: T, signal: AbortSignal) => Promise<R>, signal: AbortSignal): Promise<R> {
+  open: (signal: AbortSignal) => Promise<T>, task: (session: T, signal: AbortSignal, queued: boolean) => Promise<R>,
+  signal: AbortSignal, queued: boolean): Promise<R> {
   signal.throwIfAborted();
   if (!owner.session) {
     await untilAborted(open(signal).then(session => {
@@ -272,7 +279,7 @@ async function runSession<T extends DriverSession, R>(owner: { session?: DriverS
   signal.throwIfAborted();
   const session = owner.session as T | undefined;
   if (!session?.isAlive()) throw new Error("Driver session closed before sending the request");
-  return untilAborted(task(session, signal), signal);
+  return untilAborted(task(session, signal, queued), signal);
 }
 
 export class DriverSessionManager {
@@ -285,7 +292,7 @@ export class DriverSessionManager {
   }
 
   async use<T extends DriverSession, R>(key: string, open: (signal: AbortSignal) => Promise<T>,
-    task: (session: T, signal: AbortSignal) => Promise<R>, signal: AbortSignal): Promise<R> {
+    task: (session: T, signal: AbortSignal, queued: boolean) => Promise<R>, signal: AbortSignal): Promise<R> {
     signal.throwIfAborted();
     if (this.closed) throw new Error("Driver session manager is closed");
     let slot = this.entries.get(key);
@@ -301,7 +308,8 @@ export class DriverSessionManager {
     }
     const active = slot;
     const callSignal = interruptWith(signal, active.stop.signal);
-    if (active.busy) await this.waitForTurn(active, callSignal);
+    const queued = active.busy;
+    if (queued) await this.waitForTurn(active, callSignal);
     active.busy = true;
     let entered = false;
     try {
@@ -311,14 +319,17 @@ export class DriverSessionManager {
         this.dispose(active.session);
         active.session = undefined;
       }
-      return await runSession(active, open, task, callSignal);
+      return await runSession(active, open, task, callSignal, queued);
     } catch (error) {
-      if (entered) this.invalidate(key, active);
+      if (entered && !(error instanceof DriverAdmissionError)) this.invalidate(key, active);
       throw error;
     } finally {
       const next = active.waiting.values().next().value;
       if (next) next();
-      else active.busy = false;
+      else {
+        active.busy = false;
+        if (!active.session) this.invalidate(key, active);
+      }
     }
   }
 
@@ -363,9 +374,20 @@ export async function withSession<T extends DriverSession, R>(
   ctx: DriverExecutionContext, key: string, open: (signal: AbortSignal) => Promise<T>,
   task: (session: T, signal: AbortSignal) => Promise<R>, signal: AbortSignal,
 ): Promise<R> {
-  if (ctx.sessionPool) return ctx.sessionPool.use(key, open, task, signal);
+  const admit = ctx.sessionAdmission;
+  const connect = !admit ? open : async (current: AbortSignal) => {
+    await admit("connect", false, current);
+    current.throwIfAborted();
+    return open(current);
+  };
+  const request = !admit ? task : async (session: T, current: AbortSignal, queued: boolean) => {
+    await admit("request", queued, current);
+    current.throwIfAborted();
+    return task(session, current);
+  };
+  if (ctx.sessionPool) return ctx.sessionPool.use(key, connect, request, signal);
   const owner: { session?: DriverSession } = {};
-  try { return await runSession(owner, open, task, signal); }
+  try { return await runSession(owner, connect, request, signal, false); }
   finally { if (owner.session) await untilAborted(closeSession(owner.session), signal); }
 }
 

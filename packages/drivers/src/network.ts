@@ -411,6 +411,10 @@ export class CdpDriver {
       ...(binding.targetUrlPattern ? { targetUrlPattern: binding.targetUrlPattern } : {}),
       ...(binding.targetTitlePattern ? { targetTitlePattern: binding.targetTitlePattern } : {}) } };
     const signal = deadline(ctx);
+    if (ctx.sessionAdmission) {
+      await ctx.sessionAdmission("connect", false, signal);
+      signal.throwIfAborted();
+    }
     let pages = (await discoverCdpTargets(port, signal)).filter(t => t.type === "page" || t.type === "webview");
     if (binding.targetUrlPattern) {
       const needle = binding.targetUrlPattern.toLowerCase();
