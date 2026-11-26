@@ -163,7 +163,7 @@ OpenAPI 监听地址和规范 URL 由启动命令输出；`GET /openapi.json` �
 
 ## 能力编排、漂移检查与工作区配置
 
-- `pipeline` 绑定按声明顺序执行 1–16 步。每步可用 `when` 判断输入或已完成步骤的输出，例如 `{"path":"steps.lookup.output.count","gt":0}`；不匹配的步骤进入 `skippedSteps`。用 `outputTemplate` 构造最终结果，例如 `{"title":"{{steps.lookup.output.title}}"}`，输出同时出现在 `projected` 和 `lastOutput`。独立导出会捆绑跨包依赖 IR，但仍需要目标软件和本机数据。
+- `pipeline` 支持 1–32 步，默认按声明顺序执行。`parallel: true` 允许无依赖的只读步骤同时运行，写操作会等待前面的步骤结束。每步的参数和 `when` 条件可以引用排在它前面的步骤，例如 `{"path":"steps.lookup.output.count","gt":0}`。跳过的步骤记入 `skippedSteps`。默认的 `lastOutput` 来自声明顺序中最后一个产生结果的步骤。设置 `outputTemplate` 可以指定最终结果，例如 `{"title":"{{steps.lookup.output.title}}"}`，结果同时出现在 `projected` 和 `lastOutput`。独立导出会捆绑跨包依赖 IR，运行时需要目标软件和本机数据。
 - 用 `{{input.id}}` 引用输入，用 `{{steps.lookup.output.0.title}}` 引用已完成步骤的数据。整段占位符保留原始 JSON 类型；省略 `argsTemplate` 时传入空对象。预演用 `EC_PREVIEW(...)` 标记未产生的输出；失败后停止后续步骤，不回滚已发生的外部改动。
 - `verifyPackageHealth(pkg, { cwd, packages })` 检查本机绑定和可验证的证据坐标，`packages` 可提供跨包依赖。绑定不可用会标为 `broken`，证据漂移或无可静态检查的坐标会标为 `degraded`。自托管 MCP 工具 `verify_package_health` 接收 `ir` 和可选的 `cwd`，仍受配置的读取范围限制。健康不代表目标服务已启动或能力已实际执行。
 - Electron 探测最多读取资源目录中的八个 ASAR 文件，并检查解包的 `Resources/app`。L4 的辅助程序和静态自动化标志只来自文件，不能证明目标程序实际支持这些标志。

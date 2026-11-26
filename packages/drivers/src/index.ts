@@ -117,23 +117,21 @@ type FailedStep = { kind: "failed"; errorKind: DriverErrorKind; error: string; j
 
 function inferStepDependencies(
   step: Binding<"pipeline">["steps"][number],
-  priorStepIds: readonly string[],
+  priorWaves: ReadonlyMap<string, number>,
 ): Set<string> {
   const deps = new Set<string>();
-  const priorSet = new Set(priorStepIds);
   for (const explicit of step.dependsOn ?? []) {
-    if (priorSet.has(explicit)) deps.add(explicit);
+    if (priorWaves.has(explicit)) deps.add(explicit);
   }
   const matchStepId = (ref: string) => {
     const trimmed = ref.trim();
     if (!trimmed.startsWith("steps.")) return;
     const parts = trimmed.split(".");
-    for (let i = parts.length; i >= 2; i--) {
-      const candidate = parts.slice(1, i).join(".");
-      if (priorSet.has(candidate)) {
-        deps.add(candidate);
-        return;
-      }
+    // Explicit .output references and skipped dotted IDs can resolve to different prefixes.
+    let id = parts[1];
+    for (let i = 1; i < parts.length; i++) {
+      if (i > 1) id += "." + parts[i];
+      if (priorWaves.has(id)) deps.add(id);
     }
   };
   if (step.when?.path) matchStepId(step.when.path);
@@ -448,48 +446,28 @@ export class DriverDispatcher {
     return { kind: "failed", errorKind, error: failure };
   }
 
-  private buildExecutionWaves(pkg: ConnectPackage, binding: Binding<"pipeline">, context: DriverExecutionContext): Binding<"pipeline">["steps"][] {
+  private buildExecutionWaves(pkg: ConnectPackage, binding: Binding<"pipeline">, context: DriverExecutionContext): number[][] {
     if (!binding.parallel || binding.steps.length <= 1) {
-      return binding.steps.map(s => [s]);
+      return binding.steps.map((_, index) => [index]);
     }
-    const depsByStep = new Map<string, Set<string>>();
-    const priorIds: string[] = [];
-    let lastBarrierIds: string[] = [];
+    const waves: number[][] = [];
+    const priorWaves = new Map<string, number>();
+    let lastBarrier = -1;
 
-    for (const step of binding.steps) {
+    for (const [index, step] of binding.steps.entries()) {
       const targetPkg = step.packageId === undefined || step.packageId === pkg.id ? pkg : context.resolvePackage?.(step.packageId);
       const targetCap = targetPkg?.capabilities.find(c => c.id === step.capabilityId);
-      const isReadOnly = targetCap?.safetyLevel === "read-only";
-      const deps = inferStepDependencies(step, priorIds);
-
-      if (!isReadOnly) {
-        // Mutating / destructive steps act as full barriers: wait for all prior steps
-        for (const p of priorIds) deps.add(p);
-        lastBarrierIds = [step.id];
+      let wave: number;
+      if (targetCap?.safetyLevel === "read-only") {
+        wave = lastBarrier + 1;
+        for (const dep of inferStepDependencies(step, priorWaves)) wave = Math.max(wave, priorWaves.get(dep)! + 1);
       } else {
-        for (const barrier of lastBarrierIds) deps.add(barrier);
+        // Every earlier wave must finish before a write, and later steps must wait for it.
+        wave = waves.length;
+        lastBarrier = wave;
       }
-
-      depsByStep.set(step.id, deps);
-      priorIds.push(step.id);
-    }
-
-    const waves: Binding<"pipeline">["steps"][] = [];
-    const scheduled = new Set<string>();
-    const remaining = [...binding.steps];
-    while (remaining.length > 0) {
-      const wave = remaining.filter(step => {
-        const deps = depsByStep.get(step.id)!;
-        for (const dep of deps) if (!scheduled.has(dep)) return false;
-        return true;
-      });
-      // Safety fallback (graph is guaranteed acyclic because deps only reference priorIds)
-      const batch = wave.length > 0 ? wave : [remaining[0]];
-      waves.push(batch);
-      for (const s of batch) {
-        scheduled.add(s.id);
-        remaining.splice(remaining.indexOf(s), 1);
-      }
+      (waves[wave] ??= []).push(index);
+      priorWaves.set(step.id, wave);
     }
     return waves;
   }
@@ -508,7 +486,7 @@ export class DriverDispatcher {
       }
     };
     if (!context.dryRun) collect(cap.evidence);
-    let lastOutput: unknown;
+    let lastOutputIndex = -1;
     const marker = (reference: string) => "EC_PREVIEW(" + reference + ")";
     const inheritedMarkers = new Set(inherited.map(marker));
     const previewFor = (unresolved: Set<string>): PipelinePreview | undefined => context.dryRun ? {
@@ -520,18 +498,27 @@ export class DriverDispatcher {
       const stop = wave.length > 1 ? new AbortController() : undefined;
       const waveContext = stop ? { ...context, signal: context.signal ? interruptWith(context.signal, stop.signal) : stop.signal } : context;
       let failedStep: string | undefined;
-      const run = async (step: Binding<"pipeline">["steps"][number]) => {
-        const result = await this.executeSingleStep(pkg, step, input, steps, waveContext, inherited, marker, previewFor, [...jobSteps, step.id]);
+      const run = async (index: number) => {
+        const step = binding.steps[index];
+        let visible = steps;
+        if (index < lastOutputIndex) {
+          visible = Object.create(null) as Inputs;
+          for (let i = 0; i < index; i++) {
+            const id = binding.steps[i].id;
+            if (Object.hasOwn(steps, id)) visible[id] = steps[id];
+          }
+        }
+        const result = await this.executeSingleStep(pkg, step, input, visible, waveContext, inherited, marker, previewFor, [...jobSteps, step.id]);
         if (result.kind === "failed" && failedStep === undefined) {
           failedStep = step.id;
           stop?.abort(new Error(result.error));
         }
-        return { id: step.id, result };
+        return { index, id: step.id, result };
       };
       const outcomes = wave.length === 1 ? [await run(wave[0])] : await Promise.all(wave.map(run));
       let cause: FailedStep | undefined;
       let blocking: { id: string; failure: FailedStep } | undefined;
-      for (const { id, result } of outcomes) {
+      for (const { index, id, result } of outcomes) {
         if (result.kind === "failed") {
           if (id === failedStep) cause = result;
           if (result.errorKind === "job_unknown" && blocking?.failure.errorKind !== "job_unknown") blocking = { id, failure: result };
@@ -540,7 +527,8 @@ export class DriverDispatcher {
           skippedSteps.push(id);
           if (result.recovered) recoveredSteps.push(result.recovered);
         } else {
-          lastOutput = steps[id] = result.output;
+          steps[id] = result.output;
+          lastOutputIndex = Math.max(lastOutputIndex, index);
           completedSteps.push(id);
           if (result.kind === "completed") collect(result.evidenceUsed);
           else recoveredSteps.push(result.recovered);
@@ -567,6 +555,7 @@ export class DriverDispatcher {
         return { ok: false, errorKind: "validation_error", error: "Pipeline output projection failed: " + errorMessage(error), output: { completedSteps, ...skipped, ...recovered } };
       }
     }
+    const lastOutput = lastOutputIndex < 0 ? undefined : steps[binding.steps[lastOutputIndex].id];
     return { ok: true, output: { steps, ...skipped, ...recovered, lastOutput }, evidenceUsed: [...evidence.values()] };
   }
 }
