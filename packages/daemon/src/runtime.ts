@@ -366,7 +366,7 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
   }
 
   const receipt = claim?.receipt;
-  const dispatch = receipt && receiptStore?.prepareDispatch(receipt.id);
+  const dispatch = receipt && receiptStore?.prepareDispatch(receipt);
   let dispatchedWrite = false;
   const recordOutcome = async (outcome: ReceiptOutcome) => {
     if (!receipt || !receiptStore) return;

@@ -93,9 +93,9 @@ it("commits one dispatch transition for independent parallel read steps", async 
   await client.updatePackage(pkg.id, { ...pkg, capabilities: [read("a"), read("b"), { ...pkg.capabilities[1], id: "batch",
     binding: { type: "pipeline", parallel: true, steps: [{ id: "one", capabilityId: "a" }, { id: "two", capabilityId: "b" }] } }] });
   const mark = daemon.receiptStore.markDispatched.bind(daemon.receiptStore); let locked = false, committed = 0;
-  vi.spyOn(daemon.receiptStore, "markDispatched").mockImplementation(id => {
+  vi.spyOn(daemon.receiptStore, "markDispatched").mockImplementation((id, expected) => {
     if (!locked) { blocker.exec("BEGIN IMMEDIATE"); locked = true; }
-    mark(id); committed++;
+    mark(id, expected); committed++;
   });
   const pending = client.call({ packageId: "reports", capabilityId: "batch" }); void pending.catch(() => {});
   await expect.poll(() => locked && daemon.health().driverLoad?.active).toBe(2);
@@ -213,4 +213,32 @@ it("keeps writable MCP tool discovery responsive while its first call waits for 
     await server.close(); expect(await cold.getReceipt(result.receiptId)).toMatchObject({ state: "completed" });
     expect(requests).toEqual(["POST /save"]);
   } finally { await agent.close(); await server.close(); await cold.close(); }
+});
+
+it.for(["reservation", "dispatch"])("confirms the idempotency binding in the same transaction as %s before any service write", async (phase, ctx) => {
+  const { client, blocker, requests } = await setup(ctx);
+  const event = phase === "reservation" ? "AFTER INSERT ON task_receipts" : "AFTER UPDATE OF state ON task_receipts WHEN NEW.state='dispatched'";
+  blocker.exec("CREATE TRIGGER alter_binding " + event + " BEGIN UPDATE task_receipts SET idempotency_key=NULL WHERE id=NEW.id; END");
+  const call = () => client.call(key);
+  if (phase === "reservation") {
+    await expect(call()).rejects.toMatchObject({ status: 503 });
+    expect(blocker.prepare("SELECT count(*) AS n FROM task_receipts").get()?.n).toBe(0);
+  } else {
+    expect(await call()).toMatchObject({ ok: false, errorKind: "admission_rejected", receiptState: "failed" });
+    expect(await client.getReceipt(key)).toMatchObject({ state: "failed", idempotencyKey: key.idempotencyKey });
+  }
+  expect(requests).toEqual([]); blocker.exec("DROP TRIGGER alter_binding");
+  const saved = await call(); expect(saved.ok).toBe(true);
+  expect(await call()).toMatchObject({ ok: true, deduplicated: true, receiptId: saved.receiptId });
+  expect(requests).toEqual(["POST /save"]);
+});
+
+it("rolls back a rewritten retry link together with key transfer and successor creation", async ctx => {
+  const { daemon, blocker } = await setup(ctx), store = daemon.receiptStore, input = { ...key, protocol: "cli" };
+  const first = store.claim(input).receipt; store.finish(first.id, { state: "unknown" });
+  const second = store.claim(input, false, first.id).receipt; store.finish(second.id, { state: "unknown" });
+  blocker.exec("CREATE TRIGGER alter_link AFTER INSERT ON receipt_retries BEGIN UPDATE receipt_retries SET scope='changed' WHERE previous_id=NEW.previous_id; END");
+  expect(() => store.claim(input, false, second.id)).toThrow(/record the retry/);
+  expect(store.get(key)).toMatchObject({ id: second.id, state: "unknown", retryOf: first.id });
+  expect(store.get(second.id)?.retriedBy).toBeUndefined(); expect(store.list()).toHaveLength(2);
 });

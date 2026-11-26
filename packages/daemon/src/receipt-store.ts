@@ -102,18 +102,22 @@ function writeOutcome(db: DatabaseSync, id: string, ownerId: string, value: Prep
     .get(value.state, value.resultJson, value.errorKind, value.error, value.durationMs, value.finishedAt, id, ownerId, ...(phase ? [phase] : [])) as unknown as ReceiptRow | undefined;
 }
 
-const insertReceipt = `INSERT INTO task_receipts
-  (id, package_id, capability_id, protocol, dry_run, state, idempotency_key, request_fingerprint,
-   created_at, updated_at, owner_pid, owner_id, result_json, error_kind, error, duration_ms)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+const identityColumns = ["id", "package_id", "capability_id", "protocol", "dry_run", "idempotency_key", "request_fingerprint", "created_at"];
+const identityValues = (r: TaskReceipt) => [r.id, r.packageId, r.capabilityId, r.protocol, Number(r.dryRun), r.idempotencyKey ?? null, r.requestFingerprint ?? null, r.createdAt];
+const matchValues = (columns: string[]) => columns.map(name => name + " IS ?").join(" AND ");
+const identityMatch = matchValues(identityColumns);
+const insertedColumns = [...identityColumns, "state", "updated_at", "owner_pid", "owner_id", "result_json", "error_kind", "error", "duration_ms"];
+const insertReceipt = "INSERT INTO task_receipts (" + insertedColumns.join(",") + ") VALUES (" + insertedColumns.map(() => "?").join(",") + ")";
+const confirmInsert = "SELECT 1 FROM task_receipts WHERE " + matchValues(insertedColumns);
 
-function insertOwnedReceipt(statement: StatementSync, receipt: TaskReceipt, ownerId: string): void {
-  const active = receipt.state === "accepted" || receipt.state === "dispatched";
-  const saved = statement.run(receipt.id, receipt.packageId, receipt.capabilityId, receipt.protocol, Number(receipt.dryRun),
-    receipt.state, receipt.idempotencyKey ?? null, receipt.requestFingerprint ?? null, receipt.createdAt, receipt.updatedAt,
-    active ? process.pid : null, active ? ownerId : null, receipt.cachedResult === undefined ? null : JSON.stringify(receipt.cachedResult),
-    receipt.errorKind ?? null, receipt.error ?? null, receipt.durationMs ?? null);
-  if (saved.changes !== 1) throw new Error("Could not reserve task receipt " + receipt.id);
+function receiptInserter(db: DatabaseSync) {
+  const insert = receiptStatement(db, insertReceipt), verify = receiptStatement(db, confirmInsert);
+  return (receipt: TaskReceipt, ownerId: string) => {
+    const active = receipt.state === "accepted" || receipt.state === "dispatched";
+    const values = [...identityValues(receipt), receipt.state, receipt.updatedAt, active ? process.pid : null, active ? ownerId : null,
+      receipt.cachedResult === undefined ? null : JSON.stringify(receipt.cachedResult), receipt.errorKind ?? null, receipt.error ?? null, receipt.durationMs ?? null];
+    if (insert.run(...values).changes !== 1 || !verify.get(...values)) throw new Error("Could not reserve task receipt " + receipt.id);
+  };
 }
 
 function writeTransaction<T>(db: DatabaseSync, work: () => T): T {
@@ -277,7 +281,9 @@ function saveRetry(db: DatabaseSync, previousId: string, link: RetryLink) {
     CHECK(previous_id <> receipt_id)
   ) WITHOUT ROWID`);
   const saved = receiptStatement(db, "INSERT INTO receipt_retries(previous_id,receipt_id,scope) VALUES (?,?,?)").run(previousId, link.receiptId, link.scope);
-  if (saved.changes !== 1) throw new Error("Could not record the retry of task receipt " + previousId);
+  if (saved.changes !== 1 || !receiptStatement(db, "SELECT 1 FROM receipt_retries WHERE previous_id=? AND receipt_id=? AND scope=?").get(previousId, link.receiptId, link.scope)) {
+    throw new Error("Could not record the retry of task receipt " + previousId);
+  }
 }
 
 function readRetryNeighbors(db: DatabaseSync, receipt: TaskReceipt) {
@@ -481,11 +487,11 @@ export class ReceiptStore {
           this.initializeSchema(db);
           if (recoverRetired) pendingRecovery = recoverStoppedOwners(db, path, this.retiredScan).pending;
           if (!this.memory.size) return;
-          const insert = db.prepare(insertReceipt);
+          const insert = receiptInserter(db);
           const insertJob = db.prepare("INSERT INTO receipt_jobs (receipt_id, reference) VALUES (?, ?)");
           for (const receipt of this.memory.values()) {
             if (path && !this.lease && (receipt.state === "accepted" || receipt.state === "dispatched")) this.acquireOwner(path, db);
-            insertOwnedReceipt(insert, receipt, this.ownerId);
+            insert(receipt, this.ownerId);
             for (const job of receipt.jobs ?? []) {
               if (insertJob.run(receipt.id, JSON.stringify(job)).changes !== 1) throw new Error("Could not persist job for receipt " + receipt.id);
             }
@@ -819,10 +825,9 @@ export class ReceiptStore {
       this.setWriteDurability(!!receipt.idempotencyKey);
       const insert = () => {
         if (path && !this.lease) this.acquireOwner(path, db);
-        insertOwnedReceipt(receiptStatement(db, insertReceipt), receipt, this.ownerId);
+        receiptInserter(db)(receipt, this.ownerId);
       };
-      if (path && !this.lease && !db.isTransaction) writeTransaction(db, insert);
-      else insert();
+      if (db.isTransaction) insert(); else writeTransaction(db, insert);
     } else {
       if (this.memory.has(receipt.id) || this.memoryRetries.has(receipt.id)) throw new Error("Duplicate task receipt " + receipt.id);
       const key = receipt.idempotencyKey && memoryKey(receipt.packageId, receipt.capabilityId, receipt.idempotencyKey);
@@ -844,15 +849,20 @@ export class ReceiptStore {
     return receipt;
   }
 
-  markDispatched(id: string): void {
+  markDispatched(id: string, expected?: TaskReceipt): void {
     const now = new Date().toISOString();
     if (this.db) {
-      this.setReceiptDurability(id);
-      const updated = receiptStatement(this.db, `
-        UPDATE task_receipts SET state = 'dispatched', updated_at = ?
-        WHERE id = ? AND state = 'accepted' AND owner_id = ?
-      `).run(now, id, this.ownerId);
-      if (updated.changes === 1) return;
+      if (expected) this.setWriteDurability(!!expected.idempotencyKey); else this.setReceiptDurability(id);
+      const db = this.db;
+      return writeTransaction(db, () => {
+        const row = expected ? undefined : receiptStatement(db, `SELECT ${receiptColumns} FROM task_receipts WHERE id=? AND owner_id=?`).get(id, this.ownerId);
+        const receipt = expected ?? (row && rowToReceipt(row as unknown as ReceiptRow));
+        const updated = receiptStatement(db, "UPDATE task_receipts SET state='dispatched',updated_at=? WHERE id=? AND state='accepted' AND owner_id=?").run(now, id, this.ownerId);
+        if (!receipt || receipt.id !== id || updated.changes !== 1 || !receiptStatement(db, "SELECT 1 FROM task_receipts WHERE " + identityMatch +
+            " AND state='dispatched' AND updated_at=? AND owner_pid=? AND owner_id=?").get(...identityValues(receipt), now, process.pid, this.ownerId)) {
+          throw new Error("Could not mark task receipt " + id + " as dispatched by this writer");
+        }
+      });
     } else {
       const existing = this.memory.get(id);
       if (existing?.state === "accepted") {
@@ -910,12 +920,12 @@ export class ReceiptStore {
   }
 
   /** Parallel leaves of one call share the committed transition, with independent admission and cancellation. */
-  prepareDispatch(receiptId: string) {
+  prepareDispatch(receipt: TaskReceipt) {
     let confirmed = false;
     return {
       get confirmed() { return confirmed; },
       confirm: (signal: AbortSignal, recheck?: () => Promise<void>) => this.waitForReceiptWrite("dispatches", () => {
-        if (!confirmed) { this.markDispatched(receiptId); confirmed = true; }
+        if (!confirmed) { this.markDispatched(receipt.id, receipt); confirmed = true; }
       }, signal, recheck),
     };
   }
