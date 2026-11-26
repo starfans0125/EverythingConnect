@@ -72,6 +72,20 @@ export function assertPackageId(id: string): void {
   if (!isPackageId(id)) throw new DaemonRequestError(400, "Invalid package ID");
 }
 
+function validateRevision(expected?: string): void {
+  if (expected !== undefined && (typeof expected !== "string" || !/^[a-f0-9]{64}$/.test(expected))) {
+    throw new DaemonRequestError(400, "Expected a SHA-256 package revision");
+  }
+}
+
+function atRevision(id: string, current: ConnectPackage | undefined, expected?: string): ConnectPackage | undefined {
+  if (expected !== undefined) {
+    if (!current) throw new DaemonRequestError(412, "Package was removed since it was opened: " + id);
+    if (packageRevision(current) !== expected) throw new DaemonRequestError(412, "Package changed since it was opened: " + id);
+  }
+  return current;
+}
+
 export function checkPackage(value: unknown): ConnectPackage {
   try {
     const pkg = typeof value === "string" ? parseConnectPackage(value) : validateConnectPackage(value);
@@ -380,29 +394,24 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
 
   async update(id: string, value: unknown, { expectedRevision }: UpdateOptions = {}): Promise<ConnectPackage> {
     assertPackageId(id);
-    if (expectedRevision !== undefined && (typeof expectedRevision !== "string" || !/^[a-f0-9]{64}$/.test(expectedRevision))) {
-      throw new DaemonRequestError(400, "Expected a SHA-256 package revision");
-    }
+    validateRevision(expectedRevision);
     const missing = (): never => {
-      if (expectedRevision !== undefined) throw new DaemonRequestError(412, "Package was removed since it was opened: " + id);
+      atRevision(id, undefined, expectedRevision);
       throw new DaemonRequestError(404, "Unknown package: " + id);
     };
     return this.mutate(async () => {
-      const current = this.packages.get(id);
-      if (!current) return missing();
-      if (expectedRevision !== undefined && packageRevision(current) !== expectedRevision) {
-        throw new DaemonRequestError(412, "Package changed since it was opened: " + id);
-      }
+      if (!atRevision(id, this.packages.get(id), expectedRevision)) return missing();
       const pkg = checkPackage(value);
       if (pkg.id !== id) throw new DaemonRequestError(400, "Package ID must match " + id);
       return this.persist(pkg, true);
     }, { filename: id + ".json", missing });
   }
 
-  async remove(id: string): Promise<boolean> {
+  async remove(id: string, { expectedRevision }: UpdateOptions = {}): Promise<boolean> {
     assertPackageId(id);
+    validateRevision(expectedRevision);
     return this.mutate(async () => {
-      if (!this.packages.has(id)) return false;
+      if (!atRevision(id, this.packages.get(id), expectedRevision)) return false;
       const next = new Map(this.packages);
       next.delete(id);
       this.validateSnapshot(next);
@@ -412,14 +421,15 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
       this.packages = next;
       this.publishChanges([{ action: "removed", packageId: id }], true);
       return true;
-    }, { filename: id + ".json", missing: () => false });
+    }, { filename: id + ".json", missing: () => { atRevision(id, undefined, expectedRevision); return false; } });
   }
 
-  async setProtocolExposure(id: string, exposure: ProtocolExposure): Promise<ConnectPackage | undefined> {
+  async setProtocolExposure(id: string, exposure: ProtocolExposure, { expectedRevision }: UpdateOptions = {}): Promise<ConnectPackage | undefined> {
     assertPackageId(id);
+    validateRevision(expectedRevision);
     const patch = { ...exposure };
     return this.mutate(async () => {
-      const pkg = this.packages.get(id);
+      const pkg = atRevision(id, this.packages.get(id), expectedRevision);
       if (!pkg) return undefined;
       const protocols = { ...pkg.exposedProtocols };
       for (const protocol of ["cli", "mcp", "acp", "openapi"] as const) {
@@ -433,6 +443,6 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
         return structuredClone(pkg);
       }
       return this.persist({ ...pkg, exposedProtocols: protocols }, true);
-    }, { filename: id + ".json", missing: () => undefined });
+    }, { filename: id + ".json", missing: () => atRevision(id, undefined, expectedRevision) });
   }
 }

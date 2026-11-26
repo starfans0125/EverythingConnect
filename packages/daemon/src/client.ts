@@ -54,6 +54,11 @@ interface RemoteRequest {
   text?: boolean;
 }
 const idPath = (section: string, id: string) => "/api/" + section + "/" + encodeURIComponent(id);
+const revisionQuery = ({ expectedRevision }: UpdateOptions) => expectedRevision === undefined ? "" : "?expectedRevision=" + encodeURIComponent(expectedRevision);
+function conditionalMutation(path: string, options: UpdateOptions): string {
+  // An older daemon must reject a guarded mutation rather than ignoring a new query parameter.
+  return options.expectedRevision === undefined ? path : path + "/if-current" + revisionQuery(options);
+}
 
 export class DaemonClient {
   readonly registry: PackageRegistry;
@@ -253,8 +258,7 @@ export class DaemonClient {
   }
 
   updatePackage(id: string, pkg: unknown, options: UpdateOptions = {}): Promise<ConnectPackage> {
-    const query = options.expectedRevision === undefined ? "" : "?expectedRevision=" + encodeURIComponent(options.expectedRevision);
-    return this.apply(idPath("packages", id) + query, { method: "PUT", body: pkg }, () => this.registry.update(id, pkg, options));
+    return this.apply(idPath("packages", id) + revisionQuery(options), { method: "PUT", body: pkg }, () => this.registry.update(id, pkg, options));
   }
 
   doctor(): Promise<DoctorReport> {
@@ -283,19 +287,20 @@ export class DaemonClient {
     return this.apply("/api/host-links/apply", { method: "POST", body }, () => applyHostLinks(this.registry, body, this.options.cliLaunch));
   }
 
-  setProtocolExposure(id: string, exposure: ProtocolExposure): Promise<ConnectPackage> {
-    return this.apply(idPath("packages", id) + "/protocols", { method: "PATCH", body: exposure }, async () => {
-      await this.registry.setProtocolExposure(id, exposure);
-      return requirePackage(this.registry, id);
+  setProtocolExposure(id: string, exposure: ProtocolExposure, options: UpdateOptions = {}): Promise<ConnectPackage> {
+    return this.apply(conditionalMutation(idPath("packages", id) + "/protocols", options), { method: "PATCH", body: exposure }, async () => {
+      const updated = await this.registry.setProtocolExposure(id, exposure, options);
+      if (!updated) throw new DaemonRequestError(404, "Unknown package: " + id);
+      return updated;
     });
   }
 
-  async remove(id: string): Promise<boolean> {
+  async remove(id: string, options: UpdateOptions = {}): Promise<boolean> {
     try {
-      const result = await this.apply(idPath("packages", id), { method: "DELETE" }, async () => ({ removed: await this.registry.remove(id) }));
+      const result = await this.apply(conditionalMutation(idPath("packages", id), options), { method: "DELETE" }, async () => ({ removed: await this.registry.remove(id, options) }));
       return result.removed;
     } catch (error) {
-      if (error instanceof DaemonRequestError && error.status === 404) return false;
+      if (options.expectedRevision === undefined && error instanceof DaemonRequestError && error.status === 404) return false;
       throw error;
     }
   }

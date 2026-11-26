@@ -287,24 +287,29 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
         return;
       }
     }
-    const parts = /^\/api\/(packages|skills|tools-manual|openapi|approvals|client-configs|doctor|verify|receipts|quarantine)\/([^/]+)(\/protocols)?$/.exec(path);
+    const parts = /^\/api\/(packages|skills|tools-manual|openapi|approvals|client-configs|doctor|verify|receipts|quarantine)\/([^/]+)(\/protocols)?(\/if-current)?$/.exec(path);
     if (parts) {
-      const [, collection, encoded, protocols] = parts;
+      const [, collection, encoded, protocols, guarded] = parts;
       const id = decodeURIComponent(encoded);
+      if (guarded && (collection !== "packages" || (protocols ? method !== "PATCH" : !["PUT", "DELETE"].includes(method ?? "")))) {
+        throw new DaemonRequestError(404, "Unknown API route or method");
+      }
       if (collection === "packages") {
+        const options = { expectedRevision: url.searchParams.get("expectedRevision") ?? undefined };
+        if (guarded && options.expectedRevision === undefined) throw new DaemonRequestError(400, "A guarded mutation requires expectedRevision");
         if (!protocols && (method === "GET" || method === "PUT")) {
-          const pkg = method === "GET" ? requirePackage(this.registry, id) : await this.registry.update(id, await requestJson(req),
-            { expectedRevision: url.searchParams.get("expectedRevision") ?? undefined });
+          const pkg = method === "GET" ? requirePackage(this.registry, id) : await this.registry.update(id, await requestJson(req), options);
           res.setHeader("X-EC-Package-Revision", packageRevision(pkg));
           respond(res, 200, pkg); return;
         }
         if (!protocols && method === "DELETE") {
-          if (!await this.registry.remove(id)) throw new DaemonRequestError(404, "Unknown package: " + id);
+          if (!await this.registry.remove(id, options)) throw new DaemonRequestError(404, "Unknown package: " + id);
           respond(res, 200, { removed: true }); return;
         }
         if (protocols && method === "PATCH") {
-          const pkg = await this.registry.setProtocolExposure(id, parseRequest(exposureSchema, await requestJson(req)));
+          const pkg = await this.registry.setProtocolExposure(id, parseRequest(exposureSchema, await requestJson(req)), options);
           if (!pkg) throw new DaemonRequestError(404, "Unknown package: " + id);
+          res.setHeader("X-EC-Package-Revision", packageRevision(pkg));
           respond(res, 200, pkg); return;
         }
       }
