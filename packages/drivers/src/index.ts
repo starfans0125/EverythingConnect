@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
-import { abortKind, deadline, DriverSessionManager, type DriverExecutionContext, type DriverExecutionResult, type DriverOutcome } from "./core.js";
+import { abortKind, deadline, DriverSessionManager, type DriverErrorKind, type DriverExecutionContext, type DriverExecutionResult, type DriverJobReference, type DriverOutcome } from "./core.js";
 import { ExecDriver, OsAutomationDriver, ScriptHookDriver, L4HookDriver, L4PluginRegistry } from "./local.js";
 import { CdpDriver, HttpWsDriver } from "./network.js";
 import { AcpClientDriver, McpClientDriver } from "./protocol-clients.js";
@@ -112,6 +112,8 @@ interface CachedOutcomeEntry {
   outcome: DriverOutcome & { evidenceUsed?: Evidence[] };
 }
 
+type FailedStep = { kind: "failed"; errorKind: DriverErrorKind; error: string; jobHandle?: string | number; output?: unknown };
+
 function inferStepDependencies(
   step: Binding<"pipeline">["steps"][number],
   priorStepIds: readonly string[],
@@ -202,7 +204,10 @@ export class DriverDispatcher {
     try {
       let cap = pkg.capabilities.find(c => c.id === capabilityId);
       if (!cap) throw new Error("Unknown capability: " + capabilityId);
-      const context = { ...ctx, signal: deadline(ctx), sessionPool: ctx.dryRun ? undefined : ctx.sessionPool };
+      let jobs: DriverJobReference[] | undefined;
+      const context = { ...ctx, signal: deadline(ctx), sessionPool: ctx.dryRun ? undefined : ctx.sessionPool,
+        onJobAccepted: (job: DriverJobReference) => { (jobs ??= []).push(job); ctx.onJobAccepted?.(job); },
+      };
       if (cap.binding.type === "pipeline") {
         // Validate the entire graph before invoking any step, even for direct library callers.
         const packages = resolvePipelinePackages(pkg, capabilityId, context.resolvePackage);
@@ -211,7 +216,7 @@ export class DriverDispatcher {
         cap = pkg.capabilities.find(c => c.id === capabilityId)!;
       }
       const result = await this.dispatch(pkg, cap, args, context);
-      return { ...result, durationMs: performance.now() - start, dryRun: ctx.dryRun || undefined };
+      return { ...result, ...(jobs && { jobs }), durationMs: performance.now() - start, dryRun: ctx.dryRun || undefined };
     } catch (error) {
       return { ok: false, output: null, errorKind: "driver_error", error: errorMessage(error), durationMs: performance.now() - start,
         dryRun: ctx.dryRun || undefined, evidenceUsed: undefined };
@@ -258,7 +263,7 @@ export class DriverDispatcher {
   }
 
   private async dispatch(pkg: ConnectPackage, cap: Capability, args: unknown, context: DriverExecutionContext,
-    unresolved: readonly string[] = []): Promise<DriverOutcome & { evidenceUsed?: Evidence[]; cacheHit?: boolean }> {
+    unresolved: readonly string[] = [], jobSteps: string[] = []): Promise<DriverOutcome & { evidenceUsed?: Evidence[]; cacheHit?: boolean }> {
     const binding = cap.binding;
     try {
       const input = unresolved.length ? args as Inputs : validateCapabilityInput(cap, args);
@@ -273,7 +278,7 @@ export class DriverDispatcher {
       }
 
       if (binding.type === "pipeline") {
-        const pipeOut = await this.pipeline(pkg, cap, binding, input, context, unresolved);
+        const pipeOut = await this.pipeline(pkg, cap, binding, input, context, unresolved, jobSteps);
         if (cacheKey) this.storeCachedOutcome(generation, cacheKey, ttlMs, pipeOut);
         return pipeOut;
       }
@@ -285,7 +290,8 @@ export class DriverDispatcher {
       const runLeaf = async (): Promise<DriverOutcome> => {
         switch (binding.type) {
           case "exec": return this.exec.execute(binding, input, context, cap.inputSchema);
-          case "http":
+          case "http": return this.net.execute(binding, input, context, cap.inputSchema,
+            handle => context.onJobAccepted?.({ packageId: pkg.id, capabilityId: cap.id, steps: jobSteps, handle }));
           case "ws": return this.net.execute(binding, input, context, cap.inputSchema);
           case "cdp": return this.cdp.execute(binding, input, context);
           case "applescript":
@@ -340,13 +346,15 @@ export class DriverDispatcher {
     inherited: readonly string[],
     marker: (ref: string) => string,
     previewFor: (unresolved: Set<string>) => PipelinePreview | undefined,
+    jobSteps: string[],
   ): Promise<
     | { kind: "completed"; output: unknown; evidenceUsed: Evidence[] }
     | { kind: "skipped"; recovered?: { id: string; error: string; policy: "skip" } }
     | { kind: "fallback"; output: unknown; recovered: { id: string; error: string; policy: "fallback" } }
-    | { kind: "failed"; errorKind: "cancelled" | "timeout" | "driver_error"; error: string }
+    | FailedStep
   > {
     let failure: string;
+    let errorKind: DriverErrorKind = "driver_error";
     try {
       context.signal?.throwIfAborted();
       const unresolved = new Set<string>();
@@ -370,7 +378,11 @@ export class DriverDispatcher {
       let result!: DriverOutcome & { evidenceUsed?: Evidence[] };
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         context.signal?.throwIfAborted();
-        result = await this.dispatch(targetPackage, target, args, context, [...unresolved]);
+        result = await this.dispatch(targetPackage, target, args, context, [...unresolved], jobSteps);
+        if (result.errorKind === "job_unknown") {
+          return { kind: "failed", errorKind: "job_unknown", error: result.error ?? "Unknown job outcome",
+            jobHandle: result.jobHandle, output: result.output };
+        }
         if (result.ok || attempt === maxAttempts || context.signal?.aborted) break;
         if (backoffMs > 0) await delay(backoffMs, undefined, { signal: context.signal });
       }
@@ -378,6 +390,7 @@ export class DriverDispatcher {
         return { kind: "completed", output: result.output, evidenceUsed: result.evidenceUsed ?? [] };
       }
       failure = result.error ?? "Capability failed";
+      errorKind = result.errorKind ?? "driver_error";
     } catch (error) {
       failure = errorMessage(error);
     }
@@ -388,7 +401,7 @@ export class DriverDispatcher {
     if (step.onError === "fallback") {
       return { kind: "fallback", output: step.fallbackValue ?? null, recovered: { id: step.id, error: failure, policy: "fallback" } };
     }
-    return { kind: "failed", errorKind: "driver_error", error: failure };
+    return { kind: "failed", errorKind, error: failure };
   }
 
   private buildExecutionWaves(pkg: ConnectPackage, binding: Binding<"pipeline">, context: DriverExecutionContext): Binding<"pipeline">["steps"][] {
@@ -438,7 +451,7 @@ export class DriverDispatcher {
   }
 
   private async pipeline(pkg: ConnectPackage, cap: Capability, binding: Binding<"pipeline">, input: Inputs,
-    context: DriverExecutionContext, inherited: readonly string[]): Promise<DriverOutcome & { evidenceUsed?: Evidence[] }> {
+    context: DriverExecutionContext, inherited: readonly string[], jobSteps: string[]): Promise<DriverOutcome & { evidenceUsed?: Evidence[] }> {
     const steps: Inputs = Object.create(null);
     const completedSteps: string[] = [];
     const skippedSteps: string[] = [];
@@ -459,64 +472,42 @@ export class DriverDispatcher {
       isPlaceholder(value) { return typeof value === "string" && inheritedMarkers.has(value); },
     } : undefined;
 
-    const waves = this.buildExecutionWaves(pkg, binding, context);
-    for (const wave of waves) {
-      if (wave.length === 1) {
-        const step = wave[0];
-        const res = await this.executeSingleStep(pkg, step, input, steps, context, inherited, marker, previewFor);
-        if (res.kind === "completed") {
-          lastOutput = steps[step.id] = res.output;
-          completedSteps.push(step.id);
-          collect(res.evidenceUsed);
-        } else if (res.kind === "skipped") {
-          skippedSteps.push(step.id);
-          if (res.recovered) recoveredSteps.push(res.recovered);
-        } else if (res.kind === "fallback") {
-          lastOutput = steps[step.id] = res.output;
-          completedSteps.push(step.id);
-          recoveredSteps.push(res.recovered);
-        } else {
-          return {
-            ok: false,
-            errorKind: res.errorKind,
-            error: "Pipeline failed at step '" + step.id + "': " + res.error,
-            output: { completedSteps, failedStep: step.id },
-          };
+    for (const wave of this.buildExecutionWaves(pkg, binding, context)) {
+      const stop = wave.length > 1 ? new AbortController() : undefined;
+      const waveContext = stop ? { ...context, signal: context.signal ? AbortSignal.any([context.signal, stop.signal]) : stop.signal } : context;
+      let failedStep: string | undefined;
+      const run = async (step: Binding<"pipeline">["steps"][number]) => {
+        const result = await this.executeSingleStep(pkg, step, input, steps, waveContext, inherited, marker, previewFor, [...jobSteps, step.id]);
+        if (result.kind === "failed" && failedStep === undefined) {
+          failedStep = step.id;
+          stop?.abort(new Error(result.error));
         }
-        continue;
+        return { id: step.id, result };
+      };
+      const outcomes = wave.length === 1 ? [await run(wave[0])] : await Promise.all(wave.map(run));
+      let cause: FailedStep | undefined;
+      let unconfirmed: FailedStep | undefined;
+      for (const { id, result } of outcomes) {
+        if (result.kind === "failed") {
+          if (id === failedStep) cause = result;
+          if (result.errorKind === "job_unknown") unconfirmed ??= result;
+        } else if (result.kind === "skipped") {
+          skippedSteps.push(id);
+          if (result.recovered) recoveredSteps.push(result.recovered);
+        } else {
+          lastOutput = steps[id] = result.output;
+          completedSteps.push(id);
+          if (result.kind === "completed") collect(result.evidenceUsed);
+          else recoveredSteps.push(result.recovered);
+        }
       }
-
-      // Multi-step parallel wave (all steps in wave are independent read-only steps)
-      const waveAbort = new AbortController();
-      const waveSignal = context.signal ? AbortSignal.any([context.signal, waveAbort.signal]) : waveAbort.signal;
-      const waveCtx: DriverExecutionContext = { ...context, signal: waveSignal };
-      const waveResults = await Promise.all(wave.map(async step => {
-        const res = await this.executeSingleStep(pkg, step, input, steps, waveCtx, inherited, marker, previewFor);
-        if (res.kind === "failed") waveAbort.abort(new Error(res.error));
-        return { step, res };
-      }));
-
-      for (const { step, res } of waveResults) {
-        if (res.kind === "completed") {
-          lastOutput = steps[step.id] = res.output;
-          completedSteps.push(step.id);
-          collect(res.evidenceUsed);
-        } else if (res.kind === "skipped") {
-          skippedSteps.push(step.id);
-          if (res.recovered) recoveredSteps.push(res.recovered);
-        } else if (res.kind === "fallback") {
-          lastOutput = steps[step.id] = res.output;
-          completedSteps.push(step.id);
-          recoveredSteps.push(res.recovered);
-        } else {
-          const errorKind = context.signal?.aborted ? abortKind(context.signal) : "driver_error";
-          return {
-            ok: false,
-            errorKind,
-            error: "Pipeline failed at step '" + step.id + "': " + res.error,
-            output: { completedSteps, failedStep: step.id },
-          };
-        }
+      if (cause) {
+        return { ok: false, errorKind: unconfirmed ? "job_unknown" : cause.errorKind,
+          error: "Pipeline failed at step '" + failedStep + "': " + cause.error,
+          ...(unconfirmed?.jobHandle !== undefined && { jobHandle: unconfirmed.jobHandle }),
+          output: { completedSteps, failedStep, ...(cause.output !== undefined && { failedOutput: cause.output }),
+            ...(skippedSteps.length && { skippedSteps }), ...(recoveredSteps.length && { recoveredSteps }) },
+          evidenceUsed: [...evidence.values()] };
       }
     }
 

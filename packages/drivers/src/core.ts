@@ -1,6 +1,13 @@
 import { spawn } from "node:child_process";
 import { errorMessage, type ConnectPackage, type Evidence } from "@everything-connect/ir";
 
+export interface DriverJobReference {
+  packageId: string;
+  capabilityId: string;
+  steps: string[];
+  handle: string | number;
+}
+
 export interface DriverExecutionContext {
   dryRun?: boolean;
   cwd?: string;
@@ -11,6 +18,7 @@ export interface DriverExecutionContext {
   signal?: AbortSignal;
   resolvePackage?: (packageId: string) => ConnectPackage | undefined;
   bypassCache?: boolean;
+  onJobAccepted?: (job: DriverJobReference) => void;
 }
 
 export type DriverErrorKind =
@@ -35,6 +43,7 @@ export interface DriverExecutionResult {
   exitCode?: number;
   errorKind?: DriverErrorKind;
   jobHandle?: string | number;
+  jobs?: DriverJobReference[];
   durationMs: number;
   dryRun?: boolean;
   cacheHit?: boolean;

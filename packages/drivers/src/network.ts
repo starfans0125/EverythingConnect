@@ -186,6 +186,7 @@ async function pollHttpJob(
   followMode: Binding<"http">["followRedirects"],
   job: HttpJobPolling,
   signal: AbortSignal,
+  onAccepted?: (handle: string | number) => void,
 ): Promise<DriverOutcome> {
   const initialCheck = classifyJobStatus(initialJson, job);
   if (initialCheck.state === "terminal") {
@@ -205,6 +206,10 @@ async function pollHttpJob(
     ...(rawText !== undefined ? { rawText } : {}),
   });
   if (job.handlePointer !== undefined && !usableHandle) return unknown("Accepted job response did not contain a usable job handle");
+  if (typeof handle === "number" || typeof handle === "string") {
+    try { onAccepted?.(handle); }
+    catch (error) { return unknown("Could not record accepted job: " + errorMessage(error)); }
+  }
   const pollParams: Inputs = {
     ...input,
     ...(handle !== undefined ? { jobId: handle, handle } : {}),
@@ -303,7 +308,7 @@ function exchange(socket: WebSocket, message: string, signal: AbortSignal,
 
 export class HttpWsDriver {
   async execute(binding: Binding<"http" | "ws">, input: Inputs, ctx: DriverExecutionContext,
-    schema?: JsonSchema): Promise<DriverOutcome> {
+    schema?: JsonSchema, onAccepted?: (handle: string | number) => void): Promise<DriverOutcome> {
     if (binding.type === "http") {
       const request = prepareHttp(binding, input, schema);
       if (ctx.dryRun) return {
@@ -327,7 +332,7 @@ export class HttpWsDriver {
         return { ok: false, output: parsed, rawText, errorKind: "http_error", error: "HTTP " + response.status };
       }
       if (binding.job) {
-        return pollHttpJob(parsed, input, request.url.origin, request.headers, binding.followRedirects, binding.job, sig);
+        return pollHttpJob(parsed, input, request.url.origin, request.headers, binding.followRedirects, binding.job, sig, onAccepted);
       }
       return { ok: true, output: parsed, rawText };
     }

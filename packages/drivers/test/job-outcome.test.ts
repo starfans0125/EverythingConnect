@@ -1,4 +1,7 @@
 import { createServer, type RequestListener } from "node:http";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, it, type TestContext } from "vitest";
 import { DriverDispatcher } from "../dist/index.js";
 import { validateConnectPackage } from "@everything-connect/ir";
@@ -76,5 +79,51 @@ it("restricts submission authorization to status checks on the same origin", asy
     expect((await driver.executeCapability(job(submit), "start")).output).toBe(1);
     expect((await driver.executeCapability(job(submit, other), "start")).output).toBe(2);
     expect([sameOriginAuthorized, otherOriginAnonymous]).toEqual([true, true]);
+  } finally { await driver.close(); }
+});
+
+it("keeps uncertain jobs visible through nested pipeline fallback policies", async ctx => {
+  let submissions = 0;
+  const origin = await listener(ctx, (req, res) => {
+    if (req.url === "/submit") { submissions++; res.writeHead(202).end('{"id":"job-11","state":"queued"}'); }
+    else res.writeHead(404).end("unavailable");
+  });
+  const base = job(origin), start = base.capabilities[0];
+  const pipeline = (id: string, stepId: string, target: string) => ({ ...start, id, binding: { type: "pipeline",
+    steps: [{ id: stepId, capabilityId: target, onError: "fallback", fallbackValue: "unused" }] } });
+  const pkg = validateConnectPackage({ ...base, capabilities: [start, pipeline("inner", "submit", "start"), pipeline("outer", "child", "inner")] });
+  const driver = new DriverDispatcher();
+  try {
+    expect(await driver.executeCapability(pkg, "outer")).toMatchObject({ ok: false, errorKind: "job_unknown", jobHandle: "job-11",
+      jobs: [{ packageId: "jobs", capabilityId: "start", steps: ["child", "submit"], handle: "job-11" }],
+      output: { failedStep: "child" } });
+    expect(submissions).toBe(1);
+  } finally { await driver.close(); }
+});
+
+it("reports the actual failing parallel step and every sibling already completed", async ctx => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-wave-diagnostics-"));
+  ctx.onTestFinished(() => rm(dir, { recursive: true, force: true }));
+  const script = join(dir, "fast.mjs");
+  await writeFile(script, "import {writeFileSync} from 'node:fs'; export default () => { setImmediate(()=>writeFileSync(new URL('./done',import.meta.url),'ready')); return 42; };");
+  let acceptRequest!: (send: () => void) => void;
+  const failing = new Promise<() => void>(resolve => { acceptRequest = resolve; });
+  const origin = await listener(ctx, (req, res) => {
+    if (req.url === "/bad") acceptRequest(() => res.writeHead(503).end("offline"));
+  });
+  const base = job(origin), cap = { ...base.capabilities[0], safetyLevel: "read-only" };
+  const http = (id: string) => ({ ...cap, id, binding: { type: "http", method: "GET", urlTemplate: origin + "/" + id } });
+  const ids = ["slow", "bad", "done"];
+  const pkg = validateConnectPackage({ ...base, capabilities: [http("slow"), http("bad"),
+    { ...cap, id: "done", binding: { type: "script", entryFile: script } },
+    { ...cap, id: "flow", binding: { type: "pipeline", parallel: true, steps: ids.map(id => ({ id, capabilityId: id })) } }] });
+  const driver = new DriverDispatcher();
+  try {
+    const task = driver.executeCapability(pkg, "flow", {}, { timeoutMs: 3000 });
+    const sendFailure = await failing;
+    await expect.poll(() => readFile(join(dir, "done"), "utf8").catch(() => "")).toBe("ready");
+    sendFailure();
+    expect(await task).toMatchObject({ ok: false, errorKind: "http_error", error: expect.stringContaining("HTTP 503"),
+      output: { failedStep: "bad", completedSteps: ["done"] } });
   } finally { await driver.close(); }
 });
