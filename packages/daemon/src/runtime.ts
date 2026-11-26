@@ -362,10 +362,10 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
   const receipt = claim?.receipt;
   let dispatched = false;
   let dispatchedWrite = false;
-  const recordOutcome = (outcome: ReceiptOutcome) => {
+  const recordOutcome = async (outcome: ReceiptOutcome) => {
     if (!receipt || !receiptStore) return;
     try {
-      receiptStore.finishExecution(receipt, dispatched ? "dispatched" : "accepted", outcome);
+      await receiptStore.finishExecution(receipt, dispatched ? "dispatched" : "accepted", outcome, { waitForWriter: true });
     } catch (error) {
       throw new TaskReceiptError(503, "Could not record " + outcome.state + " for task receipt " + receipt.id + ": " + errorMessage(error), receipt.id);
     }
@@ -398,7 +398,7 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
     });
   } catch (error) {
     const cancelled = Boolean(context.signal?.aborted);
-    recordOutcome({
+    await recordOutcome({
       state: dispatchedWrite ? "unknown" : cancelled ? "cancelled" : "failed",
       errorKind: cancelled ? "cancelled" : "execution_failed",
       error: errorMessage(error),
@@ -409,7 +409,7 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
     : dispatchedWrite || result.errorKind === "job_unknown" ? "unknown"
     : result.errorKind === "cancelled" ? "cancelled"
     : "failed";
-  recordOutcome({
+  await recordOutcome({
     state, errorKind: result.errorKind, error: result.error, durationMs: result.durationMs,
     ...(state === "completed" && request.idempotencyKey ? { cachedResult: result } : {}),
   });

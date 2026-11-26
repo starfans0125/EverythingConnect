@@ -75,7 +75,7 @@ const interruptReceipt = `
     updated_at = ?, owner_pid = NULL, owner_id = NULL
   WHERE ${inFlight}`;
 
-interface PendingOutcome { phase: DispatchPhase; value: PreparedOutcome; bytes: number }
+interface PendingOutcome { phase: DispatchPhase; value: PreparedOutcome; bytes: number; acknowledge?: (written: boolean) => void }
 function writeOutcome(db: DatabaseSync, id: string, ownerId: string, value: PreparedOutcome, phase?: DispatchPhase): ReceiptRow | undefined {
   const predicate = phase ? "state=?" : inFlight;
   return receiptStatement(db, `UPDATE task_receipts SET state=?,result_json=COALESCE(?,result_json),error_kind=?,error=?,duration_ms=?,updated_at=?,
@@ -339,6 +339,7 @@ export class ReceiptStore {
   private readonly pendingRepairs = new Map<string, PendingOutcome | null>();
   private pendingResultBytes = 0;
   private repairTimer?: NodeJS.Timeout;
+  private repairDue = 0;
 
   open(dbPath: string): void {
     if (this.db) return;
@@ -725,21 +726,32 @@ export class ReceiptStore {
     return this.get(id);
   }
 
-  finishExecution(receipt: TaskReceipt, phase: DispatchPhase, outcome: ReceiptOutcome): void {
+  finishExecution(receipt: TaskReceipt, phase: DispatchPhase, outcome: ReceiptOutcome, options: { waitForWriter?: boolean } = {}): void | Promise<void> {
     if (!this.db) {
       if (this.finish(receipt.id, outcome)?.state !== outcome.state) throw new Error("Stored receipt does not match the execution outcome");
       return;
     }
-    const value = prepareOutcome(outcome);
+    const db = this.db, value = prepareOutcome(outcome);
+    if (this.pendingRepairs.get(receipt.id)) throw new Error("A terminal observation is already pending for this receipt");
     try {
-      this.setReceiptDurability(receipt.id);
-      if (!writeOutcome(this.db, receipt.id, this.ownerId, value, phase)) throw new Error("Could not confirm the task receipt transition");
+      if (options.waitForWriter) db.exec("PRAGMA busy_timeout = 0");
+      try {
+        this.setReceiptDurability(receipt.id);
+        if (!writeOutcome(db, receipt.id, this.ownerId, value, phase)) throw new Error("Could not confirm the task receipt transition");
+      } finally { if (options.waitForWriter) db.exec("PRAGMA busy_timeout = 3000"); }
     } catch (error) {
-      if (!this.pendingRepairs.get(receipt.id)) {
-        let bytes = value.resultJson === null ? 0 : Buffer.byteLength(value.resultJson);
-        if (this.pendingResultBytes + bytes > 16 * maxResultBytes) { value.resultJson = null; bytes = 0; }
-        this.pendingResultBytes += bytes;
-        this.pendingRepairs.set(receipt.id, { phase, value, bytes });
+      let bytes = value.resultJson === null ? 0 : Buffer.byteLength(value.resultJson);
+      if (this.pendingResultBytes + bytes > 16 * maxResultBytes) { value.resultJson = null; bytes = 0; }
+      this.pendingResultBytes += bytes;
+      const pending: PendingOutcome = { phase, value, bytes };
+      this.pendingRepairs.set(receipt.id, pending);
+      if (options.waitForWriter && sqliteBusy(error)) {
+        // Preserve the existing three-second foreground wait while allowing the daemon to serve other requests.
+        return new Promise<void>((resolve, reject) => {
+          const timeout = setTimeout(() => { pending.acknowledge = undefined; reject(error); }, 3000);
+          pending.acknowledge = written => { clearTimeout(timeout); if (written) resolve(); else reject(error); };
+          if (!this.repairTimer || this.repairDue > performance.now() + 10) this.scheduleRepair(10, 10);
+        });
       }
       if (!this.repairTimer) this.repairOutcomes(100);
       throw error;
@@ -759,6 +771,15 @@ export class ReceiptStore {
     if (!this.repairTimer) this.repairOutcomes(100);
   }
 
+  private scheduleRepair(delay: number, next: number): void {
+    clearTimeout(this.repairTimer);
+    this.repairDue = performance.now() + delay;
+    this.repairTimer = setTimeout(() => {
+      this.repairTimer = undefined;
+      this.repairOutcomes(next);
+    }, delay).unref();
+  }
+
   private repairOutcomes(delay: number, closing = false): void {
     const db = this.db;
     if (!db || !this.pendingRepairs.size) return;
@@ -775,15 +796,17 @@ export class ReceiptStore {
           error = CASE state WHEN 'accepted' THEN 'Execution stopped before dispatch.'
             ELSE 'Execution ended before its outcome could be recorded. Verify external state before retrying.' END,
           updated_at = ?, owner_id = NULL, owner_pid = NULL ${owned}`);
-        const pending = db.prepare("SELECT 1 FROM task_receipts " + owned);
+        const pending = db.prepare("SELECT state FROM task_receipts " + owned);
         const count = closing ? previousCount : Math.min(8, previousCount);
         for (let i = 0; i < count; i++) {
           const [id, proof] = this.pendingRepairs.entries().next().value!;
           this.pendingRepairs.delete(id);
           try {
             const written = proof ? writeOutcome(db, id, this.ownerId, proof.value, proof.phase) : update.run(new Date().toISOString(), id, this.ownerId).changes;
-            if (written || !pending.get(id, this.ownerId)) {
+            const remaining = written ? undefined : pending.get(id, this.ownerId);
+            if (written || !remaining || (proof && remaining.state !== proof.phase)) {
               this.pendingResultBytes -= proof?.bytes ?? 0;
+              proof?.acknowledge?.(Boolean(written));
               continue;
             }
           } catch { /* Retry this receipt after giving other receipts a turn. */ }
@@ -793,10 +816,7 @@ export class ReceiptStore {
     } catch { /* Storage remains unavailable. The durable reservation still belongs to this writer. */ }
     if (!closing && this.pendingRepairs.size) {
       const next = this.pendingRepairs.size < previousCount ? 100 : Math.min(5000, delay * 2);
-      this.repairTimer = setTimeout(() => {
-        this.repairTimer = undefined;
-        this.repairOutcomes(next);
-      }, delay).unref();
+      this.scheduleRepair(delay, next);
     }
   }
 
@@ -854,6 +874,7 @@ export class ReceiptStore {
         this.lease = undefined;
         this.filePath = undefined;
         this.fullSync = undefined;
+        for (const pending of this.pendingRepairs.values()) pending?.acknowledge?.(false);
         this.pendingRepairs.clear();
         this.pendingResultBytes = 0;
       }

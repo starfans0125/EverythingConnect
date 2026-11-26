@@ -3,7 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it, type TestContext } from "vitest";
-import { ReceiptStore } from "../dist/index.js";
+import { DaemonClient, EverythingConnectDaemon, ReceiptStore } from "../dist/index.js";
+import { createServer } from "node:http";
 
 const input = { packageId: "notes", capabilityId: "save", protocol: "cli", requestFingerprint: "same" };
 async function fixture(ctx: TestContext) {
@@ -55,4 +56,41 @@ it("preserves the terminal state when a deferred result is too large and fences 
   const replay = other.claim({ ...input, idempotencyKey: "large" }, true);
   expect(replay).toMatchObject({ created: false, receipt: { state: "completed", id: receipt.id } });
   expect(replay.receipt).not.toHaveProperty("cachedResult");
+});
+
+it("keeps the loopback API responsive while another connection holds the completion write lock", async ctx => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-receipt-contention-")), daemon = new EverythingConnectDaemon({ stateDir: dir, port: 0 });
+  const client = new DaemonClient({ stateDir: dir, fallback: false });
+  await daemon.start();
+  const blocker = new DatabaseSync(join(dir, "receipts.sqlite"));
+  let writes = 0, healthStatus: number | undefined, unlock: Promise<void> | undefined;
+  const service = createServer((_req, res) => {
+    writes++; blocker.exec("BEGIN IMMEDIATE");
+    res.writeHead(200, { "Content-Type": "application/json" }).end('{"saved":true}');
+    unlock = new Promise<void>((resolve, reject) => {
+      setTimeout(async () => {
+        try {
+          const reply = await fetch(daemon.url + "/api/health");
+          healthStatus = reply.status; await reply.text(); blocker.exec("COMMIT"); resolve();
+        } catch (error) { reject(error); }
+      }, 50);
+    });
+  });
+  ctx.onTestFinished(async () => {
+    await unlock; blocker.close(); service.closeAllConnections(); await client.close(); await daemon.close();
+    await new Promise<void>(resolve => service.close(() => resolve())); await rm(dir, { recursive: true, force: true });
+  });
+  await new Promise<void>(resolve => service.listen(0, "127.0.0.1", resolve));
+  const address = service.address(); if (!address || typeof address === "string") throw new Error("Missing fixture address");
+  await client.register({ irVersion: "2.0", id: "notes", name: "Notes", version: "1", description: "", sourceType: "custom", sessionStrategy: "stateless",
+    exposedProtocols: { cli: true, acp: false, mcp: false }, capabilities: [{
+      id: "save", name: "Save", description: "", safetyLevel: "mutating", inputSchema: { type: "object" }, evidence: [],
+      binding: { type: "http", method: "POST", urlTemplate: "http://127.0.0.1:" + address.port + "/save" },
+    }] });
+  const request = { packageId: "notes", capabilityId: "save", idempotencyKey: "one" };
+  const result = await client.call(request);
+  expect(result).toMatchObject({ ok: true, receiptState: "completed" });
+  expect(healthStatus).toBe(200);
+  expect(await client.call(request)).toMatchObject({ receiptId: result.receiptId, deduplicated: true });
+  expect(writes).toBe(1);
 });
