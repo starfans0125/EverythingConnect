@@ -40,10 +40,10 @@ export function verifyMembership(id: string, header: MembershipHeader, members: 
         (item.added !== 0 && (item.added !== 1 || item.origin !== id))) ||
       members.filter(item => item.added).length !== header.addedCount ||
       sha256Hex(JSON.stringify(members.map(item => [item.id, item.digest]))) !== header.definitions) {
-    throw new DaemonRequestError(503, "Incomplete toolkit installation membership: " + id);
+    throw new DaemonRequestError(503, "Incomplete toolkit installation membership: " + id, id);
   }
   if (header.ownership !== null && ownershipDigest(id, header, header.definitions, members) !== header.ownership) {
-    throw new DaemonRequestError(503, "Toolkit installation ownership does not match its receipt: " + id);
+    throw new DaemonRequestError(503, "Toolkit installation ownership does not match its receipt: " + id, id);
   }
 }
 

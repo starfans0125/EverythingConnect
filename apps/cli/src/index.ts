@@ -5,7 +5,7 @@ import { delimiter, isAbsolute, resolve } from "node:path";
 import { Argument, Command, InvalidArgumentError, Option } from "commander";
 import { generateToolkitClientConfig, recoverStandaloneToolkit, verifyStandaloneToolkit, type ToolkitClientProtocol } from "@everything-connect/codegen";
 import {
-  conversionProfiles, DaemonClient, EverythingConnectControlMcpServer, EverythingConnectDaemon, fingerprintCapability, isPackageId, packageRevision,
+  conversionProfiles, DaemonClient, DaemonRequestError, EverythingConnectControlMcpServer, EverythingConnectDaemon, fingerprintCapability, isPackageId, packageRevision,
   hostLinkTargets, type ControlToolMode, type DestructivePolicy, type ExportRequest, type HostLinksRequest, type IngestRequest,
   taskReceiptStates, type NativeControlRequest, type ProtocolExposure, type ReceiptKey, type TaskReceipt, type TaskReceiptState,
 } from "@everything-connect/daemon";
@@ -1093,5 +1093,6 @@ program.command("completion").description("Print a shell completion script")
 // Electron's RunAsNode mode supplies Node-style argv, not packaged GUI argv.
 await program.parseAsync(process.argv, { from: "node" }).catch(error => {
   process.stderr.write("ec: " + errorMessage(error) + "\n");
+  if (error instanceof DaemonRequestError && error.affectedInstallationId) process.stderr.write("Check with ec verify-installation " + error.affectedInstallationId + "\n");
   process.exitCode = 1;
 });

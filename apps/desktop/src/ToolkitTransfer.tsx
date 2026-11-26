@@ -1,20 +1,11 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useState, type FormEvent } from "react";
 import { ArrowDownToLine, FolderOpen, LoaderCircle, RotateCcw } from "lucide-react";
 import type { ExportRequest, ToolkitImportRequest, ToolkitImportResult, ToolkitRecoveryRequest, ToolkitRemoval } from "@everything-connect/daemon";
 import type { ConnectPackage } from "@everything-connect/ir";
-import { api, ApiError, message, type ExportResult } from "./api.js";
+import { ApiError, message, type ExportResult } from "./api.js";
+import { useToolkitOperation } from "./useToolkitOperation.js";
+import { AffectedReceiptButton, ToolkitMembership } from "./ToolkitMembership.js";
 import { Badge, protocols } from "./ui.js";
-
-type Cancellation = { state: "cancelled-before-start" | "cancellation-requested" | "not-active" };
-interface Transfer { controller: AbortController; ticket: Promise<{ id: string }>; cancellation?: Promise<Cancellation> }
-
-function requestCancellation(transfer: Transfer): void {
-  if (transfer.cancellation) return;
-  transfer.cancellation = transfer.ticket.then(({ id }) => api<Cancellation>("toolkits/operations/" + encodeURIComponent(id),
-    { method: "DELETE", keepalive: true, signal: AbortSignal.timeout(5000) }));
-  void transfer.cancellation.catch(() => undefined);
-  transfer.controller.abort();
-}
 
 export function retainedPackageReason(item: ToolkitRemoval["retained"][number], installations?: ReadonlyMap<string, string>) {
   switch (item.reason) {
@@ -37,46 +28,9 @@ export function DirectoryField({ label, value, source, required = true, busy, ch
   </div>;
 }
 
-export function useToolkitOperation(cancelHint: string, describeError = message) {
-  const [busy, setBusy] = useState(false), [stopping, setStopping] = useState(false), [notice, setNotice] = useState("");
-  const [problem, setProblem] = useState("");
-  const active = useRef<Transfer>(undefined);
-  useEffect(() => () => { if (active.current) requestCancellation(active.current); active.current = undefined; }, []);
-  const clear = () => { setProblem(""); setNotice(""); };
-
-  async function run<T>(path: string, body: unknown, receive: (result: T) => void) {
-    if (active.current) return;
-    const controller = new AbortController();
-    const transfer: Transfer = { controller, ticket: api("toolkits/operations", { method: "POST", signal: AbortSignal.timeout(10_000) }) };
-    active.current = transfer; setBusy(true); setStopping(false); clear();
-    try {
-      const { id } = await transfer.ticket;
-      controller.signal.throwIfAborted();
-      const result = await api<T>(path, { method: "POST", body, toolkitOperation: id, signal: controller.signal });
-      if (active.current === transfer && !controller.signal.aborted) receive(result);
-    } catch (error) {
-      if (active.current === transfer && !controller.signal.aborted) setProblem(describeError(error));
-    } finally {
-      if (transfer.cancellation) {
-        try {
-          const { state } = await transfer.cancellation;
-          if (active.current === transfer) setNotice(state === "cancelled-before-start" ? "已在开始前取消。"
-            : (state === "not-active" ? "服务端已没有活动操作。" : "服务端已收到取消请求。") + cancelHint);
-        } catch (error) { if (active.current === transfer) setProblem("取消未获服务端确认。" + message(error)); }
-      }
-      if (active.current === transfer) {
-        active.current = undefined; setBusy(false); setStopping(false);
-      }
-    }
-  }
-  function cancel() {
-    if (active.current) { setStopping(true); requestCancellation(active.current); }
-  }
-  return { busy, stopping, notice, problem, setProblem, clear, run, cancel };
-}
-
 export function ToolkitImport({ installed, showInstallation }: { installed: () => Promise<void>; showInstallation: (id: string) => void }) {
   const [sourceDir, setSourceDir] = useState(""), [result, setResult] = useState<ToolkitImportResult>();
+  const [verifyId, setVerifyId] = useState<string>();
   const operation = useToolkitOperation("可重新预览以核对已注册的连接。", error =>
     error instanceof ApiError && error.status === 412 ? "工具包或注册表已变化，请重新预览。" : message(error));
   const pendingCount = result && !result.applied ? result.added.length : 0;
@@ -93,6 +47,7 @@ export function ToolkitImport({ installed, showInstallation }: { installed: () =
       if (next.applied) void installed();
     });
   }
+  if (verifyId) return <ToolkitMembership id={verifyId} back={() => { setVerifyId(undefined); setResult(undefined); operation.clear(); }} />;
   return <form className="form" onSubmit={submit}>
     <DirectoryField label="工具包目录" source value={sourceDir} busy={operation.busy} report={operation.setProblem}
       change={value => { setSourceDir(value); setResult(undefined); operation.clear(); }} />
@@ -111,6 +66,7 @@ export function ToolkitImport({ installed, showInstallation }: { installed: () =
     </div>
     {operation.notice && <p className="muted" role="status">{operation.notice}</p>}
     {operation.problem && <p className="error" role="alert">{operation.problem}</p>}
+    <AffectedReceiptButton id={operation.affectedInstallationId} open={setVerifyId} />
   </form>;
 }
 

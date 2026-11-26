@@ -140,6 +140,8 @@ HTTP 的 `POST /api/toolkits/import` 和 Control MCP 的 `ec_import_toolkit` 接
 
 HTTP 入口为 `POST /api/toolkits/verify-installation`，Control MCP 对应 `ec_verify_toolkit_installation`。二者接受 `installationId`、`repair` 和 `expectedPlanRevision`。只读模式可取得检查结果和修复预览。
 
+Studio 的「工具包安装记录」可直接「校验成员记录」。如果另一份安装的回执阻碍操作，选择「检查受影响的回执」会打开对应安装。核对差异后点击「按预览修复回执」，再返回原操作重新预览。
+
 可用 `ec toolkit-installations --json` 找回当前安装编号，加 `--history` 可查历史。运行 `ec uninstall-toolkit <安装编号> --json` 会列出拟撤回的连接、需要保留的连接及原因，即使原工具包目录已移走也可使用。核对后，加 `--apply --if-plan <planRevision>` 一次提交。原有连接、后来编辑或同名重建的连接，以及其他安装和工作流需要的依赖会保留。最后一个安装撤回时可以一并移除由工具包引入且无人使用的依赖。重复撤回同一编号会返回当时的结果。
 
 HTTP 提供 `GET /api/toolkits/installations` 和 `POST /api/toolkits/uninstall`。Control MCP 对应 `ec_list_toolkit_installations` 和 `ec_uninstall_toolkit`，只读模式可以查询和预览。撤回接受 `installationId`、`apply` 和可选的 `expectedPlanRevision`。早期版本导入的包缺少安装回执，继续使用原有的单包管理方式。

@@ -132,6 +132,8 @@ it("exposes read-only MCP verification and reserves the repair transaction for w
       };
       const plan = await call({});
       expect(plan).toMatchObject({ status: "repairable", repaired: false });
+      const failure = await client.callTool({ name: "ec_uninstall_toolkit", arguments: { installationId: id } });
+      expect(failure).toMatchObject({ isError: true, structuredContent: { affectedInstallationId: id } });
       const request = { repair: true, expectedPlanRevision: plan.planRevision };
       if (readOnly) {
         await expect(call(request)).rejects.toThrow(/read.only/i);

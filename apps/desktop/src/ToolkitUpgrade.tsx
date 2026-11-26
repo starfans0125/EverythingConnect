@@ -2,7 +2,9 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { LoaderCircle } from "lucide-react";
 import type { ToolkitInstallation, ToolkitRollbackPoint, ToolkitUpgrade, ToolkitUpgradeRequest } from "@everything-connect/daemon";
 import { api, ApiError, message } from "./api.js";
-import { DirectoryField, retainedPackageReason, useToolkitOperation } from "./ToolkitTransfer.js";
+import { DirectoryField, retainedPackageReason } from "./ToolkitTransfer.js";
+import { useToolkitOperation } from "./useToolkitOperation.js";
+import { AffectedReceiptButton, ToolkitMembership } from "./ToolkitMembership.js";
 
 function UpgradeDetails({ result, roots }: { result: ToolkitUpgrade; roots: ReadonlyMap<string, string> }) {
   const current = result.installationId === result.fromInstallationId;
@@ -32,6 +34,7 @@ export function ToolkitUpgradeView({ installation, initialPoint, roots, back, up
   back: (id: string) => void; updated: () => Promise<void> }) {
   const rollback = !!initialPoint, historical = !rollback && installation.status === "superseded";
   const [sourceDir, setSourceDir] = useState(""), [result, setResult] = useState<ToolkitUpgrade>();
+  const [verifyId, setVerifyId] = useState<string>();
   const [reading, setReading] = useState(historical), [readProblem, setReadProblem] = useState("");
   const [keepPrevious, setKeepPrevious] = useState(false), [point, setPoint] = useState(initialPoint);
   const [pointRefresh, setPointRefresh] = useState(0);
@@ -87,6 +90,9 @@ export function ToolkitUpgradeView({ installation, initialPoint, roots, back, up
     });
   }
   const successor = committed && result?.installationId;
+  if (verifyId) return <ToolkitMembership id={verifyId} back={() => {
+    setVerifyId(undefined); clearPlan(); if (rollback) setPointRefresh(value => value + 1);
+  }} />;
   return <form className="form" onSubmit={submit}>
     <strong>{historical ? "版本记录" : rollback ? "回退上一版" : "升级工具包"} · {installation.rootId}</strong>
     <code className="break-text">{installation.id}</code>
@@ -118,5 +124,6 @@ export function ToolkitUpgradeView({ installation, initialPoint, roots, back, up
     {operation.notice && <p className="muted" role="status">{operation.notice}</p>}
     {pointNotice && <p className="muted" role="status">{pointNotice}</p>}
     {(operation.problem || readProblem) && <p className="error" role="alert">{operation.problem || readProblem}</p>}
+    <AffectedReceiptButton id={operation.affectedInstallationId} open={setVerifyId} />
   </form>;
 }

@@ -82,6 +82,7 @@ it.for([false, true])("reports a broken receipt with a failing exit code and rep
   const observed = await invoke().then(() => { throw new Error("Damaged receipt returned a successful exit"); }, (error: { code: number; stdout: string }) => {
     expect(error.code).toBe(1); return JSON.parse(error.stdout);
   });
+  await expect(client.uninstallToolkit({ installationId: id })).rejects.toMatchObject({ status: 503, affectedInstallationId: id });
   expect(observed).toMatchObject({ status: "repairable", changes: [{ action: "restore", packageId: source.id }] });
   await expect(client.verifyToolkitInstallation({ installationId: id, repair: true, expectedPlanRevision: "0".repeat(64) })).rejects.toMatchObject({ status: 412 });
   const options = ["--repair", "--if-plan", observed.planRevision];

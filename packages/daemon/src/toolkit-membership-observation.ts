@@ -64,12 +64,13 @@ export function checkMembershipEdits(db: DatabaseSync, id: string, includePeers:
   }
   if (!db.prepare("SELECT 1 FROM toolkit_member_edits LIMIT 1").get()) return;
   const own = db.prepare("SELECT package_id FROM toolkit_member_edits WHERE installation_id=? AND package_id<>'' LIMIT 1").get(id);
-  if (own) throw new DaemonRequestError(503, "Toolkit installation ownership changed for " + own.package_id + " in " + id);
+  if (own) throw new DaemonRequestError(503, "Toolkit installation ownership changed for " + own.package_id + " in " + id, id);
   if (!includePeers) return;
   for (const row of db.prepare("SELECT installation_id FROM toolkit_member_edits WHERE package_id='' AND installation_id<>?").iterate(id)) verify(String(row.installation_id));
   const affected = db.prepare(`SELECT edit.package_id,edit.installation_id FROM toolkit_members mine
     CROSS JOIN toolkit_member_edits edit ON edit.package_id=mine.package_id
     JOIN toolkit_origins current ON current.package_id=mine.package_id AND current.installation_id=mine.origin_id
     WHERE mine.installation_id=? AND edit.installation_id<>? LIMIT 1`).get(id, id);
-  if (affected) throw new DaemonRequestError(503, "Cannot verify shared ownership of " + affected.package_id + " in installation " + affected.installation_id);
+  if (affected) throw new DaemonRequestError(503, "Cannot verify shared ownership of " + affected.package_id + " in installation " + affected.installation_id,
+    String(affected.installation_id));
 }

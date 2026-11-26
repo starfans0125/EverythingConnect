@@ -1416,6 +1416,9 @@ export class EverythingConnectControlMcpServer {
         }
         return jsonResult(result);
       } catch (error) {
+        if (error instanceof DaemonRequestError && error.affectedInstallationId) return {
+          ...toolError(error.message), structuredContent: { affectedInstallationId: error.affectedInstallationId },
+        };
         return toolError(errorMessage(error));
       }
     });

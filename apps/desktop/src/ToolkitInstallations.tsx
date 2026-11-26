@@ -2,8 +2,10 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { LoaderCircle } from "lucide-react";
 import type { InstallationPage, ToolkitInstallation, ToolkitRemoval, ToolkitRemovalRequest, ToolkitRollbackPoint } from "@everything-connect/daemon";
 import { api, ApiError, message } from "./api.js";
-import { retainedPackageReason, useToolkitOperation } from "./ToolkitTransfer.js";
+import { retainedPackageReason } from "./ToolkitTransfer.js";
+import { useToolkitOperation } from "./useToolkitOperation.js";
 import { ToolkitUpgradeView } from "./ToolkitUpgrade.js";
+import { AffectedReceiptButton, ToolkitMembership } from "./ToolkitMembership.js";
 
 const statuses = { active: "已登记", removed: "已撤回", superseded: "已被新安装替换" } as const;
 
@@ -15,6 +17,7 @@ export function ToolkitInstallations({ initialId, updated }: { initialId?: strin
   const [loading, setLoading] = useState(true), [loadError, setLoadError] = useState("");
   const [result, setResult] = useState<ToolkitRemoval>();
   const [versionView, setVersionView] = useState<{ installation: ToolkitInstallation; point?: ToolkitRollbackPoint }>();
+  const [verifyId, setVerifyId] = useState<string>();
   const [recovery, setRecovery] = useState<{ id: string; point?: ToolkitRollbackPoint; error?: string }>();
   const operation = useToolkitOperation("可重新预览以核对安装记录。", error => {
     if (error instanceof ApiError && error.status === 412) {
@@ -79,6 +82,9 @@ export function ToolkitInstallations({ initialId, updated }: { initialId?: strin
       }
     });
   }
+  if (verifyId) return <ToolkitMembership id={verifyId} back={() => {
+    setVerifyId(undefined); operation.clear(); setResult(undefined); focusId.current = id; setLoading(true); setReload(value => value + 1);
+  }} />;
   if (versionView) return <ToolkitUpgradeView key={versionView.installation.id} installation={versionView.installation} initialPoint={versionView.point} roots={roots} updated={updated} back={target => {
     focusId.current = target; setId(target); setPages([]); setLoading(true); setReload(value => value + 1);
     setResult(undefined); operation.clear(); setVersionView(undefined);
@@ -106,7 +112,9 @@ export function ToolkitInstallations({ initialId, updated }: { initialId?: strin
       }}>下一页</button>
     </nav>}
     {selected && !loading && !loadError && <div className="form">
-      <span className="muted">共 {selected.packageCount} 个连接包，安装时新增 {selected.addedCount} 个</span>
+      <div className="row wrap"><span className="muted">共 {selected.packageCount} 个连接包，安装时新增 {selected.addedCount} 个</span>
+        <button className="button compact" type="button" disabled={busy} onClick={() => setVerifyId(selected.id)}>校验成员记录</button>
+      </div>
       <code className="break-text">{selected.id}</code>
       {preview && <div className="form" role="status">
         <strong>{preview.alreadyRemoved ? "已记录的撤回结果" : preview.applied ? "已撤回安装" : "撤回预览"} · {preview.rootId}</strong>
@@ -130,5 +138,6 @@ export function ToolkitInstallations({ initialId, updated }: { initialId?: strin
     {activeId && recovery?.id === activeId && recovery.error && <p className="error" role="alert">{recovery.error}</p>}
     {operation.notice && <p className="muted" role="status">{operation.notice}</p>}
     {operation.problem && <p className="error" role="alert">{operation.problem}</p>}
+    <AffectedReceiptButton id={operation.affectedInstallationId} open={setVerifyId} />
   </form>;
 }
