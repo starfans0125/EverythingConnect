@@ -31,7 +31,7 @@ export type JobObservation =
   | { state: "pending" | "deferred"; observedAt: string; nextCheckAt: number }
   | { state: "unavailable"; observedAt: string; error: string; httpStatus?: number; nextCheckAt?: number };
 export interface JobObservationContext { args?: Inputs; statusUrl?: string }
-export type JobObservationListener = (observation: JobObservation) => void;
+export type JobObservationListener = (observation: JobObservation) => unknown;
 export class JobObservationError extends Error {
   constructor(readonly status: 400 | 409 | 412, message: string) { super(message); }
 }
@@ -48,8 +48,9 @@ export interface DriverExecutionContext {
   signal?: AbortSignal;
   resolvePackage?: (packageId: string) => ConnectPackage | undefined;
   bypassCache?: boolean;
-  onJobAccepted?: (job: DriverJobReference) => void;
-  onJobMonitor?: (monitor: DriverJobMonitor) => JobObservationListener | void;
+  /** Async receipts settle before status polling starts. */
+  onJobAccepted?: (job: DriverJobReference) => unknown;
+  onJobMonitor?: (monitor: DriverJobMonitor) => JobObservationListener | void | Promise<JobObservationListener | void>;
   /** Session transports also check before setup and immediately before sending each request. */
   beforeDriverStart?: (entry: { packageId: string; capabilityId: string; safetyLevel: SafetyLevel; queued: boolean;
     sessionStage?: SessionAdmissionStage; signal: AbortSignal }) => void | Promise<void>;

@@ -260,11 +260,11 @@ export class DriverDispatcher {
       let jobs: DriverJobReference[] | undefined;
       let monitorWarning = false;
       const context = { ...ctx, signal: interruptWith(deadline(ctx), this.stop.signal), sessionPool: ctx.dryRun ? undefined : ctx.sessionPool,
-        onJobAccepted: (job: DriverJobReference) => { (jobs ??= []).push(job); ctx.onJobAccepted?.(job); },
-        onJobMonitor: ctx.onJobMonitor && ((monitor: DriverJobMonitor) => {
+        onJobAccepted: (job: DriverJobReference) => { (jobs ??= []).push(job); return ctx.onJobAccepted?.(job); },
+        onJobMonitor: ctx.onJobMonitor && (async (monitor: DriverJobMonitor) => {
           try {
-            const listener = ctx.onJobMonitor!(monitor);
-            if (listener) return (value: JobObservation) => { try { listener(value); } catch { monitorWarning = true; } };
+            const listener = await ctx.onJobMonitor!(monitor);
+            if (listener) return async (value: JobObservation) => { try { await listener(value); } catch { monitorWarning = true; } };
           } catch { monitorWarning = true; }
         }),
       };

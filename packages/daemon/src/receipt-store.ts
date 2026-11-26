@@ -2,6 +2,7 @@ import { chmodSync, closeSync, constants, lstatSync, mkdirSync, openSync } from 
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { DriverJobMonitor, DriverJobReference, JobObservation } from "@everything-connect/drivers";
 import { acquireReceiptOwner, receiptOwnerObserver, RetiredReceiptOutcomes, type ReceiptOwnerLease } from "./receipt-owner.js";
@@ -820,6 +821,33 @@ export class ReceiptStore {
     if (!jobs.some(item => JSON.stringify(item) === reference)) jobs.push(structuredClone(job));
   }
 
+  private async waitForJobWrite<T>(write: () => T, signal?: AbortSignal): Promise<T> {
+    const db = this.db, end = performance.now() + 3000;
+    let interval = 5;
+    for (;;) {
+      signal?.throwIfAborted();
+      if (!db) return write();
+      if (this.db !== db) throw new Error("Receipt store changed while waiting to record a job");
+      try {
+        db.exec("PRAGMA busy_timeout=0");
+        try { return write(); } finally { db.exec("PRAGMA busy_timeout=3000"); }
+      } catch (error) {
+        const remaining = end - performance.now();
+        if (!sqliteBusy(error) || remaining <= 0) throw error;
+        await delay(Math.min(remaining, interval), undefined, { signal }); interval = Math.min(100, interval * 2);
+      }
+    }
+  }
+
+  recordAcceptedJob(receiptId: string, job: DriverJobReference): Promise<void> {
+    return this.waitForJobWrite(() => this.recordJob(receiptId, job));
+  }
+
+  async captureJobMonitor(receipt: TaskReceipt, rootRevision: string, monitor: DriverJobMonitor) {
+    const id = await this.waitForJobWrite(() => this.recordJobMonitor(receipt, rootRevision, monitor));
+    return (observation: JobObservation) => this.retainJobObservation(receipt.id, id, observation);
+  }
+
   recordJobMonitor(receipt: TaskReceipt, rootRevision: string, monitor: DriverJobMonitor): string {
     const row = prepareMonitor(receipt, rootRevision, monitor), db = this.db;
     if (db) {
@@ -870,11 +898,21 @@ export class ReceiptStore {
     try { return read(db); } finally { db.close(); }
   }
 
-  saveJobObservation(receiptId: string, monitorId: string, observation: JobObservation, cache = false, pathIfClosed?: string): void {
+  private openJobForSave(receiptId: string, monitorId: string, pathIfClosed?: string): void {
     if (!this.db && !this.memory.has(receiptId) && pathIfClosed) {
       this.getJobMonitor(receiptId, monitorId, pathIfClosed, false);
       this.open(pathIfClosed, { recoverRetired: false });
     }
+  }
+
+  retainJobObservation(receiptId: string, monitorId: string, observation: JobObservation, cache = false,
+    pathIfClosed?: string, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted(); this.openJobForSave(receiptId, monitorId, pathIfClosed);
+    return this.waitForJobWrite(() => this.saveJobObservation(receiptId, monitorId, observation, cache), signal);
+  }
+
+  saveJobObservation(receiptId: string, monitorId: string, observation: JobObservation, cache = false, pathIfClosed?: string): void {
+    this.openJobForSave(receiptId, monitorId, pathIfClosed);
     if (this.db) {
       const db = this.db;
       this.setWriteDurability(true);

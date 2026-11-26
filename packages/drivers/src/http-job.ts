@@ -56,7 +56,7 @@ function monitorDigest(nonce: string, method: string, target: URL, authorization
   return sha256Hex(JSON.stringify(["http-job-observation/1", nonce, method, url.href, authorization]));
 }
 
-export type MonitorAccepted = (proof: HttpMonitorProof, handle?: string | number) => JobObservationListener | void;
+export type MonitorAccepted = (proof: HttpMonitorProof, handle?: string | number) => JobObservationListener | void | Promise<JobObservationListener | void>;
 interface PreparedJobRead { url: URL; headers: Headers; job: HttpJobPolling; redirects: "none" | "same-origin" }
 
 /** Verify each caller's context before it can start or join a status GET. */
@@ -110,7 +110,7 @@ export async function pollHttpJob(
   followMode: Binding<"http">["followRedirects"],
   job: HttpJobPolling,
   signal: AbortSignal,
-  onAccepted?: (handle: string | number) => void,
+  onAccepted?: (handle: string | number) => unknown,
   onMonitor?: MonitorAccepted,
 ): Promise<DriverOutcome> {
   let handle: unknown = job.handleHeader ? response.headers.get(job.handleHeader) ?? undefined : undefined;
@@ -121,7 +121,7 @@ export async function pollHttpJob(
     ...(rawText !== undefined ? { rawText } : {}),
   });
   if (typeof handle === "string" && usableJobHandle(handle)) {
-    try { onAccepted?.(handle); }
+    try { await onAccepted?.(handle); }
     catch (error) {
       await response.body?.cancel().catch(() => undefined);
       return unknown("Could not record accepted job: " + errorMessage(error));
@@ -150,7 +150,7 @@ export async function pollHttpJob(
   if (job.handlePointer !== undefined) handle = selectPointer(initialJson, job.handlePointer);
   if ((job.handleHeader || job.handlePointer !== undefined) && !usableJobHandle(handle)) return unknown("Accepted job response did not contain a usable job handle");
   if (job.handlePointer !== undefined && (typeof handle === "number" || typeof handle === "string")) {
-    try { onAccepted?.(handle); }
+    try { await onAccepted?.(handle); }
     catch (error) { return unknown("Could not record accepted job: " + errorMessage(error)); }
   }
   const pollParams: Inputs = {
@@ -173,7 +173,7 @@ export async function pollHttpJob(
   let observe: JobObservationListener | void = undefined;
   if (onMonitor) {
     const nonce = randomUUID(), auth = pollHeaders.get("authorization");
-    observe = onMonitor({ version: 1, nonce, method: pollMethod, address: job.statusUrlHeader ? "response-header" : "template",
+    observe = await onMonitor({ version: 1, nonce, method: pollMethod, address: job.statusUrlHeader ? "response-header" : "template",
       authorization: auth !== null, notBefore: Date.now() + waitMs, requestDigest: monitorDigest(nonce, pollMethod, pollUrl, auth) },
       (typeof handle === "string" || typeof handle === "number") && usableJobHandle(handle) ? handle : undefined);
   }
@@ -200,7 +200,7 @@ export async function pollHttpJob(
       return unknown("Async job status became unreachable: " + errorMessage(err));
     }
     if (!res.ok) {
-      if (res.headers.has("retry-after")) observe?.({ state: "unavailable", observedAt: new Date().toISOString(),
+      if (res.headers.has("retry-after")) await observe?.({ state: "unavailable", observedAt: new Date().toISOString(),
         error: "Job status returned HTTP " + res.status, httpStatus: res.status, nextCheckAt: Date.now() + waitMs });
       if ((res.status === 429 || res.status >= 500) && retryStatusGet()) continue;
       return unknown("Async job status polling returned HTTP " + res.status, rawText);
@@ -210,15 +210,15 @@ export async function pollHttpJob(
     if (!empty) lastPayload = parseOutput(rawText);
     const check = empty ? { state: "pending" as const } : classifyJobStatus(lastPayload, job);
     if (check.state === "terminal") {
-      observe?.({ state: "completed", observedAt: new Date().toISOString(), output: check.output });
+      await observe?.({ state: "completed", observedAt: new Date().toISOString(), output: check.output });
       return { ok: true, output: check.output, rawText };
     }
     if (check.state === "failed") {
-      observe?.({ state: "failed", observedAt: new Date().toISOString(), error: check.error });
+      await observe?.({ state: "failed", observedAt: new Date().toISOString(), error: check.error });
       return { ok: false, output: lastPayload, rawText, errorKind: "job_failed", error: check.error };
     }
     if (observe && (!reportedPending || res.headers.has("retry-after"))) {
-      observe({ state: "pending", observedAt: new Date().toISOString(), nextCheckAt: Date.now() + waitMs });
+      await observe({ state: "pending", observedAt: new Date().toISOString(), nextCheckAt: Date.now() + waitMs });
       reportedPending = true;
     }
   }

@@ -86,7 +86,7 @@ export async function observeRecordedJob(registry: PackageRegistry, dispatcher: 
       }
       if (request.save && observation.state !== "deferred") {
         try {
-          store.saveJobObservation(bound.receiptId, bound.id, observation, true, path);
+          await store.retainJobObservation(bound.receiptId, bound.id, observation, true, path, signal);
           const stored = store.getJobMonitor(bound.receiptId, bound.id, path, false).observation;
           last.saved = stored?.state === observation.state;
           if (observation.state === "completed") last.outputAvailable = stored?.outputAvailable;

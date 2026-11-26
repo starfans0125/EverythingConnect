@@ -400,16 +400,16 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
           dispatched = true;
           if (!request.dryRun && entry.safetyLevel !== "read-only") dispatchedWrite = true;
         },
-        onJobAccepted(job) {
-          if (receipt) receiptStore?.recordJob(receipt.id, job);
-          context.onJobAccepted?.(job);
+        async onJobAccepted(job) {
+          if (receipt && receiptStore) await receiptStore.recordAcceptedJob(receipt.id, job);
+          await context.onJobAccepted?.(job);
         },
-        onJobMonitor: (receipt && receiptStore) || context.onJobMonitor ? monitor => {
-          const id = receipt && receiptStore?.recordJobMonitor(receipt, jobRootRevision(pkg.id, pkg.sessionStrategy, fingerprint), monitor);
-          const notified = context.onJobMonitor?.(monitor);
-          return observation => {
-            if (receipt && id) receiptStore?.saveJobObservation(receipt.id, id, observation);
-            notified?.(observation);
+        onJobMonitor: (receipt && receiptStore) || context.onJobMonitor ? async monitor => {
+          const retain = receipt && receiptStore && await receiptStore.captureJobMonitor(receipt, jobRootRevision(pkg.id, pkg.sessionStrategy, fingerprint), monitor);
+          const notified = await context.onJobMonitor?.(monitor);
+          return async observation => {
+            await retain?.(observation);
+            await notified?.(observation);
           };
         } : undefined,
       });

@@ -55,7 +55,7 @@ function exchange(socket: WebSocket, message: string, signal: AbortSignal,
 
 export class HttpWsDriver {
   async execute(binding: Binding<"http" | "ws">, input: Inputs, ctx: DriverExecutionContext,
-    schema?: JsonSchema, onAccepted?: (handle: string | number) => void, onMonitor?: MonitorAccepted): Promise<DriverOutcome> {
+    schema?: JsonSchema, onAccepted?: (handle: string | number) => unknown, onMonitor?: MonitorAccepted): Promise<DriverOutcome> {
     if (binding.type === "http") {
       const request = prepareHttp(binding, input, schema);
       if (ctx.dryRun) return {

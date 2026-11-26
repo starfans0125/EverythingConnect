@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { expect, it } from "vitest";
 import { DaemonClient, EverythingConnectDaemon, ReceiptStore } from "../dist/index.js";
 
@@ -48,14 +49,14 @@ it.for([false, true])("keeps dispatched unkeyed writes uncertain after an error 
   expect(writes).toEqual(["/write", "/disconnect"]);
 });
 
-it("keeps the job handle through a killed caller and daemon restart without submitting again", async () => {
+it("observes the actual remote job through a killed caller and daemon restart without submitting again", async () => {
   const stateDir = await mkdtemp(join(tmpdir(), "ec-accepted-job-"));
-  let submitted = 0;
+  let submitted = 0, statusReads = 0, finished = false;
   let sawPoll!: () => void;
   const polling = new Promise<void>(resolve => { sawPoll = resolve; });
   const server = createServer((req, res) => {
     if (req.url === "/submit") { submitted++; res.writeHead(202).end('{"id":17,"state":"queued"}'); }
-    else sawPoll();
+    else { statusReads++; sawPoll(); if (finished) res.end('{"state":"done","report":"finished"}'); }
   });
   const observer = new DaemonClient({ stateDir });
   const daemon = new EverythingConnectDaemon({ stateDir, port: 0 });
@@ -92,6 +93,12 @@ it("keeps the job handle through a killed caller and daemon restart without subm
     }
     await daemon.start();
     expect(await observer.getReceipt(id)).toMatchObject({ id, state: "unknown", jobs });
+    finished = true;
+    expect(await observer.observeJob({ receiptId: id, save: true, waitMs: 1500 })).toMatchObject({
+      state: "completed", source: "service", output: { state: "done", report:"finished" }, saved: true, steps: ["launch"],
+    });
+    expect(await observer.observeJob({ receiptId: id, recordedOnly: true })).toMatchObject({ state: "completed", source: "recorded" });
+    expect((await observer.getReceipt(id))?.state).toBe("unknown"); expect(statusReads).toBe(2);
     await expect(observer.call(request)).rejects.toMatchObject({ status: 409 });
     expect(submitted).toBe(1);
   } finally {
@@ -100,6 +107,39 @@ it("keeps the job handle through a killed caller and daemon restart without subm
     await rm(stateDir, { recursive: true, force: true });
   }
 }, 12_000);
+
+it("keeps the daemon responsive while the accepted ID and monitor wait for another SQLite writer", async ctx => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ec-accepted-lock-")), daemon = new EverythingConnectDaemon({ stateDir, port: 0 });
+  const client = new DaemonClient({ stateDir, fallback: false });
+  await daemon.start(); const db = new DatabaseSync(join(stateDir, "receipts.sqlite"));
+  let health: number | undefined, submits = 0, reads = 0, released: Promise<void> | undefined;
+  const service = createServer((req,res) => {
+    if (req.method === "POST") {
+      submits++; db.exec("BEGIN IMMEDIATE"); res.writeHead(202, { Location: "/job/17", "Operation-Id": "17" }).end();
+      released = new Promise<void>((resolve, reject) => setTimeout(async () => {
+        try { const reply = await fetch(daemon.url + "/api/health"); health = reply.status; await reply.text(); db.exec("COMMIT"); resolve(); }
+        catch (error) { reject(error); }
+      }, 50));
+    } else {
+      reads++; expect(health).toBe(200);
+      expect(db.prepare("SELECT count(*) AS n FROM receipt_jobs").get()?.n).toBe(1);
+      expect(db.prepare("SELECT count(*) AS n FROM receipt_job_monitors").get()?.n).toBe(1);
+      res.end('{"state":"done","result":17}');
+    }
+  });
+  ctx.onTestFinished(async () => { await released; db.close(); await client.close(); await daemon.close(); service.closeAllConnections();
+    await new Promise<void>(resolve => service.close(() => resolve())); await rm(stateDir, { recursive: true, force: true }); });
+  await new Promise<void>(resolve => service.listen(0, "127.0.0.1", resolve));
+  const addr = service.address(); if(!addr || typeof addr==="string") throw new Error("Missing test service");
+  await client.register({irVersion:"2.0",id:"jobs",name:"Jobs",version:"1",description:"",sourceType:"custom",sessionStrategy:"stateless",
+    exposedProtocols:{cli:true,mcp:false,acp:false},capabilities:[{id:"start",name:"Start",description:"",safetyLevel:"mutating",inputSchema:{type:"object"},evidence:[],
+      binding:{type:"http",method:"POST",urlTemplate:"http://127.0.0.1:"+addr.port+"/start",job:{statusUrlHeader:"Location",handleHeader:"Operation-Id",
+        statePointer:"/state",terminalStates:["done"],resultPointer:"/result",pollIntervalMs:20}}}]});
+  const started = await client.call({packageId:"jobs",capabilityId:"start",idempotencyKey:"sample"});
+  expect(started).toMatchObject({ok:true,receiptState:"completed",output:17});
+  expect(await client.observeJob({receiptId:started.receiptId!,recordedOnly:true})).toMatchObject({state:"completed",source:"recorded",output:17});
+  expect([submits,reads]).toEqual([1,1]);
+});
 
 it.each(["memory", "SQLite"])("stores distinct job references in details and keeps %s listings small", backend => {
   const store = new ReceiptStore();
