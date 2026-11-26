@@ -233,6 +233,7 @@ Control MCP 的 `ec_recover_toolkit` 和本地守护进程的 `POST /api/toolkit
 - 守护进程会把任务回执和审计记录关联起来。主审计库暂时无法写入时，可将原条目同步到私有目录 `audit.sqlite.pending` 中对应这份历史的独立数据库。结果中的 `auditId` 标识原审计，`auditSource: "writer-checkpoint"` 表示这次读取或应答确认了独立记录。后台按原顺序补记到主库，重复恢复同一条不会新增记录。迁移尚有待补记条目的状态目录时，一并保留审计主库、独立目录及 SQLite 日志文件。
 - 两处审计存储同时拒写时，调用方会收到 503 及已经确认的任务回执状态。仍在会话内保留的条目标为 `session`，可写进程会重试并在正常关闭前再次补记。若独立记录提交前进程被终止，完整审计可能无法找回。审计补记和完成通知的订阅者故障会体现在 `GET /api/audit` 的 `notificationIssue` 中。
 - `ec audit --receipt <回执ID> --json` 列出关联的审计元数据，`ec audit <审计ID> --json` 返回含参数和证据的单条记录。守护进程退出后，CLI 仍可只读查询主库和已提交的独立记录。HTTP 使用 `GET /api/audit?receiptId=<回执ID>` 或 `auditId` 查询。只读 Control MCP 的 `ec_get_call_audit` 按已知审计或回执 ID 返回状态、时间和证据数量。
+- 在 Studio 的「任务回执」里点「查看调用审计」，可核对同一次调用的参数、证据和审计保存位置。审计流的「查看关联回执」可回到原任务。已派发写操作的外部结果无法确认时，审计详情会提示核对目标软件。
 
 ## 自托管反构建 MCP
 

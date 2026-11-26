@@ -132,6 +132,7 @@ export function useStudio() {
           setLastCall(event);
           syncAuditSoon();
           break;
+        case "audit:updated": syncAuditSoon(); break;
         case "approval:pending":
           ++auditVersion.current;
           setPending(items => items.some(item => item.id === event.id) ? items : [...items, event]);

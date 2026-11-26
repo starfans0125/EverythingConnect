@@ -1,10 +1,11 @@
 import { useRef, useState, type FormEvent } from "react";
 import { Activity, CircleSlash2, Clock3, Code2, FlaskConical, ListFilter, LoaderCircle, Play, ShieldAlert, ShieldCheck } from "lucide-react";
-import type { AuditEntry, CallRequest } from "@everything-connect/daemon";
+import type { CallRequest } from "@everything-connect/daemon";
 import type { Capability, ConnectPackage, JsonSchema } from "@everything-connect/ir";
 import { api, ApiError, json, message, type AuditFilter, type CallResult } from "./api.js";
 import { PipelineOutput } from "./Phase3PackageTools.js";
 import { ReceiptInspector, type ReceiptTarget } from "./ReceiptInspector.js";
+import { auditLabels, CallAuditEntry } from "./CallAuditView.js";
 import { Badge, CopyButton, DriverBadge, Empty, EvidenceList, PageHead, safetyLabels, safetyTone, time } from "./ui.js";
 import type { Studio } from "./useStudio.js";
 
@@ -13,7 +14,7 @@ type Decision = Studio["pending"][number];
 type Scalar = string | number | boolean | null;
 type Fields = Record<string, unknown>;
 type FieldSchema = { type?: unknown; enum?: unknown[]; title?: string; description?: string; default?: unknown; $ref?: string };
-const callStates = { completed: "已完成", failed: "失败", blocked: "已拦截", "pending-approval": "待审批", active: "调用中" };
+const callStates = { ...auditLabels, active: "调用中" };
 const auditProtocols = ["cli", "mcp", "acp", "openapi", "http", "studio"] as const;
 const auditStatuses = ["completed", "failed", "blocked", "pending-approval"] as const;
 
@@ -132,6 +133,7 @@ function CapabilityForm({ pkg, cap, update }: { pkg: ConnectPackage; cap: Capabi
         {outcome.ok ? "调用成功" : outcome.receiptState === "unknown" ? "结果待核对" : "调用未完成"}</Badge>{outcome.dryRun && <Badge tone="cyan">安全预演</Badge>}<Badge><Clock3 size={13} />{Math.round(outcome.durationMs)} ms</Badge>
         {outcome.deduplicated && <Badge>已复用原结果</Badge>}{outcome.receiptId && <button className="button compact" onClick={() => inspect(outcome.receiptId!)}>查看本次回执</button>}</div>
       {outcome.error && <p className="error">{outcome.error}</p>}
+      {outcome.auditSource === "writer-checkpoint" && <p className="muted">本次调用的审计已写入独立记录。</p>}
       {cap.binding.type === "pipeline" && outcome.output !== null ? <PipelineOutput binding={cap.binding} output={outcome.output} /> :
         <><CopyButton value={json(outcome.output)} label="复制输出" /><pre>{json(outcome.output)}</pre></>}
       {outcome.rawText && outcome.rawText !== outcome.output && <details className="details"><summary>原始输出</summary><pre>{outcome.rawText}</pre></details>}
@@ -164,13 +166,8 @@ export function ApprovalDecision({ item, decide }: { item: Decision; decide: Stu
   </div>;
 }
 
-function AuditRow({ item }: { item: AuditEntry }) {
-  return <details className="audit-row"><summary><time>{time(item.timestamp)}</time><span className="audit-name">{item.packageId} / {item.capabilityId}<small>{item.protocol.toUpperCase()} · {safetyLabels[item.safetyLevel]}{item.dryRun ? " · 安全预演" : ""}</small></span><Badge tone={item.status === "completed" ? "mint" : item.status === "pending-approval" ? "amber" : "red"}>{callStates[item.status]}</Badge></summary>
-    <div className="audit-details form"><span className="mono">{Math.round(item.durationMs)} ms</span><p>{item.resultSummary}</p><pre>{json(item.args)}</pre><EvidenceList evidence={item.evidenceUsed} /></div></details>;
-}
-
 export function PlaygroundAuditView({ studio, selection, select, goLab, goMatrix }: { studio: Studio; selection?: PlaySelection; select: (value: PlaySelection) => void; goLab: () => void; goMatrix: () => void }) {
-  const [inspector, setInspector] = useState(false);
+  const [inspector, setInspector] = useState<{ initial?: string }>();
   const pkg = studio.packages.find(item => item.id === selection?.packageId) ?? studio.packages[0];
   const cap = pkg?.capabilities.find(item => item.id === selection?.capabilityId) ?? pkg?.capabilities[0];
   const { audit, auditFilter, auditError, auditLoading, changeAuditFilter } = studio;
@@ -178,7 +175,7 @@ export function PlaygroundAuditView({ studio, selection, select, goLab, goMatrix
     (!auditFilter.protocol || auditFilter.protocol === event.protocol) && !studio.pending.some(item => item.id === event.id));
   return <>
     <PageHead index="03" eyebrow="安全验证" title="在线试调与审批" actions={<div className="row wrap">
-      <button className="button" onClick={() => setInspector(true)}>任务回执</button>
+      <button className="button" onClick={() => setInspector({})}>任务回执</button>
       <Badge dot tone={studio.ws === "online" ? "mint" : ""}>{studio.ws === "online" ? "审计流在线" : "审计流未连接"}</Badge></div>} />
     <div className="play-grid">
       <section className="surface tool-panel"><header className="section-head"><div className="section-title"><FlaskConical size={18} /><h2>能力调试</h2></div></header>
@@ -202,12 +199,12 @@ export function PlaygroundAuditView({ studio, selection, select, goLab, goMatrix
           </div>
           {auditError && <p className="error" role="alert">{auditError}</p>}
           {live.map(item => <div className="audit-row live-row" key={item.id}><time>{time(item.timestamp)}</time><span className="audit-name">{item.packageId} / {item.capabilityId}</span><Badge tone="cyan" dot>{callStates.active}</Badge></div>)}
-          {audit.map(item => <AuditRow key={item.id} item={item} />)}
+          {audit.map(item => <CallAuditEntry key={item.id} item={item} showReceipt={initial => setInspector({ initial })} />)}
           {!audit.length && !live.length && !auditError && <p className="inline-empty">{auditLoading ? "正在读取审计记录…" :
             auditFilter.protocol || auditFilter.status ? "没有符合筛选条件的调用记录" : "尚无调用记录"}</p>}
         </div>
       </section>
     </div>
-    {inspector && <ReceiptInspector close={() => setInspector(false)} />}
+    {inspector && <ReceiptInspector initial={inspector.initial} close={() => setInspector(undefined)} />}
   </>;
 }
