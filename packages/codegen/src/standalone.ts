@@ -86,6 +86,10 @@ async function readCatalog(location: URL, pkg: ConnectPackage, revisions?: Revis
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     return "[]";
   });
+  return parseCatalog(pkg, bundledFile);
+}
+
+function parseCatalog(pkg: ConnectPackage, bundledFile: string) {
   const bundled: unknown = JSON.parse(bundledFile);
   if (!Array.isArray(bundled)) throw new Error("bundled-packages.json must contain an array of packages");
   const catalog = [pkg, ...bundled.map(validateConnectPackage)];
@@ -165,24 +169,13 @@ async function inspectTree(location: URL, signal?: AbortSignal, stage?: string, 
   const revisions: Revisions = new Map([[rootDir, dirStat]]);
   const manifestText = await readExportFile(new URL("./package-integrity.json", ir), revisions, signal);
   const manifest = parseManifest(manifestText);
-  const pkg = parseConnectPackage(await readExportFile(ir, revisions, signal));
-  const compiled = compileConnectPackage(pkg);
-  if (manifest.irVersion !== compiled.package.irVersion) throw new Error("Integrity mismatch: compiled IR version differs from the manifest");
-  if (manifest.packageId !== pkg.id) {
-    throw new Error(`Integrity mismatch: expected packageId '${manifest.packageId}', got '${pkg.id}'`);
-  }
-  if (manifest.configFingerprint !== compiled.configFingerprint) {
-    throw new Error("Integrity mismatch: connect.ir.json canonical fingerprint does not match package-integrity.json");
-  }
-
-  const enabled = protocols.filter(protocol => pkg.exposedProtocols[protocol]);
-  const launchers = enabled.map(protocol => protocolEntries[protocol]);
-  for (const path of [...sharedFiles, ...launchers]) {
+  const irName = basename(fileURLToPath(ir));
+  const requireEntry = (path: string, executable = false) => {
     if (!Object.hasOwn(manifest.files, path)) throw new Error("Integrity manifest is missing required file: " + path);
-  }
-  for (const path of ["scripts/invoke.mjs", "scripts/invoke.py", "scripts/invoke.sh", ...launchers]) {
-    if (!manifest.files[path].executable) throw new Error("Integrity manifest must mark launcher executable: " + path);
-  }
+    if (executable && !manifest.files[path].executable) throw new Error("Integrity manifest must mark launcher executable: " + path);
+  };
+  requireEntry(irName);
+  for (const path of sharedFiles) requireEntry(path, ["scripts/invoke.mjs", "scripts/invoke.py", "scripts/invoke.sh"].includes(path));
   for (const path of ["bundled-packages.json", "bin/ec-ax-probe", "bin/ec-vision-ocr", "bin/ec-win-probe.ps1"]) {
     if (!Object.hasOwn(manifest.files, path)) {
       const info = await lstat(join(rootDir, path)).catch(error => { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; });
@@ -191,6 +184,7 @@ async function inspectTree(location: URL, signal?: AbortSignal, stage?: string, 
   }
   const entries = Object.entries(manifest.files);
   const scratch = Buffer.allocUnsafe(256 * 1024);
+  const captured = new Map<string, string>();
   for (const [relPath, expected] of entries) {
     signal?.throwIfAborted();
     if (stage && (relPath.startsWith(".ec-") || relPath === "package-integrity.json")) throw new Error("Reserved toolkit publication path: " + relPath);
@@ -212,24 +206,42 @@ async function inspectTree(location: URL, signal?: AbortSignal, stage?: string, 
         throw new Error(`Executable permission bit missing on ${relPath}`);
       }
       const hash = createHash("sha256");
+      // Larger metadata is parsed on a separate read only after its streamed digest has matched.
+      const retain = (relPath === irName || relPath === "bundled-packages.json") && expected.bytes <= 8 * 1024 * 1024;
+      const buffer = retain ? Buffer.allocUnsafe(expected.bytes) : scratch;
       const copy = stage ? await open(join(stage, relPath), "wx", Number(info.mode & 0o777n)) : undefined;
       const replacement = replacements?.get(relPath);
       try {
         for (let offset = 0; offset < expected.bytes;) {
           signal?.throwIfAborted();
-          const { bytesRead } = await file.read(scratch, 0, Math.min(scratch.length, expected.bytes - offset), null);
+          const start = retain ? offset : 0;
+          const { bytesRead } = await file.read(buffer, start, Math.min(scratch.length, expected.bytes - offset), null);
           if (!bytesRead) throw new Error("Standalone package file shortened during verification: " + relPath);
-          const chunk = scratch.subarray(0, bytesRead);
+          const chunk = buffer.subarray(start, start + bytesRead);
           hash.update(chunk);
           if (copy && replacement === undefined) await copy.writeFile(chunk);
           offset += bytesRead;
         }
         if (hash.digest("hex") !== expected.sha256) throw new Error("Integrity SHA-256 mismatch for " + relPath);
+        if (retain) captured.set(relPath, buffer.toString("utf8"));
         if (copy && replacement !== undefined) await copy.writeFile(replacement);
       } finally { await copy?.close(); }
     }, revisions);
   }
-  await readCatalog(ir, pkg, revisions, signal);
+  const metadata = async (name: string) => captured.get(name) ?? await readExportFile(pathToFileURL(join(rootDir, name)), revisions, signal);
+  const pkg = parseConnectPackage(await metadata(irName));
+  const compiled = compileConnectPackage(pkg);
+  if (manifest.irVersion !== compiled.package.irVersion) throw new Error("Integrity mismatch: compiled IR version differs from the manifest");
+  if (manifest.packageId !== pkg.id) {
+    throw new Error(`Integrity mismatch: expected packageId '${manifest.packageId}', got '${pkg.id}'`);
+  }
+  if (manifest.configFingerprint !== compiled.configFingerprint) {
+    throw new Error("Integrity mismatch: connect.ir.json canonical fingerprint does not match package-integrity.json");
+  }
+
+  const enabled = protocols.filter(protocol => pkg.exposedProtocols[protocol]);
+  for (const protocol of enabled) requireEntry(protocolEntries[protocol], true);
+  parseCatalog(pkg, Object.hasOwn(manifest.files, "bundled-packages.json") ? await metadata("bundled-packages.json") : "[]");
   for (const [path, previous] of revisions) {
     signal?.throwIfAborted();
     if (!sameRevision(previous, await lstat(path, { bigint: true }))) throw new Error("Standalone package file changed during verification: " + path);

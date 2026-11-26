@@ -66,6 +66,38 @@ it.for(["src/mcp-server.mjs", "src/runtime.mjs", "TOOLS.md"])("rejects an incomp
   await expect(verifyStandaloneToolkit(outDir)).rejects.toThrow(name);
 });
 
+it("reads small IR and catalog metadata once, and checks declared size before parsing", async ctx => {
+  const { outDir } = await toolkit(ctx);
+  const manifestPath = join(outDir, "package-integrity.json");
+  const manifest: StandaloneIntegrityManifest = JSON.parse(await readFile(manifestPath, "utf8"));
+  const bundle = "[]\n";
+  await writeFile(join(outDir, "bundled-packages.json"), bundle);
+  manifest.files["bundled-packages.json"] = { bytes: Buffer.byteLength(bundle), sha256: createHash("sha256").update(bundle).digest("hex"), executable: false };
+  await writeFile(manifestPath, JSON.stringify(manifest));
+  const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", `
+    import fs from 'node:fs/promises'; import { basename, join } from 'node:path'; import { syncBuiltinESMExports } from 'node:module';
+    const open = fs.open, names = new Set(['connect.ir.json','bundled-packages.json']), bytes = {};
+    fs.open = async (p,...args) => {
+      const file = await open(p,...args), name = basename(p);
+      if (names.has(name)) {
+        const read = file.read.bind(file), readFile = file.readFile.bind(file);
+        file.read = async (...args) => { const result = await read(...args); bytes[name] = (bytes[name] ?? 0) + result.bytesRead; return result; };
+        file.readFile = async (...args) => { const result = await readFile(...args); bytes[name] = (bytes[name] ?? 0) + Buffer.byteLength(result); return result; };
+      }
+      return file;
+    };
+    syncBuiltinESMExports();
+    const {verifyStandaloneToolkit} = await import(process.argv[1]), dir=process.argv[2];
+    await verifyStandaloneToolkit(dir);
+    const good = {...bytes}; bytes['connect.ir.json'] = 0;
+    await fs.truncate(join(dir,'connect.ir.json'), 120000);
+    const error = await verifyStandaloneToolkit(dir).then(() => 'unexpected success', e => e.message);
+    console.log(JSON.stringify({good,error,badRead:bytes['connect.ir.json']}));
+  `, new URL("../dist/index.js", import.meta.url).href, outDir]);
+  expect(JSON.parse(stdout)).toMatchObject({ good: { "connect.ir.json": manifest.files["connect.ir.json"].bytes, "bundled-packages.json": 3 },
+    badRead: 0, error: expect.stringContaining("size mismatch") });
+});
+
 it("rejects inconsistent IR version and malformed executable metadata", async ctx => {
   const { outDir, manifest, save } = await toolkit(ctx);
   const version = manifest.irVersion;
