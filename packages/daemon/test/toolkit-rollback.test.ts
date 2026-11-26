@@ -223,17 +223,16 @@ it("cancels a large checkpoint read before all definitions are decoded", async c
 it("reads checkpoint metadata without loading the receipt body or membership and authenticates a terminal rollback independently", async ctx => {
   const r = await registry(ctx), first = (await r.registerBatch(oldKit.packages, { source: oldKit.source })).installationId!;
   const current = (await r.upgradeBatch(first, newKit.packages, newKit.source, { apply: true, keepPrevious: true })).installationId!;
-  const get = StatementSync.prototype.get, all = StatementSync.prototype.all;
+  const get = StatementSync.prototype.get, prepare = DatabaseSync.prototype.prepare;
   let bodies = 0, members = 0;
   const lookups = vi.spyOn(StatementSync.prototype, "get").mockImplementation(function (this: StatementSync, ...args) {
     const result = get.apply(this, args);
     if (result?.outcome || result?.definition) bodies++;
     return result;
   });
-  const scans = vi.spyOn(StatementSync.prototype, "all").mockImplementation(function (this: StatementSync, ...args) {
-    const rows = all.apply(this, args);
-    if (this.sourceSQL.includes("FROM toolkit_members")) members += rows.length;
-    return rows;
+  const scans = vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(function (this: DatabaseSync, sql) {
+    if (/\bFROM\s+toolkit_members\b/i.test(sql)) members++;
+    return prepare.call(this, sql);
   });
   try {
     expect((await r.getRollbackPoint(current)).retained).toBe(true);

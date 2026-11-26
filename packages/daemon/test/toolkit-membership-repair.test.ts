@@ -1,10 +1,11 @@
-import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { execFile, spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, readdir, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { promisify } from "node:util";
 import { expect, it, type TestContext } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -116,6 +117,45 @@ it("preserves all pending corrections if the repairing process dies after its fi
   expect(await cold.verifyToolkitInstallation(id, { repair: true, expectedPlanRevision: preview.planRevision })).toMatchObject({ status: "verified", repaired: true });
 });
 
+it("keeps the original JSON plan revision and binary package ID order while merging repairs", async ctx => {
+  const { id, db, registry } = await fixture(ctx);
+  db.prepare("UPDATE toolkit_members SET package_id='BETA' WHERE installation_id=? AND package_id='beta'").run(id);
+  db.prepare("DELETE FROM toolkit_members WHERE installation_id=? AND package_id='gamma'").run(id);
+  const header = db.prepare("SELECT * FROM toolkit_installations WHERE id=?").get(id)!;
+  const tuples = (table: "toolkit_members" | "toolkit_member_edits") => db.prepare(`SELECT package_id,digest,added,origin_id FROM ${table} WHERE installation_id=? ORDER BY package_id COLLATE BINARY`)
+    .all(id).map(row => [row.package_id, row.digest, row.added, row.origin_id]);
+  const expected = createHash("sha256").update(JSON.stringify(["membership-repair/1", id, header.root_id, header.status, header.revision,
+    header.definitions, header.ownership_digest, header.added_count, header.package_count, tuples("toolkit_members"), tuples("toolkit_member_edits")])).digest("hex");
+  const plan = await registry.verifyToolkitInstallation(id);
+  expect(plan).toMatchObject({ status: "repairable", planRevision: expected, changes: [{ packageId: "beta", action: "correct" }, { packageId: "gamma", action: "restore" }] });
+  expect((await registry.verifyToolkitInstallation(id, { repair: true, expectedPlanRevision: expected })).repaired).toBe(true);
+  expect(tuples("toolkit_members").map(tuple => tuple[0])).toEqual(["alpha", "beta", "gamma"]);
+});
+
+it("honors cancellation inside a receipt scan without materializing the entire group", async ctx => {
+  const { registry, stateDir } = await fixture(ctx);
+  const group = Array.from({ length: 600 }, (_, i) => pkg("entry-" + i));
+  const id = (await registry.registerBatch(group, { source: { rootId: group[0].id, toolkitRevision: "3".repeat(64) } })).installationId!;
+  const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", `
+    import { StatementSync } from 'node:sqlite';import { PackageRegistry } from ${JSON.stringify(new URL("../dist/index.js", import.meta.url).href)};
+    const [stateDir,id]=process.argv.slice(1),r=new PackageRegistry({stateDir}),controller=new AbortController();
+    const iterate=StatementSync.prototype.iterate,all=StatementSync.prototype.all;
+    const membership=sql=>sql.includes('FROM toolkit_members') && !sql.includes('toolkit_member_edits') && sql.includes('ORDER BY');
+    let read=0,materialized=0;
+    StatementSync.prototype.iterate=function(...args){
+      const rows=iterate.apply(this,args);if(!membership(this.sourceSQL))return rows;
+      return(function*(){for(const row of rows){if(++read===1)setImmediate(()=>controller.abort());yield row;}})();
+    };
+    StatementSync.prototype.all=function(...args){const out=all.apply(this,args);if(membership(this.sourceSQL))materialized+=out.length;return out;};
+    const error=await r.verifyToolkitInstallation(id,{signal:controller.signal}).then(()=>'completed',e=>e.name);
+    console.log(JSON.stringify({read,materialized,error}));
+  `, stateDir, id]);
+  const result = JSON.parse(stdout);
+  expect(result).toMatchObject({ error: "AbortError", materialized: 0 });
+  expect(result.read).toBeGreaterThan(0); expect(result.read).toBeLessThanOrEqual(128);
+  expect((await registry.verifyToolkitInstallation(id)).observedCount).toBe(600);
+});
+
 it("exposes read-only MCP verification and reserves the repair transaction for writable Control MCP", async ctx => {
   const { id, db, stateDir } = await fixture(ctx);
   db.prepare("DELETE FROM toolkit_members WHERE installation_id=? AND package_id='alpha'").run(id);
@@ -141,4 +181,36 @@ it("exposes read-only MCP verification and reserves the repair transaction for w
       } else expect(await call(request)).toMatchObject({ repaired: true, status: "verified", changes: plan.changes });
     } finally { await client.close(); await server.close(); }
   }
+});
+
+it("finishes a single read snapshot when another process commits an edit between verification batches", async ctx => {
+  const { registry, stateDir, db } = await fixture(ctx);
+  const group = Array.from({ length: 300 }, (_, i) => pkg("snapshot-" + i));
+  const id = (await registry.registerBatch(group, { source: { rootId: group[0].id, toolkitRevision: "4".repeat(64) } })).installationId!;
+  expect(db.prepare("PRAGMA journal_mode=WAL").get()?.journal_mode).toBe("wal");
+  const before = await registry.verifyToolkitInstallation(id);
+  const child = spawn(process.execPath, ["--input-type=module", "-e", `
+    import timers from 'node:timers/promises'; import { syncBuiltinESMExports } from 'node:module';
+    import { once } from 'node:events'; import { DatabaseSync } from 'node:sqlite';
+    const prepare=DatabaseSync.prototype.prepare, immediate=timers.setImmediate;
+    let scanning=false, paused=false;
+    DatabaseSync.prototype.prepare=function(sql){if(sql.includes('FROM toolkit_members') && sql.includes('ORDER BY'))scanning=true;return prepare.call(this,sql);};
+    timers.setImmediate=async function(...args){
+      if(scanning&&!paused){paused=true;const release=once(process,'message');process.send('reading');await release;}
+      return immediate(...args);
+    };
+    syncBuiltinESMExports();const { PackageRegistry }=await import(${JSON.stringify(new URL("../dist/index.js", import.meta.url).href)});
+    const [stateDir,id]=process.argv.slice(1);
+    const report=await new PackageRegistry({stateDir}).verifyToolkitInstallation(id);
+    process.send({revision:report.planRevision,status:report.status,count:report.observedCount});process.disconnect();
+  `, stateDir, id], { stdio: ["ignore", "ignore", "inherit", "ipc"] });
+  const ended = once(child, "exit");
+  try {
+    expect((await once(child, "message", { signal: AbortSignal.timeout(5000) }))[0]).toBe("reading");
+    db.prepare("DELETE FROM toolkit_members WHERE installation_id=? AND package_id=?").run(id, group[0].id);
+    const finished = once(child, "message", { signal: AbortSignal.timeout(5000) });
+    child.send("continue");
+    expect((await finished)[0]).toEqual({ revision: before.planRevision, status: "verified", count: 300 });
+    expect(await registry.verifyToolkitInstallation(id)).toMatchObject({ status: "repairable", observedCount: 299, changes: [{ packageId: group[0].id, action: "restore" }] });
+  } finally { if (child.exitCode === null && child.signalCode === null) child.kill(); await ended; }
 });

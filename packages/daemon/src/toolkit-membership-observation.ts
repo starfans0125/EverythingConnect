@@ -1,14 +1,29 @@
 import type { DatabaseSync } from "node:sqlite";
 import { setImmediate as yieldToLoop } from "node:timers/promises";
 import { DaemonRequestError } from "./request-error.js";
+import type { RecordedMember } from "./toolkit-installations.js";
 
 const tracking = (db: DatabaseSync) => !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='toolkit_member_edits'").get();
-interface MemberBeforeEdit { id: string; digest: string | null; added: number | null; origin: string | null }
+interface MemberBeforeEdit {
+  id: string; digest: string | null; added: number | null; origin: string | null;
+  currentId: string | null; currentDigest: string | null; currentAdded: number | null; currentOrigin: string | null;
+}
 
-export function observedMemberEdits(db: DatabaseSync, id: string): MemberBeforeEdit[] {
+export function observedMemberEdits(db: DatabaseSync, id: string): Iterable<MemberBeforeEdit> {
   if (!tracking(db)) return [];
-  return db.prepare(`SELECT package_id AS id,digest,added,origin_id AS origin FROM toolkit_member_edits
-    WHERE installation_id=? ORDER BY package_id COLLATE BINARY`).all(id) as unknown as MemberBeforeEdit[];
+  return db.prepare(`SELECT e.package_id AS id,e.digest,e.added,e.origin_id AS origin,
+    m.package_id AS currentId,m.digest AS currentDigest,m.added AS currentAdded,m.origin_id AS currentOrigin
+    FROM toolkit_member_edits e LEFT JOIN toolkit_members m ON m.installation_id=e.installation_id AND m.package_id=e.package_id
+    WHERE e.installation_id=? ORDER BY e.package_id COLLATE BINARY`).iterate(id) as unknown as Iterable<MemberBeforeEdit>;
+}
+
+/** Merge unchanged members and the captured pre-edit rows in original receipt order. */
+export function reconstructedMembers(db: DatabaseSync, id: string): Iterable<RecordedMember> {
+  return db.prepare(`SELECT m.package_id COLLATE BINARY AS id,m.digest,m.added,m.origin_id AS origin FROM toolkit_members m
+    WHERE m.installation_id=? AND NOT EXISTS(SELECT 1 FROM toolkit_member_edits e WHERE e.installation_id=m.installation_id AND e.package_id=m.package_id)
+    UNION ALL
+    SELECT e.package_id COLLATE BINARY AS id,e.digest,e.added,e.origin_id AS origin FROM toolkit_member_edits e
+    WHERE e.installation_id=? AND e.package_id<>'' AND e.digest IS NOT NULL ORDER BY id`).iterate(id,id) as unknown as Iterable<RecordedMember>;
 }
 const active = (row: "OLD" | "NEW") => `EXISTS (SELECT 1 FROM toolkit_installations WHERE id=${row}.installation_id AND status='active')`;
 const rememberOld = `INSERT OR IGNORE INTO toolkit_member_edits SELECT OLD.installation_id,OLD.package_id,OLD.digest,OLD.added,OLD.origin_id WHERE ${active("OLD")};`;
@@ -39,6 +54,7 @@ export async function observeMembershipEdits(db: DatabaseSync, verify: (id: stri
     CREATE TRIGGER toolkit_edit_seen AFTER INSERT ON toolkit_member_edits BEGIN UPDATE catalog_revision SET generation=generation+1 WHERE id=1; END;
     CREATE TRIGGER toolkit_edit_cleared AFTER DELETE ON toolkit_member_edits BEGIN UPDATE catalog_revision SET generation=generation+1 WHERE id=1; END;
   `);
+  db.exec("CREATE INDEX IF NOT EXISTS toolkit_observed_member_order ON toolkit_member_edits(installation_id,package_id COLLATE BINARY)");
   // Legacy writers insert their header first. Check their completed membership before relying on indexed claims.
   const pending = db.prepare("SELECT installation_id FROM toolkit_member_edits WHERE package_id=''").all();
   if (!pending.length) return;

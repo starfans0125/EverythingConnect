@@ -1,9 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
 import { setImmediate as yieldToLoop } from "node:timers/promises";
-import { sha256Hex } from "@everything-connect/ir";
 import { DaemonRequestError } from "./request-error.js";
-import { membershipEvidence, verifyMembership, type RecordedMember, type ToolkitInstallation } from "./toolkit-installations.js";
-import { observedMemberEdits } from "./toolkit-membership-observation.js";
+import { membershipCheck, membershipHeader, membershipRows, type RecordedMember, type ToolkitInstallation } from "./toolkit-installations.js";
+import { observedMemberEdits, reconstructedMembers } from "./toolkit-membership-observation.js";
+import { MembershipRowsDigest } from "./toolkit-membership-digest.js";
 
 interface MemberCorrection { packageId: string; action: "restore" | "correct" | "remove" }
 export interface InstallationVerification {
@@ -20,62 +20,65 @@ export interface InstallationVerification {
   detail?: string;
 }
 interface Edit extends MemberCorrection { before?: RecordedMember }
-type Evidence = NonNullable<ReturnType<typeof membershipEvidence>>;
-const byId = (a: RecordedMember, b: RecordedMember) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-
-function membershipProblem(id: string, header: Evidence, members: RecordedMember[]): string | undefined {
-  try { verifyMembership(id, header, members); }
-  catch (error) {
-    if (error instanceof DaemonRequestError && error.status === 503) return error.message;
-    throw error;
-  }
-}
-
-export function inspectMembership(db: DatabaseSync, id: string): { report: InstallationVerification; edits: Edit[] } {
-  const receipt = membershipEvidence(db, id);
-  if (!receipt) throw new DaemonRequestError(404, "Unknown toolkit installation: " + id);
-  const observations = observedMemberEdits(db, id);
-  const rows = (members: typeof observations) => members.map(m => [m.id, m.digest, m.added, m.origin]);
-  const planRevision = sha256Hex(JSON.stringify(["membership-repair/1", id, receipt.rootId, receipt.status, receipt.toolkitRevision,
-    receipt.definitions, receipt.ownership, receipt.addedCount, receipt.packageCount, rows(receipt.members), rows(observations)]));
-  const report: InstallationVerification = {
-    installationId: id, rootId: receipt.rootId, installationStatus: receipt.status,
-    verification: receipt.ownership === null ? "legacy-membership" : "ownership-digest", status: "verified",
-    expectedCount: receipt.packageCount, observedCount: receipt.members.length, changes: [], planRevision, repaired: false,
-  };
-  const edits: Edit[] = [];
-  const currentProblem = membershipProblem(id, receipt, receipt.members);
-  const scoped = observations.filter(m => m.id !== "");
-  if (!currentProblem && !scoped.length) return { report, edits };
-  const projected = new Map(receipt.members.map(m => [m.id.toLowerCase(), m]));
-  let invalidObservation = false;
-  for (const observed of scoped) {
-    const key = observed.id.toLowerCase(), current = projected.get(key);
-    if (observed.digest === null) {
-      if (observed.added !== null || observed.origin !== null) invalidObservation = true;
-      if (current) { edits.push({ packageId: current.id, action: "remove" }); projected.delete(key); }
-    } else {
-      if (observed.added !== 0 && observed.added !== 1) { invalidObservation = true; continue; }
-      const before = { id: observed.id, digest: observed.digest, added: observed.added, origin: observed.origin };
-      if (!current || current.id !== before.id || current.digest !== before.digest || current.added !== before.added || current.origin !== before.origin) {
-        edits.push({ packageId: before.id, action: current ? "correct" : "restore", before });
-        projected.set(key, before);
-      }
+async function scan<T>(rows: Iterable<T>, visit: (row: T) => void, signal?: AbortSignal): Promise<number> {
+  let count = 0, lastYield = performance.now();
+  signal?.throwIfAborted();
+  for (const row of rows) {
+    visit(row); count++;
+    if (count % 128 === 0 || performance.now() - lastYield >= 12) {
+      await yieldToLoop(); signal?.throwIfAborted(); lastYield = performance.now();
     }
   }
-  report.changes = edits.map(({ packageId, action }) => ({ packageId, action }));
-  const matched = !invalidObservation && edits.length > 0 && !membershipProblem(id, receipt, [...projected.values()].sort(byId));
-  if (matched && receipt.status === "active" && (receipt.ownership !== null || scoped.length === observations.length)) report.status = "repairable";
-  else {
-    report.status = "unrecoverable";
-    report.detail = receipt.status !== "active" ? "Historical installation records cannot be rewritten" :
-      "Available observations cannot reconstruct the complete recorded membership" + (currentProblem ? ". " + currentProblem : "");
+  return count;
+}
+
+export async function inspectMembership(db: DatabaseSync, id: string, signal?: AbortSignal): Promise<{ report: InstallationVerification; edits: Edit[] }> {
+  const receipt = membershipHeader(db, id);
+  if (!receipt) throw new DaemonRequestError(404, "Unknown toolkit installation: " + id);
+  const plan = new MembershipRowsDigest(["membership-repair/1", id, receipt.rootId, receipt.status, receipt.toolkitRevision,
+    receipt.definitions, receipt.ownership, receipt.addedCount, receipt.packageCount]);
+  const current = membershipCheck(id, receipt);
+  const observedCount = await scan(membershipRows(db, id), row => {
+    current.add(row); plan.add([row.id, row.digest, row.added, row.origin]);
+  }, signal);
+  plan.nextList();
+  const edits: Edit[] = [];
+  let scoped = false, unscoped = false, invalidObservation = false;
+  await scan(observedMemberEdits(db, id), observed => {
+    plan.add([observed.id, observed.digest, observed.added, observed.origin]);
+    if (observed.id === "") { unscoped = true; return; }
+    scoped = true;
+    if (observed.digest === null) {
+      if (observed.added !== null || observed.origin !== null) invalidObservation = true;
+      if (observed.currentId !== null) edits.push({ packageId: observed.currentId, action: "remove" });
+    } else {
+      if (observed.added !== 0 && observed.added !== 1) { invalidObservation = true; return; }
+      const before = { id: observed.id, digest: observed.digest, added: observed.added, origin: observed.origin };
+      if (observed.currentId !== before.id || observed.currentDigest !== before.digest || observed.currentAdded !== before.added || observed.currentOrigin !== before.origin) {
+        edits.push({ packageId: before.id, action: observed.currentId === null ? "restore" : "correct", before });
+      }
+    }
+  }, signal);
+  const report: InstallationVerification = {
+    installationId: id, rootId: receipt.rootId, installationStatus: receipt.status,
+    verification: receipt.ownership === null ? "legacy-membership" : "ownership-digest", status: "verified", repaired: false,
+    expectedCount: receipt.packageCount, observedCount, changes: edits.map(({ packageId, action }) => ({ packageId, action })), planRevision: plan.finish(),
+  };
+  const currentProblem = current.problem();
+  if (!currentProblem && !scoped) return { report, edits };
+  if (!invalidObservation && edits.length && receipt.status === "active" && (receipt.ownership !== null || !unscoped)) {
+    const candidate = membershipCheck(id, receipt);
+    await scan(reconstructedMembers(db, id), candidate.add, signal);
+    if (!candidate.problem()) { report.status = "repairable"; return { report, edits }; }
   }
+  report.status = "unrecoverable";
+  report.detail = receipt.status !== "active" ? "Historical installation records cannot be rewritten" :
+    "Available observations cannot reconstruct the complete recorded membership" + (currentProblem ? ". " + currentProblem : "");
   return { report, edits };
 }
 
 export async function repairMembership(db: DatabaseSync, id: string, expected: string, signal?: AbortSignal): Promise<InstallationVerification> {
-  const { report, edits } = inspectMembership(db, id);
+  const { report, edits } = await inspectMembership(db, id, signal);
   if (report.status === "verified") return report;
   if (report.planRevision !== expected) throw new DaemonRequestError(412, "Installation membership changed since preview");
   if (report.status !== "repairable") throw new DaemonRequestError(409, report.detail ?? "Insufficient evidence to repair installation membership");
@@ -90,7 +93,7 @@ export async function repairMembership(db: DatabaseSync, id: string, expected: s
       correct.run(before.id, before.digest, before.added, before.origin, id, packageId)) : remove.run(id, packageId);
     if (change.changes !== 1) throw new DaemonRequestError(412, "Installation member changed before repair: " + packageId);
   }
-  const result = inspectMembership(db, id).report;
+  const { report: result } = await inspectMembership(db, id, signal);
   if (result.status !== "verified") throw new DaemonRequestError(503, "Repaired membership did not match its original receipt");
   // A verified repair can release an old writer's unscoped marker as part of the same commit.
   db.prepare("DELETE FROM toolkit_member_edits WHERE installation_id=? AND package_id=''").run(id);

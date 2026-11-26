@@ -730,7 +730,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
   async verifyToolkitInstallation(id: string, { repair = false, expectedPlanRevision, signal }: InstallationVerificationOptions = {}): Promise<InstallationVerification> {
     if (!installationIdPattern.test(id)) throw new DaemonRequestError(400, "Invalid toolkit installation ID");
     signal?.throwIfAborted(); validateRevision(expectedPlanRevision);
-    const report = await this.readInstallations(undefined, db => inspectMembership(db, id).report, signal);
+    const report = await this.readInstallations(undefined, async db => (await inspectMembership(db, id, signal)).report, signal);
     if (!report) throw new DaemonRequestError(404, "Unknown toolkit installation: " + id);
     if (repair && report.status === "verified") return report; // Repeating a successful repair writes nothing.
     if (expectedPlanRevision !== undefined && report.planRevision !== expectedPlanRevision) throw new DaemonRequestError(412, "Installation membership changed since preview");
