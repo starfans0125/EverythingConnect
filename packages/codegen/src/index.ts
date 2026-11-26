@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { constants, existsSync } from "node:fs";
-import { access, lstat, mkdir, readFile, readdir, realpath, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { access, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -14,6 +14,7 @@ import {
   exportSkillMarkdown, exportToolsManualMarkdown,
 } from "@everything-connect/transpilers";
 import { checkStandaloneIntegrity, type StandaloneIntegrityManifest, type StandaloneIntegrityResult } from "./standalone.js";
+import { prepareOutputDirectory } from "./output-directory.js";
 
 export type { StandaloneIntegrityManifest, StandaloneIntegrityResult };
 export type ExportTarget = "cli" | "mcp" | "acp" | "openapi" | "all";
@@ -413,6 +414,7 @@ export async function exportStandalonePackage(value: ConnectPackage, options: St
     (options.target === "all" || options.target === protocol));
   if (!selected.length) throw new Error("Requested export protocols are disabled in this package");
   if (!options.outDir) throw new Error("Missing export directory");
+  const { outDir, publish } = await prepareOutputDirectory(options.outDir);
   const bundled = bundledDependencies(pkg, options.bundlePackages ?? []);
   const sqlite = [pkg, ...bundled].some(usesSqlite);
   const needsProbes = options.bundleNativeProbes ?? [pkg, ...bundled].some(usesOsAx);
@@ -427,9 +429,6 @@ export async function exportStandalonePackage(value: ConnectPackage, options: St
     },
   };
   const compiled = compileConnectPackage(visiblePackage);
-  const rawOutDir = resolve(options.outDir);
-  const parentReal = await realpath(dirname(rawOutDir));
-  const outDir = join(parentReal, rawOutDir.slice(dirname(rawOutDir).length + 1));
   const version = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[\da-z.-]+)?(?:\+[\da-z.-]+)?$/i.test(pkg.version) ? pkg.version : "0.0.0";
   const name = packageName(pkg.id);
 
@@ -541,33 +540,14 @@ export async function exportStandalonePackage(value: ConnectPackage, options: St
   };
   add("package-integrity.json", JSON.stringify(integrityManifest, null, 2) + "\n");
 
-  const existing = await lstat(outDir).catch(error => {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    return undefined;
-  });
-  if (existing?.isSymbolicLink()) throw new Error("Symbolic standalone output paths are not allowed");
-  if (existing && (!existing.isDirectory() || (await readdir(outDir)).length)) {
-    throw new Error("Standalone output must be a new or empty directory");
-  }
-
   const subdirs = [...new Set([...files.keys()].map(f => dirname(f)).filter(d => d !== "."))].sort();
-  const createdDirs: string[] = [], createdFiles: string[] = [];
-  try {
-    if (!existing) { await mkdir(outDir, { mode: 0o700 }); createdDirs.push(outDir); }
+  await publish(async stage => {
     for (const dir of subdirs) {
-      const path = join(outDir, dir);
-      await mkdir(path, { recursive: true, mode: 0o700 });
-      createdDirs.push(path);
+      await mkdir(join(stage, dir), { recursive: true, mode: 0o700 });
     }
     for (const [file, { data, mode }] of files) {
-      const path = join(outDir, file);
-      await writeFile(path, data, { flag: "wx", mode });
-      createdFiles.push(path);
+      await writeFile(join(stage, file), data, { flag: "wx", mode });
     }
-  } catch (error) {
-    await Promise.allSettled(createdFiles.map(file => unlink(file)));
-    for (const dir of createdDirs.reverse()) await rmdir(dir).catch(() => undefined);
-    throw error;
-  }
+  });
   return { outDir, files: [...files.keys()], configFingerprint: compiled.configFingerprint };
 }

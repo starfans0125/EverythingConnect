@@ -97,7 +97,9 @@ OpenAPI 监听地址和规范 URL 由启动命令输出；`GET /openapi.json` �
 - **四级探测记录**在 L1 展示签名权限、XPC 声明、App Groups、SQLite 表结构和 Plist 键类型；在 L2 展示桥接方法、参数和关联的 IPC 签名；在 L4 展示 Objective-C 类、Selector、导出符号、嵌入式辅助程序和静态自动化线索。AX 值访问受系统权限限制，密码等安全字段不会被读取或写入。
 - **CDP 实时流量预览**仅连接单一环回开发页面，按方法聚合同源 HTTP 路由，把数字和 UUID 路径参数归纳为 `{{id}}` 等占位符。预览不返回认证头、查询参数或请求与响应正文，不回放请求，也不生成或注册可执行连接包。
 
-导出目录包含 ConnectIR、运行时及所选协议的入口。进入目录后执行 `npm install --omit=dev` 安装固定版本的第三方依赖。入口为 `bin/cli.mjs`、`src/mcp-server.mjs`、`src/acp-agent.mjs` 和 `src/openapi-server.mjs`；例如 `node src/openapi-server.mjs --port 43902`。独立包不包含目标应用、外部二进制或本地探针，也不继承守护进程的审批策略；共享前请检查 IR 中的路径和环境值。
+导出目录包含 ConnectIR、已打包的 JavaScript 运行时和所选协议的入口。进入目录后，可直接运行 `node scripts/invoke.mjs --check` 校验文件。CLI、MCP、ACP 和 OpenAPI 的入口分别为 `bin/cli.mjs`、`src/mcp-server.mjs`、`src/acp-agent.mjs` 和 `src/openapi-server.mjs`，例如 `node src/openapi-server.mjs --port 43902`。目标应用及绑定引用的外部程序仍需在运行机器上可用。需要原生探针的包可携带导出环境提供的探针。独立执行走本地驱动，守护进程的审批策略仅适用于经过守护进程的调用。共享前请检查 IR 中的本地路径和环境值。
+
+导出器在目标的父目录中暂存文件，全部写好后才发布到新目录或空目录。导出进程意外退出时，可以对原目标重试。强制终止可能在父目录中留下以 `.ec-toolkit-` 开头的暂存目录。
 
 ## Studio 精修与审计
 
