@@ -114,3 +114,25 @@ it.for(["memory", "SQLite"])("shares one verified probe across job waiters and r
   const closed = store.waitForJobChange(await next, path, live.signal).catch(error => error);
   store.close(); expect((await closed).message).toMatch(/store closed/i);
 });
+
+it("detects other SQLite writers through a short version probe and leaves the WAL available for checkpoint", async ctx => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-job-watch-version-")), path = join(dir, "receipts.sqlite");
+  const writer = new ReceiptStore(), reader = new ReceiptStore();
+  ctx.onTestFinished(async () => { reader.close(); writer.close(); await rm(dir, { recursive: true, force: true }); });
+  writer.open(path);
+  const receipt = writer.create(request); writer.markDispatched(receipt.id);
+  const id = writer.recordJobMonitor(receipt, root, monitor()), snapshot = reader.getJobMonitor(receipt.id, id, path, false);
+  const probe = vi.spyOn(reader, "getJobMonitor"), abort = new AbortController();
+  vi.useFakeTimers();
+  try {
+    const changed = reader.waitForJobChange(snapshot, path, abort.signal);
+    await vi.advanceTimersByTimeAsync(800); expect(probe).toHaveBeenCalledTimes(1);
+    const db = new DatabaseSync(path, { timeout: 0 });
+    try { expect(db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get()?.busy).toBe(0); } finally { db.close(); }
+    writer.saveJobObservation(receipt.id, id, { state: "completed", observedAt: time, output: "body" });
+    await vi.advanceTimersByTimeAsync(160);
+    const current = await changed;
+    expect(current.observation).toMatchObject({ state: "completed", outputAvailable: true });
+    expect(current.observation).not.toHaveProperty("output"); expect(probe).toHaveBeenCalledTimes(2);
+  } finally { abort.abort(); vi.useRealTimers(); }
+});

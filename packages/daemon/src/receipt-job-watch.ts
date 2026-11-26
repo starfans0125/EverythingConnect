@@ -1,5 +1,7 @@
 import type { BoundJobMonitor } from "./receipt-job-monitors.js";
 
+export interface ReceiptDataVersion { read: () => number; close: () => void }
+interface DatabaseClock extends ReceiptDataVersion { path: string; users: number; nextSample: number; value?: number }
 interface Subscriber {
   revision?: string;
   resolve: (value: BoundJobMonitor) => void;
@@ -11,6 +13,9 @@ interface Watch {
   interval: number;
   timer?: NodeJS.Timeout;
   notified?: boolean;
+  clock?: DatabaseClock;
+  version?: number;
+  verifiedAt: number;
 }
 
 const watchKey = (path: string | undefined, receipt: string, monitor: string) => JSON.stringify([path, receipt, monitor]);
@@ -18,14 +23,27 @@ const watchKey = (path: string | undefined, receipt: string, monitor: string) =>
 /** Share metadata probes while preserving each subscriber's deadline and lifetime. No read transaction spans a wait. */
 export class ReceiptJobWatches {
   private readonly active = new Map<string, Watch>();
-  constructor(private readonly isBusy: (error: unknown) => boolean) {}
+  private readonly clocks = new Map<string, DatabaseClock>();
+  constructor(private readonly isBusy: (error: unknown) => boolean, private readonly openVersion: (path: string) => ReceiptDataVersion) {}
+
+  private acquireClock(path?: string): DatabaseClock | undefined {
+    if (!path) return;
+    let clock = this.clocks.get(path);
+    if (!clock) {
+      try { clock = { ...this.openVersion(path), path, users: 0, nextSample: 0 }; }
+      catch { return; } // Direct evidence checks also work without a version observer.
+      this.clocks.set(path, clock);
+    }
+    clock.users++;
+    return clock;
+  }
 
   next(path: string | undefined, current: BoundJobMonitor, read: () => BoundJobMonitor, signal: AbortSignal): Promise<BoundJobMonitor> {
     signal.throwIfAborted();
     const key = watchKey(path, current.receiptId, current.id);
     let group = this.active.get(key);
     if (!group) {
-      group = { read, listeners: new Set(), interval: 40 };
+      group = { read, listeners: new Set(), interval: 40, verifiedAt: -Infinity, clock: this.acquireClock(path) };
       this.active.set(key, group); this.schedule(key, group, group.interval);
     }
     const watch = group;
@@ -33,7 +51,12 @@ export class ReceiptJobWatches {
       const detach = () => {
         signal.removeEventListener("abort", abort);
         watch.listeners.delete(listener);
-        if (!watch.listeners.size) { clearTimeout(watch.timer); this.active.delete(key); }
+        if (!watch.listeners.size) {
+          clearTimeout(watch.timer); this.active.delete(key);
+          if (watch.clock && !--watch.clock.users) {
+            this.clocks.delete(watch.clock.path); watch.clock.close();
+          }
+        }
       };
       const abort = () => { detach(); reject(signal.reason); };
       const listener: Subscriber = { revision: current.observationRevision,
@@ -46,16 +69,30 @@ export class ReceiptJobWatches {
   private schedule(key: string, watch: Watch, ms: number): void {
     clearTimeout(watch.timer);
     watch.timer = setTimeout(() => {
+      const now = performance.now(), clock = watch.clock;
+      let version: number | undefined;
+      if (clock) {
+        try {
+          if (now >= clock.nextSample) { clock.value = clock.read(); clock.nextSample = now + 25; }
+          version = clock.value;
+        } catch { /* A failed version probe cannot suppress verification. */ }
+      }
+      const since = now - watch.verifiedAt;
+      // A version is only a wake-up hint. Periodic full checks cover file replacement and missed or coalesced changes.
+      const verify = watch.notified || version === undefined || since >= 1000 || (version !== watch.version && since >= watch.interval);
       watch.notified = false;
       try {
-        const snapshot = watch.read();
-        for (const listener of watch.listeners) {
-          if (listener.revision !== snapshot.observationRevision) listener.resolve(snapshot);
+        if (verify) {
+          const snapshot = watch.read();
+          watch.verifiedAt = now; watch.version = version;
+          for (const listener of watch.listeners) {
+            if (listener.revision !== snapshot.observationRevision) listener.resolve(snapshot);
+          }
+          watch.interval = Math.min(500, watch.interval * 2);
         }
       } catch (error) { if (!this.isBusy(error)) for (const listener of watch.listeners) listener.reject(error); }
       if (watch.listeners.size) {
-        watch.interval = Math.min(500, watch.interval * 2);
-        this.schedule(key, watch, watch.interval);
+        this.schedule(key, watch, clock ? 60 : watch.interval);
       }
     }, ms);
   }

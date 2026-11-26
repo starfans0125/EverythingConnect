@@ -7,7 +7,7 @@ import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { DriverJobMonitor, DriverJobReference, JobObservation } from "@everything-connect/drivers";
 import { acquireReceiptOwner, receiptOwnerObserver, RetiredReceiptOutcomes, type ReceiptOwnerLease } from "./receipt-owner.js";
 import { DaemonRequestError, TaskReceiptError } from "./request-error.js";
-import { ReceiptJobWatches } from "./receipt-job-watch.js";
+import { ReceiptJobWatches, type ReceiptDataVersion } from "./receipt-job-watch.js";
 import { maxResultBytes, prepareOutcome, type DispatchPhase, type PreparedOutcome, type ReceiptOutcome } from "./receipt-outcome.js";
 import { hasJobMonitors, insertMonitor, monitorSummaries, monitorSummary, nextObservation, prepareMonitor, readMonitorRow, selectMonitor,
   unpackMonitor, updateObservation, type BoundJobMonitor, type JobMonitorSummary, type MonitorRow, type SavedJobObservation } from "./receipt-job-monitors.js";
@@ -291,6 +291,16 @@ function inspectReceiptFiles(path: string) {
   return main;
 }
 
+function openReceiptDataVersion(path: string): ReceiptDataVersion {
+  if (!inspectReceiptFiles(path)) throw new Error("Missing receipt database");
+  const { DatabaseSync: SqliteDatabase } = require("node:sqlite") as typeof import("node:sqlite");
+  const reader = new SqliteDatabase(path, { readOnly: true, timeout: 0 });
+  try {
+    const query = reader.prepare("PRAGMA data_version");
+    return { read: () => Number(query.get()!.data_version), close: () => reader.close() };
+  } catch (error) { reader.close(); throw error; }
+}
+
 function prepareReceiptFile(path: string): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   if (inspectReceiptFiles(path)) return;
@@ -420,7 +430,7 @@ export class ReceiptStore {
   private lease?: ReceiptOwnerLease;
   private readonly memory = new Map<string, TaskReceipt>();
   private readonly memoryMonitors = new Map<string, Map<string, MonitorRow>>();
-  private readonly jobWatches = new ReceiptJobWatches(sqliteBusy);
+  private readonly jobWatches = new ReceiptJobWatches(sqliteBusy, openReceiptDataVersion);
   private readonly memoryKeys = new Map<string, string>();
   private readonly memoryRetries = new Map<string, RetryLink>();
   private readonly memoryParents = new Map<string, string>();
