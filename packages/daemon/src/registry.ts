@@ -14,6 +14,7 @@ import { activeInstallation, installationIdPattern, installationPage, installati
   recordInstallation, recordRemoval, removalState, withdrawalHeader, type InstallationPage, type InstallationPageQuery, type InstallationSource, type ToolkitInstallation } from "./toolkit-installations.js";
 import { classifyRemoval, removalDigest, type ToolkitRemoval } from "./toolkit-removal.js";
 import { classifyUpgrade, saveUpgrade, storedUpgrade, upgradeDigest, type ToolkitUpgrade } from "./toolkit-upgrade.js";
+import { matchesRollback, rollbackTarget, type RollbackTarget, type ToolkitRollback } from "./toolkit-rollback.js";
 import { sqliteBusy } from "./receipt-store.js";
 import { DaemonRequestError } from "./request-error.js";
 export { DaemonRequestError } from "./request-error.js";
@@ -26,6 +27,7 @@ export interface RegisterOptions { createOnly?: boolean; replace?: boolean }
 export interface UpdateOptions { expectedRevision?: string }
 export interface BatchRegisterOptions { preview?: boolean; expectedCatalogRevision?: string; signal?: AbortSignal; source?: InstallationSource }
 export interface InstallationChangeOptions { apply?: boolean; expectedPlanRevision?: string; signal?: AbortSignal }
+export interface RollbackOptions extends InstallationChangeOptions { expectedToolkitRevision?: string }
 export interface BatchRegistration { applied: boolean; beforeRevision: string; revision: string; added: string[]; reused: string[]; installationId?: string }
 export const packageRevision = (pkg: ConnectPackage): string => sha256Hex(JSON.stringify(pkg));
 function encodeRecord(pkg: ConnectPackage): string {
@@ -769,8 +771,48 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     return this.readInstallations(undefined, db => storedUpgrade(db, id), signal);
   }
 
-  async upgradeBatch(id: string, values: readonly unknown[], source: InstallationSource,
-    { apply = false, expectedPlanRevision, signal }: InstallationChangeOptions = {}): Promise<ToolkitUpgrade> {
+  async rollbackToolkit(id: string, original: { source: InstallationSource; packages: readonly unknown[] } | undefined,
+    { apply = false, expectedPlanRevision, expectedToolkitRevision, signal }: RollbackOptions = {}): Promise<ToolkitRollback> {
+    signal?.throwIfAborted();
+    if (!installationIdPattern.test(id)) throw new DaemonRequestError(400, "Invalid toolkit installation ID");
+    validateRevision(expectedPlanRevision); validateRevision(expectedToolkitRevision);
+    const history = await this.readInstallations(undefined, db => ({ target: rollbackTarget(db, id), successor: storedUpgrade(db, id),
+      status: installationSummary(db, id)?.status }), signal);
+    if (!history) throw new DaemonRequestError(404, "Unknown toolkit installation: " + id);
+    const { target, successor } = history;
+    if (expectedToolkitRevision !== undefined && expectedToolkitRevision !== target.toolkitRevision) throw new DaemonRequestError(412, "Previous toolkit revision differs from the reviewed version");
+    if (original && (original.source.rootId !== target.rootId || original.source.toolkitRevision !== target.toolkitRevision)) {
+      throw new DaemonRequestError(409, "Toolkit is not the verified predecessor of this installation");
+    }
+    const source = { rootId: target.rootId, toolkitRevision: target.toolkitRevision };
+    let packages = original && checkBatch(original.packages, source);
+    if (packages && catalogRevision(packages) !== target.definitionsRevision) throw new DaemonRequestError(409, "Package definitions differ from the recorded predecessor");
+    if (successor) {
+      if (!matchesRollback(successor, target)) throw new DaemonRequestError(409, "Installation was superseded by a different version");
+      if (expectedPlanRevision !== undefined && expectedPlanRevision !== successor.planRevision) throw new DaemonRequestError(412, "Committed rollback has a different plan revision");
+      return { ...successor, restoresInstallationId: target.installationId };
+    }
+    if (history.status !== "active") throw new DaemonRequestError(409, "Toolkit installation is " + history.status);
+    if (!packages) {
+      packages = await this.serialize(async () => {
+        await this.read(false, undefined, signal, true);
+        return target.members.map(item => {
+          const current = this.packages.get(item.id);
+          if (!current || this.hashPackage(current) !== item.digest) throw new DaemonRequestError(409, "Previous definition unavailable for " + item.id + "; supply the original toolkit directory");
+          return current;
+        });
+      }, signal);
+    }
+    const result = await this.transitionBatch(id, packages, source, { apply, expectedPlanRevision, signal }, target);
+    return { ...result, restoresInstallationId: target.installationId };
+  }
+
+  upgradeBatch(id: string, values: readonly unknown[], source: InstallationSource, options: InstallationChangeOptions = {}): Promise<ToolkitUpgrade> {
+    return this.transitionBatch(id, values, source, options);
+  }
+
+  private async transitionBatch(id: string, values: readonly unknown[], source: InstallationSource,
+    { apply = false, expectedPlanRevision, signal }: InstallationChangeOptions, predecessor?: RollbackTarget): Promise<ToolkitUpgrade> {
     signal?.throwIfAborted();
     validateRevision(expectedPlanRevision);
     const toolkit = { ...source }, incoming = checkBatch(values, toolkit);
@@ -793,6 +835,12 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
       throw new DaemonRequestError(409, "Toolkit installation is " + current.status);
     }
     const plan = (db: DatabaseSync): { result: ToolkitUpgrade; next?: CatalogSnapshot } => {
+      if (predecessor) {
+        const target = rollbackTarget(db, id);
+        if (target.installationId !== predecessor.installationId || target.definitionsRevision !== definitions || target.toolkitRevision !== toolkit.toolkitRevision) {
+          throw new DaemonRequestError(412, "Recorded rollback predecessor changed since review");
+        }
+      }
       const replay = storedUpgrade(db, id);
       if (replay) return { result: checked(replay) };
       const old = removalState(db, id);

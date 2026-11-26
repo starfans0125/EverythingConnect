@@ -110,7 +110,10 @@ export function storedUpgrade(db: DatabaseSync, id: string): ToolkitUpgrade | un
 
 export function saveUpgrade(db: DatabaseSync, result: ToolkitUpgrade, successor: string): ToolkitUpgrade {
   db.exec("CREATE TABLE IF NOT EXISTS toolkit_upgrades (previous_id TEXT PRIMARY KEY, successor_id TEXT NOT NULL, outcome TEXT NOT NULL)");
+  db.exec("CREATE INDEX IF NOT EXISTS toolkit_upgrade_successors ON toolkit_upgrades(successor_id,previous_id)");
   const outcome = { ...result, installationId: successor, applied: true };
-  db.prepare("INSERT INTO toolkit_upgrades (previous_id,successor_id,outcome) VALUES (?,?,?)").run(result.fromInstallationId, successor, JSON.stringify(outcome));
+  const inserted = db.prepare(`INSERT INTO toolkit_upgrades (previous_id,successor_id,outcome)
+    SELECT ?,?,? WHERE NOT EXISTS (SELECT 1 FROM toolkit_upgrades WHERE successor_id=?)`).run(result.fromInstallationId, successor, JSON.stringify(outcome), successor);
+  if (inserted.changes !== 1) throw new DaemonRequestError(503, "Successor installation already has a recorded predecessor");
   return outcome;
 }

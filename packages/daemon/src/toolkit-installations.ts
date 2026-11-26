@@ -22,6 +22,28 @@ export const installationIdPattern = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89a
 const projection = "id, root_id AS rootId, revision AS toolkitRevision, installed_at AS installedAt, status, package_count AS packageCount, added_count AS addedCount";
 const tracked = (db: DatabaseSync) => Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='toolkit_installations'").get());
 
+interface MembershipHeader { rootId: string; toolkitRevision: string; definitions: string; packageCount: number; addedCount: number }
+interface RecordedMember { id: string; digest: string; added: number; origin: string | null }
+
+function verifyMembership(id: string, header: MembershipHeader, members: RecordedMember[]): void {
+  if (!members.some(item => item.id === header.rootId) || members.length !== header.packageCount ||
+      members.some(item => !/^[a-f0-9]{64}$/.test(item.digest) || (item.added !== 0 && (item.added !== 1 || item.origin !== id))) ||
+      members.filter(item => item.added).length !== header.addedCount ||
+      sha256Hex(JSON.stringify(members.map(item => [item.id, item.digest]))) !== header.definitions) {
+    throw new DaemonRequestError(503, "Incomplete toolkit installation membership: " + id);
+  }
+}
+
+export function recordedMembership(db: DatabaseSync, id: string) {
+  const header = db.prepare(`SELECT root_id AS rootId,revision AS toolkitRevision,definitions,package_count AS packageCount,added_count AS addedCount
+    FROM toolkit_installations WHERE id=?`).get(id) as unknown as MembershipHeader | undefined;
+  if (!header) throw new DaemonRequestError(503, "Missing recorded toolkit installation: " + id);
+  const members = db.prepare(`SELECT package_id AS id,digest,added,origin_id AS origin FROM toolkit_members
+    WHERE installation_id=? ORDER BY package_id COLLATE BINARY`).all(id) as unknown as RecordedMember[];
+  verifyMembership(id, header, members);
+  return { ...header, members };
+}
+
 function ensureInstallationIndexes(db: DatabaseSync): void {
   db.exec(`CREATE INDEX IF NOT EXISTS toolkit_history_page ON toolkit_installations(installed_at DESC,id DESC);
     CREATE INDEX IF NOT EXISTS toolkit_active_page ON toolkit_installations(installed_at DESC,id DESC) WHERE status='active';
@@ -88,8 +110,7 @@ export function installationPage(db: DatabaseSync, page: ReturnType<typeof parse
   return { items, nextCursor: page.prefix + items[items.length - 1].id };
 }
 
-export function withdrawalHeader(db: DatabaseSync, id: string): { previous: ToolkitRemoval } |
-  { rootId: string; toolkitRevision: string; definitions: string; packageCount: number; addedCount: number } {
+export function withdrawalHeader(db: DatabaseSync, id: string): { previous: ToolkitRemoval } | MembershipHeader {
   const row = tracked(db) && db.prepare("SELECT root_id,revision,status,removal,definitions,package_count,added_count FROM toolkit_installations WHERE id=?").get(id);
   if (!row) throw new DaemonRequestError(404, "Unknown toolkit installation: " + id);
   if (row.status === "superseded") throw new DaemonRequestError(409, "Installation was superseded by a later import: " + id);
@@ -133,12 +154,7 @@ export function removalState(db: DatabaseSync, id: string): { previous: ToolkitR
     CASE WHEN m.origin_id=o.installation_id THEN (${firstLiveMember}) END AS sharedWith
     FROM toolkit_members m LEFT JOIN toolkit_origins o ON o.package_id=m.package_id WHERE m.installation_id=?
     ORDER BY m.package_id COLLATE BINARY`).all(id) as unknown as (RemovalMember & { added: number })[];
-  if (!members.some(item => item.id === header.rootId) || members.length !== header.packageCount ||
-      members.some(item => item.added !== 0 && (item.added !== 1 || item.origin !== id)) ||
-      members.filter(item => item.added).length !== header.addedCount ||
-      sha256Hex(JSON.stringify(members.map(item => [item.id, item.digest]))) !== header.definitions) {
-    throw new DaemonRequestError(503, "Incomplete toolkit installation membership: " + id);
-  }
+  verifyMembership(id, header, members);
   return { rootId: header.rootId, toolkitRevision: header.toolkitRevision, members };
 }
 
