@@ -20,6 +20,7 @@ import { claimDiscovery, newToken, socketPath } from "./discovery.js";
 import { closeServer, listen, requestJson, resolveStudioRoot, respond, serveStatic } from "./http.js";
 import { ReceiptStore } from "./receipt-store.js";
 import type { JobWaitLoad } from "./receipt-job-watch.js";
+import type { ReceiptWriteLoad } from "./receipt-write-wait.js";
 import { TaskReceiptError } from "./request-error.js";
 import { observeRecordedJob } from "./observe-job.js";
 import { ToolkitOperations } from "./toolkit-operations.js";
@@ -68,6 +69,7 @@ export interface DaemonHealth {
   activeApprovals: number;
   driverLoad?: DriverLoad;
   jobWaitLoad?: JobWaitLoad;
+  receiptWriteLoad?: ReceiptWriteLoad;
   jobHistoryIndexIssue?: string;
   mcpEndpoint?: string;
   openapiEndpoint?: string;
@@ -213,6 +215,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       packageCount: this.registry.size, quarantinedCount: this.registry.quarantinedCount,
       registryObservation: this.registry.observation,
       activeApprovals: this.safetyGuard.activeApprovals, driverLoad: this.dispatcher.getLoad(), jobWaitLoad: this.receiptStore.getJobWaitLoad(),
+      receiptWriteLoad: this.receiptStore.getReceiptWriteLoad(),
       ...(this.jobHistoryIndexIssue && { jobHistoryIndexIssue: this.jobHistoryIndexIssue }),
       ...(this.endpoint ? { mcpEndpoint: this.endpoint } : {}),
       ...(this.openapiEndpoint ? { openapiEndpoint: this.openapiEndpoint } : {}),

@@ -11,6 +11,7 @@ import type { DriverJobMonitor, DriverJobReference, JobObservation } from "@ever
 import { acquireReceiptOwner, receiptOwnerObserver, RetiredReceiptOutcomes, type ReceiptOwnerLease } from "./receipt-owner.js";
 import { DaemonRequestError, TaskReceiptError } from "./request-error.js";
 import { ReceiptJobWatches, type ReceiptDataVersion } from "./receipt-job-watch.js";
+import { ReceiptWriteWaits, type ReceiptWriteKind } from "./receipt-write-wait.js";
 import { jobHistoryPage, parseJobHistory, type JobHistoryPage } from "./receipt-job-history.js";
 import { handleHistoryPage, parseHandleHistory, readRecordedHandle, type JobHandlePage } from "./receipt-handle-history.js";
 import { handleHistoryIndexes, historyIndexSql, monitorHistoryIndexes, receiptOrderIndex } from "./job-history-indexes.js";
@@ -424,6 +425,11 @@ export class ReceiptStore {
   private readonly memory = new Map<string, TaskReceipt>();
   private readonly memoryMonitors = new Map<string, Map<string, MonitorRow>>();
   private readonly jobWatches = new ReceiptJobWatches(sqliteBusy, openReceiptDataVersion);
+  private readonly writeWaits = new ReceiptWriteWaits(() => {
+    const db = this.db;
+    if (!db) throw new Error("Receipt storage is no longer open");
+    withoutBusyWait(db, () => { db.exec("BEGIN IMMEDIATE"); db.exec("ROLLBACK"); });
+  });
   private indexUpgrade?: { stop: () => void; done: Promise<boolean> };
   private readonly memoryKeys = new Map<string, string>();
   private readonly memoryRetries = new Map<string, RetryLink>();
@@ -836,9 +842,9 @@ export class ReceiptStore {
     if (!jobs.some(item => JSON.stringify(item) === reference)) jobs.push(structuredClone(job));
   }
 
-  private async waitForReceiptWrite<T>(write: () => T, signal?: AbortSignal, recheck?: () => Promise<void>): Promise<T> {
+  private async waitForReceiptWrite<T>(kind: ReceiptWriteKind, write: () => T, signal?: AbortSignal, recheck?: () => Promise<void>): Promise<T> {
     const db = this.db, end = performance.now() + 3000;
-    let interval = 5;
+    let lostTurnDelay = 0;
     for (;;) {
       signal?.throwIfAborted();
       if (!db) return write();
@@ -846,16 +852,19 @@ export class ReceiptStore {
       try { return withoutBusyWait(db, write); } catch (error) {
         const remaining = end - performance.now();
         if (!sqliteBusy(error) || remaining <= 0) throw error;
-        await delay(Math.min(remaining, interval), undefined, { signal });
+        // A different process can win the lock between a successful probe and the caller's own transaction.
+        if (lostTurnDelay) await delay(Math.min(remaining, lostTurnDelay), undefined, { signal });
+        await this.writeWaits.wait(kind, end, error, signal);
         signal?.throwIfAborted();
         if (recheck) await recheck();
-        interval = Math.min(100, interval * 2);
+        if (performance.now() >= end) throw error;
+        lostTurnDelay = lostTurnDelay ? Math.min(100, lostTurnDelay * 2) : 5;
       }
     }
   }
 
   reserveExecution(input: ReceiptInput, forceRetryUnknown: boolean | undefined, retryOf: string | undefined, signal?: AbortSignal, recheck?: () => Promise<void>) {
-    return this.waitForReceiptWrite(() => this.claim(input, forceRetryUnknown, retryOf), signal, recheck);
+    return this.waitForReceiptWrite("reservations", () => this.claim(input, forceRetryUnknown, retryOf), signal, recheck);
   }
 
   /** Parallel leaves of one call share the committed transition, with independent admission and cancellation. */
@@ -863,18 +872,18 @@ export class ReceiptStore {
     let confirmed = false;
     return {
       get confirmed() { return confirmed; },
-      confirm: (signal: AbortSignal, recheck?: () => Promise<void>) => this.waitForReceiptWrite(() => {
+      confirm: (signal: AbortSignal, recheck?: () => Promise<void>) => this.waitForReceiptWrite("dispatches", () => {
         if (!confirmed) { this.markDispatched(receiptId); confirmed = true; }
       }, signal, recheck),
     };
   }
 
   recordAcceptedJob(receiptId: string, job: DriverJobReference): Promise<void> {
-    return this.waitForReceiptWrite(() => this.recordJob(receiptId, job));
+    return this.waitForReceiptWrite("jobRecords", () => this.recordJob(receiptId, job));
   }
 
   async captureJobMonitor(receipt: TaskReceipt, rootRevision: string, monitor: DriverJobMonitor) {
-    const id = await this.waitForReceiptWrite(() => this.recordJobMonitor(receipt, rootRevision, monitor));
+    const id = await this.waitForReceiptWrite("jobRecords", () => this.recordJobMonitor(receipt, rootRevision, monitor));
     return (observation: JobObservation) => this.retainJobObservation(receipt.id, id, observation);
   }
 
@@ -969,6 +978,7 @@ export class ReceiptStore {
   }
 
   getJobWaitLoad() { return this.jobWatches.load(); }
+  getReceiptWriteLoad() { return this.writeWaits.load(); }
 
   /** Add optional query indexes to an existing writable store, outside the daemon's request thread. */
   prepareJobHistoryIndexes(): Promise<boolean> {
@@ -1047,7 +1057,7 @@ export class ReceiptStore {
   retainJobObservation(receiptId: string, monitorId: string, observation: JobObservation, cache = false,
     pathIfClosed?: string, signal?: AbortSignal): Promise<SavedJobObservation | undefined> {
     signal?.throwIfAborted(); this.openJobForSave(receiptId, monitorId, pathIfClosed);
-    return this.waitForReceiptWrite(() => this.saveJobObservation(receiptId, monitorId, observation, cache), signal);
+    return this.waitForReceiptWrite("jobRecords", () => this.saveJobObservation(receiptId, monitorId, observation, cache), signal);
   }
 
   saveJobObservation(receiptId: string, monitorId: string, observation: JobObservation, cache = false, pathIfClosed?: string): SavedJobObservation | undefined {
@@ -1307,6 +1317,7 @@ export class ReceiptStore {
   }
 
   close(): void {
+    this.writeWaits.close();
     this.indexUpgrade?.stop(); this.indexUpgrade = undefined;
     this.jobWatches.close();
     clearTimeout(this.retiredTimer); this.retiredTimer = undefined;

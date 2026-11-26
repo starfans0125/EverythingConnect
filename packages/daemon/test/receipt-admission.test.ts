@@ -3,8 +3,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
 import { expect, it, vi, type TestContext } from "vitest";
-import { DaemonClient, EverythingConnectDaemon } from "../dist/index.js";
+import { DaemonClient, EverythingConnectDaemon, ReceiptStore } from "../dist/index.js";
 
 const key = { packageId: "reports", capabilityId: "store", idempotencyKey: "one-report" };
 async function setup(ctx: TestContext, handler?: RequestListener, concurrency = 1) {
@@ -99,4 +100,43 @@ it("commits one dispatch transition for independent parallel read steps", async 
   expect(requests).toEqual([]); blocker.exec("COMMIT"); const result = await pending;
   expect(result).toMatchObject({ ok: true, receiptState: "completed" }); expect(committed).toBe(1);
   expect(requests.sort()).toEqual(["GET /hold/a", "GET /hold/b"]);
+});
+
+it("shares SQLite probes across a burst and removes only the cancelled requests", async ctx => {
+  const { daemon, client, blocker, requests } = await setup(ctx, undefined, 8);
+  const attempts = vi.spyOn(daemon.receiptStore, "claim"); blocker.exec("BEGIN IMMEDIATE");
+  const stops = Array.from({ length: 24 }, () => new AbortController());
+  const calls = stops.map((stop, i) => daemon.call({ ...key, idempotencyKey: "batch-" + i }, stop.signal).catch(error => error));
+  await expect.poll(async () => (await client.health())?.receiptWriteLoad?.reservations).toBe(24);
+  for (const stop of stops.slice(0, 4)) stop.abort(new Error("withdrawn"));
+  await delay(180);
+  expect(attempts).toHaveBeenCalledTimes(24);
+  expect((await client.health())?.receiptWriteLoad).toEqual({ reservations: 20, dispatches: 0, jobRecords: 0 });
+  expect(requests).toEqual([]); blocker.exec("COMMIT");
+  const responses = await Promise.all(calls);
+  expect(responses.slice(0, 4).map(r => r.message)).toEqual(Array(4).fill("withdrawn"));
+  expect(responses.slice(4).every(r => r.ok && r.receiptState === "completed")).toBe(true);
+  expect(requests).toHaveLength(20); expect(daemon.receiptStore.getReceiptWriteLoad().reservations).toBe(0);
+  expect(await client.getReceipt({ ...key, idempotencyKey: "batch-0" })).toBeUndefined();
+});
+
+it("retains independent write deadlines and rejects outstanding waiters when their store closes", async ctx => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ec-receipt-write-deadlines-")), path = join(stateDir, "receipts.sqlite"), store = new ReceiptStore();
+  store.open(path); const blocker = new DatabaseSync(path);
+  ctx.onTestFinished(async () => { if (blocker.isTransaction) blocker.exec("ROLLBACK"); blocker.close(); store.close(); await rm(stateDir, { recursive: true, force: true }); });
+  vi.useFakeTimers();
+  try {
+    blocker.exec("BEGIN IMMEDIATE");
+    const reserve = (id: string) => store.reserveExecution({ ...key, protocol: "cli", idempotencyKey: id }, false, undefined);
+    const older = reserve("older").catch(error => error);
+    await vi.advanceTimersByTimeAsync(2400); const newer = reserve("newer");
+    await vi.advanceTimersByTimeAsync(610);
+    expect((await older).errcode & 255).toBe(5); expect(store.getReceiptWriteLoad().reservations).toBe(1);
+    blocker.exec("COMMIT"); await vi.advanceTimersByTimeAsync(60);
+    const accepted = await newer; expect(accepted.created).toBe(true); store.finish(accepted.receipt.id, { state: "completed" });
+    blocker.exec("BEGIN IMMEDIATE"); const closed = reserve("closed").catch(error => error); store.close();
+    expect((await closed).message).toMatch(/closed/); expect(store.getReceiptWriteLoad().reservations).toBe(0);
+    blocker.exec("COMMIT"); store.open(path);
+    expect(store.get({ ...key, idempotencyKey: "closed" })).toBeUndefined();
+  } finally { vi.useRealTimers(); }
 });
