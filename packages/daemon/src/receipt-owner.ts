@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { processExists } from "./discovery.js";
+import { DaemonRequestError, TaskReceiptError } from "./request-error.js";
 import type { TaskReceipt } from "./receipt-store.js";
 import { readObservedOutcome, saveObservedOutcome, type DispatchPhase, type PreparedOutcome } from "./receipt-outcome.js";
 
@@ -36,7 +37,7 @@ function openWitnessReader(path: string, expected: BigIntStats, allowRollback: b
   } catch (error) {
     db.close();
     if ((error as { errcode?: number }).errcode !== readonlyRollback) throw error;
-    if (!allowRollback) throw new Error("Receipt writer checkpoint needs SQLite rollback recovery by a writable receipt store");
+    if (!allowRollback) throw new DaemonRequestError(503, "Receipt writer checkpoint needs SQLite rollback recovery by a writable receipt store");
   }
   // Check the physical SQLite application_id before allowing SQLite to restore any pages from its hot journal.
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -161,8 +162,15 @@ export class RetiredReceiptOutcomes {
   }
 
   get(owner: string | null, receipt: TaskReceipt, phase: DispatchPhase, includeResult: boolean): PreparedOutcome | undefined {
-    const db = this.reader(owner);
-    if (db && owner) return readObservedOutcome(db, owner, receipt, phase, includeResult);
+    try {
+      const db = this.reader(owner);
+      if (db && owner) return readObservedOutcome(db, owner, receipt, phase, includeResult);
+    } catch (error) {
+      if (error instanceof TaskReceiptError) throw error;
+      const code = (error as { errcode?: number }).errcode;
+      if (typeof code === "number" && [5, 6].includes(code & 255)) throw error;
+      throw new TaskReceiptError(503, error instanceof Error ? error.message : "Could not verify the writer checkpoint", receipt.id);
+    }
   }
 
   close(): void { for (const db of this.readers.values()) db?.close(); this.readers.clear(); }

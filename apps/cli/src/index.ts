@@ -1078,6 +1078,7 @@ function printReceipt(receipt: TaskReceipt, asJson?: boolean): void {
   output(`${receipt.id}  ${receipt.state}  ${receipt.packageId}:${receipt.capabilityId} [${receipt.protocol}]${receipt.error ? "  " + receipt.error : ""}`);
   if (receipt.retryOf) output("  Previous attempt " + receipt.retryOf);
   if (receipt.retriedBy) output("  Next attempt " + receipt.retriedBy);
+  if (receipt.outcomeSource) output("  Source  retired writer checkpoint (pending primary storage)");
   for (const job of receipt.jobs ?? []) {
     output(`  ${job.packageId}:${job.capabilityId}  handle=${JSON.stringify(job.handle)}${job.steps.length ? "  steps=" + job.steps.join("/") : ""}`);
   }
@@ -1093,6 +1094,14 @@ async function inspectReceipt(client: DaemonClient, selector: string | ReceiptKe
   });
   if (code) process.exitCode = code;
 }
+
+program.command("recover-receipt <receiptId>").description("Settle one task receipt in the primary database")
+  .option("--json", "Print the stored receipt")
+  .action((id: string, options: { json?: boolean }) => withInterrupts(signal => useClient(async client => {
+    const receipt = await client.recoverReceipt(id, signal);
+    if (!options.json) output("Recorded in primary receipt storage");
+    printReceipt(receipt, options.json);
+  })));
 
 program.command("receipt-key <key> <packageId> <capabilityId>").description("Find the current receipt for a call-once key")
   .option("--wait <ms>", "Wait for a terminal receipt state", integer("Wait", 1, 2_147_483_647))

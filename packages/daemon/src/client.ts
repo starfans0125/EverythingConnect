@@ -95,6 +95,7 @@ export class DaemonClient {
   private readLocalReceipts(query: ReceiptHistoryQuery, busyTimeoutMs = 3000): TaskReceipt[] {
     try { return readReceiptHistory(join(this.stateDir, "receipts.sqlite"), query, busyTimeoutMs); }
     catch (error) {
+      if (error instanceof DaemonRequestError) throw error;
       if (busyTimeoutMs === 0 && sqliteBusy(error)) throw error;
       throw new DaemonRequestError(503, "Persistent task receipts unavailable: " + errorMessage(error));
     }
@@ -229,6 +230,11 @@ export class DaemonClient {
 
   getReceipt(selector: string | ReceiptKey, signal?: AbortSignal): Promise<TaskReceipt | undefined> {
     return this.lookupReceipt(selector, signal, 3000);
+  }
+
+  recoverReceipt(id: string, signal?: AbortSignal): Promise<TaskReceipt> {
+    return this.apply("/api/receipts/recover", { method: "POST", body: { receiptId: id }, signal },
+      () => this.receiptStore.recoverReceipt(id, join(this.stateDir, "receipts.sqlite")), false);
   }
 
   private async lookupReceipt(selector: string | ReceiptKey, signal: AbortSignal | undefined, busyTimeoutMs: number): Promise<TaskReceipt | undefined> {

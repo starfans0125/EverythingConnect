@@ -26,6 +26,7 @@ export type PreparedOutcome = ReturnType<typeof prepareOutcome>;
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { TaskReceipt } from "./receipt-store.js";
+import { TaskReceiptError } from "./request-error.js";
 
 
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -64,10 +65,10 @@ export function readObservedOutcome(db: DatabaseSync, owner: string, receipt: Ta
   if (!row) return;
   if (row.phase !== phase || row.anchor !== reservation(receipt) || !["completed","failed","cancelled","unknown"].includes(row.state) ||
       row.seal !== outcomeSeal(owner, receipt.id, row.anchor, row.phase, row, row.resultHash)) {
-    throw new Error("Deferred outcome does not match the original receipt " + receipt.id);
+    throw new TaskReceiptError(503, "Deferred outcome does not match the original receipt " + receipt.id, receipt.id);
   }
   if (includeResult && (row.resultJson === null ? null : hash(row.resultJson)) !== row.resultHash) {
-    throw new Error("Deferred result does not match the recorded digest for receipt " + receipt.id);
+    throw new TaskReceiptError(503, "Deferred result does not match the recorded digest for receipt " + receipt.id, receipt.id);
   }
   return { state: row.state, errorKind: row.errorKind, error: row.error, durationMs: row.durationMs, finishedAt: row.finishedAt, resultJson: row.resultJson };
 }

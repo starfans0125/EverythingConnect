@@ -5,7 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { DriverJobReference } from "@everything-connect/drivers";
 import { acquireReceiptOwner, receiptOwnerObserver, RetiredReceiptOutcomes, type ReceiptOwnerLease } from "./receipt-owner.js";
-import { DaemonRequestError } from "./request-error.js";
+import { DaemonRequestError, TaskReceiptError } from "./request-error.js";
 import { maxResultBytes, prepareOutcome, type DispatchPhase, type PreparedOutcome, type ReceiptOutcome } from "./receipt-outcome.js";
 export type { ReceiptOutcome } from "./receipt-outcome.js";
 
@@ -416,7 +416,7 @@ export class ReceiptStore {
   private retiredTimer?: NodeJS.Timeout;
   private readonly retiredScan: RecoveryScan = { cursors: new Map() };
 
-  open(dbPath: string): void {
+  open(dbPath: string, { recoverRetired = true }: { recoverRetired?: boolean } = {}): void {
     if (this.db) return;
     const path = dbPath === ":memory:" ? undefined : resolve(dbPath);
     this.ownerId = randomUUID();
@@ -451,7 +451,7 @@ export class ReceiptStore {
       if (this.memory.size || !this.schemaReady(db)) {
         writeTransaction(db, () => {
           this.initializeSchema(db);
-          pendingRecovery = recoverStoppedOwners(db, path, this.retiredScan).pending;
+          if (recoverRetired) pendingRecovery = recoverStoppedOwners(db, path, this.retiredScan).pending;
           if (!this.memory.size) return;
           const insert = db.prepare(insertReceipt);
           const insertJob = db.prepare("INSERT INTO receipt_jobs (receipt_id, reference) VALUES (?, ?)");
@@ -464,7 +464,7 @@ export class ReceiptStore {
           }
           for (const [previousId, link] of this.memoryRetries) saveRetry(db, previousId, link);
         });
-      } else pendingRecovery = recoverStoppedOwners(db, path, this.retiredScan, true).pending;
+      } else if (recoverRetired) pendingRecovery = recoverStoppedOwners(db, path, this.retiredScan, true).pending;
       this.db = db;
       this.filePath = path;
       liveStatements.set(db, new Map());
@@ -898,6 +898,14 @@ export class ReceiptStore {
     }, delay).unref();
   }
 
+  private settlePending(id: string, proof: PendingOutcome | null, written: boolean): void {
+    this.pendingResultBytes -= proof?.bytes ?? 0;
+    if (proof?.checkpointed && written) {
+      try { this.lease?.forget(id); } catch { /* A committed receipt takes precedence; retirement releases the witness. */ }
+    }
+    proof?.acknowledge?.(written);
+  }
+
   private repairOutcomes(delay: number, closing = false): void {
     const db = this.db;
     if (!db || !this.pendingRepairs.size) return;
@@ -923,11 +931,7 @@ export class ReceiptStore {
             const written = proof ? writeOutcome(db, id, this.ownerId, proof.value, proof.phase) : update.run(new Date().toISOString(), id, this.ownerId).changes;
             const remaining = written ? undefined : pending.get(id, this.ownerId);
             if (written || !remaining || (proof && remaining.state !== proof.phase)) {
-              this.pendingResultBytes -= proof?.bytes ?? 0;
-              if (proof?.checkpointed && written) {
-                try { this.lease?.forget(id); } catch { /* A committed receipt takes precedence; retirement releases the witness. */ }
-              }
-              proof?.acknowledge?.(Boolean(written));
+              this.settlePending(id, proof, Boolean(written));
               continue;
             }
           } catch { /* Retry this receipt after giving other receipts a turn. */ }
@@ -938,6 +942,59 @@ export class ReceiptStore {
     if (!closing && this.pendingRepairs.size) {
       const next = this.pendingRepairs.size < previousCount ? 100 : Math.min(5000, delay * 2);
       this.scheduleRepair(delay, next);
+    }
+  }
+
+  /** Commit one receipt to the primary database. This path never dispatches a capability or transfers its key. */
+  recoverReceipt(id: string, pathIfClosed?: string): TaskReceipt {
+    if (typeof id !== "string" || !id.length || id.length > 128) throw new DaemonRequestError(400, "Invalid task receipt ID");
+    const unknown = () => new DaemonRequestError(404, "Unknown receipt: " + id);
+    let found = false;
+    try {
+      if (!this.db) {
+        if (!pathIfClosed || !inspectReceiptFiles(pathIfClosed)) throw unknown();
+        const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
+        const reader = new DatabaseSync(pathIfClosed, { readOnly: true, timeout: 0 });
+        try { if (!reader.prepare("SELECT 1 FROM task_receipts WHERE id=?").get(id)) throw unknown(); }
+        finally { reader.close(); }
+        this.open(pathIfClosed, { recoverRetired: false });
+      }
+      const db = this.db!;
+      db.exec("PRAGMA busy_timeout=0");
+      try {
+        const select = receiptStatement(db, `SELECT ${receiptColumns},owner_pid,owner_id FROM task_receipts WHERE id=?`);
+        const first = select.get(id) as unknown as OwnedReceiptRow | undefined;
+        if (!first) throw unknown();
+        found = true;
+        if (first.state !== "accepted" && first.state !== "dispatched") return this.get(id)!;
+        const pending = this.pendingRepairs.get(id);
+        this.setWriteDurability(true);
+        const usedPending = writeTransaction(db, () => {
+          const row = select.get(id) as unknown as OwnedReceiptRow | undefined;
+          if (!row) throw unknown();
+          if (row.state !== "accepted" && row.state !== "dispatched") return false;
+          const own = !!pending && row.owner_id === this.ownerId && row.state === pending.phase;
+          if (!own && !stoppedReceipt(row, receiptOwnerObserver(this.filePath, true))) {
+            throw new TaskReceiptError(409, "This receipt still belongs to a running writer", id, row.state);
+          }
+          const proofs = new RetiredReceiptOutcomes(this.filePath, true);
+          try {
+            const value = own ? pending.value : proofs.get(row.owner_id, rowToReceipt(row), row.state, true);
+            const written = value && row.owner_id ? writeOutcome(db, id, row.owner_id, value, row.state) :
+              receiptStatement(db, interruptReceipt + " AND id=? AND owner_pid IS ? AND owner_id IS ?").run(new Date().toISOString(), id, row.owner_pid, row.owner_id).changes;
+            if (!written) throw new Error("The primary receipt update was not confirmed");
+          } finally { proofs.close(); }
+          return own;
+        });
+        if (usedPending && pending) { this.pendingRepairs.delete(id); this.settlePending(id, pending, true); }
+        const receipt = this.get(id);
+        if (!receipt || receipt.outcomeSource || receipt.state === "accepted" || receipt.state === "dispatched") throw new Error("Primary receipt is not settled");
+        return receipt;
+      } finally { db.exec("PRAGMA busy_timeout=3000"); }
+    } catch (error) {
+      if (error instanceof DaemonRequestError) throw error;
+      const detail = "Cannot recover task receipt: " + (error instanceof Error ? error.message : String(error));
+      throw found ? new TaskReceiptError(503, detail, id) : new DaemonRequestError(503, detail);
     }
   }
 

@@ -302,6 +302,11 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
     }
     const cancellation = method === "DELETE" && /^\/api\/toolkits\/operations\/([0-9a-f-]{36})$/.exec(path);
     if (cancellation) { respond(res, 200, this.toolkitOperations.cancel(cancellation[1], auth)); return; }
+    if (method === "POST" && path === "/api/receipts/recover") {
+      const { receiptId } = parseRequest(z.strictObject({ receiptId: z.string().min(1).max(128) }), await requestJson(req));
+      context.signal?.throwIfAborted();
+      respond(res, 200, this.receiptStore.recoverReceipt(receiptId)); return;
+    }
     const point = /^\/api\/toolkits\/installations\/([^/]+)\/rollback-point$/.exec(path);
     if (point && method === "GET") { respond(res, 200, await this.registry.getRollbackPoint(point[1], context.signal)); return; }
     if (point && method === "DELETE") { respond(res, 200, await this.registry.discardRollbackPoint(point[1], context.signal)); return; }

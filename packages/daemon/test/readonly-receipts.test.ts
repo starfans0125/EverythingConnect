@@ -14,6 +14,7 @@ async function control(stateDir: string, readOnly = true) {
   await server.connect(b);
   await client.connect(a);
   return {
+    recover: (receiptId: string) => client.callTool({ name: "ec_recover_task_receipt", arguments: { receiptId } }),
     async query(args: Record<string, unknown>) {
       const result = await client.callTool({ name: "ec_get_receipt", arguments: args });
       const block = Array.isArray(result.content) && result.content.find(b => b.type === "text");
@@ -25,6 +26,25 @@ async function control(stateDir: string, readOnly = true) {
   };
 }
 const input = { packageId: "demo", capabilityId: "read", protocol: "mcp" };
+
+it("permits inspection in read-only mode and reserves primary receipt recovery for writable MCP", async ctx => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-mcp-receipt-recovery-")), path = join(dir, "receipts.sqlite");
+  const read = await control(dir, true), write = await control(dir, false), owner = new ReceiptStore();
+  owner.open(path);
+  const db = new DatabaseSync(path);
+  ctx.onTestFinished(async () => { owner.close(); db.close(); await read.close(); await write.close(); await rm(dir, { recursive: true, force: true }); });
+  const receipt = owner.create({ ...input, idempotencyKey: "one" }); owner.markDispatched(receipt.id);
+  db.exec("CREATE TRIGGER defer_result BEFORE UPDATE OF state ON task_receipts WHEN NEW.state='completed' BEGIN SELECT RAISE(IGNORE); END");
+  expect(() => owner.finishExecution(receipt, "dispatched", { state: "completed", cachedResult: { ok: true } })).toThrow();
+  owner.close(); db.exec("DROP TRIGGER defer_result");
+  expect(await read.query({ receiptId: receipt.id })).toMatchObject({ state: "completed", outcomeSource: "writer-checkpoint" });
+  expect(await read.recover(receipt.id)).toMatchObject({ isError: true });
+  expect(db.prepare("SELECT state FROM task_receipts WHERE id=?").get(receipt.id)?.state).toBe("dispatched");
+  const result = await write.recover(receipt.id);
+  expect(result.isError).not.toBe(true);
+  expect(db.prepare("SELECT state FROM task_receipts WHERE id=?").get(receipt.id)?.state).toBe("completed");
+  expect(await read.query({ receiptId: receipt.id })).not.toHaveProperty("outcomeSource");
+});
 
 it("reads a writer's WAL alongside its own session receipts, including a store created after startup", async () => {
   const dir = await mkdtemp(join(tmpdir(), "ec-readonly-history-"));

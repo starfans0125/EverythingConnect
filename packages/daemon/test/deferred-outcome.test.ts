@@ -179,7 +179,8 @@ it.for(["before", "hot rollback journal", "after"])("only recovers a committed t
   ctx.onTestFinished(() => observer.close());
   const expected = phase === "after" ? "completed" : "unknown";
   const lookup = () => observer.getReceipt({ packageId: key.packageId, capabilityId: key.capabilityId, idempotencyKey: key.idempotencyKey });
-  if (phase === "hot rollback journal") await expect(lookup()).rejects.toMatchObject({ status: 503, message: expect.stringContaining("writable receipt store") });
+  if (phase === "hot rollback journal") await expect(lookup()).rejects.toMatchObject({ status: 503,
+    receiptId: db.prepare("SELECT id FROM task_receipts WHERE idempotency_key='boundary'").get()?.id, message: expect.stringContaining("writable receipt store") });
   else expect(await lookup()).toMatchObject({ state: expected });
   expect(raw()).toBe("dispatched");
   db.exec("DROP TRIGGER blocked_terminal");

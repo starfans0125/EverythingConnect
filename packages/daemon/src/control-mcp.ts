@@ -71,7 +71,7 @@ const toolError = (message: string): CallToolResult => ({ isError: true, content
 const readOnlyAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
 const mutatingAnn = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
 const destructiveAnn = { readOnlyHint: false, destructiveHint: true, openWorldHint: false };
-const independentCatalogReads = new Set(["ec_get_receipt", "ec_recover_toolkit", "ec_import_toolkit", "ec_list_toolkit_installations", "ec_uninstall_toolkit", "ec_upgrade_toolkit", "ec_rollback_toolkit", "ec_toolkit_rollback_point", "ec_verify_toolkit_installation", "ec_backup_toolkit_installation", "ec_get_installation_repair"]);
+const independentCatalogReads = new Set(["ec_get_receipt", "ec_recover_task_receipt", "ec_recover_toolkit", "ec_import_toolkit", "ec_list_toolkit_installations", "ec_uninstall_toolkit", "ec_upgrade_toolkit", "ec_rollback_toolkit", "ec_toolkit_rollback_point", "ec_verify_toolkit_installation", "ec_backup_toolkit_installation", "ec_get_installation_repair"]);
 
 const nonEmptyPath = z.string().min(1).max(4096).refine(v => v.trim().length > 0 && !v.includes("\0"), "Invalid path");
 
@@ -295,6 +295,13 @@ const controlTools: Tool[] = [
       additionalProperties: false,
     },
     annotations: readOnlyAnn,
+  },
+  {
+    name: "ec_recover_task_receipt",
+    title: "Recover a task receipt",
+    description: "Settle one task receipt in the primary database using its writer's recorded outcome. Returns its stored state and job references.",
+    inputSchema: { type: "object", properties: { receiptId: { type: "string" } }, required: ["receiptId"], additionalProperties: false },
+    annotations: mutatingAnn,
   },
   {
     name: "ec_get_receipt",
@@ -1126,6 +1133,11 @@ export class EverythingConnectControlMcpServer {
           matchCount: matches.length,
           matches,
         });
+      }
+      case "ec_recover_task_receipt": {
+        this.assertWritable(name);
+        const { receiptId } = parseRequest(z.strictObject({ receiptId: z.string().min(1).max(128) }), args);
+        return jsonResult(this.receiptStore.recoverReceipt(receiptId, join(this.registry.stateDir, "receipts.sqlite")));
       }
       case "ec_get_receipt": {
         const req = parseRequest(receiptQueryInput, args);

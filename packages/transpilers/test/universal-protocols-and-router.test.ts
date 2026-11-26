@@ -327,7 +327,8 @@ describe("Universal protocol compilers, Host Linker 8-target matrix, and Smart H
       expect(listed).toContain("ec_verify_toolkit_installation");
       expect(listed).toContain("ec_get_installation_repair");
       expect(listed).toContain("ec_backup_toolkit_installation");
-      expect(listed.filter(name => name.startsWith("ec_"))).toHaveLength(31);
+      expect(listed).toContain("ec_recover_task_receipt");
+      expect(listed.filter(name => name.startsWith("ec_"))).toHaveLength(32);
       expect(listed.filter(name => !name.startsWith("ec_"))).toHaveLength(3);
 
       const searchRaw = await client.callTool({
