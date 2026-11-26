@@ -95,16 +95,22 @@ function writeTransaction<T>(db: DatabaseSync, work: () => T): T {
   }
 }
 
-function recoverStoppedOwners(db: DatabaseSync): void {
+function recoverStoppedOwners(db: DatabaseSync, opportunistic = false): void {
   const owners = db.prepare(`
     SELECT DISTINCT owner_pid, owner_id FROM task_receipts
     WHERE ${inFlight} AND owner_pid IS NOT ?
   `).all(process.pid) as Array<{ owner_pid: number | null; owner_id: string | null }>;
-  for (const { owner_pid, owner_id } of owners) {
-    if (owner_pid !== null && processExists(owner_pid)) continue;
-    db.prepare(interruptReceipt + " AND owner_pid IS ? AND owner_id IS ?")
-      .run(new Date().toISOString(), owner_pid, owner_id);
-  }
+  const stopped = owners.filter(row => row.owner_pid === null || !processExists(row.owner_pid));
+  if (!stopped.length) return;
+  const recover = () => {
+    const settle = db.prepare(interruptReceipt + " AND owner_pid IS ? AND owner_id IS ?");
+    for (const { owner_pid, owner_id } of stopped) settle.run(new Date().toISOString(), owner_pid, owner_id);
+  };
+  if (!opportunistic) { recover(); return; }
+  db.exec("PRAGMA busy_timeout = 0");
+  try { writeTransaction(db, recover); }
+  catch (error) { if (!sqliteBusy(error)) throw error; }
+  finally { db.exec("PRAGMA busy_timeout = 3000"); }
 }
 
 function parseCachedResult(raw: string | null | undefined): unknown {
@@ -190,6 +196,10 @@ function prepareReceiptFile(path: string): void {
   }
 }
 
+function sqliteBusy(error: unknown): boolean {
+  return (((error as { errcode?: number }).errcode ?? 0) & 255) === 5;
+}
+
 function enableReceiptWal(db: DatabaseSync): void {
   const until = performance.now() + 3000;
   let backoff = 4;
@@ -200,12 +210,46 @@ function enableReceiptWal(db: DatabaseSync): void {
     } catch (error) {
       // A simultaneous first open may return SQLITE_BUSY immediately when upgrading a shared lock.
       const remaining = until - performance.now();
-      const code = (error as { errcode?: number }).errcode ?? 0;
-      if ((code & 255) !== 5 || remaining <= 0) throw error;
+      if (!sqliteBusy(error) || remaining <= 0) throw error;
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(backoff, remaining));
       backoff = Math.min(backoff * 2, 40);
     }
   }
+}
+
+function selectHistory(db: DatabaseSync, query: ReceiptHistoryQuery, projection: string, hasJobs?: () => boolean): TaskReceipt[] {
+  let where = "";
+  const params: string[] = [];
+  if (query.receiptId !== undefined) {
+    where = "WHERE id = ?";
+    params.push(query.receiptId);
+  } else if (query.byKey) {
+    where = "WHERE " + keyMatch;
+    params.push(query.byKey.packageId, query.byKey.capabilityId, query.byKey.idempotencyKey);
+  } else if (query.state === "unknown") {
+    where = "WHERE state IN ('unknown', 'accepted', 'dispatched')";
+  } else if (query.state !== undefined) {
+    where = "WHERE state = ?";
+    params.push(query.state);
+  }
+  const rows = db.prepare(`SELECT ${projection} FROM task_receipts ${where} ORDER BY updated_at DESC`);
+  const alive = new Map<number, boolean>();
+  const receipts: TaskReceipt[] = [];
+  const limit = boundedReceiptLimit(query.limit);
+  for (const raw of rows.iterate(...params)) {
+    const row = raw as unknown as ReceiptRow & { owner_pid: number | null };
+    const receipt = observeReceipt(row, pid => {
+      if (!alive.has(pid)) alive.set(pid, processExists(pid));
+      return alive.get(pid)!;
+    });
+    if (query.receiptId === undefined && query.state !== undefined && receipt.state !== query.state) continue;
+    receipts.push(receipt);
+    if (receipts.length === limit) break;
+  }
+  if ((query.receiptId !== undefined || query.byKey) && receipts.length && (!hasJobs || hasJobs())) {
+    withJobDetails(db, receipts[0]);
+  }
+  return receipts;
 }
 
 /** Read a consistent WAL snapshot, including older schemas, without running write-side recovery. */
@@ -220,39 +264,9 @@ export function readReceiptHistory(path: string, query: ReceiptHistoryQuery): Ta
     const projection = metadataColumns.map(name =>
       !columns.has(name) && (name === "idempotency_key" || name === "request_fingerprint") ? "NULL AS " + name : name);
     projection.push(columns.has("owner_pid") ? "owner_pid" : "NULL AS owner_pid");
-    let where = "";
-    const params: string[] = [];
-    if (query.receiptId !== undefined) {
-      where = "WHERE id = ?";
-      params.push(query.receiptId);
-    } else if (query.byKey) {
-      if (!columns.has("idempotency_key")) return [];
-      where = "WHERE " + keyMatch;
-      params.push(query.byKey.packageId, query.byKey.capabilityId, query.byKey.idempotencyKey);
-    } else if (query.state === "unknown") {
-      where = "WHERE state IN ('unknown', 'accepted', 'dispatched')";
-    } else if (query.state !== undefined) {
-      where = "WHERE state = ?";
-      params.push(query.state);
-    }
-    const rows = db.prepare(`SELECT ${projection.join(", ")} FROM task_receipts ${where} ORDER BY updated_at DESC`);
-    const alive = new Map<number, boolean>();
-    const receipts: TaskReceipt[] = [];
-    const limit = boundedReceiptLimit(query.limit);
-    for (const raw of rows.iterate(...params)) {
-      const row = raw as unknown as ReceiptRow & { owner_pid: number | null };
-      const receipt = observeReceipt(row, pid => {
-        if (!alive.has(pid)) alive.set(pid, processExists(pid));
-        return alive.get(pid)!;
-      });
-      if (query.receiptId === undefined && query.state !== undefined && receipt.state !== query.state) continue;
-      receipts.push(receipt);
-      if (receipts.length === limit) break;
-    }
-    if ((query.receiptId !== undefined || query.byKey) && receipts.length && db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='receipt_jobs'").get()) {
-      withJobDetails(db, receipts[0]);
-    }
-    return receipts;
+    if (query.byKey && !columns.has("idempotency_key")) return [];
+    return selectHistory(db, query, projection.join(", "), () =>
+      !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='receipt_jobs'").get());
   } finally { db.close(); }
 }
 
@@ -292,7 +306,7 @@ export class ReceiptStore {
             }
           }
         }
-        enableReceiptWal(db);
+        if (db.prepare("PRAGMA journal_mode").get()?.journal_mode !== "wal") enableReceiptWal(db);
         db.exec("PRAGMA synchronous = FULL");
         if (process.platform === "darwin") db.exec("PRAGMA fullfsync = ON");
         if (db.prepare("PRAGMA synchronous").get()?.synchronous !== 2 ||
@@ -300,10 +314,11 @@ export class ReceiptStore {
           throw new Error("Could not enable durable receipt commits");
         }
       }
-      writeTransaction(db, () => {
-        this.initializeSchema(db);
-        recoverStoppedOwners(db);
-        if (this.memory.size) {
+      if (this.memory.size || !this.schemaReady(db)) {
+        writeTransaction(db, () => {
+          this.initializeSchema(db);
+          recoverStoppedOwners(db);
+          if (!this.memory.size) return;
           const insert = db.prepare(insertReceipt);
           const insertJob = db.prepare("INSERT INTO receipt_jobs (receipt_id, reference) VALUES (?, ?)");
           for (const receipt of this.memory.values()) {
@@ -312,8 +327,8 @@ export class ReceiptStore {
               if (insertJob.run(receipt.id, JSON.stringify(job)).changes !== 1) throw new Error("Could not persist job for receipt " + receipt.id);
             }
           }
-        }
-      });
+        });
+      } else recoverStoppedOwners(db, true);
       this.db = db;
       this.fullSync = dbPath !== ":memory:" ? true : undefined;
       this.memory.clear();
@@ -335,6 +350,14 @@ export class ReceiptStore {
     if (this.fullSync !== undefined) {
       this.setWriteDurability(!!this.db!.prepare("SELECT 1 FROM task_receipts WHERE id = ? AND idempotency_key IS NOT NULL").get(id));
     }
+  }
+
+  private schemaReady(db: DatabaseSync): boolean {
+    const objects = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE tbl_name IN ('receipt_jobs', 'task_receipts')").all().map(r => r.name));
+    if (!["receipt_jobs", "idx_task_receipts_updated", "idx_task_receipts_idempotency", "idx_task_receipts_inflight_owner",
+      "idx_task_receipts_state_updated"].every(name => objects.has(name))) return false;
+    const columns = new Set(db.prepare("PRAGMA table_info(task_receipts)").all().map(r => r.name));
+    return [...metadataColumns, "owner_pid", "owner_id", "result_json"].every(name => columns.has(name));
   }
 
   private initializeSchema(db: DatabaseSync): void {
@@ -638,11 +661,10 @@ export class ReceiptStore {
 
   get(selector: string | ReceiptKey): TaskReceipt | undefined {
     if (this.db) {
-      recoverStoppedOwners(this.db);
-      const select = `SELECT ${receiptColumns} FROM task_receipts WHERE `;
-      const row = (typeof selector === "string" ? this.db.prepare(select + "id = ?").get(selector)
-        : this.db.prepare(select + keyMatch).get(selector.packageId, selector.capabilityId, selector.idempotencyKey)) as ReceiptRow | undefined;
-      return row ? withJobDetails(this.db, rowToReceipt(row)) : undefined;
+      const query = typeof selector === "string" ? { receiptId: selector } : { byKey: selector };
+      this.db.exec("BEGIN");
+      try { return selectHistory(this.db, { ...query, limit: 1 }, receiptColumns + ", owner_pid")[0]; }
+      finally { if (this.db.isTransaction) this.db.exec("END"); }
     }
     const mem = typeof selector === "string" ? this.memory.get(selector) : this.memoryByKey(selector);
     return mem && { ...receiptMetadata(mem), ...(mem.jobs && { jobs: structuredClone(mem.jobs) }) };
@@ -651,11 +673,7 @@ export class ReceiptStore {
   list(limit = 50, state?: TaskReceiptState): TaskReceipt[] {
     const bounded = boundedReceiptLimit(limit);
     if (this.db) {
-      recoverStoppedOwners(this.db);
-      const where = state === undefined ? "" : "WHERE state = ?";
-      const query = this.db.prepare(`SELECT ${receiptColumns} FROM task_receipts ${where} ORDER BY updated_at DESC LIMIT ?`);
-      const rows = state === undefined ? query.all(bounded) : query.all(state, bounded);
-      return (rows as unknown as ReceiptRow[]).map(rowToReceipt);
+      return selectHistory(this.db, { limit: bounded, state }, receiptColumns + ", owner_pid");
     }
     return [...this.memory.values()]
       .filter(receipt => state === undefined || receipt.state === state)
@@ -674,9 +692,11 @@ export class ReceiptStore {
     }
     if (this.db) {
       try {
-        this.setWriteDurability(true);
-        this.db.prepare(interruptReceipt + " AND owner_pid = ? AND owner_id = ?")
-          .run(new Date().toISOString(), process.pid, this.ownerId);
+        const own = " AND owner_pid = ? AND owner_id = ?";
+        if (this.db.prepare("SELECT 1 FROM task_receipts WHERE " + inFlight + own + " LIMIT 1").get(process.pid, this.ownerId)) {
+          this.setWriteDurability(true);
+          this.db.prepare(interruptReceipt + own).run(new Date().toISOString(), process.pid, this.ownerId);
+        }
       } finally {
         this.db.close();
         this.db = undefined;

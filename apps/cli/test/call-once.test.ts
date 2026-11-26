@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { expect, it } from "vitest";
@@ -55,6 +56,11 @@ it("deduplicates calls across CLI processes and a subsequently started daemon", 
 
     await writeFile(join(stateDir, "release"), "");
     expect(JSON.parse((await first).stdout)).toMatchObject({ ok: true, output: "first", receiptId: active.id });
+    const locked = new DatabaseSync(join(stateDir, "receipts.sqlite"));
+    try {
+      locked.exec("BEGIN IMMEDIATE");
+      expect(JSON.parse((await invoke("--value", "first")).stdout)).toMatchObject({ receiptId: active.id, deduplicated: true });
+    } finally { locked.close(); }
     await daemon.start();
     expect(JSON.parse((await invoke("--value", "first")).stdout)).toMatchObject({
       ok: true, output: "first", receiptId: active.id, deduplicated: true,

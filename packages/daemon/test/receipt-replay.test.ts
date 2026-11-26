@@ -174,6 +174,8 @@ it("replays or refuses an existing key while another SQLite writer holds the res
     try {
       db.prepare("UPDATE task_receipts SET owner_pid = NULL, owner_id = NULL WHERE id = ?").run(orphan.id);
       db.exec("BEGIN IMMEDIATE");
+      expect(observer.get(orphan.id)?.state).toBe("unknown");
+      expect(observer.list(1, "unknown")).toMatchObject([{ id: orphan.id }]);
       expect(await client.call(request)).toMatchObject({ ok: true, receiptId: first.receiptId, deduplicated: true });
       await expect(client.call({ ...request, idempotencyKey: "active" })).rejects.toMatchObject({ status: 409, message: expect.stringContaining(active.id) });
       await expect(client.call({ ...request, idempotencyKey: "orphan" })).rejects.toMatchObject({ status: 409, message: expect.stringContaining("'unknown'") });
