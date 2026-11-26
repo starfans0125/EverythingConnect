@@ -127,6 +127,34 @@ it("adopts a longer retry time recorded by a second writer before sending anothe
   stop.abort(); await call; expect(reads).toBe(2);
 });
 
+it("revalidates a queued status GET against a retry time committed by the original worker", async ctx => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ec-job-queued-cooldown-")), writer = new DaemonClient({ stateDir });
+  const daemon = new EverythingConnectDaemon({ stateDir, port: 0, driverLimits: { maxConcurrentPerPackage: 1 } }), client = new DaemonClient({ stateDir, fallback: false });
+  ctx.onTestFinished(async () => { await writer.close(); await client.close(); await daemon.close(); await rm(stateDir, { recursive: true, force: true }); });
+  let arrived!: () => void, occupying!: () => void, throttle!: () => void, release!: () => void, reads = 0;
+  const originalReading = new Promise<void>(r => { arrived = r; }), occupied = new Promise<void>(r => { occupying = r; });
+  const origin = await service(ctx, (req, res) => {
+    if (req.url === "/submit") res.writeHead(202).end('{"id":7}');
+    else if (req.url === "/hold") { release = () => res.end("done"); occupying(); }
+    else if (++reads === 1) { throttle = () => res.writeHead(429, { "Retry-After": "60" }).end(); arrived(); }
+    else res.end('{"state":"done","result":"early"}');
+  });
+  await writer.register({ ...base, capabilities: [{ ...cap, id: "report", binding: { type: "http", method: "POST", urlTemplate: origin + "/submit",
+    job: { handlePointer: "/id", statusUrlTemplate: origin + "/status/{{handle}}", statePointer: "/state", terminalStates: ["done"], maxPolls: 1, pollIntervalMs: 20 } } },
+    { ...cap, id: "hold", safetyLevel: "read-only", binding: { type: "http", method: "GET", urlTemplate: origin + "/hold" } }] });
+  const original = writer.call(receiptKey); await originalReading;
+  const receiptId = (await writer.getReceipt(receiptKey))!.id;
+  await daemon.start();
+  const held = client.call({ packageId: base.id, capabilityId: "hold" }); await occupied;
+  const queued = client.observeJob({ receiptId, refresh: true });
+  await expect.poll(() => daemon.health().driverLoad?.queued).toBe(1);
+  throttle(); await original;
+  const committed = await client.observeJob({ receiptId, recordedOnly: true });
+  expect(committed).toMatchObject({ httpStatus: 429 });
+  release(); await held;
+  expect(await queued).toMatchObject({ state: "deferred", nextCheckAt: committed.nextCheckAt }); expect(reads).toBe(1);
+});
+
 it("recovers the server's retry time across restart from an incomplete throttling response", async ctx => {
   const root = await mkdtemp(join(tmpdir(), "ec-job-rate-headers-")), writer = new DaemonClient({ stateDir: root }), reader = new DaemonClient({ stateDir: root });
   ctx.onTestFinished(async () => { await reader.close(); await writer.close(); await rm(root, { recursive: true, force: true }); });

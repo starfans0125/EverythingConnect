@@ -8,11 +8,16 @@ export class JobReads {
   private readonly nextCheck = new Map<string, number>();
   private readonly settling = new Set<Promise<JobObservation>>();
 
+  deferred(key: string, earliest: number): JobObservation | undefined {
+    const due = Math.max(earliest, this.nextCheck.get(key) ?? 0), now = Date.now();
+    if (now < due) return { state: "deferred", observedAt: new Date(now).toISOString(), nextCheckAt: due };
+  }
+
   async read(key: string, timeout: number, earliest: number, signal: AbortSignal, includeOutput: boolean,
     validateJoin: () => Promise<void>, start: (signal: AbortSignal) => Promise<JobObservation>): Promise<JobObservation> {
     signal.throwIfAborted();
-    const flightKey = key + "/" + timeout, due = Math.max(earliest, this.nextCheck.get(key) ?? 0), now = Date.now();
-    if (now < due) { await validateJoin(); return { state: "deferred", observedAt: new Date(now).toISOString(), nextCheckAt: due }; }
+    const flightKey = key + "/" + timeout, scheduled = this.deferred(key, earliest);
+    if (scheduled) { await validateJoin(); return scheduled; }
     this.nextCheck.delete(key);
     let flight = this.active.get(flightKey);
     const joining = !!flight && !flight.controller.signal.aborted;

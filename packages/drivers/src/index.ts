@@ -216,7 +216,7 @@ export class DriverDispatcher {
   getLoad(): DriverLoad { return this.bulkhead.load(); }
 
   async observeJob(pkg: ConnectPackage, monitor: DriverJobMonitor, recovery: JobObservationContext = {},
-    ctx: DriverExecutionContext = {}, notBefore = monitor.proof.notBefore, includeOutput = true): Promise<JobObservation> {
+    ctx: DriverExecutionContext = {}, schedule: number | { notBefore: number; afterQueue: () => number } = monitor.proof.notBefore, includeOutput = true): Promise<JobObservation> {
     const cap = pkg.capabilities.find(c => c.id === monitor.capabilityId);
     if (pkg.id !== monitor.packageId || !cap || cap.binding.type !== "http" || !cap.binding.job || monitorRevision(pkg, cap) !== monitor.capabilityRevision) {
       throw new JobObservationError(412, "The registered capability no longer matches the accepted job");
@@ -230,11 +230,13 @@ export class DriverDispatcher {
           safetyLevel: "read-only", queued, signal: current })), current);
       };
       const key = monitor.capabilityRevision + "/" + monitor.proof.nonce + "/" + monitor.proof.requestDigest;
-      return await this.jobReads.read(key, ctx.timeoutMs ?? DEFAULT_TIMEOUT, Math.max(notBefore, monitor.proof.notBefore), signal, includeOutput, () => admit(false, signal), async shared => {
+      const earliest = Math.max(typeof schedule === "number" ? schedule : schedule.notBefore, monitor.proof.notBefore);
+      return await this.jobReads.read(key, ctx.timeoutMs ?? DEFAULT_TIMEOUT, earliest, signal, includeOutput, () => admit(false, signal), async shared => {
         const io = interruptWith(deadline({ timeoutMs: ctx.timeoutMs }), shared);
         return this.bulkhead.run<JobObservation>(pkg.id, io, async queued => {
           await admit(queued, io);
-          return readPreparedJob(request, io);
+          const due = queued && typeof schedule !== "number" ? Math.max(earliest, schedule.afterQueue()) : earliest;
+          return this.jobReads.deferred(key, due) ?? readPreparedJob(request, io);
         }, error => ({ state: "unavailable", observedAt: new Date().toISOString(), error }));
       });
     } finally { if (--this.executing === 0) this.onIdle?.(); }

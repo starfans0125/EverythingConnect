@@ -60,8 +60,8 @@ async function waitForSavedJob(bound: BoundJobMonitor, store: ReceiptStore, path
 export async function observeRecordedJob(registry: PackageRegistry, dispatcher: DriverDispatcher, store: ReceiptStore, input: unknown,
   context: DriverExecutionContext = {}): Promise<ObservedJob> {
   const request = parseRequest(observeJobSchema, input), path = join(registry.stateDir, "receipts.sqlite");
-  const read = (output: boolean, monitorId = request.monitorId, prior?: BoundJobMonitor) => {
-    try { return store.getJobMonitor(request.receiptId, monitorId, path, output, !!request.waitMs); }
+  const read = (output: boolean, monitorId = request.monitorId, prior?: BoundJobMonitor, immediate = !!request.waitMs) => {
+    try { return store.getJobMonitor(request.receiptId, monitorId, path, output, immediate); }
     catch (error) {
       if (prior && sqliteBusy(error)) return prior;
       if (error instanceof DaemonRequestError) throw error;
@@ -120,7 +120,7 @@ export async function observeRecordedJob(registry: PackageRegistry, dispatcher: 
           await context.beforeDriverStart?.(entry);
           await registry.refresh(); currentLeaf(registry, bound); entry.signal.throwIfAborted();
         },
-      }, earliest, include || request.save === true);
+      }, { notBefore: earliest, afterQueue: () => read(false, bound.id, undefined, true).observation?.nextCheckAt ?? 0 }, include || request.save === true);
       const source = observation.state === "deferred" ? "schedule" : observation.state === "unavailable" && !observation.httpStatus ? "observer" : "service";
       if (observation.state === "completed") {
         last = { ...base, source, state: "completed", observedAt: observation.observedAt, ...(include && { output: observation.output }) };
