@@ -5,9 +5,29 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { expect, it } from "vitest";
-import { ReceiptStore } from "../dist/index.js";
+import { DaemonClient, ReceiptStore } from "../dist/index.js";
 
 const input = { packageId: "p", capabilityId: "save", protocol: "cli" };
+
+it("returns the most recent unknown receipts across persisted, accepted and dispatched rows", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-unknown-history-")), path = join(dir, "receipts.sqlite");
+  const store = new ReceiptStore(), reader = new DaemonClient({ stateDir: dir });
+  try {
+    store.open(path);
+    const db = new DatabaseSync(path);
+    try {
+      for (const [index, state] of ["unknown", "dispatched", "accepted", "unknown", "accepted", "dispatched"].entries()) {
+        const id = "r" + index;
+        store.create({ ...input, id });
+        db.prepare("UPDATE task_receipts SET state = ?, updated_at = ?, owner_pid = ? WHERE id = ?")
+          .run(state, String(index), index === 5 ? process.pid : null, id);
+      }
+      for (const list of [store.list(3, "unknown"), await reader.listReceipts(3, "unknown")]) {
+        expect(list.map(r => [r.id, r.state])).toEqual([["r4", "unknown"], ["r3", "unknown"], ["r2", "unknown"]]);
+      }
+    } finally { db.close(); }
+  } finally { await reader.close(); store.close(); await rm(dir, { recursive: true, force: true }); }
+});
 
 it("leaves an unrelated database, malformed file and orphaned journal intact", async () => {
   const dir = await mkdtemp(join(tmpdir(), "ec-receipt-identity-"));

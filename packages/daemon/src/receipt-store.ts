@@ -7,6 +7,15 @@ import type { DriverJobReference } from "@everything-connect/drivers";
 import { processExists } from "./discovery.js";
 
 const require = createRequire(import.meta.url);
+const liveStatements = new WeakMap<DatabaseSync, Map<string, StatementSync>>();
+
+function receiptStatement(db: DatabaseSync, sql: string): StatementSync {
+  const cache = liveStatements.get(db);
+  if (!cache) return db.prepare(sql);
+  let statement = cache.get(sql);
+  if (!statement) { statement = db.prepare(sql); cache.set(sql, statement); }
+  return statement;
+}
 
 export const taskReceiptStates = ["accepted", "dispatched", "completed", "failed", "cancelled", "unknown"] as const;
 export type TaskReceiptState = typeof taskReceiptStates[number];
@@ -153,7 +162,7 @@ function receiptMetadata({ cachedResult: _, jobs: _jobs, ...metadata }: TaskRece
 }
 
 function withJobDetails(db: DatabaseSync, receipt: TaskReceipt): TaskReceipt {
-  const rows = db.prepare("SELECT reference FROM receipt_jobs WHERE receipt_id = ? ORDER BY sequence").all(receipt.id);
+  const rows = receiptStatement(db, "SELECT reference FROM receipt_jobs WHERE receipt_id = ? ORDER BY sequence").all(receipt.id);
   if (rows.length) receipt.jobs = rows.map(row => JSON.parse(String(row.reference)) as DriverJobReference);
   return receipt;
 }
@@ -220,21 +229,27 @@ function enableReceiptWal(db: DatabaseSync): void {
 }
 
 function selectHistory(db: DatabaseSync, query: ReceiptHistoryQuery, projection: string, hasJobs?: () => boolean): TaskReceipt[] {
-  let where = "";
+  const select = `SELECT ${projection} FROM task_receipts`;
+  let sql = select;
   const params: string[] = [];
   if (query.receiptId !== undefined) {
-    where = "WHERE id = ?";
+    sql += " WHERE id = ?";
     params.push(query.receiptId);
   } else if (query.byKey) {
-    where = "WHERE " + keyMatch;
+    sql += " WHERE " + keyMatch;
     params.push(query.byKey.packageId, query.byKey.capabilityId, query.byKey.idempotencyKey);
   } else if (query.state === "unknown") {
-    where = "WHERE state IN ('unknown', 'accepted', 'dispatched')";
+    const indexed = liveStatements.has(db) || db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'idx_task_receipts_state_updated'").get();
+    if (indexed) {
+      // SQLite can merge the three ordered index scans and stop after enough visible receipts.
+      params.push("unknown", "accepted", "dispatched");
+      sql = params.map(() => select + " WHERE state = ?").join(" UNION ALL ");
+    } else sql += " WHERE state IN ('unknown', 'accepted', 'dispatched')";
   } else if (query.state !== undefined) {
-    where = "WHERE state = ?";
+    sql += " WHERE state = ?";
     params.push(query.state);
   }
-  const rows = db.prepare(`SELECT ${projection} FROM task_receipts ${where} ORDER BY updated_at DESC`);
+  const rows = receiptStatement(db, sql + " ORDER BY updated_at DESC");
   const alive = new Map<number, boolean>();
   const receipts: TaskReceipt[] = [];
   const limit = boundedReceiptLimit(query.limit);
@@ -332,6 +347,7 @@ export class ReceiptStore {
         });
       } else recoverStoppedOwners(db, true);
       this.db = db;
+      liveStatements.set(db, new Map());
       this.fullSync = dbPath !== ":memory:" ? true : undefined;
       this.memory.clear();
       this.memoryKeys.clear();
@@ -350,7 +366,7 @@ export class ReceiptStore {
 
   private setReceiptDurability(id: string): void {
     if (this.fullSync !== undefined) {
-      this.setWriteDurability(!!this.db!.prepare("SELECT 1 FROM task_receipts WHERE id = ? AND idempotency_key IS NOT NULL").get(id));
+      this.setWriteDurability(!!receiptStatement(this.db!, "SELECT 1 FROM task_receipts WHERE id = ? AND idempotency_key IS NOT NULL").get(id));
     }
   }
 
@@ -416,7 +432,7 @@ export class ReceiptStore {
 
   findByIdempotencyKey(packageId: string, capabilityId: string, idempotencyKey: string): TaskReceipt | undefined {
     if (this.db) {
-      const row = this.db.prepare(`
+      const row = receiptStatement(this.db, `
         SELECT ${receiptColumns}, result_json, owner_pid FROM task_receipts
         WHERE ${keyMatch}
       `).get(packageId, capabilityId, idempotencyKey) as (ReceiptRow & { owner_pid: number | null }) | undefined;
@@ -502,7 +518,7 @@ export class ReceiptStore {
     };
     if (this.db) {
       this.setWriteDurability(!!receipt.idempotencyKey);
-      insertOwnedReceipt(this.db.prepare(insertReceipt), receipt, this.ownerId);
+      insertOwnedReceipt(receiptStatement(this.db, insertReceipt), receipt, this.ownerId);
     } else {
       if (this.memory.has(receipt.id)) throw new Error("Duplicate task receipt " + receipt.id);
       const key = receipt.idempotencyKey && memoryKey(receipt.packageId, receipt.capabilityId, receipt.idempotencyKey);
@@ -524,7 +540,7 @@ export class ReceiptStore {
     const now = new Date().toISOString();
     if (this.db) {
       this.setReceiptDurability(id);
-      const updated = this.db.prepare(`
+      const updated = receiptStatement(this.db, `
         UPDATE task_receipts SET state = 'dispatched', updated_at = ?
         WHERE id = ? AND state = 'accepted' AND owner_id = ?
       `).run(now, id, this.ownerId);
@@ -545,7 +561,7 @@ export class ReceiptStore {
     const reference = JSON.stringify(job);
     if (this.db) {
       this.setWriteDurability(true);
-      const saved = this.db.prepare(`
+      const saved = receiptStatement(this.db, `
         INSERT INTO receipt_jobs (receipt_id, reference)
         SELECT id, ? FROM task_receipts WHERE id = ? AND state = 'dispatched' AND owner_id = ?
         ON CONFLICT(receipt_id, reference) DO UPDATE SET reference = excluded.reference
@@ -573,7 +589,7 @@ export class ReceiptStore {
     }
     if (this.db) {
       this.setReceiptDurability(id);
-      const row = this.db.prepare(`
+      const row = receiptStatement(this.db, `
         UPDATE task_receipts
         SET state = ?, result_json = COALESCE(?, result_json), error_kind = ?, error = ?, duration_ms = ?, updated_at = ?,
             owner_pid = NULL, owner_id = NULL
@@ -700,6 +716,7 @@ export class ReceiptStore {
           this.db.prepare(interruptReceipt + own).run(new Date().toISOString(), process.pid, this.ownerId);
         }
       } finally {
+        liveStatements.delete(this.db);
         this.db.close();
         this.db = undefined;
         this.fullSync = undefined;
