@@ -1,6 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { watch, type FSWatcher } from "node:fs";
 import { lstat, unlink } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createConnection } from "node:net";
@@ -21,6 +20,7 @@ import { claimDiscovery, newToken, socketPath } from "./discovery.js";
 import { closeServer, listen, requestJson, resolveStudioRoot, respond, serveStatic } from "./http.js";
 import { ReceiptStore } from "./receipt-store.js";
 import { DaemonRequestError, hasCode, PackageRegistry, type RegistryChange, type StateOptions } from "./registry.js";
+import { watchPackageRegistry } from "./registry-watcher.js";
 import {
   applyHostLinks, applyHostLinksSchema, auditFilterSchema, callCapability, callSchema, cdpPreviewSchema, deconstructPackage,
   deconstructSchema, doctorPackage, doctorPackages, exportPackage, exportSchema, exposureSchema, getKernelStatus, hostLinksSchema, planHostLinks,
@@ -121,8 +121,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
   private closing?: Promise<void>;
   private stopped?: Promise<void>;
   private heartbeat?: ReturnType<typeof setInterval>;
-  private packagesWatcher?: FSWatcher;
-  private reloadTimer?: ReturnType<typeof setTimeout>;
+  private stopRegistryWatcher?: () => Promise<void>;
   private startedAt = performance.now();
   private boundPort?: number;
   private endpoint?: string;
@@ -415,6 +414,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
 
   private async open(): Promise<this> {
     this.discovery = await claimDiscovery(this.stateDir);
+    this.stopRegistryWatcher = await watchPackageRegistry(this.registry);
     await this.registry.loadAll();
     this.safetyGuard.openAudit(this.options.auditDbPath ?? join(this.stateDir, "audit.sqlite"));
     this.receiptStore.open(join(this.stateDir, "receipts.sqlite"));
@@ -477,38 +477,8 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       this.openapiUrl = (await this.openapiGateway.listen(options)).url;
     }
     this.startedAt = performance.now();
-    this.startPackageWatcher();
     await this.discovery.publish(address.port, !!this.unix);
     return this;
-  }
-
-  private startPackageWatcher(): void {
-    const attach = () => {
-      if (this.stop.signal.aborted || this.packagesWatcher) return;
-      try {
-        const watcher = watch(this.registry.packagesDir, { persistent: false }, (_event, filename) => {
-          if (this.stop.signal.aborted) return;
-          if (filename && (!filename.endsWith(".json") || filename.startsWith("."))) return;
-          if (this.reloadTimer) clearTimeout(this.reloadTimer);
-          this.reloadTimer = setTimeout(() => {
-            this.reloadTimer = undefined;
-            if (!this.stop.signal.aborted) void this.registry.loadAll().catch(() => undefined);
-          }, 120);
-          this.reloadTimer.unref();
-        });
-        watcher.on("error", () => {
-          watcher.close();
-          if (this.packagesWatcher === watcher) this.packagesWatcher = undefined;
-        });
-        this.packagesWatcher = watcher;
-      } catch {
-        // packagesDir may not exist yet before the first registration.
-      }
-    };
-    attach();
-    if (!this.packagesWatcher) {
-      this.registry.once("change", () => attach());
-    }
   }
 
   start(): Promise<this> {
@@ -521,10 +491,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       this.stop.abort(new Error("Daemon is shutting down"));
       const audit = this.safetyGuard.close();
       clearInterval(this.heartbeat);
-      if (this.reloadTimer) clearTimeout(this.reloadTimer);
-      this.reloadTimer = undefined;
-      this.packagesWatcher?.close();
-      this.packagesWatcher = undefined;
+      await this.stopRegistryWatcher?.();
       for (const client of this.sockets.clients) client.terminate();
       await Promise.allSettled([
         closeServer(this.tcp), closeServer(this.unix), this.gateway?.close(), this.openapiGateway?.close(),

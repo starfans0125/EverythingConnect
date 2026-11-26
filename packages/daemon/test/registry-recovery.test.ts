@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { expect, it, type TestContext } from "vitest";
-import { PackageRegistry } from "../dist/index.js";
+import { DaemonClient, EverythingConnectDaemon, PackageRegistry } from "../dist/index.js";
 
 async function state(ctx: TestContext) {
   const stateDir = await mkdtemp(join(tmpdir(), "ec-registry-"));
@@ -121,3 +121,24 @@ it("preserves a repaired file on quarantine cleanup and requires explicit replac
   await registry.register(pkg("repair"), { replace: true });
   expect((await registry.loadAll()).map(p => p.id)).toEqual(["repair"]);
 });
+
+it("publishes external registrations after a cold start and follows a replaced package directory", async ctx => {
+  const stateDir = await state(ctx);
+  const daemon = new EverythingConnectDaemon({ stateDir, port: 0 });
+  const client = new DaemonClient({ stateDir, fallback: false });
+  const outside = new PackageRegistry({ stateDir });
+  const visible = () => expect.poll(async () => (await client.listPackages()).map(p => p.id), { timeout: 3000 });
+  try {
+    await daemon.start();
+    expect(await client.listPackages()).toEqual([]);
+    await outside.register(pkg("first"));
+    await visible().toEqual(["first"]);
+    await rename(outside.packagesDir, join(stateDir, "previous"));
+    await visible().toEqual([]);
+    await mkdir(outside.packagesDir);
+    await writeFile(join(outside.packagesDir, "second.json"), JSON.stringify(pkg("second")));
+    await visible().toEqual(["second"]);
+    await writeFile(join(outside.packagesDir, "second.json"), JSON.stringify({ ...pkg("second"), name: "Updated" }));
+    await expect.poll(async () => (await client.getPackage("second"))?.name, { timeout: 3000 }).toBe("Updated");
+  } finally { await client.close(); await daemon.close(); }
+}, 15_000);
