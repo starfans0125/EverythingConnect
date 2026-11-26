@@ -218,6 +218,27 @@ it("drains retired outcomes in bounded batches after startup, including after a 
   expect(cold.get("note-00")).not.toHaveProperty("outcomeSource");
 });
 
+it("recovers cacheable responses exceeding the aggregate memory budget using the recorded bytes", async ctx => {
+  const { store, db, path } = await fixture(ctx), ids: string[] = [];
+  db.exec(blockTerminal);
+  const text = "x".repeat(480_000);
+  for (let i = 0; i < 24; i++) {
+    const receipt = store.create({ ...input, idempotencyKey: String(i) }), response = { ok: true, output: text, sequence: i };
+    ids.push(receipt.id); store.markDispatched(receipt.id);
+    expect(() => store.finishExecution(receipt, "dispatched", { state: "completed", cachedResult: response })).toThrow();
+    response.output = "later caller mutation";
+  }
+  db.exec("DROP TRIGGER blocked_terminal");
+  expect(store.recoverReceipt(ids.at(-1)!)).toMatchObject({ state: "completed" });
+  store.close(); store.open(path);
+  for (let i = 0; i < ids.length; i++) {
+    const replay = store.claim({ ...input, idempotencyKey: String(i) }, true);
+    expect(replay.created).toBe(false); expect(replay.receipt.id).toBe(ids[i]);
+    const result = replay.receipt.cachedResult as { output: string; sequence: number };
+    expect(result.sequence).toBe(i); expect(result.output).toBe(text);
+  }
+});
+
 it("preserves inconsistent checkpoint evidence and never converts it into permission to send a new write", async ctx => {
   const { store, db, dir, path } = await fixture(ctx), key = { ...input, idempotencyKey: "tamper-check" };
   const receipt = store.claim(key).receipt; store.markDispatched(receipt.id);

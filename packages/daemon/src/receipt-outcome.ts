@@ -60,8 +60,10 @@ export function saveObservedOutcome(db: DatabaseSync, owner: string, receipt: Ta
 
 type Saved = PreparedOutcome & { phase: DispatchPhase; anchor: string; resultHash: string | null; seal: string };
 export function readObservedOutcome(db: DatabaseSync, owner: string, receipt: TaskReceipt, phase: DispatchPhase, includeResult: boolean): PreparedOutcome | undefined {
+  const result = includeResult ? "CASE WHEN octet_length(result_json)<=? THEN result_json END" : "NULL";
   const row = db.prepare(`SELECT anchor,phase,state,error_kind AS errorKind,error,duration_ms AS durationMs,finished_at AS finishedAt,
-    result_hash AS resultHash,seal,${includeResult ? "result_json" : "NULL"} AS resultJson FROM terminal_outcomes WHERE id=?`).get(receipt.id) as unknown as Saved | undefined;
+    result_hash AS resultHash,seal,${result} AS resultJson FROM terminal_outcomes WHERE id=?`)
+    .get(...(includeResult ? [maxResultBytes, receipt.id] : [receipt.id])) as unknown as Saved | undefined;
   if (!row) return;
   if (row.phase !== phase || row.anchor !== reservation(receipt) || !["completed","failed","cancelled","unknown"].includes(row.state) ||
       row.seal !== outcomeSeal(owner, receipt.id, row.anchor, row.phase, row, row.resultHash)) {

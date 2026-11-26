@@ -208,6 +208,7 @@ function reclaimUnused(dir: string, main: DatabaseSync, mainPath: string): void 
 export interface ReceiptOwnerLease {
   id: string;
   record(receipt: TaskReceipt, phase: DispatchPhase, value: PreparedOutcome): void;
+  read(receipt: TaskReceipt, phase: DispatchPhase): PreparedOutcome | undefined;
   forget(id: string): void;
   close(settled: boolean): void;
 }
@@ -248,6 +249,8 @@ export function acquireReceiptOwner(databasePath: string, main: DatabaseSync): R
     saveObservedOutcome(lock, id, receipt, phase, value);
     const published = inspect(path);
     if (!regular(published) || tag(name, published) !== id) throw new Error("Receipt owner file changed during checkpoint");
+  }, read(receipt, phase) {
+    return durable ? readObservedOutcome(lock, id, receipt, phase, true) : undefined;
   }, forget(receiptId) {
     if (durable) lock.prepare("DELETE FROM terminal_outcomes WHERE id=?").run(receiptId);
   }, close(settled) {

@@ -77,7 +77,10 @@ const interruptReceipt = `
     updated_at = ?, owner_pid = NULL, owner_id = NULL
   WHERE ${inFlight}`;
 
-interface PendingOutcome { phase: DispatchPhase; value: PreparedOutcome; bytes: number; checkpointed?: boolean; acknowledge?: (written: boolean) => void }
+interface PendingOutcome {
+  phase: DispatchPhase; value: PreparedOutcome; bytes: number; checkpointed?: boolean; spilledReceipt?: TaskReceipt;
+  acknowledge?: (written: boolean) => void;
+}
 function writeOutcome(db: DatabaseSync, id: string, ownerId: string, value: PreparedOutcome, phase?: DispatchPhase): ReceiptRow | undefined {
   const predicate = phase ? "state=?" : inFlight;
   return receiptStatement(db, `UPDATE task_receipts SET state=?,result_json=COALESCE(?,result_json),error_kind=?,error=?,duration_ms=?,updated_at=?,
@@ -852,16 +855,18 @@ export class ReceiptStore {
       } finally { if (options.waitForWriter) db.exec("PRAGMA busy_timeout = 3000"); }
     } catch (error) {
       if (!ownsPhase) throw error;
-      let bytes = value.resultJson === null ? 0 : Buffer.byteLength(value.resultJson);
-      if (this.pendingResultBytes + bytes > 16 * maxResultBytes) { value.resultJson = null; bytes = 0; }
-      this.pendingResultBytes += bytes;
-      const pending: PendingOutcome = { phase, value, bytes };
+      const pending: PendingOutcome = { phase, value, bytes: value.resultJson === null ? 0 : Buffer.byteLength(value.resultJson) };
       if (this.lease) {
         try {
           this.lease.record(receipt, phase, value);
           pending.checkpointed = true;
         } catch { /* Retain the observed result in memory while the independent store is unavailable. */ }
       }
+      if (this.pendingResultBytes + pending.bytes > 16 * maxResultBytes) {
+        if (pending.checkpointed) pending.spilledReceipt = receiptMetadata(receipt);
+        value.resultJson = null; pending.bytes = 0;
+      }
+      this.pendingResultBytes += pending.bytes;
       this.pendingRepairs.set(receipt.id, pending);
       if (options.waitForWriter && sqliteBusy(error)) {
         // Preserve the existing three-second foreground wait while allowing the daemon to serve other requests.
@@ -906,6 +911,13 @@ export class ReceiptStore {
     proof?.acknowledge?.(written);
   }
 
+  private pendingValue(proof: PendingOutcome): PreparedOutcome {
+    if (!proof.spilledReceipt) return proof.value;
+    const saved = this.lease?.read(proof.spilledReceipt, proof.phase);
+    if (!saved) throw new Error("The checkpointed result is unavailable");
+    return saved;
+  }
+
   private repairOutcomes(delay: number, closing = false): void {
     const db = this.db;
     if (!db || !this.pendingRepairs.size) return;
@@ -928,7 +940,9 @@ export class ReceiptStore {
           const [id, proof] = this.pendingRepairs.entries().next().value!;
           this.pendingRepairs.delete(id);
           try {
-            const written = proof ? writeOutcome(db, id, this.ownerId, proof.value, proof.phase) : update.run(new Date().toISOString(), id, this.ownerId).changes;
+            const apply = () => proof ? writeOutcome(db, id, this.ownerId, this.pendingValue(proof), proof.phase) : update.run(new Date().toISOString(), id, this.ownerId).changes;
+            // Only re-read a spilled payload once SQLite grants the primary writer reservation.
+            const written = proof?.spilledReceipt ? writeTransaction(db, apply) : apply();
             const remaining = written ? undefined : pending.get(id, this.ownerId);
             if (written || !remaining || (proof && remaining.state !== proof.phase)) {
               this.settlePending(id, proof, Boolean(written));
@@ -979,7 +993,7 @@ export class ReceiptStore {
           }
           const proofs = new RetiredReceiptOutcomes(this.filePath, true);
           try {
-            const value = own ? pending.value : proofs.get(row.owner_id, rowToReceipt(row), row.state, true);
+            const value = own ? this.pendingValue(pending) : proofs.get(row.owner_id, rowToReceipt(row), row.state, true);
             const written = value && row.owner_id ? writeOutcome(db, id, row.owner_id, value, row.state) :
               receiptStatement(db, interruptReceipt + " AND id=? AND owner_pid IS ? AND owner_id IS ?").run(new Date().toISOString(), id, row.owner_pid, row.owner_id).changes;
             if (!written) throw new Error("The primary receipt update was not confirmed");
