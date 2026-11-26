@@ -135,3 +135,24 @@ it("publishes conflict receipt IDs and honors read-only MCP when an agent suppli
     } finally { await agent.close(); await server.close(); }
   }
 });
+
+it.for(["memory", "disk"])("loads a cached response only for its matching claim and keeps the original on reservation failure (%s)", async (backend, ctx) => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-replay-payload-")), store = new ReceiptStore();
+  ctx.onTestFinished(async () => { store.close(); await rm(dir, { recursive: true, force: true }); });
+  if (backend === "disk") store.open(join(dir, "receipts.sqlite"));
+  const first = store.claim(input).receipt, job = { packageId: key.packageId, capabilityId: key.capabilityId, steps: [], handle: 41 };
+  store.markDispatched(first.id); store.recordJob(first.id, job); store.finish(first.id, { state: "unknown" });
+  const saved = store.get(key);
+  expect(() => store.claim({ ...input, id: first.id }, false, first.id)).toThrow();
+  expect(store.get(key)).toEqual(saved);
+  const child = store.claim(input, false, first.id).receipt;
+  const payload = { ok: true, output: "x".repeat(480_000) };
+  store.finish(child.id, { state: "completed", cachedResult: payload });
+  for (const reviewed of [undefined, first.id]) {
+    const conflict = store.claim({ ...input, requestFingerprint: "different" }, false, reviewed);
+    expect(conflict).toMatchObject({ created: false, receipt: { id: child.id } });
+    expect(conflict.receipt).not.toHaveProperty("cachedResult");
+    expect(store.claim(input, false, reviewed).receipt.cachedResult).toEqual(payload);
+  }
+  expect(store.findByIdempotencyKey(key.packageId, key.capabilityId, key.idempotencyKey)?.cachedResult).toEqual(payload);
+});

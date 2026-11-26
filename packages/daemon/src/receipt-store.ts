@@ -516,22 +516,32 @@ export class ReceiptStore {
     }
   }
 
-  private retrySuccessor(previousId: string, key: ReceiptKey): TaskReceipt | undefined {
+  private readForReplay(selector: string | ReceiptKey, fingerprint: string | undefined): TaskReceipt | undefined {
+    if (this.db) {
+      const byId = typeof selector === "string", values = byId ? [selector] : [selector.packageId, selector.capabilityId, selector.idempotencyKey];
+      const row = receiptStatement(this.db, `SELECT ${receiptColumns},owner_pid,owner_id,
+        CASE WHEN state='completed' AND (NULLIF(request_fingerprint,'') IS NULL OR request_fingerprint=?) THEN result_json END AS result_json
+        FROM task_receipts WHERE ${byId ? "id=?" : keyMatch}`).get(fingerprint ?? null, ...values) as OwnedReceiptRow | undefined;
+      return row && observeReceipt(row, receiptOwnerObserver(this.filePath));
+    }
+    const stored = typeof selector === "string" ? this.memory.get(selector) : this.memoryByKey(selector);
+    if (!stored) return;
+    const receipt = receiptMetadata(stored);
+    if (stored.jobs) receipt.jobs = structuredClone(stored.jobs);
+    if (stored.state === "completed" && (!stored.requestFingerprint || stored.requestFingerprint === fingerprint) && stored.cachedResult !== undefined) {
+      receipt.cachedResult = structuredClone(stored.cachedResult);
+    }
+    return receipt;
+  }
+
+  private retrySuccessor(previousId: string, key: ReceiptKey, fingerprint: string | undefined): TaskReceipt | undefined {
     let link: RetryLink | undefined;
     if (this.db) {
       if (!hasRetries(this.db)) return;
       link = receiptStatement(this.db, "SELECT receipt_id AS receiptId,scope FROM receipt_retries WHERE previous_id=?").get(previousId) as unknown as RetryLink | undefined;
     } else link = this.memoryRetries.get(previousId);
     if (!link || link.scope !== retryScope(key.packageId, key.capabilityId, key.idempotencyKey)) return;
-    let receipt: TaskReceipt | undefined;
-    if (this.db) {
-      const row = receiptStatement(this.db, `SELECT ${receiptColumns},result_json,owner_pid,owner_id FROM task_receipts WHERE id=?`)
-        .get(link.receiptId) as OwnedReceiptRow | undefined;
-      if (row) receipt = observeReceipt(row, receiptOwnerObserver(this.filePath));
-    } else {
-      const stored = this.memory.get(link.receiptId);
-      if (stored) receipt = structuredClone(stored);
-    }
+    const receipt = this.readForReplay(link.receiptId, fingerprint);
     if (!receipt || receipt.packageId !== key.packageId || receipt.capabilityId !== key.capabilityId ||
         (receipt.idempotencyKey !== undefined && receipt.idempotencyKey !== key.idempotencyKey)) {
       throw new DaemonRequestError(503, "Incomplete retry history for task receipt " + previousId);
@@ -549,13 +559,14 @@ export class ReceiptStore {
       throw new DaemonRequestError(400, "A reviewed retry requires an idempotency key and a receipt ID");
     }
     if (!key) return { created: true, receipt: this.create(input) };
+    const selector = { packageId: input.packageId, capabilityId: input.capabilityId, idempotencyKey: key };
     type Decision = { reuse: TaskReceipt } | { previous?: TaskReceipt };
     const select = (): Decision => {
       if (retryOf !== undefined) {
-        const successor = this.retrySuccessor(retryOf, { packageId: input.packageId, capabilityId: input.capabilityId, idempotencyKey: key });
+        const successor = this.retrySuccessor(retryOf, selector, input.requestFingerprint);
         if (successor) return { reuse: successor };
       }
-      const prior = this.findByIdempotencyKey(input.packageId, input.capabilityId, key);
+      const prior = this.readForReplay(selector, input.requestFingerprint);
       if (retryOf !== undefined && prior?.id !== retryOf) throw new DaemonRequestError(412, "Reviewed receipt does not match this idempotency key");
       if (!prior) return {};
       if (prior.requestFingerprint && prior.requestFingerprint !== input.requestFingerprint) return { reuse: prior };
@@ -571,12 +582,15 @@ export class ReceiptStore {
         // The owner may have stopped since its last committed transition.
         this.db.prepare(interruptReceipt + " AND id = ?").run(new Date().toISOString(), prior.id);
       }
+      const original = this.db ? undefined : this.memory.get(prior.id);
       this.releaseIdempotencyKey(prior.id);
       let receipt: TaskReceipt;
       try { receipt = this.create(input); }
       catch (error) {
-        if (!this.db) {
-          this.memory.set(prior.id, prior);
+        if (original) {
+          original.idempotencyKey = key;
+          original.updatedAt = prior.updatedAt;
+          this.memory.set(prior.id, original);
           this.memoryKeys.set(memoryKey(prior.packageId, prior.capabilityId, key), prior.id);
           this.evictable.delete(prior.id);
         }
