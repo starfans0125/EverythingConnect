@@ -66,6 +66,7 @@ const fileStamp = (info: BigIntStats) => `${info.dev}:${info.ino}:${info.size}:$
 
 interface CatalogFile { name: string; info: BigIntStats; stamp: string }
 interface CatalogInventory { stamp: string; files: CatalogFile[] }
+type ParsedFile = { stamp: string; pkg: ConnectPackage } | { stamp: string; reason: string };
 class CatalogChangedDuringRead extends Error {}
 
 async function readPackageText(path: string, entry: CatalogFile): Promise<string> {
@@ -150,6 +151,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
   readonly packagesDir: string;
   private packages = new Map<string, ConnectPackage>();
   private quarantined = new Map<string, QuarantinedPackage>();
+  private parsedFiles = new Map<string, ParsedFile>();
   private queue = Promise.resolve();
   private loaded = false;
   private failedObservation = false;
@@ -175,22 +177,22 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     return operation;
   }
 
-  private mutate<T>(work: () => Promise<T>, existing?: { filename: string; missing: () => T }): Promise<T> {
+  private mutate<T>(work: () => Promise<T>, target: { filename: string; missing?: () => T }): Promise<T> {
     return this.serialize(async () => {
-      if (existing) {
-        const file = await lstat(join(this.packagesDir, existing.filename)).catch(error => {
+      if (target.missing) {
+        const file = await lstat(join(this.packagesDir, target.filename)).catch(error => {
           if (!hasCode(error, "ENOENT")) throw error;
         });
         if (!file) {
-          await this.read();
-          const id = existing.filename.slice(0, -".json".length);
-          if (!this.packages.has(id) && !this.quarantined.has(existing.filename)) return existing.missing();
+          await this.read(false);
+          const id = target.filename.slice(0, -".json".length);
+          if (!this.packages.has(id) && !this.quarantined.has(target.filename)) return target.missing();
         }
       }
       await ensureStateDirectory(this.stateDir);
       const writer = await acquireCatalogWriter(this.stateDir);
       try {
-        await this.read();
+        await this.read(false, target.filename);
         return await work();
       } finally { writer.close(); }
     });
@@ -258,28 +260,35 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     return accepted;
   }
 
-  private async readCandidate(inventory: CatalogInventory) {
+  private async decode(entry: CatalogFile): Promise<ParsedFile> {
+    const stamp = entry.stamp;
+    if (!entry.info.isFile() || entry.info.size > 8n * 1024n * 1024n) return { stamp, reason: "Expected a regular package file of at most 8 MiB" };
+    const data = await readPackageText(join(this.packagesDir, entry.name), entry);
+    try {
+      const pkg = checkPackage(JSON.parse(data));
+      if (entry.name !== pkg.id + ".json") throw new Error("Filename does not match the package ID");
+      return { stamp, pkg };
+    } catch (error) { return { stamp, reason: errorMessage(error) }; }
+  }
+
+  private async readCandidate(inventory: CatalogInventory, force: boolean, verifyFile?: string) {
     const files = new Map<string, ConnectPackage>();
+    const parsed = new Map<string, ParsedFile>();
     const nextQuarantined = new Map<string, QuarantinedPackage>();
     const quarantine = (filename: string, error: unknown) => {
       nextQuarantined.set(filename, { filename, reason: errorMessage(error),
         quarantinedAt: this.quarantined.get(filename)?.quarantinedAt ?? new Date().toISOString() });
     };
     for (const entry of inventory.files) {
-      if (!entry.info.isFile() || entry.info.size > 8n * 1024n * 1024n) {
-        quarantine(entry.name, new Error("Expected a regular package file of at most 8 MiB"));
-        continue;
-      }
-      const data = await readPackageText(join(this.packagesDir, entry.name), entry);
-      try {
-        const pkg = checkPackage(JSON.parse(data));
-        if (entry.name !== pkg.id + ".json") throw new Error("Filename does not match the package ID");
-        files.set(pkg.id, pkg);
-      } catch (error) { quarantine(entry.name, error); }
+      const cached = !force && entry.name !== verifyFile ? this.parsedFiles.get(entry.name) : undefined;
+      const result = cached?.stamp === entry.stamp ? cached : await this.decode(entry);
+      parsed.set(entry.name, result);
+      if ("pkg" in result) files.set(result.pkg.id, result.pkg);
+      else quarantine(entry.name, result.reason);
     }
     const next = this.restoreCatalog(files, quarantine);
     for (const id of next.keys()) nextQuarantined.delete(id + ".json");
-    return { packages: next, quarantined: nextQuarantined };
+    return { packages: next, quarantined: nextQuarantined, parsed };
   }
 
   private installSnapshot(next: Map<string, ConnectPackage>, quarantined: Map<string, QuarantinedPackage>, stamp: string): void {
@@ -320,13 +329,14 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     return { stamp: parts.join("\0"), files };
   }
 
-  private async read(force = true): Promise<void> {
+  private async read(force: boolean, verifyFile?: string): Promise<void> {
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         const before = await this.inventory();
-        if (!force && this.loaded && before.stamp === this.lastStamp) return;
-        const next = await this.readCandidate(before);
+        if (!force && this.loaded && before.stamp === this.lastStamp && !verifyFile) return;
+        const next = await this.readCandidate(before, force || this.failedObservation, verifyFile);
         if ((await this.inventory()).stamp !== before.stamp) throw new CatalogChangedDuringRead();
+        this.parsedFiles = next.parsed;
         this.installSnapshot(next.packages, next.quarantined, before.stamp);
         return;
       } catch (error) {
@@ -346,7 +356,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
 
   loadAll(): Promise<ConnectPackage[]> {
     return this.serialize(async () => {
-      await this.read();
+      await this.read(true);
       return this.list();
     });
   }
@@ -418,7 +428,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
         }
       }
       return this.persist(pkg, replace === true);
-    });
+    }, { filename: pkg.id + ".json" });
   }
 
   async update(id: string, value: unknown, { expectedRevision }: UpdateOptions = {}): Promise<ConnectPackage> {

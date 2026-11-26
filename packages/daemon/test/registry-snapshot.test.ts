@@ -8,6 +8,33 @@ import { expect, it } from "vitest";
 const run = promisify(execFile);
 const lib = new URL("../dist/index.js", import.meta.url).href;
 
+it("reuses unchanged file decodes, revalidates dependency admission and rereads mutation targets", async () => {
+  const root = await mkdtemp(join(tmpdir(), "ec-catalog-incremental-"));
+  try {
+    const code = `
+      import fs from 'node:fs/promises';import {join,basename} from 'node:path';import {syncBuiltinESMExports} from 'node:module';
+      const root=process.argv[2],dir=join(root,'packages'),open=fs.open, reads=[];
+      fs.open=async(path,...args)=>{if(typeof path==='string' && path.startsWith(dir+'/') && path.endsWith('.json'))reads.push(basename(path));return open(path,...args);};
+      syncBuiltinESMExports();const {PackageRegistry}=await import(process.argv[1]),registry=new PackageRegistry({stateDir:root});
+      await fs.mkdir(dir,{mode:0o700});
+      const cap={id:'read',name:'Read',description:'',safetyLevel:'read-only',inputSchema:{type:'object'},evidence:[],binding:{type:'exec',binary:process.execPath,argsTemplate:['--version']}};
+      const pkg=(id,name=id,caps=[cap])=>({irVersion:'2.0',id,name,description:'',version:'1',sourceType:'custom',sessionStrategy:'stateless',exposedProtocols:{cli:true,mcp:false,acp:false},capabilities:caps});
+      const put=p=>fs.writeFile(join(dir,p.id+'.json'),JSON.stringify(p));
+      for(let n=0;n<12;n++)await put(pkg('p'+n));
+      await put(pkg('flow','flow',[{...cap,binding:{type:'pipeline',steps:[{id:'fetch',packageId:'target',capabilityId:'read'}]}}]));
+      await registry.loadAll();const initial=registry.quarantinedCount;reads.length=0;
+      await put(pkg('target'));await registry.refresh();const added=reads.splice(0),admitted=!!registry.get('flow');
+      await put(pkg('p1','new'));await registry.refresh();const changed=reads.splice(0);
+      await registry.setProtocolExposure('p2',{cli:true});const locked=reads.splice(0);
+      await fs.unlink(join(dir,'target.json'));await registry.refresh();const removed=reads.splice(0),quarantined=registry.quarantinedCount;
+      await registry.loadAll();console.log(JSON.stringify({initial,added,admitted,changed,locked,removed,quarantined,forceCount:reads.length}));
+    `;
+    const { stdout } = await run(process.execPath, ["--input-type=module", "-e", code, lib, root]);
+    expect(JSON.parse(stdout)).toEqual({ initial: 1, added: ["target.json"], admitted: true, changed: ["p1.json"],
+      locked: ["p2.json"], removed: [], quarantined: 1, forceCount: 13 });
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 it("publishes only a coherent file snapshot and preserves the last good catalog during a read failure", async () => {
   const root = await mkdtemp(join(tmpdir(), "ec-registry-snapshot-"));
   try {
