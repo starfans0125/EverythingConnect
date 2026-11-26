@@ -44,7 +44,7 @@ it("delivers complete UTF-8 JSON to piped Node and Python callers", async ctx =>
   expect(stdout.trim()).toBe("500000");
 });
 
-it.skipIf(process.platform === "win32")("forwards termination to an executing worker and flushes the cancellation result", async ctx => {
+async function longWorker(ctx: TestContext) {
   const root = await mkdtemp(join(tmpdir(), "ec-invoke-stop-"));
   ctx.onTestFinished(() => rm(root, { recursive: true, force: true }));
   const worker = join(root, "wait.mjs");
@@ -59,6 +59,11 @@ it.skipIf(process.platform === "win32")("forwards termination to an executing wo
     capabilities: [{ id: "wait", name: "Wait", description: "Cancellable wait", safetyLevel: "read-only", evidence: [],
       inputSchema: { type: "object" }, binding: { type: "exec", binary: process.execPath, argsTemplate: [worker] } }] });
   const { outDir } = await exportStandalonePackage(pkg, { outDir: join(root, "kit"), target: "mcp" });
+  return { root, outDir };
+}
+
+it.skipIf(process.platform === "win32")("forwards termination to an executing worker and flushes the cancellation result", async ctx => {
+  const { root, outDir } = await longWorker(ctx);
   const child = spawn(process.execPath, [join(outDir, "scripts/invoke.mjs"), "wait"], { stdio: ["ignore", "pipe", "inherit"] });
   const closed = once(child, "close");
   let text = "";
@@ -73,6 +78,22 @@ it.skipIf(process.platform === "win32")("forwards termination to an executing wo
       try { process.kill(pid, 0); return true; } catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return false; throw error; }
     }).toBe(false);
   } finally { await writeFile(join(root, "finish"), ""); await closed; }
+});
+
+it.skipIf(process.platform === "win32")("cleans up a live target before the Python SDK raises its timeout", async ctx => {
+  const { root, outDir } = await longWorker(ctx);
+  try {
+    const { stdout } = await run("python3", ["-c", [
+      'import sys,subprocess; sys.path.insert(0,"scripts"); import invoke',
+      'try: invoke.invoke_capability("wait", {}, timeout=1.0)',
+      'except subprocess.TimeoutExpired: print("timed out")',
+    ].join("\n")], { cwd: outDir, env: { ...process.env, NODE_BINARY: process.execPath }, timeout: 6000 });
+    expect(stdout.trim()).toBe("timed out");
+    const pid = Number(await readFile(join(root, "pid"), "utf8"));
+    await expect.poll(() => {
+      try { process.kill(pid, 0); return true; } catch (e) { if ((e as NodeJS.ErrnoException).code === "ESRCH") return false; throw e; }
+    }, { timeout: 600 }).toBe(false);
+  } finally { await writeFile(join(root, "finish"), ""); }
 });
 
 it("rejects unknown options and extra positional arguments before a write is dispatched", async ctx => {
