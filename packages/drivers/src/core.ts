@@ -34,6 +34,7 @@ export interface DriverExecutionResult {
   rawText?: string;
   exitCode?: number;
   errorKind?: DriverErrorKind;
+  jobHandle?: string | number;
   durationMs: number;
   dryRun?: boolean;
   cacheHit?: boolean;

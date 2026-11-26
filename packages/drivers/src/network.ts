@@ -181,6 +181,7 @@ function classifyJobStatus(payload: unknown, job: HttpJobPolling):
 async function pollHttpJob(
   initialJson: unknown,
   input: Inputs,
+  submissionOrigin: string,
   baseHeaders: Headers,
   followMode: Binding<"http">["followRedirects"],
   job: HttpJobPolling,
@@ -194,52 +195,51 @@ async function pollHttpJob(
     return { ok: false, output: initialJson, errorKind: "job_failed", error: initialCheck.error };
   }
 
-  const handle = job.handlePointer ? selectPointer(initialJson, job.handlePointer) : undefined;
-  if (job.handlePointer) {
-    if (handle === undefined || handle === null || (typeof handle === "string" && (!handle.trim() || handle === "." || handle === ".."))) {
-      return { ok: false, output: initialJson, errorKind: "malformed_output", error: "Async HTTP job response did not contain a valid job handle" };
-    }
-  }
+  const handle = job.handlePointer !== undefined ? selectPointer(initialJson, job.handlePointer) : undefined;
+  const usableHandle = handle !== undefined && handle !== null
+    && !(typeof handle === "string" && (!handle.trim() || handle === "." || handle === ".."));
+  let lastPayload: unknown = initialJson;
+  const unknown = (error: string, rawText?: string): DriverOutcome => ({
+    ok: false, output: lastPayload, errorKind: "job_unknown", error,
+    ...(usableHandle && (typeof handle === "string" || typeof handle === "number") ? { jobHandle: handle } : {}),
+    ...(rawText !== undefined ? { rawText } : {}),
+  });
+  if (job.handlePointer !== undefined && !usableHandle) return unknown("Accepted job response did not contain a usable job handle");
   const pollParams: Inputs = {
     ...input,
     ...(handle !== undefined ? { jobId: handle, handle } : {}),
     ...(initialJson && typeof initialJson === "object" && !Array.isArray(initialJson) ? { response: initialJson } : {}),
   };
-  const pollUrl = urlFor(job.statusUrlTemplate, pollParams, ["http:", "https:"]);
+  let pollUrl: URL;
+  try { pollUrl = urlFor(job.statusUrlTemplate, pollParams, ["http:", "https:"]); }
+  catch (error) { return unknown("Cannot resolve the accepted job's status URL: " + errorMessage(error)); }
   const pollMethod = job.method ?? "GET";
   const pollHeaders = new Headers();
   const auth = baseHeaders.get("authorization");
-  if (auth && pollUrl.origin === new URL(pollUrl.origin).origin) pollHeaders.set("authorization", auth);
+  if (auth && pollUrl.origin === submissionOrigin) pollHeaders.set("authorization", auth);
   pollHeaders.set("accept", "application/json");
 
   const maxPolls = job.maxPolls ?? 60;
   const intervalMs = job.pollIntervalMs ?? 250;
   let transientFailures = 0;
-  let lastPayload: unknown = initialJson;
 
   for (let attempt = 0; attempt < maxPolls; attempt++) {
-    await delay(intervalMs, undefined, { signal });
     let res: Response;
+    let rawText: string;
     try {
+      await delay(intervalMs, undefined, { signal });
       res = await fetchControlled(pollUrl, { method: pollMethod, headers: pollHeaders }, followMode, signal);
+      rawText = await responseText(res);
     } catch (err) {
-      if (signal.aborted) throw err;
-      // Only status reads may retry at most twice on transient failure; never resubmit the original write.
-      if (++transientFailures <= 2) continue;
-      return {
-        ok: false, output: lastPayload, errorKind: "job_unknown",
-        error: "Async job status became unreachable (submission was NOT replayed): " + errorMessage(err),
-      };
+      if (signal.aborted) return unknown("Observation of accepted job stopped: " + errorMessage(signal.reason));
+      if (pollMethod === "GET" && ++transientFailures <= 2) continue;
+      return unknown("Async job status became unreachable: " + errorMessage(err));
     }
-    const rawText = await responseText(res);
     if (!res.ok) {
-      if (res.status >= 500 && ++transientFailures <= 2) continue;
-      return {
-        ok: false, output: rawText ? parseOutput(rawText) : lastPayload, rawText,
-        errorKind: "job_unknown",
-        error: `Async job status polling returned HTTP ${res.status} (submission was NOT replayed)`,
-      };
+      if (pollMethod === "GET" && res.status >= 500 && ++transientFailures <= 2) continue;
+      return unknown("Async job status polling returned HTTP " + res.status, rawText);
     }
+    transientFailures = 0;
     if (!rawText.trim() && res.status === 202) continue;
     lastPayload = parseOutput(rawText);
     const check = classifyJobStatus(lastPayload, job);
@@ -251,12 +251,7 @@ async function pollHttpJob(
     }
   }
 
-  return {
-    ok: false,
-    output: lastPayload,
-    errorKind: "job_unknown",
-    error: `Async job did not reach a terminal state within ${maxPolls} polls (submission was NOT replayed)`,
-  };
+  return unknown(`Async job did not reach a terminal state within ${maxPolls} polls`);
 }
 
 class SocketSession implements DriverSession {
@@ -321,13 +316,18 @@ export class HttpWsDriver {
       };
       const sig = deadline(ctx);
       const response = await fetchControlled(request.url, request, binding.followRedirects, sig);
-      const rawText = await responseText(response);
+      let rawText: string;
+      try { rawText = await responseText(response); }
+      catch (error) {
+        if (!binding.job || !response.ok) throw error;
+        return { ok: false, output: null, errorKind: "job_unknown", error: "Could not read accepted job response: " + errorMessage(error) };
+      }
       const parsed = rawText ? parseOutput(rawText) : null;
       if (!response.ok) {
         return { ok: false, output: parsed, rawText, errorKind: "http_error", error: "HTTP " + response.status };
       }
       if (binding.job) {
-        return pollHttpJob(parsed, input, request.headers, binding.followRedirects, binding.job, sig);
+        return pollHttpJob(parsed, input, request.url.origin, request.headers, binding.followRedirects, binding.job, sig);
       }
       return { ok: true, output: parsed, rawText };
     }
