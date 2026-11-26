@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ArrowDownToLine, FolderOpen, LoaderCircle, RotateCcw } from "lucide-react";
-import type { ExportRequest, ToolkitImportRequest, ToolkitImportResult, ToolkitRecoveryRequest } from "@everything-connect/daemon";
+import type { ExportRequest, ToolkitImportRequest, ToolkitImportResult, ToolkitRecoveryRequest, ToolkitRemoval } from "@everything-connect/daemon";
 import type { ConnectPackage } from "@everything-connect/ir";
 import { api, ApiError, message, type ExportResult } from "./api.js";
 import { Badge, protocols } from "./ui.js";
@@ -16,7 +16,17 @@ function requestCancellation(transfer: Transfer): void {
   transfer.controller.abort();
 }
 
-function DirectoryField({ label, value, source, busy, change, report }: { label: string; value: string; source?: boolean; busy: boolean;
+export function retainedPackageReason(item: ToolkitRemoval["retained"][number], installations?: ReadonlyMap<string, string>) {
+  switch (item.reason) {
+    case "preexisting": return "原有连接";
+    case "changed": return "已编辑或同名重建";
+    case "quarantined": return "仍在隔离区";
+    case "dependency": return "工作流依赖 · " + item.requiredBy;
+    case "shared": return "其他安装仍在使用 · " + (installations?.get(item.requiredBy ?? "") ?? item.requiredBy);
+  }
+}
+
+export function DirectoryField({ label, value, source, busy, change, report }: { label: string; value: string; source?: boolean; busy: boolean;
   change: (value: string) => void; report: (problem: string) => void }) {
   return <div className="toolkit-path"><label className="field">{label}<input value={value} required disabled={busy}
     onChange={event => change(event.target.value)} spellCheck={false} /></label>

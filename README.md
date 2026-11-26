@@ -148,6 +148,8 @@ HTTP 提供 `GET /api/toolkits/installations` 和 `POST /api/toolkits/uninstall`
 
 成功升级会返回新安装编号。源目录移走或响应丢失后，用 `ec upgrade-toolkit <旧安装编号> --json` 取回已提交的升级结果。HTTP 的 `POST /api/toolkits/upgrade` 和 Control MCP 的 `ec_upgrade_toolkit` 接受 `installationId`、`sourceDir`、`apply` 及两个版本条件，省略 `sourceDir` 可读取回执。
 
+在 Studio 的「工具包安装记录」选中当前安装，点击「升级工具包」并选择新版目录。预览会显示能力、协议和依赖变更。确认后可直接查看新版安装，或在旧安装的历史记录中查阅升级结果。
+
 用相同内容重试中断的原地导出时，会直接校验并复用先前的暂存文件。若工具包已完整发布，再次执行 `recover-toolkit` 会重新校验并返回 `alreadyPublished: true`。
 
 要保留冲突现场，可以运行 `ec recover-toolkit <原目录> --to <另一个目录> --json`。该命令从通过校验的暂存文件或已发布工具包生成独立副本，仅复制清单列出的内容。新位置也会经过完整性校验。
