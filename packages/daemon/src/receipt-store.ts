@@ -8,6 +8,7 @@ import type { DriverJobMonitor, DriverJobReference, JobObservation } from "@ever
 import { acquireReceiptOwner, receiptOwnerObserver, RetiredReceiptOutcomes, type ReceiptOwnerLease } from "./receipt-owner.js";
 import { DaemonRequestError, TaskReceiptError } from "./request-error.js";
 import { ReceiptJobWatches, type ReceiptDataVersion } from "./receipt-job-watch.js";
+import { jobHistoryPage, parseJobHistory, type JobHistoryPage, type JobHistoryQuery } from "./receipt-job-history.js";
 import { maxResultBytes, prepareOutcome, type DispatchPhase, type PreparedOutcome, type ReceiptOutcome } from "./receipt-outcome.js";
 import { hasJobMonitors, insertMonitor, MissingJobMonitor, monitorSummaries, monitorSummary, nextObservation, prepareMonitor, readMonitorRow, selectMonitor,
   unpackMonitor, updateObservation, type BoundJobMonitor, type JobMonitorSummary, type MonitorRow, type SavedJobObservation } from "./receipt-job-monitors.js";
@@ -953,6 +954,22 @@ export class ReceiptStore {
   }
 
   getJobWaitLoad() { return this.jobWatches.load(); }
+
+  pageJobs(query: JobHistoryQuery = {}, pathIfClosed?: string): JobHistoryPage {
+    const page = parseJobHistory(query), local = { receipts: this.memory, monitors: this.memoryMonitors };
+    const snapshot = (db: DatabaseSync) => readSnapshot(db, () => jobHistoryPage(db, local, page));
+    try {
+      const opened = this.db;
+      if (opened) return withoutBusyWait(opened, () => snapshot(opened));
+      if (!pathIfClosed || !inspectReceiptFiles(pathIfClosed)) return jobHistoryPage(undefined, local, page);
+      const { DatabaseSync: SqliteDatabase } = require("node:sqlite") as typeof import("node:sqlite");
+      const reader = new SqliteDatabase(pathIfClosed, { readOnly: true, timeout: 0 });
+      try { return snapshot(reader); } finally { reader.close(); }
+    } catch (error) {
+      if (error instanceof DaemonRequestError) throw error;
+      throw new DaemonRequestError(503, sqliteBusy(error) ? "Receipt storage is busy" : "Could not read the job history");
+    }
+  }
 
   private openJobForSave(receiptId: string, monitorId: string, pathIfClosed?: string): void {
     if (!this.db && !this.memory.has(receiptId) && pathIfClosed) {

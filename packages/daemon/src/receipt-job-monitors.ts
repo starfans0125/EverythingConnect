@@ -27,6 +27,7 @@ export interface BoundJobMonitor extends z.infer<typeof definition> {
   observationRevision?: string;
 }
 export interface MonitorRow { id: string; descriptor: string; observation: string | null; seal: string | null; result: string | null }
+export type MonitorReceipt = Pick<TaskReceipt, "id" | "packageId" | "capabilityId" | "createdAt" | "protocol" | "dryRun" | "requestFingerprint">;
 
 export class MissingJobMonitor extends TaskReceiptError {
   activePhase?: "accepted" | "dispatched";
@@ -35,7 +36,7 @@ export class MissingJobMonitor extends TaskReceiptError {
   }
 }
 
-const monitorId = (r: TaskReceipt, descriptor: string) => sha256Hex(JSON.stringify(["receipt-job-monitor/1", r.id, r.packageId, r.capabilityId,
+const monitorId = (r: MonitorReceipt, descriptor: string) => sha256Hex(JSON.stringify(["receipt-job-monitor/1", r.id, r.packageId, r.capabilityId,
   r.protocol, r.dryRun, r.createdAt, r.requestFingerprint ?? null, descriptor]));
 const statusSeal = (id: string, text: string) => sha256Hex(JSON.stringify(["job-observation/1", id, text]));
 export const jobRootRevision = (packageId: string, sessionStrategy: string, fingerprint: string) => sha256Hex(JSON.stringify([packageId, sessionStrategy, fingerprint]));
@@ -56,7 +57,7 @@ function checkedStatus(row: MonitorRow, receiptId: string): Status | undefined {
   return parsed.data;
 }
 
-export function unpackMonitor(receipt: TaskReceipt, row: MonitorRow, includeResult = false): BoundJobMonitor {
+export function unpackMonitor(receipt: MonitorReceipt, row: MonitorRow, includeResult = false): BoundJobMonitor {
   if (monitorId(receipt, row.descriptor) !== row.id) throw invalid(receipt.id);
   const value = definition.safeParse(JSON.parse(row.descriptor));
   if (!value.success) throw invalid(receipt.id);
@@ -95,12 +96,16 @@ export function insertMonitor(db: DatabaseSync, receiptId: string, row: MonitorR
     .get(receiptId, row.id, row.observation, row.seal, row.result)) throw new Error("Could not confirm the recorded job evidence");
 }
 
+export function monitorColumns(includeResult: boolean): string {
+  return `m.id, CASE WHEN octet_length(m.descriptor)<=${maxResultBytes} THEN m.descriptor END AS descriptor,
+    CASE WHEN octet_length(m.observation)>32768 THEN 'invalid' ELSE m.observation END AS observation,
+    CASE WHEN octet_length(m.seal)>64 THEN 'invalid' ELSE m.seal END AS seal,
+    ${includeResult ? "CASE WHEN octet_length(m.result)<="+maxResultBytes+" THEN m.result END" : "NULL"} AS result`;
+}
+
 function rows(db: DatabaseSync, receiptId: string, includeResult: boolean, id?: string): MonitorRow[] {
   if (!hasJobMonitors(db)) return [];
-  const loaded = db.prepare(`SELECT id,CASE WHEN octet_length(descriptor)<=${maxResultBytes} THEN descriptor END AS descriptor,
-    CASE WHEN octet_length(observation)<=32768 THEN observation END AS observation, seal,
-    ${includeResult ? "CASE WHEN octet_length(result)<="+maxResultBytes+" THEN result END" : "NULL"} AS result
-    FROM receipt_job_monitors WHERE receipt_id=?${id ? " AND id=?" : ""} ORDER BY id`);
+  const loaded = db.prepare(`SELECT ${monitorColumns(includeResult)} FROM receipt_job_monitors m WHERE receipt_id=?${id ? " AND id=?" : ""} ORDER BY id`);
   return loaded.all(...(id ? [receiptId, id] : [receiptId])) as unknown as MonitorRow[];
 }
 

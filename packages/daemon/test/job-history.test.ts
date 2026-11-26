@@ -1,0 +1,76 @@
+import { randomUUID } from "node:crypto";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { expect, it } from "vitest";
+import { ReceiptStore, type JobHistoryQuery, type TaskReceipt } from "../dist/index.js";
+
+const rootRevision = "a".repeat(64), time = new Date().toISOString();
+function receipt(store: ReceiptStore, id: string) {
+  const r = store.create({ packageId: "flow", capabilityId: "batch", protocol: "cli", id }); store.markDispatched(r.id); return r;
+}
+function add(store: ReceiptStore, r: TaskReceipt, step: string, handle?: string | number) {
+  return store.recordJobMonitor(r, rootRevision, { packageId: "reports", capabilityId: "make", steps: [step], handle,
+    capabilityRevision: "b".repeat(64), proof: { version: 1, nonce: randomUUID(), method: "GET", address: "template", authorization: false,
+      notBefore: Date.now(), requestDigest: "c".repeat(64) } });
+}
+
+it.for(["memory", "SQLite"])("finds remote job state and handles across receipts with stable keyset pages in %s", async (kind, ctx) => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-job-directory-")), path = join(dir, "receipts.sqlite"), store = new ReceiptStore();
+  ctx.onTestFinished(async () => { store.close(); await rm(dir, { recursive: true, force: true }); });
+  if (kind === "SQLite") store.open(path);
+  const a = receipt(store, "first"), b = receipt(store, "second");
+  const pending = add(store, a, "zero", 0), accepted = add(store, a, "text", "0"), failed = add(store, b, "failed", "000"), done = add(store, b, "done");
+  store.saveJobObservation(a.id, pending, { state: "pending", observedAt: time, nextCheckAt: Date.now() + 60000 });
+  store.saveJobObservation(b.id, failed, { state: "failed", observedAt: time, error: "private diagnostic" });
+  store.saveJobObservation(b.id, done, { state: "completed", observedAt: time, output: "private result" }, true);
+  store.finish(a.id, { state: "unknown" }); store.finish(b.id, { state: "failed" });
+  const all = store.pageJobs({ state: "all" });
+  expect(all.items).toHaveLength(4); expect(all.nextCursor).toBeUndefined();
+  expect(JSON.stringify(all)).not.toMatch(/private result|private diagnostic|requestDigest|nonce|idempotencyKey/);
+  expect(store.pageJobs({ handle: "0", packageId: "reports", capabilityId: "make" }).items.map(x => x.monitorId).sort()).toEqual([pending, accepted].sort());
+  expect(store.pageJobs({ packageId: "flow" }).items).toEqual([]);
+  expect(store.pageJobs({ state: "failed", handle: "000" }).items).toMatchObject([{ receiptId: b.id, monitorId: failed, state: "failed", handle: "000" }]);
+  expect(store.pageJobs({ state: "completed" }).items[0]).toMatchObject({ monitorId: done, rootPackageId: "flow", rootCapabilityId: "batch", outputAvailable: true });
+  const first = store.pageJobs({ limit: 1 }), anchor = first.items[0];
+  store.saveJobObservation(anchor.receiptId, anchor.monitorId, { state: "completed", observedAt: time, output: 7 });
+  const later = store.pageJobs({ cursor: first.nextCursor });
+  expect(later.items.map(x => x.monitorId)).toEqual([pending, accepted].filter(id => id !== anchor.monitorId));
+  expect(later.nextCursor).toBeUndefined();
+  expect(() => store.pageJobs({ cursor: first.nextCursor, state: "all" })).toThrow(/cursor/);
+  expect(() => store.pageJobs({ state: "missing" } as unknown as JobHistoryQuery)).toThrow(/Invalid/);
+  if (kind === "memory") store.open(path);
+  store.close();
+  expect(store.pageJobs({ cursor: first.nextCursor }, path)).toEqual(later);
+  expect(store.pageJobs({ state: "all" }, path).items.map(x => x.monitorId)).toEqual(all.items.map(x => x.monitorId));
+});
+
+it("keeps healthy jobs discoverable around a damaged record and reports missing cursor anchors", async ctx => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-job-history-damage-")), path = join(dir, "receipts.sqlite"), store = new ReceiptStore();
+  ctx.onTestFinished(async () => { store.close(); await rm(dir, { recursive: true, force: true }); });
+  expect(store.pageJobs({}, path)).toEqual({ items: [] }); expect(await readdir(dir)).toEqual([]);
+  store.open(path);
+  const r = receipt(store, "multi"); add(store, r, "one", 1); add(store, r, "two", 2);
+  const [bad, healthy] = store.pageJobs({ state: "all" }).items;
+  const db = new DatabaseSync(path);
+  try {
+    db.prepare("UPDATE receipt_job_monitors SET observation=?,seal=NULL WHERE id=?").run("x".repeat(40000), bad.monitorId);
+    const page = store.pageJobs({ state: "all", limit: 1 });
+    expect(page).toMatchObject({ items: [], unreadable: [{ receiptId: r.id, monitorId: bad.monitorId }], nextCursor: expect.any(String) });
+    expect(store.pageJobs({ state: "all", cursor: page.nextCursor }).items).toMatchObject([{ monitorId: healthy.monitorId }]);
+    expect(() => store.getJobMonitor(r.id, bad.monitorId)).toThrow(/verify/);
+    db.prepare("DELETE FROM receipt_job_monitors WHERE id=?").run(bad.monitorId);
+    expect(() => store.pageJobs({ state: "all", cursor: page.nextCursor })).toThrow(/unavailable/);
+  } finally { db.close(); }
+});
+
+it("merges unflushed in-memory jobs with an independent read-only disk snapshot", async ctx => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-job-history-merge-")), path = join(dir, "receipts.sqlite"), disk = new ReceiptStore(), memory = new ReceiptStore();
+  ctx.onTestFinished(async () => { memory.close(); disk.close(); await rm(dir, { recursive: true, force: true }); });
+  disk.open(path); const d = receipt(disk, "disk"); add(disk, d, "disk"); disk.close();
+  const m = receipt(memory, "memory"); add(memory, m, "memory");
+  const page = memory.pageJobs({ limit: 1 }, path), second = memory.pageJobs({ cursor: page.nextCursor }, path);
+  expect([page.items[0].receiptId, second.items[0].receiptId].sort()).toEqual(["disk", "memory"]);
+  expect(memory.get(m.id)?.state).toBe("dispatched");
+});
