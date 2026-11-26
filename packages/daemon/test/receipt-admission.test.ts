@@ -242,3 +242,28 @@ it("rolls back a rewritten retry link together with key transfer and successor c
   expect(store.get(key)).toMatchObject({ id: second.id, state: "unknown", retryOf: first.id });
   expect(store.get(second.id)?.retriedBy).toBeUndefined(); expect(store.list()).toHaveLength(2);
 });
+
+it("rejects a substituted terminal result and recovers the original response across daemon restart", async ctx => {
+  const { daemon, client, stateDir, blocker, requests } = await setup(ctx);
+  const cold = new DaemonClient({ stateDir }), next = new EverythingConnectDaemon({ stateDir, port: 0 });
+  try {
+    blocker.exec(`CREATE TRIGGER replace_body AFTER UPDATE OF state ON task_receipts WHEN NEW.state='completed'
+      BEGIN UPDATE task_receipts SET result_json='{"ok":true,"output":"changed"}' WHERE id=NEW.id; END`);
+    const rejected = await client.call(key).catch(error => error);
+    expect(rejected).toMatchObject({ status: 503, receiptId: expect.any(String) });
+    const id = rejected.receiptId;
+    const raw = () => blocker.prepare("SELECT state,result_json FROM task_receipts WHERE id=?").get(id);
+    expect(raw()).toMatchObject({ state: "dispatched", result_json: null }); expect(requests).toEqual(["POST /save"]);
+    await expect(client.call(key)).rejects.toMatchObject({ receiptId: id, status: 409 });
+    await daemon.close();
+    expect(await cold.getReceipt(id)).toMatchObject({ state: "completed", outcomeSource: "writer-checkpoint" });
+    await next.start();
+    expect(raw()).toMatchObject({ state: "dispatched", result_json: null });
+    expect(await client.call(key)).toMatchObject({ ok: true, deduplicated: true, receiptId: id, output: { saved: true } });
+    expect(raw()?.result_json).toBeNull();
+    blocker.exec("DROP TRIGGER replace_body");
+    expect(await client.recoverReceipt(id)).toMatchObject({ state: "completed" });
+    expect(JSON.parse(String(raw()?.result_json)).output).toEqual({ saved: true });
+    expect(requests).toEqual(["POST /save"]);
+  } finally { await next.close(); await cold.close(); }
+});

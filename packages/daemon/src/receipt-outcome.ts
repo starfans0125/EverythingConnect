@@ -51,6 +51,11 @@ export function saveObservedOutcome(db: DatabaseSync, owner: string, receipt: Ta
     if (!written.changes && db.prepare("SELECT seal FROM terminal_outcomes WHERE id=?").get(receipt.id)?.seal !== seal) {
       throw new Error("A different terminal outcome is already recorded for this receipt");
     }
+    if (!db.prepare("SELECT 1 FROM terminal_outcomes WHERE id=? AND anchor=? AND phase=? AND state=? AND error_kind IS ? AND error IS ? " +
+        "AND duration_ms IS ? AND finished_at=? AND result_hash IS ? AND seal=? AND result_json IS ?")
+      .get(receipt.id, anchor, phase, value.state, value.errorKind, value.error, value.durationMs, value.finishedAt, resultHash, seal, value.resultJson)) {
+      throw new Error("The writer checkpoint did not retain the observed outcome");
+    }
     db.exec("COMMIT");
   } catch (error) {
     if (db.isTransaction) db.exec("ROLLBACK");
