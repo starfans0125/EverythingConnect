@@ -74,3 +74,24 @@ it("merges unflushed in-memory jobs with an independent read-only disk snapshot"
   expect([page.items[0].receiptId, second.items[0].receiptId].sort()).toEqual(["disk", "memory"]);
   expect(memory.get(m.id)?.state).toBe("dispatched");
 });
+
+it("returns the same pages with analyzed indexes and older writable schemas", async ctx => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-job-history-index-")), path = join(dir, "receipts.sqlite"), store = new ReceiptStore();
+  ctx.onTestFinished(async () => { store.close(); await rm(dir, { recursive: true, force: true }); });
+  store.open(path); const r = receipt(store, "both"), one = add(store, r, "one", 17), two = add(store, r, "two", "17");
+  const db = new DatabaseSync(path);
+  try {
+    const indexes = db.prepare("SELECT name FROM sqlite_schema WHERE type='index' AND name GLOB 'ec_job_history_*' ORDER BY name").all().map(r => String(r.name));
+    expect(indexes).toEqual(["ec_job_history_handle", "ec_job_history_leaf", "ec_job_history_receipts", "ec_job_history_state"]);
+    db.exec("ANALYZE");
+    const capture = () => {
+      const all = store.pageJobs({ state: "all", limit: 1 });
+      return [all, store.pageJobs({ state: "all", cursor: all.nextCursor }), store.pageJobs({ handle: "17" }), store.pageJobs({ packageId: "reports" })];
+    };
+    const indexed = capture();
+    for (const name of indexes) db.exec("DROP INDEX " + name);
+    expect(capture()).toEqual(indexed);
+    expect(indexed[2].items.map(j => j.monitorId).sort()).toEqual([one, two].sort());
+    expect(db.prepare("SELECT 1 FROM sqlite_schema WHERE name GLOB 'ec_job_history_*'").get()).toBeUndefined();
+  } finally { db.close(); }
+});

@@ -4,6 +4,7 @@ import type { DriverJobMonitor, JobObservation } from "@everything-connect/drive
 import { z } from "zod";
 import { DaemonRequestError, TaskReceiptError } from "./request-error.js";
 import { maxResultBytes } from "./receipt-outcome.js";
+import { historyIndexSql, receiptOrderIndex } from "./job-history-indexes.js";
 import type { TaskReceipt } from "./receipt-store.js";
 
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
@@ -83,10 +84,13 @@ export function monitorSummary(bound: BoundJobMonitor): JobMonitorSummary {
 }
 
 export function insertMonitor(db: DatabaseSync, receiptId: string, row: MonitorRow): void {
-  db.exec(`CREATE TABLE IF NOT EXISTS receipt_job_monitors (
+  if (!hasJobMonitors(db)) {
+    db.exec(`CREATE TABLE receipt_job_monitors (
     receipt_id TEXT NOT NULL REFERENCES task_receipts(id), id TEXT NOT NULL, descriptor TEXT NOT NULL,
     observation TEXT, seal TEXT, result TEXT, PRIMARY KEY(receipt_id,id)
   ) STRICT, WITHOUT ROWID`);
+    for (const [name, sql] of Object.entries(historyIndexSql)) if (name !== receiptOrderIndex) db.exec(sql);
+  }
   const added = db.prepare("INSERT INTO receipt_job_monitors VALUES(?,?,?,?,?,?) ON CONFLICT(receipt_id,id) DO NOTHING")
     .run(receiptId, row.id, row.descriptor, row.observation, row.seal, row.result);
   if (!db.prepare("SELECT 1 FROM receipt_job_monitors WHERE receipt_id=? AND id=? AND descriptor=?").get(receiptId, row.id, row.descriptor)) {

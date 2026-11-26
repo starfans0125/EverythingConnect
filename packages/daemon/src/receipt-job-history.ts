@@ -3,6 +3,7 @@ import { sha256Hex } from "@everything-connect/ir";
 import { z } from "zod";
 import { hasJobMonitors, monitorColumns, unpackMonitor, type MonitorReceipt, type MonitorRow } from "./receipt-job-monitors.js";
 import { DaemonRequestError } from "./request-error.js";
+import { jobFieldSql, jobStateSql, receiptOrderIndex } from "./job-history-indexes.js";
 
 export const jobHistoryStates = ["open", "all", "accepted", "pending", "unavailable", "completed", "failed"] as const;
 const querySchema = z.strictObject({ state: z.enum(jobHistoryStates).default("open"), limit: z.number().int().min(1).max(100).default(30),
@@ -81,13 +82,18 @@ function memoryEntries(source: MemoryJobHistory, page: Page): Entry[] {
 }
 
 // Guard JSON extraction on old or damaged evidence. Selected records are checked against their receipt and seal before disclosure.
-const descriptor = "CASE WHEN json_valid(m.descriptor) THEN m.descriptor END";
-const stateValue = "coalesce(json_extract(CASE WHEN json_valid(m.observation) THEN m.observation END,'$.state'),'accepted')";
-const field = (name: "packageId" | "capabilityId" | "handle") => "json_extract(" + descriptor + ",'$.monitor." + name + "')";
+const stateValue = jobStateSql("m.");
+const field = (name: "packageId" | "capabilityId" | "handle") => jobFieldSql(name, "m.");
 const joinOwner = " FROM receipt_job_monitors m JOIN task_receipts r ON r.id=m.receipt_id";
 
 function databaseEntries(db: DatabaseSync, page: Page, shadowed: ReadonlyMap<string, MonitorReceipt>): Entry[] {
   const where: string[] = [], bindings: (string | number)[] = [];
+  const indexes = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE type='index' AND name GLOB 'ec_job_history_*'").all().map(r => r.name));
+  const selective = page.handle !== undefined ? "ec_job_history_handle" : page.packageId ? "ec_job_history_leaf" :
+    page.state !== "all" && page.state !== "completed" ? "ec_job_history_state" : undefined;
+  const byTime = !selective && indexes.has(receiptOrderIndex);
+  const from = byTime ? " FROM task_receipts r INDEXED BY " + receiptOrderIndex + " CROSS JOIN receipt_job_monitors m ON m.receipt_id=r.id" :
+    selective && indexes.has(selective) ? " FROM receipt_job_monitors m INDEXED BY " + selective + " CROSS JOIN task_receipts r ON r.id=m.receipt_id" : joinOwner;
   if (page.state === "open") where.push(stateValue + " IN ('accepted','pending','unavailable')");
   else if (page.state !== "all") { where.push(stateValue + "=?"); bindings.push(page.state); }
   for (const key of ["packageId", "capabilityId"] as const) if (page[key] !== undefined) { where.push(field(key) + "=?"); bindings.push(page[key]); }
@@ -95,10 +101,13 @@ function databaseEntries(db: DatabaseSync, page: Page, shadowed: ReadonlyMap<str
     const number = Number(page.handle), numeric = Number.isFinite(number) && String(number) === page.handle;
     where.push(field("handle") + (numeric ? " IN (?,?)" : "=?")); bindings.push(page.handle); if (numeric) bindings.push(number);
   }
-  if (page.after) { where.push("(r.created_at,m.receipt_id,m.id)<(?,?,?)"); bindings.push(...page.after); }
+  if (page.after) {
+    if (byTime) { where.push("(r.created_at,r.id)<=(?,?)"); bindings.push(page.after[0], page.after[1]); }
+    where.push("(r.created_at,r.id,m.id)<(?,?,?)"); bindings.push(...page.after);
+  }
   if (shadowed.size) { where.push("m.receipt_id NOT IN (SELECT value FROM json_each(?))"); bindings.push(JSON.stringify([...shadowed.keys()])); }
   const sql = "SELECT " + monitorColumns(false) + ",m.receipt_id,r.created_at,r.package_id,r.capability_id,r.protocol,r.dry_run,r.request_fingerprint" +
-    joinOwner + (where.length ? " WHERE " + where.join(" AND ") : "") + " ORDER BY r.created_at DESC,m.receipt_id DESC,m.id DESC LIMIT ?";
+    from + (where.length ? " WHERE " + where.join(" AND ") : "") + " ORDER BY r.created_at DESC,r.id DESC,m.id DESC LIMIT ?";
   const results: Entry[] = []; let bytes = 0;
   for (const row of db.prepare(sql).iterate(...bindings, page.limit + 1)) {
     const receipt: MonitorReceipt = { id: String(row.receipt_id), createdAt: String(row.created_at), packageId: String(row.package_id),

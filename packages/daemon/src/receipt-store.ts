@@ -9,6 +9,7 @@ import { acquireReceiptOwner, receiptOwnerObserver, RetiredReceiptOutcomes, type
 import { DaemonRequestError, TaskReceiptError } from "./request-error.js";
 import { ReceiptJobWatches, type ReceiptDataVersion } from "./receipt-job-watch.js";
 import { jobHistoryPage, parseJobHistory, type JobHistoryPage } from "./receipt-job-history.js";
+import { historyIndexSql, receiptOrderIndex } from "./job-history-indexes.js";
 import { maxResultBytes, prepareOutcome, type DispatchPhase, type PreparedOutcome, type ReceiptOutcome } from "./receipt-outcome.js";
 import { hasJobMonitors, insertMonitor, MissingJobMonitor, monitorSummaries, monitorSummary, nextObservation, prepareMonitor, readMonitorRow, selectMonitor,
   unpackMonitor, updateObservation, type BoundJobMonitor, type JobMonitorSummary, type MonitorRow, type SavedJobObservation } from "./receipt-job-monitors.js";
@@ -560,6 +561,7 @@ export class ReceiptStore {
   }
 
   private initializeSchema(db: DatabaseSync): void {
+    const newReceipts = !db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_receipts'").get();
     db.exec(`
       CREATE TABLE IF NOT EXISTS task_receipts (
         id TEXT PRIMARY KEY,
@@ -587,6 +589,7 @@ export class ReceiptStore {
         UNIQUE(receipt_id, reference)
       );
     `);
+    if (newReceipts) db.exec(historyIndexSql[receiptOrderIndex]);
     const existingColumns = new Set(
       (db.prepare("PRAGMA table_info(task_receipts)").all() as Array<{ name: string }>).map(col => col.name),
     );
