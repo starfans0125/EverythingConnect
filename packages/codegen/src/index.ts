@@ -408,10 +408,11 @@ export async function verifyStandaloneToolkit(outDir: string, signal?: AbortSign
 /** Read the root and its transitive package dependencies from one verified toolkit snapshot. */
 export async function readVerifiedToolkitCatalog(outDir: string, signal?: AbortSignal) {
   const ir = pathToFileURL(join(resolve(outDir), "connect.ir.json"));
-  const { integrity, packages } = await inspectStandaloneIntegrity(ir, signal);
+  const { manifest, integrity, packages } = await inspectStandaloneIntegrity(ir, signal);
   const reachable = reachableBundle(packages[0], packages, item => item);
   if (reachable.length !== packages.length) throw new Error("Toolkit contains packages outside the root dependency graph");
-  return { integrity, packages: reachable };
+  const toolkitRevision = createHash("sha256").update(JSON.stringify(manifest)).digest("hex");
+  return { integrity, packages: reachable, toolkitRevision };
 }
 
 export function generateToolkitClientConfig(outDir: string, protocol: ToolkitClientProtocol, signal?: AbortSignal) {

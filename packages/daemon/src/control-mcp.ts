@@ -36,7 +36,7 @@ import { DaemonRequestError, PackageRegistry, packageRevision, type StateOptions
 import {
   callCapability, doctorPackage, doctorPackages, exportPackage, exposureSchema, findCapabilityOrThrow,
   fingerprintCapability, getRunningApps, hubInstallSchema, installHubTemplate, parseRequest, requirePackage,
-  receiptKeySchema, receiptStateSchema, recoverToolkit, validateExposures, verifyPackage, verifyPackages,
+  importToolkit, receiptKeySchema, receiptStateSchema, recoverToolkit, toolkitImportSchema, validateExposures, verifyPackage, verifyPackages,
 } from "./runtime.js";
 import { SafetyGuard } from "./safety-guard.js";
 import { unpackSchema, unpackSoftware } from "./unpack.js";
@@ -522,6 +522,17 @@ const controlTools: Tool[] = [
     annotations: mutatingAnn,
   },
   {
+    name: "ec_import_toolkit",
+    title: "Import a verified toolkit",
+    description: "Preview or atomically register the toolkit root and its bundled dependencies. Matching definitions are reused. A conflicting definition stops the entire import.",
+    inputSchema: { type: "object", properties: {
+      sourceDir: { type: "string" }, apply: { type: "boolean", description: "Commit the import. Defaults to preview." },
+      expectedCatalogRevision: { type: "string", description: "beforeRevision returned by the preview." },
+      expectedToolkitRevision: { type: "string", description: "toolkitRevision returned by the preview." },
+    }, required: ["sourceDir"], additionalProperties: false },
+    annotations: mutatingAnn,
+  },
+  {
     name: "ec_recover_toolkit",
     title: "Recover a standalone toolkit",
     description: "Finish a staged publication or restore its verified files into a separate directory. Returns the integrity result and any cleanup warning.",
@@ -938,7 +949,7 @@ export class EverythingConnectControlMcpServer {
   private async handleControlTool(name: string, rawArgs: unknown, signal: AbortSignal, pool: DriverSessionManager): Promise<CallToolResult> {
     const args = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs : {};
     if (this.stopped) throw new Error("Control MCP server is closed");
-    if (name !== "ec_get_receipt" && name !== "ec_recover_toolkit") {
+    if (name !== "ec_get_receipt" && name !== "ec_recover_toolkit" && name !== "ec_import_toolkit") {
       await this.ensureLoaded(name === "ec_list_packages" && parseRequest(listPackagesInput, args).refresh === true);
     }
     const ctx = this.context(signal, pool);
@@ -1204,6 +1215,11 @@ export class EverythingConnectControlMcpServer {
       case "ec_recover_toolkit": {
         this.assertWritable("ec_recover_toolkit");
         return jsonResult(await recoverToolkit(args, signal, cwd));
+      }
+      case "ec_import_toolkit": {
+        const request = parseRequest(toolkitImportSchema, args);
+        if (request.apply) this.assertWritable(name);
+        return jsonResult(await importToolkit(this.registry, request, signal, cwd));
       }
       case "ec_client_configs": {
         const { packageId } = parseRequest(optionalPackageIdInput, args);

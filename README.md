@@ -82,6 +82,7 @@ pnpm ec export macos-version --out ./exports/macos-version --target all
 | 用原调用的幂等键找回回执 | `pnpm ec receipt-key <key> <id> <capability> --json`，适用于调用方在收到回执 ID 前断开连接的情况 |
 | 等待回执结束 | `pnpm ec receipt <receiptId> --wait 30000 --json`。也可以在 `receipt-key` 上使用 `--wait`，或向 Control MCP 的 `ec_get_receipt` 传入 `waitMs`。 |
 | 导出独立连接包 | `pnpm ec export <id> --out <empty-dir> --target cli\|mcp\|acp\|openapi\|all`（`all` 导出该包已启用的协议） |
+| 从独立工具包恢复注册 | `ec import-toolkit <目录> --json` 预览新增和复用的包，加 `--apply` 一次写入主包和所需依赖。 |
 | 从文件直接生成工具包 | `pnpm ec toolkit ./source.json --out ./toolkit --no-save --json` 会导出并校验本次转换结果。省略 `--no-save` 时，成功导出后还会注册该包 |
 | Shell 补全 | 直接执行 `ec completion zsh`、`ec completion bash` 或 `ec completion fish`，并用对应的 shell 加载输出；例如 `source <(ec completion zsh)`，Fish 用 `ec completion fish \| source` |
 
@@ -126,6 +127,10 @@ OpenAPI 监听地址和规范 URL 由启动命令输出；`GET /openapi.json` �
 导出器先暂存并校验完整工具包。宿主提供排他重命名时，新目录通过一次重命名发布。没有相应本机程序或文件系统支持时，会先独占创建目标目录，再按原地发布流程写入，主 IR 最后就位。并发出现的目标目录会保留。已有空目录保留原有权限和目录身份，正在该目录工作的终端也能看到文件。发布到已有目录时，主 IR 最后就位。进程中断后可用相同内容重试，导出器会核对已经写入的文件。意外退出可能留下独立的临时目录，正在恢复的发布使用 `.ec-toolkit-pending`。
 
 若原输入已移动或发生变化，可用 `ec recover-toolkit <目录> --json` 从暂存文件完成上次发布。恢复遇到外部新增或改动的文件时，会保留文件并报告冲突位置。
+
+将工具包带到另一台机器后，用 `ec import-toolkit ./kit --json` 查看 `added` 和 `reused`。用 `ec import-toolkit ./kit --apply --if-catalog <beforeRevision> --if-toolkit <toolkitRevision>` 应用所预览的版本。导入会核对完整清单和跨包依赖，只注册连接定义。执行时仍需该机器能访问绑定的本地软件或服务。同名定义不同或已隔离时，整组导入停止。提交成功但应答丢失时，原命令可重试并识别已注册的相同定义。
+
+HTTP 的 `POST /api/toolkits/import` 和 Control MCP 的 `ec_import_toolkit` 接受 `sourceDir`、`apply` 和两个可选条件 `expectedCatalogRevision`、`expectedToolkitRevision`。默认预览，Control MCP 只读模式支持预览。导入的定义保存在状态目录的 `packages/.ec-imports.sqlite`，原有单包 JSON 文件仍可直接编辑。迁移整个注册表时应包含隐藏文件。
 
 用相同内容重试中断的原地导出时，会直接校验并复用先前的暂存文件。若工具包已完整发布，再次执行 `recover-toolkit` 会重新校验并返回 `alreadyPublished: true`。
 

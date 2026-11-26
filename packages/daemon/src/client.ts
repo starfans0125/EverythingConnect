@@ -16,10 +16,10 @@ import { waitForTerminalReceipt } from "./receipt-wait.js";
 import { catalogRevision, DaemonRequestError, hasCode, PackageRegistry, type CatalogSyncResult, type ProtocolExposure, type QuarantinedPackage, type StateOptions, type UpdateOptions } from "./registry.js";
 import {
   applyHostLinks, auditFilterSchema, callCapability, deconstructPackage, doctorPackage, doctorPackages, exportPackage,
-  getKernelStatus, getRunningApps, ingestPackage, parseRequest, planHostLinks, receiptKeySchema, receiptStateSchema, recoverToolkit, requirePackage, validateExposures, verifyPackage, verifyPackages,
+  getKernelStatus, getRunningApps, importToolkit, ingestPackage, parseRequest, planHostLinks, receiptKeySchema, receiptStateSchema, recoverToolkit, requirePackage, validateExposures, verifyPackage, verifyPackages,
   type ApplyHostLinksRequest, type DoctorReport, type HostLinksRequest, type KernelStatus,
   type CallRequest, type CallResult, type CdpPreviewRequest, type CdpTrafficPreview, type DeconstructRequest, type ExportRequest,
-  type HubInstallRequest, type IngestRequest, type ToolkitRecoveryRequest, type VerifyReport, type VerifyRequest,
+  type HubInstallRequest, type IngestRequest, type ToolkitImportRequest, type ToolkitRecoveryRequest, type VerifyReport, type VerifyRequest,
 } from "./runtime.js";
 import { convertSoftware, type ConvertRequest, type ConvertResult } from "./convert.js";
 import {
@@ -396,6 +396,10 @@ export class DaemonClient {
 
   recoverToolkit(body: ToolkitRecoveryRequest, signal?: AbortSignal) {
     return this.apply("/api/toolkits/recover", { method: "POST", body, signal }, () => recoverToolkit(body, this.getSignal(signal)), false);
+  }
+
+  importToolkit(body: ToolkitImportRequest, signal?: AbortSignal) {
+    return this.apply("/api/toolkits/import", { method: "POST", body, signal }, () => importToolkit(this.registry, body, this.getSignal(signal)), false);
   }
 
   skill(id: string): Promise<string> {

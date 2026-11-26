@@ -884,6 +884,21 @@ program.command("toolkit-config <dir>").description("Verify an exported toolkit 
   .addOption(new Option("--protocol <name>", "Host protocol").choices(["mcp", "acp"]).default("mcp"))
   .action((dir: string, options: { protocol: ToolkitClientProtocol }) => withInterrupts(async signal => json(await generateToolkitClientConfig(dir, options.protocol, signal))));
 
+program.command("import-toolkit <dir>").description("Verify and preview registration of a toolkit and its bundled dependencies")
+  .option("--apply", "Register every missing package in one transaction")
+  .option("--if-catalog <digest>", "Require the catalog revision from the preview")
+  .option("--if-toolkit <digest>", "Require the toolkit manifest revision from the preview")
+  .option("--json", "Print the import result as JSON")
+  .action((dir: string, options: { apply?: boolean; ifCatalog?: string; ifToolkit?: string; json?: boolean }) => withInterrupts(signal => useClient(async client => {
+    const result = await client.importToolkit({ sourceDir: resolve(dir), apply: options.apply, expectedCatalogRevision: options.ifCatalog,
+      expectedToolkitRevision: options.ifToolkit }, signal);
+    if (options.json) { json(result); return; }
+    output((result.applied ? "Imported " : "Preview for ") + result.integrity.packageId);
+    if (result.added.length) output((result.applied ? "Added " : "Would add ") + result.added.join(", "));
+    if (result.reused.length) output("Already registered " + result.reused.join(", "));
+    if (!result.applied) output("Apply this preview with --apply --if-catalog " + result.beforeRevision + " --if-toolkit " + result.toolkitRevision);
+  })));
+
 program.command("recover-toolkit <dir>").description("Finish an interrupted publication from the verified staged files")
   .option("--to <directory>", "Recover the verified toolkit into a separate directory")
   .option("--exact", "Preserve original host config paths and manifest bytes with --to")

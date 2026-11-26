@@ -1,12 +1,14 @@
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { expect, it } from "vitest";
 import { DaemonClient, EverythingConnectDaemon } from "@everything-connect/daemon";
+import { exportStandalonePackage } from "@everything-connect/codegen";
+import { validateConnectPackage } from "@everything-connect/ir";
 
 const cli = fileURLToPath(new URL("../dist/index.js", import.meta.url));
 const run = promisify(execFile);
@@ -14,6 +16,36 @@ const source = { irVersion: "2.0", id: "toolkit-input", name: "From file", versi
   sourceType: "custom", sessionStrategy: "stateless", exposedProtocols: { cli: true, mcp: true, acp: false },
   capabilities: [{ id: "version", name: "Version", description: "Node version", safetyLevel: "read-only",
     inputSchema: { type: "object" }, binding: { type: "exec", binary: process.execPath, argsTemplate: ["--version"] }, evidence: [] }] };
+
+it.for([false, true])("imports and invokes a relocated toolkit with guarded CLI retries (daemon %s)", { timeout: 20_000 }, async (online, ctx) => {
+  const root = await mkdtemp(join(tmpdir(), "ec-import-cli-")), stateDir = join(root, "state");
+  const daemon = online ? new EverythingConnectDaemon({ stateDir, port: 0 }) : undefined;
+  ctx.onTestFinished(async () => { await daemon?.close(); await rm(root, { recursive: true, force: true }); });
+  await daemon?.start();
+  const leaf = validateConnectPackage({ ...source, id: "node-version" });
+  const flow = validateConnectPackage({ ...source, id: "workflow", capabilities: [{ ...source.capabilities[0], id: "run", binding: {
+    type: "pipeline", steps: [{ id: "version", packageId: leaf.id, capabilityId: "version" }],
+  } }] });
+  const original = join(root, "original"), kit = join(root, "moved toolkit");
+  await exportStandalonePackage(flow, { outDir: original, target: "cli", bundlePackages: [leaf] });
+  await rename(original, kit);
+  const invoke = async (...args: string[]) => JSON.parse((await run(process.execPath, [cli, ...args, "--json"], {
+    cwd: root, env: { ...process.env, ECONNECT_HOME: stateDir }, timeout: 10_000,
+  })).stdout);
+  const plan = await invoke("import-toolkit", "moved toolkit");
+  expect(plan).toMatchObject({ applied: false, added: ["node-version", "workflow"], reused: [], integrity: { packageId: "workflow" } });
+  if (!online) await expect(readdir(stateDir)).rejects.toMatchObject({ code: "ENOENT" });
+  const guards = ["--apply", "--if-catalog", plan.beforeRevision, "--if-toolkit", plan.toolkitRevision];
+  await exportStandalonePackage(flow, { outDir: original, target: "cli", bundlePackages: [{ ...leaf, name: "Changed dependency" }] });
+  await expect(invoke("import-toolkit", original, ...guards)).rejects.toMatchObject({ stderr: expect.stringContaining("Toolkit changed") });
+  const applied = await invoke("import-toolkit", "moved toolkit", ...guards);
+  expect(applied).toEqual({ ...plan, applied: true });
+  expect(await invoke("import-toolkit", "moved toolkit", ...guards)).toMatchObject({ added: [], reused: ["node-version", "workflow"] });
+  await rename(kit, join(root, "disconnected"));
+  const called = await invoke("call", "workflow", "run");
+  expect(called.ok).toBe(true);
+  expect(JSON.stringify(called.output.steps.version)).toContain(process.version);
+});
 
 it.skipIf(process.platform === "win32")("propagates a CLI termination to an active HTTP export and removes its unpublished stage", async () => {
   const root = await mkdtemp(join(tmpdir(), "ec-cancel-toolkit-")), stateDir = join(root, "state");

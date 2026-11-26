@@ -10,6 +10,38 @@ import { validateConnectPackage } from "@everything-connect/ir";
 import { expect, it } from "vitest";
 import { DaemonClient, EverythingConnectControlMcpServer, EverythingConnectDaemon, ReceiptStore } from "../dist/index.js";
 
+it("previews verified toolkit imports in read-only Control MCP and commits them in writable mode", async ctx => {
+  const root = await mkdtemp(join(tmpdir(), "ec-control-import-")), stateDir = join(root, "state");
+  ctx.onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const pkg = validateConnectPackage({ irVersion: "2.0", id: "portable", name: "Portable", description: "", version: "1", sourceType: "custom",
+    sessionStrategy: "stateless", exposedProtocols: { cli: true, mcp: true, acp: false }, capabilities: [] });
+  await exportStandalonePackage(pkg, { outDir: join(root, "kit"), target: "all" });
+  for (const readOnly of [true, false]) {
+    const mcp = new EverythingConnectControlMcpServer({ stateDir, readOnly, driverContext: { cwd: root } });
+    const client = new Client({ name: "import-test", version: "1" });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    try {
+      await mcp.connect(b); await client.connect(a);
+      const call = (options: Record<string, unknown>) => client.callTool({ name: "ec_import_toolkit", arguments: { sourceDir: "kit", ...options } });
+      const preview = await call({});
+      const value = Array.isArray(preview.content) && preview.content.find(item => item.type === "text")?.text;
+      expect(preview.isError).not.toBe(true);
+      const plan = JSON.parse(value);
+      expect(plan).toMatchObject({ applied: false, added: ["portable"] });
+      const result = await call({ apply: true, expectedToolkitRevision: plan.toolkitRevision, expectedCatalogRevision: plan.beforeRevision });
+      if (readOnly) {
+        expect(result.isError).toBe(true);
+        await expect(access(join(stateDir, "packages"))).rejects.toMatchObject({ code: "ENOENT" });
+      } else {
+        expect(result.isError).not.toBe(true);
+        expect((await client.listTools()).tools.map(tool => tool.name)).toContain("ec_import_toolkit");
+        const retry = await call({ apply: true });
+        expect(JSON.parse(Array.isArray(retry.content) && retry.content.find(item => item.type === "text")?.text)).toMatchObject({ added: [], reused: ["portable"] });
+      }
+    } finally { await client.close(); await mcp.close(); }
+  }
+});
+
 it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("keeps recovery and receipts available on cold start while catalog files cannot be read", async () => {
   const root = await mkdtemp(join(tmpdir(), "ec-degraded-recovery-")), stateDir = join(root, "state"), source = join(root, "source");
   const dir = join(stateDir, "packages"), file = join(dir, "portable.json");

@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import { access, readFile, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { z } from "zod";
-import { exportStandalonePackage, recoverStandaloneToolkit } from "@everything-connect/codegen";
+import { exportStandalonePackage, readVerifiedToolkitCatalog, recoverStandaloneToolkit } from "@everything-connect/codegen";
 import { captureCdpHttpTraces, deconstructTarget, verifyPackageContracts, verifyPackageHealth, type DeconstructOptions, type DeconstructResult,
   type PackageHealthOptions, type PackageHealthReport, type PackageHealthStatus, type PackageVerificationReport, type ProbeStatus } from "@everything-connect/deconstructor";
 import {
@@ -65,6 +65,11 @@ export const receiptStateSchema = z.enum(taskReceiptStates);
 const toolkitRecoverySchema = z.strictObject({ sourceDir: filePath, outDir: filePath.optional(), exact: z.boolean().optional() })
   .refine(request => !request.exact || request.outDir !== undefined, "An exact copy requires a separate destination");
 export type ToolkitRecoveryRequest = z.input<typeof toolkitRecoverySchema>;
+const sha256Digest = z.string().regex(/^[a-f0-9]{64}$/, "Expected a SHA-256 revision");
+export const toolkitImportSchema = z.strictObject({ sourceDir: filePath, apply: z.boolean().optional(),
+  expectedCatalogRevision: sha256Digest.optional(), expectedToolkitRevision: sha256Digest.optional() });
+export type ToolkitImportRequest = z.input<typeof toolkitImportSchema>;
+export type ToolkitImportResult = Awaited<ReturnType<typeof importToolkit>>;
 export const auditFilterSchema = z.strictObject({
   packageId: text.max(128).optional(),
   protocol: callSchema.shape.protocol,
@@ -527,4 +532,17 @@ export function exportPackage(registry: PackageRegistry, value: ExportRequest, s
 export function recoverToolkit(value: unknown, signal?: AbortSignal, cwd = process.cwd()) {
   const { sourceDir, outDir, exact } = parseRequest(toolkitRecoverySchema, value);
   return recoverStandaloneToolkit(resolve(cwd, sourceDir), { outDir: outDir && resolve(cwd, outDir), exact, signal });
+}
+
+export async function importToolkit(registry: PackageRegistry, value: unknown, signal?: AbortSignal, cwd = process.cwd()) {
+  const request = parseRequest(toolkitImportSchema, value);
+  const { integrity, packages, toolkitRevision } = await readVerifiedToolkitCatalog(resolve(cwd, request.sourceDir), signal).catch(error => {
+    signal?.throwIfAborted();
+    throw new DaemonRequestError(422, errorMessage(error));
+  });
+  if (request.expectedToolkitRevision !== undefined && request.expectedToolkitRevision !== toolkitRevision) {
+    throw new DaemonRequestError(412, "Toolkit changed since preview");
+  }
+  const registration = await registry.registerBatch(packages, { preview: !request.apply, expectedCatalogRevision: request.expectedCatalogRevision, signal });
+  return { ...registration, integrity, toolkitRevision };
 }
