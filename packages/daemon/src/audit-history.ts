@@ -5,7 +5,7 @@ import type { AuditEntry, AuditFilter, AuditSnapshot } from "./safety-guard.js";
 
 export function summarizeAudit(entry: AuditEntry) {
   return { id: entry.id, receiptId: entry.receiptId, packageId: entry.packageId, capabilityId: entry.capabilityId,
-    protocol: entry.protocol, safetyLevel: entry.safetyLevel, dryRun: entry.dryRun, status: entry.status, timestamp: entry.timestamp,
+    protocol: entry.protocol, safetyLevel: entry.safetyLevel, dryRun: entry.dryRun, status: entry.status, observedOutcome: entry.observedOutcome, timestamp: entry.timestamp,
     completedAt: entry.completedAt, durationMs: entry.durationMs, evidenceCount: entry.evidenceUsed.length, auditSource: entry.auditSource };
 }
 

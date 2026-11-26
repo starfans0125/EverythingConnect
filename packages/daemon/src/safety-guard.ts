@@ -6,6 +6,7 @@ import { errorMessage, validateCapabilityInput, type Capability, type Evidence, 
 import { AuditStore } from "./audit-store.js";
 import { DaemonRequestError } from "./request-error.js";
 import { matchesAudit } from "./audit-history.js";
+import type { ReceiptOutcome } from "./receipt-outcome.js";
 
 export type CallProtocol = "cli" | "mcp" | "acp" | "openapi" | "http" | "studio";
 export type DestructivePolicy = "prompt" | "allow" | "deny";
@@ -23,6 +24,7 @@ export interface AuditEntry {
   args: Inputs;
   dryRun: boolean;
   status: "completed" | "failed" | "blocked" | "pending-approval";
+  observedOutcome?: ReceiptOutcome["state"];
   durationMs: number;
   resultSummary: string;
   evidenceUsed: Evidence[];
@@ -48,7 +50,8 @@ export interface PendingApproval {
 }
 
 export type ApprovalSummary = Omit<PendingApproval, "resolve">;
-export interface AuditSnapshot { entries: AuditEntry[]; pendingApprovals: ApprovalSummary[] }
+interface AuditNotificationIssue { event: "call:finished" | "audit:updated"; count: number; lastAt: string }
+export interface AuditSnapshot { entries: AuditEntry[]; pendingApprovals: ApprovalSummary[]; notificationIssue?: AuditNotificationIssue }
 type CallSummary = Pick<AuditEntry, "id" | "receiptId" | "timestamp" | "packageId" | "capabilityId" | "protocol" | "safetyLevel" | "dryRun">;
 export type AuditedResult = DriverExecutionResult & { auditId: string; auditSource?: "writer-checkpoint" };
 export class AuditPersistenceError extends DaemonRequestError {
@@ -57,6 +60,7 @@ export class AuditPersistenceError extends DaemonRequestError {
 export interface SafetyEvents {
   "call:started": [CallSummary];
   "call:finished": [CallSummary & Pick<AuditEntry, "status" | "durationMs">];
+  "audit:updated": [{ timestamp: string }];
   "approval:pending": [Omit<ApprovalSummary, "args">];
   "approval:resolved": [Omit<ApprovalSummary, "args"> & { approved: boolean; reason: string }];
 }
@@ -78,7 +82,8 @@ interface GuardCall {
   signal?: AbortSignal;
   isCurrent?: () => boolean;
   receiptId?: string;
-  onOutcome?: (outcome: AuditedResult) => Promise<void> | void;
+  classifyOutcome?: (outcome: DriverExecutionResult) => ReceiptOutcome["state"];
+  onOutcome?: (outcome: AuditedResult, state?: ReceiptOutcome["state"]) => Promise<void> | void;
 }
 
 function limit(value: number, max: number, name: string): number {
@@ -103,6 +108,7 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
   private active = 0;
   private closing?: Promise<void>;
   private onIdle?: () => void;
+  private notificationIssue?: AuditNotificationIssue;
 
   constructor(private readonly options: SafetyGuardOptions = {}) {
     super();
@@ -116,7 +122,7 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
 
   openAudit(path: string): void {
     if (this.closed || this.store || this.active || this.cursor || this.audit[0]) throw new Error("Audit persistence must be initialized before calls");
-    this.store = new AuditStore(path, this.audit.length);
+    this.store = new AuditStore(path, this.audit.length, () => this.notify("audit:updated", { timestamp: new Date().toISOString() }));
   }
 
   private record(entry: AuditEntry): void {
@@ -150,7 +156,18 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
   auditSnapshot(filter?: AuditFilter): AuditSnapshot {
     const pending = [...this.pending.values()];
     const approvals = filter && (filter.auditId || filter.receiptId) ? pending.filter(p => matchesAudit(p.audit, filter)) : pending;
-    return { entries: this.listAudit(filter), pendingApprovals: approvals.map(({ summary }) => structuredClone(summary)) };
+    return { entries: this.listAudit(filter), pendingApprovals: approvals.map(({ summary }) => structuredClone(summary)),
+      ...(this.notificationIssue && { notificationIssue: { ...this.notificationIssue } }) };
+  }
+
+  private notify<K extends "call:finished" | "audit:updated">(name: K, event: SafetyEvents[K][0]): void {
+    const failed = () => { this.notificationIssue = { event: name, count: (this.notificationIssue?.count ?? 0) + 1, lastAt: new Date().toISOString() }; };
+    for (const listener of this.rawListeners(name)) {
+      try {
+        const delivery = Reflect.apply(listener, this, [event]);
+        if (delivery && typeof delivery.then === "function") void Promise.resolve(delivery).catch(failed);
+      } catch { failed(); }
+    }
   }
 
   invalidateStaleApprovals(packageId?: string, includeOwnPackage = true): void {
@@ -234,16 +251,17 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
     audit.completedAt = new Date().toISOString();
     audit.durationMs = performance.now() - start;
     audit.resultSummary = result.ok ? (call.dryRun ? "Dry run completed" : "Capability completed") : (result.error ?? "Capability failed").slice(0, 512);
+    if (call.classifyOutcome) audit.observedOutcome = call.classifyOutcome(result);
     const observed: AuditedResult = { ...result, auditId: audit.id };
     const [outcomeWrite, auditWrite] = await Promise.allSettled([
-      (async () => call.onOutcome?.(observed))(),
+      (async () => call.onOutcome?.(observed, audit.observedOutcome))(),
       (async () => {
         audit.evidenceUsed = structuredClone(result.evidenceUsed ?? []);
         if (this.store) return this.store.append(audit);
         this.record(audit);
       })(),
     ]);
-    this.emit("call:finished", { ...meta, status: audit.status, durationMs: audit.durationMs });
+    this.notify("call:finished", { ...meta, status: audit.status, durationMs: audit.durationMs });
     if (outcomeWrite.status === "rejected") throw outcomeWrite.reason;
     if (auditWrite.status === "rejected") throw new AuditPersistenceError(audit.id, auditWrite.reason);
     return auditWrite.value ? { ...observed, auditSource: auditWrite.value } : observed;
@@ -255,8 +273,7 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
     const idle = this.active ? new Promise<void>(resolve => { this.onIdle = resolve; }) : Promise.resolve();
     this.closing = idle.then(() => {
       this.onIdle = undefined;
-      this.store?.close();
-      this.store = undefined;
+      try { this.store?.close(); } finally { this.store = undefined; }
     });
     for (const request of this.pending.values()) request.settle(false, "Safety guard is closed");
     return this.closing;

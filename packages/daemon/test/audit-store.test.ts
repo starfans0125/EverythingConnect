@@ -113,3 +113,23 @@ it("checks a pending rank without decoding unrelated payloads and reports damage
     expect(() => readAuditHistory(path)).toThrow(/header mismatch/);
   } finally { side.close(); db.close(); store.close(); }
 });
+
+it.for(["primary","checkpoint","partial"])("flushes volatile observations to available storage during shutdown (%s)", async (mode, ctx) => {
+  const dir = await temporary(ctx), path = join(dir, "audit.sqlite"), store = new AuditStore(path, 8), db = new DatabaseSync(path);
+  db.exec("CREATE TRIGGER hold BEFORE INSERT ON audit_entries BEGIN SELECT RAISE(IGNORE); END");
+  store.append(entry("create-journal"));
+  const side = new DatabaseSync(join(path+".pending",store.storeId+".sqlite"));
+  side.exec("CREATE TRIGGER refuse BEFORE INSERT ON pending_audits BEGIN SELECT RAISE(IGNORE); END");
+  try {
+    for (const id of ["first","stuck"]) expect(() => store.append(entry(id))).toThrow(/Checkpoint write failed/);
+    if (mode !== "checkpoint") db.exec("DROP TRIGGER hold");
+    if (mode === "checkpoint") side.exec("DROP TRIGGER refuse");
+    if (mode === "partial") {
+      db.exec("CREATE TRIGGER only_one BEFORE INSERT ON audit_entries WHEN json_extract(NEW.entry,'$.id')='stuck' BEGIN SELECT RAISE(IGNORE); END");
+      expect(() => store.close()).toThrow(/1 audit entry could not be persisted/);
+    } else store.close();
+    const saved = readAuditHistory(path);
+    expect(saved.map(a => a.id)).toEqual(mode === "partial" ? ["first","create-journal"] : ["stuck","first","create-journal"]);
+    expect(saved.find(a => a.id === "first")?.auditSource).toBe(mode === "checkpoint" ? "writer-checkpoint" : undefined);
+  } finally { db.close(); side.close(); }
+});

@@ -62,7 +62,7 @@ it("keeps an uncertain write and an approval denial distinct when the audit comm
     const receipt = await client.getReceipt(request);
     expect(receipt).toMatchObject({ state });
     const entry = (await client.getAudit({ packageId: "notes" })).entries.find(item => item.capabilityId === capabilityId);
-    expect(entry).toMatchObject({ status: capabilityId === "delete" ? "blocked" : "failed", receiptId: receipt!.id });
+    expect(entry).toMatchObject({ status: capabilityId === "delete" ? "blocked" : "failed", observedOutcome: state, receiptId: receipt!.id });
   }
   await expect(client.call({ ...key, capabilityId: "uncertain" })).rejects.toMatchObject({ status: 409, receiptState: "unknown" });
   expect(writes).toEqual(["/uncertain"]);
@@ -146,4 +146,21 @@ it("keeps the approval queue scoped when looking up one receipt or audit ID", as
     expect(await client.getAudit({ auditId: "different" })).toEqual({ entries: [], pendingApprovals: [] });
   } finally { await client.resolveApproval(approval.id, false); await call; }
   expect(writes).toEqual([]);
+});
+
+it("isolates failed completion observers and still notifies later listeners of the actual result and audit recovery", async ctx => {
+  const { db, client, daemon, writes } = await fixture(ctx), delivered: string[] = [];
+  daemon.safetyGuard.once("call:finished", () => { throw new Error("fixture observer failed"); });
+  daemon.safetyGuard.once("call:finished", async () => { throw new Error("fixture observer rejected"); });
+  daemon.safetyGuard.on("call:finished", event => delivered.push(event.id));
+  daemon.safetyGuard.once("audit:updated", () => { throw new Error("fixture subscriber unavailable"); });
+  const updated = once(daemon.safetyGuard, "audit:updated");
+  db.exec("CREATE TRIGGER hold BEFORE INSERT ON audit_entries BEGIN SELECT RAISE(IGNORE); END");
+  const result = await client.call(key);
+  expect(result).toMatchObject({ ok: true, receiptState: "completed", auditSource: "writer-checkpoint" });
+  expect(delivered).toEqual([result.auditId]);
+  db.exec("DROP TRIGGER hold"); await updated;
+  expect((await client.getAudit()).notificationIssue).toMatchObject({ event: "audit:updated", count: 3 });
+  expect(await client.call(key)).toMatchObject({ auditId: result.auditId, receiptId: result.receiptId, deduplicated: true });
+  expect(writes).toEqual(["/save"]); expect(delivered).toHaveLength(1);
 });

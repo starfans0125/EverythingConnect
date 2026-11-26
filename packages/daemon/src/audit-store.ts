@@ -89,7 +89,7 @@ export class AuditStore {
   private timer?: NodeJS.Timeout;
   private after = "";
 
-  constructor(readonly path: string, private readonly capacity: number) {
+  constructor(readonly path: string, private readonly capacity: number, private readonly updated?: () => void) {
     const { db, info } = openAuditFile(path, "create", 3000)!;
     try {
       let meta = inspectAuditStore(db);
@@ -156,31 +156,35 @@ export class AuditStore {
   prepare(entry: AuditEntry): PreparedAudit {
     const clock = BigInt(Math.floor((performance.timeOrigin + performance.now()) * 1000));
     this.order = clock > this.order ? clock : this.order + 1n;
-    return { storeId: this.storeId, id: entry.id, order: this.order, encoded: JSON.stringify(entry) };
+    const { auditSource: _location, ...observed } = entry;
+    return { storeId: this.storeId, id: entry.id, order: this.order, encoded: JSON.stringify(observed) };
   }
 
-  commit(record: PreparedAudit): void {
-    if (record.storeId !== this.storeId) throw new AuditConflict("Audit record belongs to another store");
+  commit(record: PreparedAudit): void { this.commitAll([record]); }
+
+  private commitAll(records: readonly PreparedAudit[]): void {
     verifyAuditFile(this.path, this.info);
     auditTransaction(this.db, () => {
       const meta = metadata(this.db);
       if (meta.storeId !== this.storeId) throw new AuditConflict("Audit store identity has changed");
-      const existing = this.existing.get(record.encoded, record.id)?.identical;
-      if (existing !== null && existing !== undefined) {
-        if (existing !== 1) throw new AuditConflict("A different audit entry already owns ID " + record.id);
-        return;
-      }
-      if (record.order <= meta.floor) return;
-      let slot = record.order;
       const occupied = this.db.prepare("SELECT 1 FROM audit_entries WHERE sequence=?");
-      while (slot <= maxSequence && occupied.get(slot)) slot++;
-      if (slot > maxSequence) throw new Error("Audit sequence range exhausted");
-      if (this.insert.run(slot, record.encoded).changes !== 1) throw new Error("Audit insert was not confirmed");
-      if (!this.db.prepare("SELECT 1 FROM audit_entries WHERE sequence=? AND entry=? AND " + keyMatch).get(slot, record.encoded, record.id)) {
-        throw new Error("Stored audit entry does not match the observed call");
+      const confirm = this.db.prepare("SELECT 1 FROM audit_entries WHERE sequence=? AND entry=? AND " + keyMatch);
+      for (const record of records) {
+        if (record.storeId !== this.storeId) throw new AuditConflict("Audit record belongs to another store");
+        const existing = this.existing.get(record.encoded, record.id)?.identical;
+        if (existing !== null && existing !== undefined) {
+          if (existing !== 1) throw new AuditConflict("A different audit entry already owns ID " + record.id);
+          continue;
+        }
+        if (record.order <= meta.floor) continue;
+        let slot = record.order;
+        while (slot <= maxSequence && occupied.get(slot)) slot++;
+        if (slot > maxSequence) throw new Error("Audit sequence range exhausted");
+        if (this.insert.run(slot, record.encoded).changes !== 1) throw new Error("Audit insert was not confirmed");
+        if (!confirm.get(slot, record.encoded, record.id)) throw new Error("Stored audit entry does not match the observed call");
+        if (slot > this.order) this.order = slot;
       }
       this.prune();
-      if (slot > this.order) this.order = slot;
       verifyAuditFile(this.path, this.info);
     });
     verifyAuditFile(this.path, this.info);
@@ -240,8 +244,36 @@ export class AuditStore {
         if (performance.now() >= deadline) break;
       }
       if (pending || this.volatile.size) this.schedule(progress ? 10 : Math.min(5000, Math.max(50, delay * 2)));
+      if (progress) this.updated?.();
     }, delay).unref();
   }
 
-  close(): void { clearTimeout(this.timer); this.timer = undefined; this.db.close(); }
+  close(): void {
+    clearTimeout(this.timer); this.timer = undefined;
+    try {
+      if (!this.volatile.size) return;
+      const outstanding = [...this.volatile.values()];
+      try { this.commitAll(outstanding); }
+      catch (primaryError) {
+        if (primaryError instanceof AuditConflict) throw primaryError;
+        verifyAuditFile(this.path, this.info);
+        try { this.checkpoints.putAll(outstanding); }
+        catch (checkpointError) {
+          // One rejected entry must not discard the rest of the queue at shutdown.
+          for (const item of outstanding) {
+            try {
+              try { this.commit(item); } catch (error) {
+                if (error instanceof AuditConflict) throw error;
+                verifyAuditFile(this.path, this.info); this.checkpoints.put(item);
+              }
+              this.volatile.delete(item.id);
+            } catch { /* Report entries that could not reach either store. */ }
+          }
+          if (this.volatile.size) throw new Error(this.volatile.size + (this.volatile.size === 1 ? " audit entry" : " audit entries") +
+            " could not be persisted at shutdown: " + detail(checkpointError));
+        }
+      }
+      this.volatile.clear(); this.volatileBytes = 0;
+    } finally { this.db.close(); }
+  }
 }

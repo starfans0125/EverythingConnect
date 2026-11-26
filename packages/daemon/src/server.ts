@@ -173,6 +173,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
     this.registry.on("change", this.onPackageChange);
     this.safetyGuard.on("call:started", event => this.broadcast({ type: "call:started", ...event }));
     this.safetyGuard.on("call:finished", event => this.broadcast({ type: "call:finished", ...event }));
+    this.safetyGuard.on("audit:updated", event => this.broadcast({ type: "audit:updated", ...event }));
     this.safetyGuard.on("approval:pending", event => this.broadcast({ type: "approval:pending", timestamp: event.createdAt, ...event }));
     this.safetyGuard.on("approval:resolved", event => this.broadcast({ type: "approval:resolved", timestamp: new Date().toISOString(), ...event }));
   }
@@ -588,6 +589,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       this.registry.off("observation", this.onObservation);
       this.registry.off("change", this.onPackageChange);
       const audit = this.safetyGuard.close();
+      void audit.catch(() => undefined); // Await the settlement below after transport shutdown.
       clearInterval(this.heartbeat);
       await this.stopRegistryWatcher?.();
       for (const client of this.sockets.clients) client.terminate();

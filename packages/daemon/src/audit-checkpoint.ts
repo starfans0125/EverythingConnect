@@ -55,7 +55,13 @@ export class AuditCheckpoints {
   }
 
   put(record: PreparedAudit): boolean {
-    if (record.storeId !== this.storeId) throw new Error("Audit record belongs to another history");
+    return this.store([record], record.id);
+  }
+
+  putAll(records: readonly PreparedAudit[]): void { if (records.length) this.store(records); }
+
+  private store(records: readonly PreparedAudit[], retainedId?: string): boolean {
+    if (records.some(record => record.storeId !== this.storeId)) throw new Error("Audit record belongs to another history");
     this.available(true);
     const { db, info } = openAuditFile(this.path, "create")!;
     try {
@@ -74,15 +80,19 @@ export class AuditCheckpoints {
             PRAGMA application_id=${journalFormat}; PRAGMA user_version=1`);
           db.prepare("INSERT INTO pending_meta VALUES(1,?)").run(this.storeId);
         }
-        const seal = signature(record);
-        db.prepare("INSERT INTO pending_audits VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING").run(record.id, record.order, record.encoded, seal);
-        if (!db.prepare("SELECT 1 FROM pending_audits WHERE id=? AND ordering=? AND seal=? AND entry=?").get(record.id, record.order, seal, record.encoded)) {
-          throw new Error("Could not confirm the original audit checkpoint " + record.id);
-        }
         db.exec("CREATE TABLE IF NOT EXISTS pending_headers(id TEXT PRIMARY KEY REFERENCES pending_audits(id) ON DELETE CASCADE,seal TEXT NOT NULL) STRICT, WITHOUT ROWID");
-        const header = headerSignature(this.storeId, record.id, record.order, seal);
-        db.prepare("INSERT INTO pending_headers VALUES (?,?) ON CONFLICT(id) DO NOTHING").run(record.id, header);
-        if (!db.prepare("SELECT 1 FROM pending_headers WHERE id=? AND seal=?").get(record.id, header)) throw new Error("Audit checkpoint header conflicts with the original");
+        const add = db.prepare("INSERT INTO pending_audits VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING");
+        const confirm = db.prepare("SELECT 1 FROM pending_audits WHERE id=? AND ordering=? AND seal=? AND entry=?");
+        const addHeader = db.prepare("INSERT INTO pending_headers VALUES (?,?) ON CONFLICT(id) DO NOTHING");
+        const confirmHeader = db.prepare("SELECT 1 FROM pending_headers WHERE id=? AND seal=?");
+        for (const record of records) {
+          const seal = signature(record);
+          add.run(record.id, record.order, record.encoded, seal);
+          if (!confirm.get(record.id, record.order, seal, record.encoded)) throw new Error("Could not confirm the original audit checkpoint " + record.id);
+          const header = headerSignature(this.storeId, record.id, record.order, seal);
+          addHeader.run(record.id, header);
+          if (!confirmHeader.get(record.id, header)) throw new Error("Audit checkpoint header conflicts with the original");
+        }
         const older = db.prepare("SELECT ordering,id FROM pending_audits ORDER BY ordering DESC,id DESC LIMIT 1 OFFSET ?");
         older.setReadBigInts(true);
         const cutoff = older.get(this.capacity);
@@ -91,7 +101,7 @@ export class AuditCheckpoints {
           if (older.get(this.capacity)) throw new Error("Pending audit retention was not confirmed");
         }
         verifyAuditFile(this.path, info);
-        return !!db.prepare("SELECT 1 FROM pending_audits WHERE id=? AND seal=?").get(record.id, seal);
+        return retainedId === undefined || !!db.prepare("SELECT 1 FROM pending_audits WHERE id=?").get(retainedId);
       });
       verifyAuditFile(this.path, info);
       return retained;

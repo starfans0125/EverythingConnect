@@ -372,13 +372,15 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
     }
   };
   let state: ReceiptOutcome["state"] | undefined;
+  const classifyOutcome = (result: DriverExecutionResult): ReceiptOutcome["state"] => result.ok ? "completed" :
+    dispatchedWrite || result.errorKind === "job_unknown" ? "unknown" : result.errorKind === "cancelled" ? "cancelled" : "failed";
   try {
     const result = await guard.execute({
       packageId: pkg.id, capability, args: request.args ?? {}, protocol, dryRun: request.dryRun,
       approveOnce: request.approveDestructive, signal: context.signal, isCurrent: () => !!currentPackage(), receiptId: receipt?.id,
-      async onOutcome(result) {
-        state = result.ok ? "completed" : dispatchedWrite || result.errorKind === "job_unknown" ? "unknown" :
-          result.errorKind === "cancelled" ? "cancelled" : "failed";
+      classifyOutcome,
+      async onOutcome(result, observed) {
+        state = observed ?? classifyOutcome(result);
         await recordOutcome({ state, errorKind: result.errorKind, error: result.error, durationMs: result.durationMs,
           ...(state === "completed" && request.idempotencyKey ? { cachedResult: result } : {}) });
       },
