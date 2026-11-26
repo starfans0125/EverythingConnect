@@ -13,6 +13,13 @@ non-default state directory. `DaemonClient` discovers the daemon using the priva
 record in that directory. It only falls back to direct execution when it cannot
 connect, never after the daemon may have received the request.
 
+`ec mcp --read-only` exposes task history through `ec_get_receipt`. Pass a
+`receiptId` to inspect one call, or `{"state":"unknown","limit":20}` to find
+calls whose outcome needs checking. Results include this session's receipts and
+committed receipts from other processes sharing the state directory. The reader
+uses a SQLite read-only snapshot and can inspect older schemas. SQLite may
+create WAL coordination files when opening an existing database.
+
 Destructive calls default to `prompt`. A connected caller waits for a decision,
 cancellation, or timeout. Studio can read the queue at `GET /api/audit` and
 resolve a call at `POST /api/approvals/:id`. Trusted CLI calls can use `--yes`

@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -48,12 +48,14 @@ interface ReceiptRow {
 }
 
 const MAX_RESULT_JSON_BYTES = 512 * 1024;
-const receiptColumns = `id, package_id, capability_id, protocol, dry_run, state, idempotency_key,
-  request_fingerprint, error_kind, error, duration_ms, created_at, updated_at`;
+const metadataColumns = ["id", "package_id", "capability_id", "protocol", "dry_run", "state", "idempotency_key",
+  "request_fingerprint", "error_kind", "error", "duration_ms", "created_at", "updated_at"];
+const receiptColumns = metadataColumns.join(", ");
 const inFlight = "state IN ('accepted', 'dispatched')";
+const interruptedMessage = "Execution owner stopped before the outcome was recorded. Verify external state before retrying.";
 const interruptReceipt = `
   UPDATE task_receipts SET state = 'unknown', error_kind = 'daemon_restarted',
-    error = 'Execution owner stopped before the outcome was recorded. Verify external state before retrying.',
+    error = '${interruptedMessage}',
     updated_at = ?, owner_pid = NULL, owner_id = NULL
   WHERE ${inFlight}`;
 
@@ -112,6 +114,57 @@ function receiptMetadata({ cachedResult: _, ...metadata }: TaskReceipt): TaskRec
 
 export function boundedReceiptLimit(limit: number): number {
   return Number.isNaN(limit) ? 50 : Math.max(1, Math.min(500, Math.trunc(limit)));
+}
+
+/** Read a consistent WAL snapshot, including older schemas, without running write-side recovery. */
+export function readReceiptHistory(path: string, query: { receiptId?: string; state?: TaskReceiptState; limit: number }): TaskReceipt[] {
+  const info = lstatSync(path, { throwIfNoEntry: false });
+  if (!info) return [];
+  if (!info.isFile() || info.nlink !== 1 || (process.getuid && info.uid !== process.getuid())) {
+    throw new Error("Expected a local receipt database owned by the current user");
+  }
+  const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
+  const db = new DatabaseSync(path, { readOnly: true, timeout: 3000 });
+  try {
+    db.exec("BEGIN");
+    const columns = new Set(db.prepare("PRAGMA table_info(task_receipts)").all().map(col => String(col.name)));
+    if (!columns.size) throw new Error("Receipt database has no task_receipts table");
+    const projection = metadataColumns.map(name =>
+      !columns.has(name) && (name === "idempotency_key" || name === "request_fingerprint") ? "NULL AS " + name : name);
+    projection.push(columns.has("owner_pid") ? "owner_pid" : "NULL AS owner_pid");
+    let where = "";
+    const params: string[] = [];
+    if (query.receiptId !== undefined) {
+      where = "WHERE id = ?";
+      params.push(query.receiptId);
+    } else if (query.state === "unknown") {
+      where = "WHERE state IN ('unknown', 'accepted', 'dispatched')";
+    } else if (query.state !== undefined) {
+      where = "WHERE state = ?";
+      params.push(query.state);
+    }
+    const rows = db.prepare(`SELECT ${projection.join(", ")} FROM task_receipts ${where} ORDER BY updated_at DESC`);
+    const alive = new Map<number, boolean>();
+    const receipts: TaskReceipt[] = [];
+    const limit = boundedReceiptLimit(query.limit);
+    for (const raw of rows.iterate(...params)) {
+      const row = raw as unknown as ReceiptRow & { owner_pid: number | null };
+      const receipt = rowToReceipt(row);
+      if (receipt.state === "accepted" || receipt.state === "dispatched") {
+        const pid = row.owner_pid;
+        if (pid !== null && !alive.has(pid)) alive.set(pid, processExists(pid));
+        if (pid === null || !alive.get(pid)) {
+          receipt.state = "unknown";
+          receipt.errorKind = "daemon_restarted";
+          receipt.error = interruptedMessage;
+        }
+      }
+      if (query.receiptId === undefined && query.state !== undefined && receipt.state !== query.state) continue;
+      receipts.push(receipt);
+      if (receipts.length === limit) break;
+    }
+    return receipts;
+  } finally { db.close(); }
 }
 
 /**

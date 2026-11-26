@@ -1,0 +1,81 @@
+import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { expect, it } from "vitest";
+import { EverythingConnectControlMcpServer, ReceiptStore } from "../dist/index.js";
+
+async function control(stateDir: string, readOnly = true) {
+  const server = new EverythingConnectControlMcpServer({ stateDir, readOnly });
+  const client = new Client({ name: "receipt-observer", version: "1" });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(b);
+  await client.connect(a);
+  return {
+    async query(args: Record<string, unknown>) {
+      const result = await client.callTool({ name: "ec_get_receipt", arguments: args });
+      const block = Array.isArray(result.content) && result.content.find(b => b.type === "text");
+      if (!block || result.isError) throw new Error(block?.text ?? "Missing tool result");
+      return JSON.parse(block.text);
+    },
+    store: server.receiptStore,
+    async close() { await client.close(); await server.close(); },
+  };
+}
+const input = { packageId: "demo", capabilityId: "read", protocol: "mcp" };
+
+it("reads a writer's WAL alongside its own session receipts, including a store created after startup", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-readonly-history-"));
+  const stateDir = join(dir, "state");
+  const observer = await control(stateDir);
+  const writer = new ReceiptStore();
+  try {
+    expect(await observer.query({})).toEqual({ receipts: [] });
+    await expect(access(stateDir)).rejects.toMatchObject({ code: "ENOENT" });
+    const session = observer.store.create(input);
+    observer.store.finish(session.id, { state: "completed" });
+    writer.open(join(stateDir, "receipts.sqlite"));
+    const live = writer.create(input);
+    writer.markDispatched(live.id);
+    expect(await observer.query({ receiptId: live.id })).toMatchObject({ id: live.id, state: "dispatched" });
+    writer.finish(live.id, { state: "completed", cachedResult: { ok: true, output: "private result" } });
+    const { receipts } = await observer.query({ state: "completed" });
+    expect(receipts.map((r: { id: string }) => r.id).sort()).toEqual([session.id, live.id].sort());
+    expect(JSON.stringify(receipts)).not.toContain("private result");
+    expect(await observer.query({ state: "dispatched" })).toEqual({ receipts: [] });
+  } finally { writer.close(); await observer.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+it("projects interrupted legacy receipts before filtering without migrating or recovering the source", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ec-readonly-legacy-"));
+  const dbPath = join(stateDir, "receipts.sqlite");
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    CREATE TABLE task_receipts (id TEXT PRIMARY KEY, package_id TEXT, capability_id TEXT, protocol TEXT,
+      dry_run INTEGER, state TEXT, error_kind TEXT, error TEXT, duration_ms INTEGER, created_at TEXT, updated_at TEXT);
+    INSERT INTO task_receipts VALUES ('old','p','read','cli',0,'dispatched',NULL,NULL,NULL,'2024','2024'),
+      ('done','p','read','cli',0,'completed',NULL,NULL,4,'2025','2025');
+  `);
+  db.close();
+  const observer = await control(stateDir);
+  try {
+    expect(await observer.query({ limit: 1, state: "unknown" })).toMatchObject({ receipts: [{ id: "old", state: "unknown", errorKind: "daemon_restarted" }] });
+    const check = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      expect(check.prepare("SELECT state FROM task_receipts WHERE id='old'").get()?.state).toBe("dispatched");
+      expect(check.prepare("PRAGMA table_info(task_receipts)").all().map(col => col.name)).not.toContain("owner_pid");
+    } finally { check.close(); }
+  } finally { await observer.close(); await rm(stateDir, { recursive: true, force: true }); }
+});
+
+it.each([true, false])("reports an unreadable durable history with readOnly=%s", async readOnly => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-unreadable-history-"));
+  const stateDir = join(dir, "state");
+  await mkdir(stateDir);
+  await writeFile(join(stateDir, "receipts.sqlite"), "invalid SQLite fixture");
+  const observer = await control(stateDir, readOnly);
+  try { await expect(observer.query({})).rejects.toThrow(/database/i); }
+  finally { await observer.close(); await rm(dir, { recursive: true, force: true }); }
+});

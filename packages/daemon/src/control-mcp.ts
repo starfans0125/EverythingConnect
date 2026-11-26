@@ -30,7 +30,7 @@ import {
 } from "@everything-connect/transpilers";
 import { generateClientConfigs, type ClientConfigOptions } from "./client-configs.js";
 import { convertSchema, convertSoftware } from "./convert.js";
-import { ReceiptStore, taskReceiptStates } from "./receipt-store.js";
+import { readReceiptHistory, ReceiptStore, taskReceiptStates } from "./receipt-store.js";
 import { PackageRegistry, type StateOptions } from "./registry.js";
 import {
   callCapability, doctorPackage, doctorPackages, exportPackage, exposureSchema, findCapabilityOrThrow,
@@ -1033,12 +1033,21 @@ export class EverythingConnectControlMcpServer {
       }
       case "ec_get_receipt": {
         const req = parseRequest(receiptQueryInput, args);
+        const dbPath = join(this.registry.stateDir, "receipts.sqlite");
+        const inspectDisk = this.ownsReceiptStore && this.readOnly;
+        if (this.ownsReceiptStore && !this.readOnly) this.receiptStore.open(dbPath);
         if (req.receiptId) {
-          const receipt = this.receiptStore.get(req.receiptId);
+          const receipt = this.receiptStore.get(req.receiptId)
+            ?? (inspectDisk ? readReceiptHistory(dbPath, { receiptId: req.receiptId, limit: 1 })[0] : undefined);
           if (!receipt) throw new Error("Unknown receipt ID: " + req.receiptId);
           return jsonResult(receipt);
         }
-        return jsonResult({ receipts: this.receiptStore.list(req.limit ?? 20, req.state) });
+        const limit = req.limit ?? 20;
+        const local = this.receiptStore.list(limit, req.state);
+        if (!inspectDisk) return jsonResult({ receipts: local });
+        const saved = readReceiptHistory(dbPath, { limit, state: req.state });
+        const merged = new Map([...saved, ...local].map(receipt => [receipt.id, receipt]));
+        return jsonResult({ receipts: [...merged.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, limit) });
       }
       case "ec_deconstruct_app": {
         const req = parseRequest(deconstructInput, args);
