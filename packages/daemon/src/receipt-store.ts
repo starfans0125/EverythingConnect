@@ -1,4 +1,4 @@
-import { chmodSync, lstatSync, mkdirSync } from "node:fs";
+import { chmodSync, closeSync, constants, lstatSync, mkdirSync, openSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -151,13 +151,56 @@ export interface ReceiptHistoryQuery { receiptId?: string; byKey?: ReceiptKey; s
 const keyMatch = "package_id = ? AND capability_id = ? AND idempotency_key = ?";
 const memoryKey = (packageId: string, capabilityId: string, key: string) => JSON.stringify([packageId, capabilityId, key]);
 
-/** Read a consistent WAL snapshot, including older schemas, without running write-side recovery. */
-export function readReceiptHistory(path: string, query: ReceiptHistoryQuery): TaskReceipt[] {
+const sqliteSuffixes = ["-wal", "-shm", "-journal"];
+function receiptFile(path: string) {
   const info = lstatSync(path, { throwIfNoEntry: false });
-  if (!info) return [];
-  if (!info.isFile() || info.nlink !== 1 || (process.getuid && info.uid !== process.getuid())) {
+  if (info && (!info.isFile() || info.nlink !== 1 || (process.getuid && info.uid !== process.getuid()))) {
     throw new Error("Expected a local receipt database owned by the current user");
   }
+  return info;
+}
+
+function inspectReceiptFiles(path: string) {
+  let main = receiptFile(path);
+  for (const suffix of sqliteSuffixes) {
+    if (receiptFile(path + suffix) && !main) {
+      main = receiptFile(path);
+      if (!main) throw new Error("Found SQLite journal files without their receipt database");
+    }
+  }
+  return main;
+}
+
+function prepareReceiptFile(path: string): void {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  if (inspectReceiptFiles(path)) return;
+  try { closeSync(openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600)); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST" || !inspectReceiptFiles(path)) throw error;
+  }
+}
+
+function enableReceiptWal(db: DatabaseSync): void {
+  const until = performance.now() + 3000;
+  let backoff = 4;
+  for (;;) {
+    try {
+      if (db.prepare("PRAGMA journal_mode = WAL").get()?.journal_mode !== "wal") throw new Error("Could not enable receipt WAL mode");
+      return;
+    } catch (error) {
+      // A simultaneous first open may return SQLITE_BUSY immediately when upgrading a shared lock.
+      const remaining = until - performance.now();
+      const code = (error as { errcode?: number }).errcode ?? 0;
+      if ((code & 255) !== 5 || remaining <= 0) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(backoff, remaining));
+      backoff = Math.min(backoff * 2, 40);
+    }
+  }
+}
+
+/** Read a consistent WAL snapshot, including older schemas, without running write-side recovery. */
+export function readReceiptHistory(path: string, query: ReceiptHistoryQuery): TaskReceipt[] {
+  if (!inspectReceiptFiles(path)) return [];
   const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
   const db = new DatabaseSync(path, { readOnly: true, timeout: 3000 });
   try {
@@ -224,17 +267,26 @@ export class ReceiptStore {
 
   open(dbPath: string): void {
     if (this.db) return;
-    if (dbPath !== ":memory:") {
-      mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
-    }
+    if (dbPath !== ":memory:") prepareReceiptFile(dbPath);
     const { DatabaseSync: SqliteDatabase } = require("node:sqlite") as typeof import("node:sqlite");
     const db = new SqliteDatabase(dbPath, { timeout: 3000 });
-    if (dbPath !== ":memory:") {
-      try { chmodSync(dbPath, 0o600); } catch { /* Best-effort POSIX permission tightening. */ }
-    }
     try {
       if (dbPath !== ":memory:") {
-        if (db.prepare("PRAGMA journal_mode = WAL").get()?.journal_mode !== "wal") throw new Error("Could not enable receipt WAL mode");
+        const schema = db.prepare(`SELECT
+          EXISTS (SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*') AS occupied,
+          EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'task_receipts') AS receipts`).get();
+        if (schema?.occupied && !schema.receipts) throw new Error("Existing SQLite database has no task_receipts table");
+        if (process.getuid) {
+          for (const suffix of ["", ...sqliteSuffixes]) {
+            const path = dbPath + suffix;
+            const info = receiptFile(path);
+            if (info && (info.mode & 0o077)) {
+              try { chmodSync(path, 0o600); }
+              catch (error) { if (!suffix || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+            }
+          }
+        }
+        enableReceiptWal(db);
         db.exec("PRAGMA synchronous = FULL");
         if (process.platform === "darwin") db.exec("PRAGMA fullfsync = ON");
         if (db.prepare("PRAGMA synchronous").get()?.synchronous !== 2 ||

@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -8,6 +8,55 @@ import { expect, it } from "vitest";
 import { ReceiptStore } from "../dist/index.js";
 
 const input = { packageId: "p", capabilityId: "save", protocol: "cli" };
+
+it("leaves an unrelated database, malformed file and orphaned journal intact", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-receipt-identity-"));
+  const store = new ReceiptStore();
+  try {
+    const path = join(dir, "receipts.sqlite");
+    const unrelated = new DatabaseSync(path);
+    unrelated.exec("CREATE TABLE notes (body TEXT); INSERT INTO notes VALUES ('original')");
+    unrelated.close();
+    if (process.getuid) await chmod(path, 0o640);
+    const bytes = await readFile(path), mode = (await stat(path)).mode;
+    expect(() => store.open(path)).toThrow(/task_receipts/);
+    expect(await readFile(path)).toEqual(bytes);
+    expect((await stat(path)).mode).toBe(mode);
+    const invalid = join(dir, "invalid.sqlite");
+    await writeFile(invalid, "incomplete backup", { mode: 0o640 });
+    const originalMode = (await stat(invalid)).mode;
+    expect(() => store.open(invalid)).toThrow();
+    expect((await stat(invalid)).mode).toBe(originalMode);
+    const missing = join(dir, "missing.sqlite");
+    await writeFile(missing + "-wal", "journal fixture");
+    expect(() => store.open(missing)).toThrow(/journal/);
+    await expect(stat(missing)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(missing + "-wal", "utf8")).toBe("journal fixture");
+  } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+it("allows concurrent processes to initialize one private receipt database", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-receipt-first-open-"));
+  const path = join(dir, "receipts.sqlite"), observer = new ReceiptStore();
+  try {
+    const code = `
+      import { ReceiptStore } from ${JSON.stringify(new URL("../dist/index.js", import.meta.url).href)};
+      const store = new ReceiptStore();
+      store.open(process.argv[1]);
+      try {
+        const row = store.create({ packageId: "p", capabilityId: "save", protocol: "cli", idempotencyKey: process.argv[2] });
+        store.markDispatched(row.id);
+        store.finish(row.id, { state: "completed" });
+      } finally { store.close(); }
+    `;
+    const runs = await Promise.allSettled(Array.from({ length: 6 }, (_, i) =>
+      promisify(execFile)(process.execPath, ["--input-type=module", "-e", code, path, "writer." + i])));
+    expect(runs.filter(r => r.status === "rejected")).toEqual([]);
+    observer.open(path);
+    expect(observer.list(10, "completed")).toHaveLength(6);
+    if (process.getuid) expect((await stat(path)).mode & 0o777).toBe(0o600);
+  } finally { observer.close(); await rm(dir, { recursive: true, force: true }); }
+});
 
 it("keeps another writer's in-flight receipt intact across opens, reads and closes", async () => {
   const dir = await mkdtemp(join(tmpdir(), "ec-receipt-owners-"));
