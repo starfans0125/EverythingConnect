@@ -2,7 +2,7 @@ import { chmodSync, lstatSync, mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { DriverJobReference } from "@everything-connect/drivers";
 import { processExists } from "./discovery.js";
 
@@ -68,6 +68,20 @@ const interruptReceipt = `
     error = '${interruptedMessage}',
     updated_at = ?, owner_pid = NULL, owner_id = NULL
   WHERE ${inFlight}`;
+
+const insertReceipt = `INSERT INTO task_receipts
+  (id, package_id, capability_id, protocol, dry_run, state, idempotency_key, request_fingerprint,
+   created_at, updated_at, owner_pid, owner_id, result_json, error_kind, error, duration_ms)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+
+function insertOwnedReceipt(statement: StatementSync, receipt: TaskReceipt, ownerId: string): void {
+  const active = receipt.state === "accepted" || receipt.state === "dispatched";
+  const saved = statement.run(receipt.id, receipt.packageId, receipt.capabilityId, receipt.protocol, Number(receipt.dryRun),
+    receipt.state, receipt.idempotencyKey ?? null, receipt.requestFingerprint ?? null, receipt.createdAt, receipt.updatedAt,
+    active ? process.pid : null, active ? ownerId : null, receipt.cachedResult === undefined ? null : JSON.stringify(receipt.cachedResult),
+    receipt.errorKind ?? null, receipt.error ?? null, receipt.durationMs ?? null);
+  if (saved.changes !== 1) throw new Error("Could not reserve task receipt " + receipt.id);
+}
 
 function writeTransaction<T>(db: DatabaseSync, work: () => T): T {
   db.exec("BEGIN IMMEDIATE");
@@ -135,6 +149,7 @@ export function boundedReceiptLimit(limit: number): number {
 export type ReceiptKey = Required<Pick<TaskReceipt, "packageId" | "capabilityId" | "idempotencyKey">>;
 export interface ReceiptHistoryQuery { receiptId?: string; byKey?: ReceiptKey; state?: TaskReceiptState; limit: number }
 const keyMatch = "package_id = ? AND capability_id = ? AND idempotency_key = ?";
+const memoryKey = (packageId: string, capabilityId: string, key: string) => JSON.stringify([packageId, capabilityId, key]);
 
 /** Read a consistent WAL snapshot, including older schemas, without running write-side recovery. */
 export function readReceiptHistory(path: string, query: ReceiptHistoryQuery): TaskReceipt[] {
@@ -202,7 +217,9 @@ export class ReceiptStore {
   private db?: DatabaseSync;
   private fullSync?: boolean;
   private readonly ownerId = randomUUID();
-  private memory = new Map<string, TaskReceipt>();
+  private readonly memory = new Map<string, TaskReceipt>();
+  private readonly memoryKeys = new Map<string, string>();
+  private readonly evictable = new Set<string>();
   private readonly maxMemoryEntries = 2048;
 
   open(dbPath: string): void {
@@ -225,10 +242,25 @@ export class ReceiptStore {
           throw new Error("Could not enable durable receipt commits");
         }
       }
-      writeTransaction(db, () => this.initializeSchema(db));
-      recoverStoppedOwners(db);
+      writeTransaction(db, () => {
+        this.initializeSchema(db);
+        recoverStoppedOwners(db);
+        if (this.memory.size) {
+          const insert = db.prepare(insertReceipt);
+          const insertJob = db.prepare("INSERT INTO receipt_jobs (receipt_id, reference) VALUES (?, ?)");
+          for (const receipt of this.memory.values()) {
+            insertOwnedReceipt(insert, receipt, this.ownerId);
+            for (const job of receipt.jobs ?? []) {
+              if (insertJob.run(receipt.id, JSON.stringify(job)).changes !== 1) throw new Error("Could not persist job for receipt " + receipt.id);
+            }
+          }
+        }
+      });
       this.db = db;
       this.fullSync = dbPath !== ":memory:" ? true : undefined;
+      this.memory.clear();
+      this.memoryKeys.clear();
+      this.evictable.clear();
     } catch (error) {
       db.close();
       throw error;
@@ -313,10 +345,8 @@ export class ReceiptStore {
   }
 
   private memoryByKey(key: ReceiptKey): TaskReceipt | undefined {
-    for (const entry of this.memory.values()) {
-      if (entry.packageId === key.packageId && entry.capabilityId === key.capabilityId && entry.idempotencyKey === key.idempotencyKey) return entry;
-    }
-    return undefined;
+    const id = this.memoryKeys.get(memoryKey(key.packageId, key.capabilityId, key.idempotencyKey));
+    return id === undefined ? undefined : this.memory.get(id);
   }
 
   releaseIdempotencyKey(id: string): void {
@@ -330,9 +360,11 @@ export class ReceiptStore {
       return;
     }
     const existing = this.memory.get(id);
-    if (existing && (existing.state === "failed" || existing.state === "cancelled" || existing.state === "unknown")) {
+    if (existing?.idempotencyKey && (existing.state === "failed" || existing.state === "cancelled" || existing.state === "unknown")) {
+      this.memoryKeys.delete(memoryKey(existing.packageId, existing.capabilityId, existing.idempotencyKey));
       delete existing.idempotencyKey;
       existing.updatedAt = now;
+      this.evictable.add(id);
     }
   }
 
@@ -346,6 +378,15 @@ export class ReceiptStore {
         const retryable = prior.state === "failed" || prior.state === "cancelled" || (prior.state === "unknown" && forceRetryUnknown);
         if (!matches || !retryable) return { created: false, receipt: prior };
         this.releaseIdempotencyKey(prior.id);
+        if (!this.db) {
+          try { return { created: true, receipt: this.create(input) }; }
+          catch (error) {
+            this.memory.set(prior.id, prior);
+            this.memoryKeys.set(memoryKey(prior.packageId, prior.capabilityId, key), prior.id);
+            this.evictable.delete(prior.id);
+            throw error;
+          }
+        }
       }
       return { created: true, receipt: this.create(input) };
     };
@@ -370,33 +411,20 @@ export class ReceiptStore {
     };
     if (this.db) {
       this.setWriteDurability(!!receipt.idempotencyKey);
-      const inserted = this.db.prepare(`
-        INSERT INTO task_receipts (
-          id, package_id, capability_id, protocol, dry_run, state,
-          idempotency_key, request_fingerprint, created_at, updated_at, owner_pid, owner_id
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        receipt.id,
-        receipt.packageId,
-        receipt.capabilityId,
-        receipt.protocol,
-        receipt.dryRun ? 1 : 0,
-        receipt.state,
-        receipt.idempotencyKey ?? null,
-        receipt.requestFingerprint ?? null,
-        receipt.createdAt,
-        receipt.updatedAt,
-        process.pid,
-        this.ownerId,
-      );
-      if (inserted.changes !== 1) throw new Error("Could not reserve task receipt " + receipt.id);
+      insertOwnedReceipt(this.db.prepare(insertReceipt), receipt, this.ownerId);
     } else {
+      if (this.memory.has(receipt.id)) throw new Error("Duplicate task receipt " + receipt.id);
+      const key = receipt.idempotencyKey && memoryKey(receipt.packageId, receipt.capabilityId, receipt.idempotencyKey);
+      if (key && this.memoryKeys.has(key)) throw new Error("Duplicate task receipt idempotency key");
+      const stored = structuredClone(receipt);
       if (this.memory.size >= this.maxMemoryEntries) {
-        const oldest = this.memory.keys().next().value;
-        if (oldest) this.memory.delete(oldest);
+        const oldest = this.evictable.values().next().value;
+        if (oldest === undefined) throw new Error("In-memory task receipt capacity reached; persistent receipt storage is required");
+        this.evictable.delete(oldest);
+        this.memory.delete(oldest);
       }
-      this.memory.set(receipt.id, structuredClone(receipt));
+      this.memory.set(receipt.id, stored);
+      if (key) this.memoryKeys.set(key, receipt.id);
     }
     return receipt;
   }
@@ -488,6 +516,7 @@ export class ReceiptStore {
       existing.cachedResult = JSON.parse(resultJson);
     }
     existing.updatedAt = now;
+    if (!existing.idempotencyKey) this.evictable.add(id);
     return this.get(id);
   }
 
@@ -520,6 +549,11 @@ export class ReceiptStore {
   }
 
   close(): void {
+    for (const receipt of this.memory.values()) {
+      if (receipt.state === "accepted" || receipt.state === "dispatched") {
+        this.finish(receipt.id, { state: "unknown", errorKind: "daemon_restarted", error: interruptedMessage });
+      }
+    }
     if (this.db) {
       try {
         this.setWriteDurability(true);

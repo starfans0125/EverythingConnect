@@ -290,10 +290,13 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
   const requestFingerprint = request.idempotencyKey ? sha256Hex(canonicalJson({
     fingerprint, dryRun: Boolean(request.dryRun), args: request.args ?? {},
   })) : undefined;
-  const claim = receiptStore?.claim({
-    packageId: pkg.id, capabilityId: capability.id, protocol, dryRun: request.dryRun,
-    idempotencyKey: request.idempotencyKey, requestFingerprint,
-  }, request.forceRetryUnknown);
+  let claim: ReturnType<ReceiptStore["claim"]> | undefined;
+  try {
+    claim = receiptStore?.claim({
+      packageId: pkg.id, capabilityId: capability.id, protocol, dryRun: request.dryRun,
+      idempotencyKey: request.idempotencyKey, requestFingerprint,
+    }, request.forceRetryUnknown);
+  } catch (error) { throw new DaemonRequestError(503, "Could not reserve a task receipt: " + errorMessage(error)); }
   if (claim && !claim.created) {
     const prior = claim.receipt;
     if (prior.requestFingerprint && prior.requestFingerprint !== requestFingerprint) {

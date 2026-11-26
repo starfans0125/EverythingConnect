@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -25,6 +25,52 @@ it.each(["process memory", "SQLite"])("lists metadata separately from replayable
   } finally { store.close(); }
 });
 
+it("retains active and keyed receipts when process memory reaches capacity", () => {
+  const store = new ReceiptStore();
+  const input = { packageId: "p", capabilityId: "write", protocol: "cli" };
+  const key = { ...input, idempotencyKey: "completed" };
+  const first = store.create(input), cached = store.claim(key).receipt;
+  store.markDispatched(first.id);
+  store.finish(cached.id, { state: "completed", cachedResult: 42 });
+  const other = store.create(input);
+  for (let i = 3; i < 2048; i++) store.create(input);
+  expect(() => store.create(input)).toThrow(/capacity/);
+  store.finish(other.id, { state: "failed" });
+  store.create(input);
+  expect(store.get(other.id)).toBeUndefined();
+  expect(store.get(first.id)?.state).toBe("dispatched");
+  expect(store.claim(key)).toMatchObject({ created: false, receipt: { id: cached.id, cachedResult: 42 } });
+  store.close();
+  expect(store.get(first.id)?.state).toBe("unknown");
+});
+
+it("moves memory receipts, replay data and job references into a single durable transaction", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-receipt-adopt-"));
+  const store = new ReceiptStore(), durable = new ReceiptStore();
+  const input = { packageId: "p", capabilityId: "write", protocol: "cli" };
+  try {
+    const key = { ...input, idempotencyKey: "finished" };
+    const old = store.claim(key).receipt;
+    store.finish(old.id, { state: "completed", cachedResult: false });
+    const active = store.create(input), job = { packageId: "p", capabilityId: "write", steps: ["send"], handle: 0 };
+    store.markDispatched(active.id);
+    store.recordJob(active.id, job);
+    const conflict = join(dir, "conflict.sqlite");
+    durable.open(conflict);
+    const other = durable.create(key);
+    expect(() => store.open(conflict)).toThrow();
+    expect(durable.list().map(r => r.id)).toEqual([other.id]);
+    expect(store.get(active.id)).toMatchObject({ state: "dispatched", jobs: [job] });
+    const path = join(dir, "new.sqlite");
+    store.open(path);
+    expect(store.claim(key)).toMatchObject({ created: false, receipt: { id: old.id, cachedResult: false } });
+    store.finish(active.id, { state: "completed" });
+    store.close();
+    store.open(path);
+    expect(store.get(active.id)).toMatchObject({ state: "completed", jobs: [job] });
+  } finally { store.close(); durable.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
 async function registerWriter(client: DaemonClient, stateDir: string, body: string) {
   const entryFile = join(stateDir, "write.mjs");
   await writeFile(entryFile, [
@@ -44,6 +90,35 @@ async function registerWriter(client: DaemonClient, stateDir: string, body: stri
   });
   return { packageId: "writer", capabilityId: "write", idempotencyKey: "batch.1" };
 }
+
+it("finishes an in-flight direct call when the persistent database becomes available", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-receipt-recover-storage-"));
+  const client = new DaemonClient({ stateDir: dir });
+  let first: ReturnType<DaemonClient["call"]> | undefined;
+  try {
+    const req = await registerWriter(client, dir, `
+      const { existsSync } = await import("node:fs");
+      while (!existsSync(new URL("./release", import.meta.url))) await new Promise(r => setTimeout(r, 10));
+      return true;`);
+    const db = join(dir, "receipts.sqlite");
+    await mkdir(db);
+    first = client.call({ packageId: req.packageId, capabilityId: req.capabilityId });
+    void first.catch(() => {});
+    await expect.poll(() => readFile(join(dir, "writes"), "utf8").catch(() => "")).toBe("written\n");
+    await rename(db, join(dir, "unavailable"));
+    expect(await client.call({ ...req, dryRun: true })).toMatchObject({ ok: true });
+    await writeFile(join(dir, "release"), "");
+    const result = await first;
+    expect(result.ok).toBe(true);
+    expect(await client.getReceipt(result.receiptId!)).toMatchObject({ state: "completed" });
+    expect(await readFile(join(dir, "writes"), "utf8")).toBe("written\n");
+  } finally {
+    await writeFile(join(dir, "release"), "");
+    await first?.catch(() => {});
+    await client.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 it("keeps a completed write deduplicated after restart when its result exceeded the cache limit", async () => {
   const stateDir = await mkdtemp(join(tmpdir(), "ec-receipt-replay-"));
