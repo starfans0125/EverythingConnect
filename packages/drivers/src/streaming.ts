@@ -21,7 +21,15 @@ export class TerminalTextProjection {
 
   push(chunk: string): string {
     let out = "";
+    const control = /[\x00-\x08\x0b-\x1f]/g;
     for (let i = 0; i < chunk.length; i++) {
+      if (this.state === "normal" && !this.pendingCr) {
+        control.lastIndex = i;
+        const next = control.exec(chunk);
+        if (!next) return out + chunk.slice(i);
+        out += chunk.slice(i, next.index);
+        i = next.index;
+      }
       const ch = chunk[i];
       const code = ch.charCodeAt(0);
       if (this.pendingCr) {
@@ -364,11 +372,13 @@ export class PtyTerminalDriver {
     const spawnArgs = py3 ? ["-u", "-c", pythonPtyBridge, binding.command, ...(binding.args ?? [])] : (binding.args ?? []);
 
     return new Promise(resolveOutcome => {
-      const decoder = new TextDecoder("utf-8", { fatal: false });
-      const projection = new TerminalTextProjection();
+      const channel = () => ({ decoder: new TextDecoder("utf-8"), projection: new TerminalTextProjection() });
+      const stdout = channel(), stderr = channel();
       let rawBytes = 0;
-      let transcript = "";
+      const pieces: string[] = [];
+      let length = 0;
       let submittedOffset = 0;
+      let markerTail = "";
       let sentInput = !binding.readyMarker;
       let settled = false;
 
@@ -397,55 +407,50 @@ export class PtyTerminalDriver {
       };
 
       const onAbort = () => {
-        finish({ ok: false, output: null, rawText: transcript, errorKind: abortKind(signal), error: errorMessage(signal.reason) });
+        finish({ ok: false, output: null, rawText: pieces.join(""), errorKind: abortKind(signal), error: errorMessage(signal.reason) });
       };
       signal.addEventListener("abort", onAbort, { once: true });
 
       const sendTurnInput = () => {
-        submittedOffset = transcript.length;
+        submittedOffset = length;
         child.stdin?.write(renderedInput.endsWith("\n") ? renderedInput : renderedInput + "\n");
       };
 
-      const checkMarkers = () => {
-        if (!sentInput && binding.readyMarker && transcript.includes(binding.readyMarker)) {
+      const append = (text: string) => {
+        if (!text || settled) return;
+        pieces.push(text);
+        length += text.length;
+        const marker = sentInput ? binding.doneMarker : binding.readyMarker!;
+        const window = markerTail + text;
+        const match = window.indexOf(marker);
+        if (match < 0) {
+          markerTail = marker.length > 1 ? window.slice(1 - marker.length) : "";
+          return;
+        }
+        markerTail = "";
+        if (!sentInput) {
           sentInput = true;
           sendTurnInput();
           return;
         }
-        if (sentInput) {
-          const replyWindow = transcript.slice(submittedOffset);
-          const doneIdx = replyWindow.indexOf(binding.doneMarker);
-          if (doneIdx >= 0) {
-            const cleanReply = replyWindow.slice(0, doneIdx).trim();
-            finish({
-              ok: true,
-              output: { text: cleanReply, doneMarker: binding.doneMarker },
-              rawText: cleanReply,
-              exitCode: 0,
-            });
-          }
-        }
+        const stop = length - window.length + match;
+        const cleanReply = pieces.join("").slice(submittedOffset, stop).trim();
+        finish({ ok: true, output: { text: cleanReply, doneMarker: binding.doneMarker }, rawText: cleanReply, exitCode: 0 });
       };
 
-      child.stdout?.on("data", (chunk: Buffer) => {
+      const consume = (stream: typeof stdout, chunk: Buffer) => {
         if (settled) return;
-        rawBytes += chunk.byteLength;
-        if (rawBytes > MAX_OUTPUT_BYTES) {
+        const keep = Math.min(MAX_OUTPUT_BYTES - rawBytes, chunk.length);
+        rawBytes += keep;
+        if (keep && (sentInput || keep === chunk.length)) {
+          append(stream.projection.push(stream.decoder.decode(keep === chunk.length ? chunk : chunk.subarray(0, keep), { stream: true })));
+        }
+        if (!settled && keep < chunk.length) {
           finish({ ok: false, output: null, errorKind: "output_limit", error: "PTY output exceeded maxOutputBytes" });
-          return;
         }
-        transcript += projection.push(decoder.decode(chunk, { stream: true }));
-        checkMarkers();
-      });
-
-      child.stderr?.on("data", (chunk: Buffer) => {
-        if (settled) return;
-        rawBytes += chunk.byteLength;
-        if (rawBytes <= MAX_OUTPUT_BYTES) {
-          transcript += projection.push(decoder.decode(chunk, { stream: true }));
-          checkMarkers();
-        }
-      });
+      };
+      child.stdout?.on("data", (chunk: Buffer) => consume(stdout, chunk));
+      child.stderr?.on("data", (chunk: Buffer) => consume(stderr, chunk));
 
       child.once("error", error => {
         finish({ ok: false, output: null, errorKind: "spawn_error", error: errorMessage(error) });
@@ -453,13 +458,15 @@ export class PtyTerminalDriver {
 
       child.once("close", code => {
         if (settled) return;
-        try { transcript += projection.push(decoder.decode()) + projection.flush(); }
+        try {
+          for (const stream of [stdout, stderr]) append(stream.projection.push(stream.decoder.decode()) + stream.projection.flush());
+        }
         catch (err) {
           finish({ ok: false, output: null, errorKind: "malformed_output", error: errorMessage(err) });
           return;
         }
-        checkMarkers();
         if (!settled) {
+          const transcript = pieces.join("");
           finish({
             ok: false,
             output: { partialText: transcript.slice(submittedOffset).trim() },
