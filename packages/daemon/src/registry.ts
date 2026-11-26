@@ -14,7 +14,7 @@ import { activeInstallation, installationIdPattern, installationPage, installati
   recordInstallation, recordRemoval, removalState, withdrawalHeader, type InstallationPage, type InstallationPageQuery, type InstallationSource, type ToolkitInstallation } from "./toolkit-installations.js";
 import { classifyRemoval, removalDigest, type ToolkitRemoval } from "./toolkit-removal.js";
 import { classifyUpgrade, saveUpgrade, storedUpgrade, upgradeDigest, type ToolkitUpgrade } from "./toolkit-upgrade.js";
-import { matchesRollback, rollbackPointInfo, rollbackTarget, type RollbackTarget, type ToolkitRollback, type ToolkitRollbackPoint } from "./toolkit-rollback.js";
+import { matchesRollback, rollbackHistory, rollbackPointInfo, rollbackTarget, type RollbackTarget, type ToolkitRollback, type ToolkitRollbackPoint } from "./toolkit-rollback.js";
 import { checkpointBytes, retainPrevious, retainedDefinitions } from "./toolkit-checkpoint.js";
 import { sqliteBusy } from "./receipt-store.js";
 import { DaemonRequestError } from "./request-error.js";
@@ -792,7 +792,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
         if (!observed) throw new DaemonRequestError(404, "Unknown toolkit installation: " + id);
         if (!observed.point.retained) return { ...observed.point, discarded: false };
         return await writeImportTransaction(join(this.packagesDir, importStoreName), { expectedRevision: observed.revision, signal }, async db => {
-          const point = rollbackPointInfo(db, id);
+          const point = rollbackPointInfo(db, id, true);
           if (db.prepare("DELETE FROM toolkit_rollback_points WHERE installation_id=?").run(id).changes !== 1) throw new DaemonRequestError(412, "Rollback point changed before release");
           return { ...point, retained: false, definitionBytes: 0, discarded: true };
         });
@@ -805,7 +805,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     signal?.throwIfAborted();
     if (!installationIdPattern.test(id)) throw new DaemonRequestError(400, "Invalid toolkit installation ID");
     validateRevision(expectedPlanRevision); validateRevision(expectedToolkitRevision);
-    const history = await this.readInstallations(undefined, db => ({ target: rollbackTarget(db, id), successor: storedUpgrade(db, id) }), signal);
+    const history = await this.readInstallations(undefined, db => rollbackHistory(db, id), signal);
     if (!history) throw new DaemonRequestError(404, "Unknown toolkit installation: " + id);
     const { target, successor } = history;
     if (expectedToolkitRevision !== undefined && expectedToolkitRevision !== target.toolkitRevision) throw new DaemonRequestError(412, "Previous toolkit revision differs from the reviewed version");
@@ -905,7 +905,8 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
         rollbackPoint = { previousInstallationId: id, definitionsRevision: hashCatalog(old.members.map(m => [m.id, m.digest])), packageCount: old.members.length };
       }
       const details = { fromInstallationId: id, rootId: toolkit.rootId, fromToolkitRevision: old.toolkitRevision, toolkitRevision: toolkit.toolkitRevision,
-        definitionsRevision: definitions, beforeRevision, revision: next ? this.hashSnapshot(next.packages) : beforeRevision, ...changes, ...(rollbackPoint && { rollbackPoint }) };
+        definitionsRevision: definitions, beforeRevision, revision: next ? this.hashSnapshot(next.packages) : beforeRevision, ...changes,
+        ...(rollbackPoint && { rollbackPoint }), ...(rollback && { restoresInstallationId: rollback.target.installationId }) };
       return { result: checked({ ...details, applied: apply, planRevision: upgradeDigest(details), ...(unchanged && { installationId: id }) }), next };
     };
     return this.changeInstallation(id, apply, signal, plan, async (db, result) => {

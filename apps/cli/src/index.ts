@@ -930,11 +930,12 @@ for (const operation of ["upgrade", "rollback"] as const) {
         expectedPlanRevision: options.ifPlan, expectedToolkitRevision: options.ifToolkit };
       const result = operation === "upgrade" ? await client.upgradeToolkit(body, signal) : await client.rollbackToolkit(body, signal);
       if (options.json) { json(result); return; }
-      const completed = operation === "upgrade" ? "Upgraded " : "Rolled back ";
-      const preview = operation === "upgrade" ? "Upgrade preview for " : "Rollback preview for ";
-      output((result.alreadyApplied ? "Recorded " + operation + " of " : result.installationId === installationId ? "Already installed " :
+      const kind = result.restoresInstallationId ? "rollback" : operation;
+      const completed = kind === "upgrade" ? "Upgraded " : "Rolled back ";
+      const preview = kind === "upgrade" ? "Upgrade preview for " : "Rollback preview for ";
+      output((result.alreadyApplied ? "Recorded " + kind + " of " : result.installationId === installationId ? "Already installed " :
         result.applied ? completed : preview) + result.rootId);
-      if ("restoresInstallationId" in result) output("Restores definitions from " + result.restoresInstallationId);
+      if (result.restoresInstallationId) output("Restores definitions from " + result.restoresInstallationId);
       if (result.added.length) output((result.applied ? "Added " : "Would add ") + result.added.join(", "));
       for (const change of result.updated) {
         output((result.applied ? "Updated " : "Would update ") + change.id + " (" + change.fromVersion + " -> " + change.toVersion + ")");

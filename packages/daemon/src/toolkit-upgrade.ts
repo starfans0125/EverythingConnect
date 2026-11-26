@@ -10,7 +10,7 @@ const delta = z.object({ id: z.string(), fromVersion: z.string(), toVersion: z.s
 const upgradeSchema = z.object({
   fromInstallationId: z.uuid(), installationId: z.uuid().optional(), rootId: z.string(), fromToolkitRevision: z.string(), toolkitRevision: z.string(),
   definitionsRevision: z.string(), beforeRevision: z.string(), revision: z.string(), planRevision: z.string(), applied: z.boolean(), alreadyApplied: z.literal(true).optional(),
-  rollbackPoint: retainedPreviousSchema.optional(), added: z.array(z.string()), updated: z.array(delta), reused: z.array(z.string()),
+  restoresInstallationId: z.uuid().optional(), rollbackPoint: retainedPreviousSchema.optional(), added: z.array(z.string()), updated: z.array(delta), reused: z.array(z.string()),
   removed: removalSchema.shape.removed, retained: removalSchema.shape.retained, missing: removalSchema.shape.missing,
 });
 export type ToolkitUpgrade = z.infer<typeof upgradeSchema>;
@@ -20,6 +20,7 @@ export const upgradeDigest = (plan: UpgradePlan): string => sha256Hex(JSON.strin
   plan.updated.map(c => [c.id, c.fromVersion, c.toVersion, c.addedCapabilities, c.changedCapabilities, c.removedCapabilities, c.enabledProtocols, c.disabledProtocols]),
   plan.reused, plan.removed, plan.retained.map(item => [item.id, item.reason, item.requiredBy]), plan.missing,
   ...(plan.rollbackPoint ? [[plan.rollbackPoint.previousInstallationId, plan.rollbackPoint.definitionsRevision, plan.rollbackPoint.packageCount]] : []),
+  ...(plan.restoresInstallationId ? [["rollback", plan.restoresInstallationId]] : []),
 ]));
 
 interface CatalogEntry { imported?: true; pkg?: ConnectPackage }
@@ -104,6 +105,9 @@ export function storedUpgrade(db: DatabaseSync, id: string): ToolkitUpgrade | un
   if (!row) return;
   try {
     const saved = upgradeSchema.parse(JSON.parse(String(row.outcome)));
+    if (saved.restoresInstallationId && !db.prepare(`SELECT 1 FROM toolkit_upgrades link JOIN toolkit_installations prior ON prior.id=link.previous_id
+      WHERE link.previous_id=? AND link.successor_id=? AND prior.root_id=? AND prior.revision=? AND prior.definitions=?`)
+      .get(saved.restoresInstallationId, id, saved.rootId, saved.toolkitRevision, saved.definitionsRevision)) throw new Error();
     if (saved.rollbackPoint && (saved.rollbackPoint.previousInstallationId !== id || saved.rollbackPoint.definitionsRevision !== row.prior_definitions ||
         saved.rollbackPoint.packageCount !== row.prior_count)) throw new Error();
     if (!saved.applied || !saved.installationId || saved.installationId === id || saved.fromInstallationId !== id || saved.installationId !== row.successor_id ||

@@ -4,9 +4,9 @@ import { once } from "node:events";
 import { mkdtemp, readdir, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, StatementSync } from "node:sqlite";
 import { promisify } from "node:util";
-import { expect, it, type TestContext } from "vitest";
+import { expect, it, vi, type TestContext } from "vitest";
 import { validateConnectPackage } from "@everything-connect/ir";
 import { PackageRegistry } from "../dist/index.js";
 
@@ -218,4 +218,34 @@ it("cancels a large checkpoint read before all definitions are decoded", async c
   const evidence = JSON.parse(stdout);
   expect(evidence).toMatchObject({ error: "AbortError", active: "active" });
   expect(evidence.reads).toBeGreaterThan(0); expect(evidence.reads).toBeLessThan(packages.length);
+});
+
+it("reads checkpoint metadata without loading the receipt body or membership and authenticates a terminal rollback independently", async ctx => {
+  const r = await registry(ctx), first = (await r.registerBatch(oldKit.packages, { source: oldKit.source })).installationId!;
+  const current = (await r.upgradeBatch(first, newKit.packages, newKit.source, { apply: true, keepPrevious: true })).installationId!;
+  const get = StatementSync.prototype.get, all = StatementSync.prototype.all;
+  let bodies = 0, members = 0;
+  const lookups = vi.spyOn(StatementSync.prototype, "get").mockImplementation(function (this: StatementSync, ...args) {
+    const result = get.apply(this, args);
+    if (result?.outcome || result?.definition) bodies++;
+    return result;
+  });
+  const scans = vi.spyOn(StatementSync.prototype, "all").mockImplementation(function (this: StatementSync, ...args) {
+    const rows = all.apply(this, args);
+    if (this.sourceSQL.includes("FROM toolkit_members")) members += rows.length;
+    return rows;
+  });
+  try {
+    expect((await r.getRollbackPoint(current)).retained).toBe(true);
+    expect([bodies, members]).toEqual([0, 0]);
+  } finally { lookups.mockRestore(); scans.mockRestore(); }
+  const result = await r.rollbackToolkit(current, undefined, { apply: true });
+  const db = new DatabaseSync(join(r.packagesDir, ".ec-imports.sqlite"));
+  try { db.prepare("DELETE FROM toolkit_members WHERE installation_id=?").run(first); }
+  finally { db.close(); }
+  await writeFile(join(r.packagesDir, "report.json"), JSON.stringify(pkg("report", "ambiguous")));
+  const cold = new PackageRegistry({ stateDir: r.stateDir });
+  await expect(cold.loadAll()).rejects.toMatchObject({ status: 503 });
+  expect(await cold.rollbackToolkit(current, undefined, { apply: true, expectedPlanRevision: result.planRevision })).toEqual({ ...result, alreadyApplied: true });
+  expect(await cold.findToolkitUpgrade(current)).toMatchObject({ restoresInstallationId: first, alreadyApplied: true });
 });

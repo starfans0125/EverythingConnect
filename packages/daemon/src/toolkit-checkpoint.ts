@@ -9,7 +9,8 @@ export const retainedPreviousSchema = z.object({
   previousInstallationId: z.uuid(), definitionsRevision: z.string().regex(/^[a-f0-9]{64}$/), packageCount: z.number().int().positive(),
 });
 export type RetainedPrevious = z.infer<typeof retainedPreviousSchema>;
-interface CheckpointTarget { installationId: string; definitionsRevision: string; members: readonly { id: string; digest: string }[] }
+interface CheckpointHeader { installationId: string; definitionsRevision: string; packageCount: number }
+interface CheckpointTarget extends CheckpointHeader { members: readonly { id: string; digest: string }[] }
 const tracked = (db: DatabaseSync) => !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='toolkit_rollback_points'").get();
 
 function ensureCheckpointTables(db: DatabaseSync): void {
@@ -54,11 +55,11 @@ export async function retainPrevious(db: DatabaseSync, successor: string, point:
   db.prepare("UPDATE toolkit_rollback_points SET bytes=? WHERE installation_id=?").run(bytes, successor);
 }
 
-export function checkpointBytes(db: DatabaseSync, id: string, target: CheckpointTarget): number | undefined {
+export function checkpointBytes(db: DatabaseSync, id: string, target: CheckpointHeader): number | undefined {
   if (!tracked(db)) return;
   const row = db.prepare("SELECT previous_id,definitions,package_count,bytes FROM toolkit_rollback_points WHERE installation_id=?").get(id);
   if (!row) return;
-  if (row.previous_id !== target.installationId || row.definitions !== target.definitionsRevision || row.package_count !== target.members.length ||
+  if (row.previous_id !== target.installationId || row.definitions !== target.definitionsRevision || row.package_count !== target.packageCount ||
       typeof row.bytes !== "number" || !Number.isSafeInteger(row.bytes) || row.bytes <= 0 ||
       db.prepare("SELECT count(*) AS n FROM toolkit_rollback_refs WHERE installation_id=?").get(id)?.n !== row.package_count) {
     throw new DaemonRequestError(503, "Incomplete rollback point for installation " + id);
