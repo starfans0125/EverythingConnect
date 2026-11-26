@@ -9,7 +9,7 @@ export {
   callCapability, fingerprintCapability, getKernelStatus, hostLinkTargets,
   type ApplyHostLinksRequest, type DoctorReport, type HostLinksRequest, type KernelStatus,
   type CallRequest, type CallResult, type CdpPreviewRequest, type CdpTrafficPreview, type DeconstructProgress, type DeconstructRequest,
-  type ExportRequest, type HubInstallRequest, type IngestRequest,
+  type ExportRequest, type ToolkitRecoveryRequest, type HubInstallRequest, type IngestRequest,
   type RunningAppsResult, type VerifyReport, type VerifyRequest,
 } from "./runtime.js";
 export type { CapabilityVerification, PackageVerificationReport } from "@everything-connect/deconstructor";

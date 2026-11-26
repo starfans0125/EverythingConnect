@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import { access, readFile, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { z } from "zod";
-import { exportStandalonePackage } from "@everything-connect/codegen";
+import { exportStandalonePackage, recoverStandaloneToolkit } from "@everything-connect/codegen";
 import { captureCdpHttpTraces, deconstructTarget, verifyPackageContracts, verifyPackageHealth, type DeconstructOptions, type DeconstructResult,
   type PackageHealthOptions, type PackageHealthReport, type PackageHealthStatus, type PackageVerificationReport, type ProbeStatus } from "@everything-connect/deconstructor";
 import {
@@ -62,6 +62,9 @@ export const exportSchema = z.strictObject({
 });
 export const verifyRequestSchema = z.strictObject({ liveReadOnly: z.boolean().optional() });
 export const receiptStateSchema = z.enum(taskReceiptStates);
+const toolkitRecoverySchema = z.strictObject({ sourceDir: filePath, outDir: filePath.optional(), exact: z.boolean().optional() })
+  .refine(request => !request.exact || request.outDir !== undefined, "An exact copy requires a separate destination");
+export type ToolkitRecoveryRequest = z.input<typeof toolkitRecoverySchema>;
 export const auditFilterSchema = z.strictObject({
   packageId: text.max(128).optional(),
   protocol: callSchema.shape.protocol,
@@ -514,4 +517,9 @@ export async function getRunningApps(context: DriverExecutionContext = {}): Prom
 export function exportPackage(registry: PackageRegistry, value: ExportRequest, signal?: AbortSignal) {
   const { packageId, outDir, target } = parseRequest(exportSchema, value);
   return exportStandalonePackage(requirePackage(registry, packageId), { outDir, target, bundlePackages: registry.list(), signal });
+}
+
+export function recoverToolkit(value: unknown, signal?: AbortSignal, cwd = process.cwd()) {
+  const { sourceDir, outDir, exact } = parseRequest(toolkitRecoverySchema, value);
+  return recoverStandaloneToolkit(resolve(cwd, sourceDir), { outDir: outDir && resolve(cwd, outDir), exact, signal });
 }

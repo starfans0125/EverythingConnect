@@ -25,7 +25,7 @@ import {
   applyHostLinks, applyHostLinksSchema, auditFilterSchema, callCapability, callSchema, cdpPreviewSchema, deconstructPackage,
   deconstructSchema, doctorPackage, doctorPackages, exportPackage, exportSchema, exposureSchema, getKernelStatus, hostLinksSchema, planHostLinks,
   fingerprintCapability, getRunningApps, hubInstallSchema, ingestPackage, ingestSchema, installHubTemplate, parseRequest,
-  previewCdpTraffic, receiptKeySchema, receiptStateSchema, requirePackage, validateExposures, verifyPackage, verifyPackages, verifyRequestSchema, type CallRequest, type CallResult, type DeconstructProgress,
+  previewCdpTraffic, receiptKeySchema, receiptStateSchema, recoverToolkit, requirePackage, validateExposures, verifyPackage, verifyPackages, verifyRequestSchema, type CallRequest, type CallResult, type DeconstructProgress,
 } from "./runtime.js";
 import { convertSchema, convertSoftware } from "./convert.js";
 import { executeNativeControl, nativeControlSchema, unpackSchema, unpackSoftware } from "./unpack.js";
@@ -415,6 +415,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
         respond(res, 200, result); return;
       }
       if (path === "/api/export") { respond(res, 200, await exportPackage(this.registry, parseRequest(exportSchema, await requestJson(req)), context.signal)); return; }
+      if (path === "/api/toolkits/recover") { respond(res, 200, await recoverToolkit(await requestJson(req), context.signal)); return; }
     }
     throw new DaemonRequestError(404, "Unknown API route or method");
   }

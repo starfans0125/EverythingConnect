@@ -36,7 +36,7 @@ import { PackageRegistry, type StateOptions } from "./registry.js";
 import {
   callCapability, doctorPackage, doctorPackages, exportPackage, exposureSchema, findCapabilityOrThrow,
   fingerprintCapability, getRunningApps, hubInstallSchema, installHubTemplate, parseRequest, requirePackage,
-  receiptKeySchema, receiptStateSchema, validateExposures, verifyPackage, verifyPackages,
+  receiptKeySchema, receiptStateSchema, recoverToolkit, validateExposures, verifyPackage, verifyPackages,
 } from "./runtime.js";
 import { SafetyGuard } from "./safety-guard.js";
 import { unpackSchema, unpackSoftware } from "./unpack.js";
@@ -509,6 +509,17 @@ const controlTools: Tool[] = [
       required: ["packageId", "outDir"],
       additionalProperties: false,
     },
+    annotations: mutatingAnn,
+  },
+  {
+    name: "ec_recover_toolkit",
+    title: "Recover a standalone toolkit",
+    description: "Finish a staged publication or restore its verified files into a separate directory. Returns the integrity result and any cleanup warning.",
+    inputSchema: { type: "object", properties: {
+      sourceDir: { type: "string", description: "Interrupted or published toolkit directory." },
+      outDir: { type: "string", description: "Optional separate destination. Omit for in-place recovery." },
+      exact: { type: "boolean", description: "Preserve original host configuration and manifest bytes when copying." },
+    }, required: ["sourceDir"], additionalProperties: false },
     annotations: mutatingAnn,
   },
   {
@@ -1159,6 +1170,10 @@ export class EverythingConnectControlMcpServer {
         this.assertWritable("ec_export_package");
         const { packageId, outDir, target = "all" } = parseRequest(exportInput, args);
         return jsonResult(await exportPackage(this.registry, { packageId, outDir: resolve(cwd, outDir), target }, signal));
+      }
+      case "ec_recover_toolkit": {
+        this.assertWritable("ec_recover_toolkit");
+        return jsonResult(await recoverToolkit(args, signal, cwd));
       }
       case "ec_client_configs": {
         const { packageId } = parseRequest(optionalPackageIdInput, args);
