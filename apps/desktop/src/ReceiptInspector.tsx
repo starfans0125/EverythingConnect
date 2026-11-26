@@ -20,12 +20,19 @@ function StateBadge({ state }: { state: TaskReceiptState }) {
 
 function ReceiptDetail({ target, select, review }: { target: ReceiptTarget; select: (id: string) => void; review?: RetrySelection }) {
   const pinned = useRef<string>(undefined);
+  const readRequest = useRef<AbortController>(undefined), recoveryRequest = useRef<AbortController>(undefined);
   const [receipt, setReceipt] = useState<TaskReceipt>();
   const [problem, setProblem] = useState("");
   const [reload, setReload] = useState(0);
+  const [recoveryId, setRecoveryId] = useState<string>(), [recovering, setRecovering] = useState(false);
+  const [recoveryProblem, setRecoveryProblem] = useState(""), [primaryConfirmed, setPrimaryConfirmed] = useState(false);
+  useEffect(() => () => recoveryRequest.current?.abort(), []);
   useEffect(() => {
+    if (recovering) return;
     const controller = new AbortController();
+    readRequest.current = controller;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let checkpointInterval = 1000;
     async function read() {
       const current = pinned.current ?? target;
       const path = typeof current === "string" ? route("receipts", current) : "receipt-lookup?" + new URLSearchParams(current);
@@ -34,14 +41,34 @@ function ReceiptDetail({ target, select, review }: { target: ReceiptTarget; sele
         if (controller.signal.aborted) return;
         pinned.current = next.id;
         setReceipt(next); setProblem("");
+        setRecoveryId(next.outcomeSource ? next.id : undefined);
+        if (!next.outcomeSource) setRecoveryProblem("");
         if (next.state === "accepted" || next.state === "dispatched") timer = setTimeout(() => void read(), 1000);
+        else if (next.outcomeSource) {
+          timer = setTimeout(() => void read(), checkpointInterval);
+          checkpointInterval = Math.min(checkpointInterval * 2, 10000);
+        }
       } catch (error) {
-        if (!controller.signal.aborted) setProblem(error instanceof ApiError && error.status === 404 ? "尚未找到对应的任务回执。" : message(error));
+        if (controller.signal.aborted) return;
+        setProblem(error instanceof ApiError && error.status === 404 ? "尚未找到对应的任务回执。" : message(error));
+        setRecoveryId(error instanceof ApiError && error.status === 503 ? error.receiptId : undefined);
       }
     }
     void read();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [target, reload]);
+  }, [target, reload, recovering]);
+  async function recover() {
+    if (!recoveryId || recoveryRequest.current) return;
+    readRequest.current?.abort();
+    const controller = new AbortController();
+    recoveryRequest.current = controller; setRecovering(true); setRecoveryProblem(""); setPrimaryConfirmed(false);
+    try {
+      const stored = await api<TaskReceipt>("receipts/recover", { method: "POST", body: { receiptId: recoveryId }, signal: controller.signal });
+      if (controller.signal.aborted) return;
+      pinned.current = stored.id; setReceipt(stored); setProblem(""); setRecoveryId(undefined); setPrimaryConfirmed(true);
+    } catch (error) { if (!controller.signal.aborted) setRecoveryProblem(message(error)); }
+    finally { recoveryRequest.current = undefined; if (!controller.signal.aborted) setRecovering(false); }
+  }
   const retryable = receipt && ["unknown", "failed", "cancelled"].includes(receipt.state);
   const canChoose = retryable && review && receipt.idempotencyKey === review.scope.idempotencyKey &&
     receipt.packageId === review.scope.packageId && receipt.capabilityId === review.scope.capabilityId && !receipt.retriedBy;
@@ -49,6 +76,10 @@ function ReceiptDetail({ target, select, review }: { target: ReceiptTarget; sele
     {problem && <div className="form"><p role="alert" className="error">{problem}</p>
       <button className="button compact" onClick={() => setReload(n => n + 1)}><RefreshCw size={14} />重新查询</button></div>}
     {!receipt && !problem && <p role="status" className="muted">正在读取回执…</p>}
+    {receipt?.outcomeSource && <p role="status" className="muted">已从原执行进程的记录核对结果，回执主库待补记。</p>}
+    {recoveryId && <button type="button" className="button compact" disabled={recovering} onClick={() => void recover()}>{recovering ? "正在补记…" : "补记到回执主库"}</button>}
+    {recoveryProblem && <p role="alert" className="error">{recoveryProblem}</p>}
+    {primaryConfirmed && <p role="status" className="muted">回执主库已保存当前状态。</p>}
     {receipt && <>
       <div className="row wrap"><strong className="receipt-name">{receipt.packageId} / {receipt.capabilityId}</strong>
         <span aria-live="polite"><StateBadge state={receipt.state} /></span>{receipt.dryRun && <Badge>安全预演</Badge>}</div>
