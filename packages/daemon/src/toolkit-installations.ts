@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { setImmediate as yieldToLoop } from "node:timers/promises";
+import { sha256Hex } from "@everything-connect/ir";
 import { applyImportWrites, type ImportWrite } from "./registry-imports.js";
 import { DaemonRequestError } from "./request-error.js";
+import { removalDigest, removalSchema, type RemovalMember, type ToolkitRemoval } from "./toolkit-removal.js";
 
 export interface InstallationSource { rootId: string; toolkitRevision: string }
 export interface ToolkitInstallation extends InstallationSource {
@@ -44,6 +46,42 @@ export function installationSummaries(db: DatabaseSync, history: boolean): Toolk
   if (!tracked(db)) return [];
   return db.prepare("SELECT " + projection + " FROM toolkit_installations" +
     (history ? "" : " WHERE status='active'") + " ORDER BY installed_at DESC, id").all() as unknown as ToolkitInstallation[];
+}
+
+export function hasInstallation(db: DatabaseSync, id: string): boolean {
+  return tracked(db) && !!db.prepare("SELECT 1 FROM toolkit_installations WHERE id=?").get(id);
+}
+
+export function removalState(db: DatabaseSync, id: string): { previous: ToolkitRemoval } | { rootId: string; members: RemovalMember[] } {
+  const row = tracked(db) && db.prepare("SELECT root_id,status,removal,definitions,package_count,added_count FROM toolkit_installations WHERE id=?").get(id);
+  if (!row) throw new DaemonRequestError(404, "Unknown toolkit installation: " + id);
+  if (row.status === "superseded") throw new DaemonRequestError(409, "Installation was superseded by a later import: " + id);
+  if (row.status === "removed") {
+    try {
+      const previous = removalSchema.parse(JSON.parse(String(row.removal)));
+      if (!previous.applied || previous.installationId !== id || previous.rootId !== row.root_id || previous.planRevision !== removalDigest(previous)) throw new Error();
+      return { previous };
+    } catch { throw new DaemonRequestError(503, "Cannot read the committed removal receipt for " + id); }
+  }
+  const members = db.prepare(`SELECT m.package_id AS id, m.digest, m.added, m.origin_id AS origin, o.installation_id AS currentOrigin,
+    (SELECT other.id FROM toolkit_members peer JOIN toolkit_installations other ON other.id=peer.installation_id
+     WHERE peer.package_id=m.package_id AND peer.origin_id=m.origin_id AND other.id<>m.installation_id AND other.status='active'
+     ORDER BY other.id LIMIT 1) AS sharedWith
+    FROM toolkit_members m LEFT JOIN toolkit_origins o ON o.package_id=m.package_id WHERE m.installation_id=?
+    ORDER BY m.package_id COLLATE BINARY`).all(id) as unknown as (RemovalMember & { added: number })[];
+  if (!members.some(item => item.id === row.root_id) || members.length !== row.package_count ||
+      members.some(item => item.added !== 0 && (item.added !== 1 || item.origin !== id)) ||
+      members.filter(item => item.added).length !== row.added_count ||
+      sha256Hex(JSON.stringify(members.map(item => [item.id, item.digest]))) !== row.definitions) {
+    throw new DaemonRequestError(503, "Incomplete toolkit installation membership: " + id);
+  }
+  return { rootId: String(row.root_id), members };
+}
+
+export function recordRemoval(db: DatabaseSync, result: ToolkitRemoval): void {
+  const changes = db.prepare("UPDATE toolkit_installations SET status='removed',removal=? WHERE id=? AND status='active'")
+    .run(JSON.stringify(result), result.installationId).changes;
+  if (changes !== 1) throw new DaemonRequestError(412, "Installation changed before removal");
 }
 
 /** Save only identifiers, digests and ownership. Package rows and their receipt share the transaction. */

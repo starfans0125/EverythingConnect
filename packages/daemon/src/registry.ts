@@ -3,18 +3,21 @@ import { EventEmitter } from "node:events";
 import { constants, existsSync, type BigIntStats } from "node:fs";
 import { lstat, mkdir, open, readdir, rename, unlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
+import type { DatabaseSync } from "node:sqlite";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { untilAborted } from "@everything-connect/drivers";
 import { errorMessage, parseConnectPackage, sha256Hex, validateConnectPackage, validatePackageCatalog, type ConnectPackage } from "@everything-connect/ir";
 import { ZodError } from "zod";
-import { importedCatalogRevision, importStoreName, importStoreStamp, readImportStore, retryRegistryBusy, visitImportedPackages, writeImportedPackages, writeImportTransaction, type ImportTransactionOptions, type ImportWrite } from "./registry-imports.js";
-import { installationSummaries, recordInstallation, type InstallationSource, type ToolkitInstallation } from "./toolkit-installations.js";
+import { applyImportWrites, hasImportSchema, importedCatalogRevision, importStoreName, importStoreStamp, readImportStore, retryRegistryBusy, transactionRevision, visitImportedPackages, writeImportedPackages, writeImportTransaction, type ImportTransactionOptions, type ImportWrite } from "./registry-imports.js";
+import { hasInstallation, installationSummaries, recordInstallation, recordRemoval, removalState, type InstallationSource, type ToolkitInstallation } from "./toolkit-installations.js";
+import { classifyRemoval, removalDigest, type ToolkitRemoval } from "./toolkit-removal.js";
 import { sqliteBusy } from "./receipt-store.js";
 import { DaemonRequestError } from "./request-error.js";
 export { DaemonRequestError } from "./request-error.js";
 
 const require = createRequire(import.meta.url);
+const installationIdPattern = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
 export interface StateOptions { stateDir?: string; workspaceDir?: string }
 export type ProtocolExposure = Partial<ConnectPackage["exposedProtocols"]>;
@@ -633,12 +636,66 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     } };
   }
 
-  async listToolkitInstallations(history = false, signal?: AbortSignal): Promise<ToolkitInstallation[]> {
+  private async readInstallations<T>(empty: T, work: (db: DatabaseSync) => T, signal?: AbortSignal): Promise<T> {
     await checkStateDirectory(this.stateDir, true);
-    if (!await checkStateDirectory(this.packagesDir, true)) return [];
+    if (!await checkStateDirectory(this.packagesDir, true)) return empty;
     const path = join(this.packagesDir, importStoreName);
-    if (!importStoreStamp(path)) return [];
-    return retryRegistryBusy(() => readImportStore(path, db => installationSummaries(db, history)), signal);
+    try {
+      if (!importStoreStamp(path)) return empty;
+      return await retryRegistryBusy(() => readImportStore(path, db => hasImportSchema(db) ? work(db) : empty), signal);
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (error instanceof DaemonRequestError) throw error;
+      throw new DaemonRequestError(503, "Cannot read toolkit installations: " + errorMessage(error));
+    }
+  }
+
+  listToolkitInstallations(history = false, signal?: AbortSignal): Promise<ToolkitInstallation[]> {
+    return this.readInstallations([], db => installationSummaries(db, history), signal);
+  }
+
+  async uninstallToolkit(id: string, { apply = false, expectedPlanRevision, signal }: { apply?: boolean; expectedPlanRevision?: string; signal?: AbortSignal } = {}): Promise<ToolkitRemoval> {
+    signal?.throwIfAborted();
+    if (!installationIdPattern.test(id)) throw new DaemonRequestError(400, "Invalid toolkit installation ID");
+    validateRevision(expectedPlanRevision);
+    const unknown = () => new DaemonRequestError(404, "Unknown toolkit installation: " + id);
+    const plan = (db: DatabaseSync): { result: ToolkitRemoval; next?: CatalogSnapshot } => {
+      const state = removalState(db, id);
+      let result: ToolkitRemoval, next: CatalogSnapshot | undefined;
+      if ("previous" in state) result = { ...state.previous, applied: apply, alreadyRemoved: true };
+      else {
+        const decisions = classifyRemoval(state.members, this.parsedFiles, this.quarantined, pkg => this.hashPackage(pkg));
+        if (decisions.removed.length) next = this.planChanges(decisions.removed.map(name => ({ filename: name + ".json" })));
+        const beforeRevision = this.hashSnapshot(this.packages);
+        const details = { installationId: id, rootId: state.rootId, beforeRevision, revision: next ? this.hashSnapshot(next.packages) : beforeRevision, ...decisions };
+        result = { ...details, applied: apply, planRevision: removalDigest(details) };
+      }
+      if (expectedPlanRevision !== undefined && result.planRevision !== expectedPlanRevision) throw new DaemonRequestError(412, "Toolkit removal plan changed since preview");
+      return { result, next };
+    };
+    if (!apply) return this.serialize(async () => {
+      await this.read(false, undefined, signal);
+      const result = await this.readInstallations(undefined, db => {
+        if (transactionRevision(db) !== this.observedImportRevision) throw new DaemonRequestError(412, "Toolkit installations changed during preview");
+        return plan(db).result;
+      }, signal);
+      if (!result) throw unknown();
+      return result;
+    }, signal);
+    if (!await this.readInstallations(false, db => hasInstallation(db, id), signal)) throw unknown();
+    return this.mutate(async () => {
+      const options = await this.guardedImportTransaction(signal);
+      const { result, next } = await writeImportTransaction(join(this.packagesDir, importStoreName), options, async db => {
+        const outcome = plan(db);
+        if (!outcome.result.alreadyRemoved) {
+          await applyImportWrites(db, outcome.result.removed.map(packageId => ({ action: "delete", id: packageId })), signal);
+          recordRemoval(db, outcome.result);
+        }
+        return outcome;
+      });
+      if (next) this.installSnapshot(next);
+      return result;
+    }, undefined, signal);
   }
 
   async registerBatch(values: readonly unknown[], { preview, expectedCatalogRevision, signal, source }: BatchRegisterOptions = {}): Promise<BatchRegistration> {

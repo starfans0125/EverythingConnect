@@ -44,7 +44,7 @@ export function importStoreStamp(path: string): string | undefined {
   return main ? parts.join(":") : undefined;
 }
 
-function hasSchema(db: DatabaseSync): boolean {
+export function hasImportSchema(db: DatabaseSync): boolean {
   const id = db.prepare("PRAGMA application_id").get()?.application_id;
   const version = db.prepare("PRAGMA user_version").get()?.user_version;
   if (id === applicationId && version === 1) return true;
@@ -75,8 +75,8 @@ function addRevisionTracking(db: DatabaseSync): void {
   }
 }
 
-function transactionRevision(db: DatabaseSync): string {
-  if (!hasSchema(db)) return "empty";
+export function transactionRevision(db: DatabaseSync): string {
+  if (!hasImportSchema(db)) return "empty";
   if (!hasRevision(db)) {
     // Original stores remain readable without a migration until the next successful write.
     const entries = db.prepare("SELECT id, digest FROM packages ORDER BY id").all();
@@ -94,7 +94,7 @@ export function importedCatalogRevision(path: string): string {
 /** Read revisions and fetch definitions on demand from a single SQLite snapshot. */
 export function visitImportedPackages(path: string, visit: (id: string, digest: string, load: () => string) => void): void {
   readImportStore(path, db => {
-    if (!hasSchema(db)) return;
+    if (!hasImportSchema(db)) return;
     const lookup = db.prepare("SELECT CASE WHEN length(CAST(definition AS BLOB)) <= 8388608 THEN definition END AS definition FROM packages WHERE id = ?");
     for (const { id, digest } of db.prepare("SELECT id, digest FROM packages ORDER BY id").iterate()) {
       if (typeof id !== "string" || typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest)) throw new Error("Invalid imported-package record");
@@ -127,7 +127,7 @@ export async function writeImportTransaction<T>(path: string, { expectedRevision
     if (process.platform === "darwin") db.exec("PRAGMA fullfsync = ON");
     await retryRegistryBusy(() => db.exec("BEGIN IMMEDIATE"), signal);
     if (transactionRevision(db) !== expectedRevision) throw new DaemonRequestError(412, "Imported catalog changed before the write transaction");
-    if (!hasSchema(db)) {
+    if (!hasImportSchema(db)) {
       db.exec("CREATE TABLE packages (id TEXT PRIMARY KEY COLLATE NOCASE, digest TEXT NOT NULL, definition TEXT NOT NULL) WITHOUT ROWID");
       db.exec("PRAGMA application_id = " + applicationId + "; PRAGMA user_version = 1");
     }
