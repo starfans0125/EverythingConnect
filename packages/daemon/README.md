@@ -36,6 +36,9 @@ or Studio launcher to tune these limits. `GET /api/health` reports current
 counts in `driverLoad`. A full queue returns `queue_full` before dispatch.
 Queue time counts toward the invocation timeout. Waiting calls keep an
 `accepted` receipt and check the current capability definition at admission.
+The daemon refreshes the on-disk catalog before queued calls and live writes.
+A rejected admission ends the pipeline with `admission_rejected`, including
+steps configured with a fallback or automatic retry.
 
 Destructive calls default to `prompt`. A connected caller waits for a decision,
 cancellation, or timeout. Studio can read the queue at `GET /api/audit` and

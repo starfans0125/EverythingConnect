@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
-import { abortKind, deadline, DriverSessionManager, interruptWith, type DriverErrorKind, type DriverExecutionContext, type DriverExecutionResult, type DriverJobReference, type DriverOutcome } from "./core.js";
+import { abortKind, deadline, DriverSessionManager, interruptWith, untilAborted, type DriverErrorKind, type DriverExecutionContext, type DriverExecutionResult, type DriverJobReference, type DriverOutcome } from "./core.js";
 import { ExecDriver, OsAutomationDriver, ScriptHookDriver, L4HookDriver, L4PluginRegistry } from "./local.js";
 import { CdpDriver, HttpWsDriver } from "./network.js";
 import { AcpClientDriver, McpClientDriver } from "./protocol-clients.js";
@@ -62,7 +62,7 @@ class PackageConcurrencyLimiter {
     return { active, queued, maxConcurrentPerPackage: this.maxPerPackage, maxQueuedPerPackage: this.maxQueued };
   }
 
-  async run(packageId: string, signal: AbortSignal | undefined, task: () => Promise<DriverOutcome>): Promise<DriverOutcome> {
+  async run(packageId: string, signal: AbortSignal | undefined, task: (queued: boolean) => Promise<DriverOutcome>): Promise<DriverOutcome> {
     signal?.throwIfAborted();
     const current = this.active.get(packageId) ?? 0;
     if (current >= this.maxPerPackage) {
@@ -91,7 +91,7 @@ class PackageConcurrencyLimiter {
 
     try {
       signal?.throwIfAborted();
-      return await task();
+      return await task(current >= this.maxPerPackage);
     } finally {
       const q = this.queues.get(packageId);
       const next = q?.values().next().value;
@@ -308,9 +308,19 @@ export class DriverDispatcher {
         context = { ...context, sessionPool: this.sessionPool };
       }
 
-      const runLeaf = async (): Promise<DriverOutcome> => {
+      const runLeaf = async (queued = false): Promise<DriverOutcome> => {
         context.signal?.throwIfAborted();
-        context.beforeDriverStart?.({ packageId: pkg.id, capabilityId: cap.id, safetyLevel: cap.safetyLevel });
+        if (context.beforeDriverStart) {
+          const signal = context.signal ?? deadline(context);
+          try {
+            const authorized = context.beforeDriverStart({ packageId: pkg.id, capabilityId: cap.id, safetyLevel: cap.safetyLevel, queued, signal });
+            if (authorized) await untilAborted(authorized, signal);
+          } catch (error) {
+            if (signal.aborted) throw error;
+            return { ok: false, output: null, errorKind: "admission_rejected", error: errorMessage(error) };
+          }
+          signal.throwIfAborted();
+        }
         switch (binding.type) {
           case "exec": return this.exec.execute(binding, input, context, cap.inputSchema);
           case "http": return this.net.execute(binding, input, context, cap.inputSchema,
@@ -406,6 +416,7 @@ export class DriverDispatcher {
           return { kind: "failed", errorKind: "job_unknown", error: result.error ?? "Unknown job outcome",
             jobHandle: result.jobHandle, output: result.output };
         }
+        if (result.errorKind === "admission_rejected") return { kind: "failed", errorKind: result.errorKind, error: result.error ?? "Driver admission rejected" };
         if (result.ok || attempt === maxAttempts || context.signal?.aborted) break;
         if (backoffMs > 0) await delay(backoffMs, undefined, { signal: context.signal });
       }
@@ -509,11 +520,12 @@ export class DriverDispatcher {
       };
       const outcomes = wave.length === 1 ? [await run(wave[0])] : await Promise.all(wave.map(run));
       let cause: FailedStep | undefined;
-      let unconfirmed: FailedStep | undefined;
+      let blocking: { id: string; failure: FailedStep } | undefined;
       for (const { id, result } of outcomes) {
         if (result.kind === "failed") {
           if (id === failedStep) cause = result;
-          if (result.errorKind === "job_unknown") unconfirmed ??= result;
+          if (result.errorKind === "job_unknown" && blocking?.failure.errorKind !== "job_unknown") blocking = { id, failure: result };
+          if (result.errorKind === "admission_rejected") blocking ??= { id, failure: result };
         } else if (result.kind === "skipped") {
           skippedSteps.push(id);
           if (result.recovered) recoveredSteps.push(result.recovered);
@@ -525,10 +537,11 @@ export class DriverDispatcher {
         }
       }
       if (cause) {
-        return { ok: false, errorKind: unconfirmed ? "job_unknown" : cause.errorKind,
+        return { ok: false, errorKind: blocking?.failure.errorKind ?? cause.errorKind,
           error: "Pipeline failed at step '" + failedStep + "': " + cause.error,
-          ...(unconfirmed?.jobHandle !== undefined && { jobHandle: unconfirmed.jobHandle }),
+          ...(blocking?.failure.jobHandle !== undefined && { jobHandle: blocking.failure.jobHandle }),
           output: { completedSteps, failedStep, ...(cause.output !== undefined && { failedOutput: cause.output }),
+            ...(blocking && blocking.id !== failedStep && { blockingStep: blocking.id, blockingError: blocking.failure.error }),
             ...(skippedSteps.length && { skippedSteps }), ...(recoveredSteps.length && { recoveredSteps }) },
           evidenceUsed: [...evidence.values()] };
       }

@@ -19,8 +19,8 @@ export interface DriverExecutionContext {
   resolvePackage?: (packageId: string) => ConnectPackage | undefined;
   bypassCache?: boolean;
   onJobAccepted?: (job: DriverJobReference) => void;
-  /** Synchronous final check after queue admission and before entering a leaf driver. */
-  beforeDriverStart?: (entry: { packageId: string; capabilityId: string; safetyLevel: SafetyLevel }) => void;
+  /** Final check after queue admission and before entering a leaf driver. */
+  beforeDriverStart?: (entry: { packageId: string; capabilityId: string; safetyLevel: SafetyLevel; queued: boolean; signal: AbortSignal }) => void | Promise<void>;
 }
 
 export type DriverErrorKind =
@@ -32,6 +32,7 @@ export type DriverErrorKind =
   | "exit_nonzero"
   | "output_limit"
   | "queue_full"
+  | "admission_rejected"
   | "malformed_output"
   | "http_error"
   | "job_failed"

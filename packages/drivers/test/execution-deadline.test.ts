@@ -99,3 +99,42 @@ it("drains active and queued drivers on close and never admits a late write", as
     expect(writes).toBe(0);
   } finally { await driver.close(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
 });
+
+it("does not retry or substitute a pipeline fallback after its final admission check rejects the call", async () => {
+  const driver = new DriverDispatcher();
+  const cap = reader("http://127.0.0.1").capabilities[0];
+  const leaf = { ...cap, id: "leaf", binding: { type: "exec", binary: process.execPath, argsTemplate: ["--version"] } };
+  const pkg = validateConnectPackage({ ...reader("http://127.0.0.1"), capabilities: [leaf,
+    { ...cap, id: "inner", binding: { type: "pipeline", steps: [{ id: "stale", capabilityId: "leaf",
+      retry: { maxAttempts: 3, backoffMs: 0 }, onError: "fallback", fallbackValue: "unused" }] } },
+    { ...cap, id: "outer", binding: { type: "pipeline", steps: [{ id: "nested", capabilityId: "inner", onError: "skip" }] } },
+  ] });
+  let checks = 0;
+  try {
+    const result = await driver.executeCapability(pkg, "outer", {}, { beforeDriverStart() { checks++; throw new Error("revision changed"); } });
+    expect(result).toMatchObject({ ok: false, errorKind: "admission_rejected", error: expect.stringContaining("revision changed") });
+    expect(checks).toBe(1);
+  } finally { await driver.close(); }
+});
+
+it("does not enter a driver when an asynchronous admission check finishes after timeout", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let writes = 0;
+  const server = createServer((_req, res) => { writes++; res.end("saved"); });
+  const driver = new DriverDispatcher();
+  try {
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing fixture address");
+    const pkg = reader("http://127.0.0.1:" + address.port);
+    expect(await driver.executeCapability(pkg, "write", {}, { timeoutMs: 50, beforeDriverStart: () => gate }))
+      .toMatchObject({ ok: false, errorKind: "timeout" });
+    release();
+    await driver.close();
+    expect(writes).toBe(0);
+  } finally {
+    release(); await driver.close(); server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});

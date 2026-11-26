@@ -333,9 +333,11 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
       const current = currentPackage();
       if (!current) throw new Error("Capability changed while the call was pending; retry against the current package");
       return dispatcher.executeCapability(current, capability.id, args, { ...context, resolvePackage, dryRun: request.dryRun,
-        beforeDriverStart(entry) {
+        async beforeDriverStart(entry) {
+          if (entry.queued || (!request.dryRun && entry.safetyLevel !== "read-only")) await registry.refresh();
+          await context.beforeDriverStart?.(entry);
+          entry.signal.throwIfAborted();
           if (!currentPackage()) throw new Error("Capability changed while the call was pending; refresh its definition");
-          context.beforeDriverStart?.(entry);
           if (!dispatched && receipt) receiptStore?.markDispatched(receipt.id);
           dispatched = true;
           if (request.idempotencyKey && !request.dryRun && entry.safetyLevel !== "read-only") dispatchedKeyedWrite = true;

@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { DaemonClient, EverythingConnectDaemon } from "../dist/index.js";
+import { DaemonClient, EverythingConnectDaemon, PackageRegistry } from "../dist/index.js";
 
 it("bounds the daemon queue, keeps waiting receipts accepted, and revalidates updates before dispatch", async () => {
   const stateDir = await mkdtemp(join(tmpdir(), "ec-admission-"));
@@ -41,10 +41,11 @@ it("bounds the daemon queue, keeps waiting receipts accepted, and revalidates up
     expect(excess).toMatchObject({ ok: false, errorKind: "queue_full" });
     expect(await client.getReceipt(excess.receiptId!)).toMatchObject({ state: "failed", errorKind: "queue_full" });
     expect(writes).toEqual([]);
-    await client.updatePackage(pkg.id, { ...pkg, capabilities: [pkg.capabilities[0], cap("write", "/new")] });
+    // An independent registry writer can publish just before a slot opens.
+    await new PackageRegistry({ stateDir }).update(pkg.id, { ...pkg, capabilities: [pkg.capabilities[0], cap("write", "/new")] });
     response.end("done");
     const stale = await queued;
-    expect(stale).toMatchObject({ ok: false, error: expect.stringMatching(/changed/i) });
+    expect(stale).toMatchObject({ ok: false, errorKind: "admission_rejected", error: expect.stringMatching(/changed/i) });
     expect(await client.getReceipt(stale.receiptId!)).toMatchObject({ state: "failed" });
     expect(writes).toEqual([]);
     await first;
