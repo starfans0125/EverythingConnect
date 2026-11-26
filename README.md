@@ -65,6 +65,7 @@ pnpm ec export macos-version --out ./exports/macos-version --target all
 | 安装 ConnectHub 模板 | `pnpm ec hub install git-essentials --cwd ./repo`、`pnpm ec hub install sqlite-explorer --db-path ./app.sqlite` 或 `pnpm ec hub install obsidian-vault --vault-dir ./vault`；可加 `--id`、`--name` 和 `--json` |
 | 预览本机 CDP 流量 | `pnpm --silent ec cdp-capture --port 9222 --duration 5000 --max-requests 100 --json` |
 | 注册与管理连接包 | `pnpm ec register <ir.json-or-yaml>`（更新同 ID 连接包时用 `--replace`）、`pnpm ec list`、`pnpm ec toggle <id> --mcp on --acp on --openapi on` |
+| 按所见版本修改或移除 | 用 `ec inspect <id> --revision` 读取版本摘要，再将 `--if-revision <摘要>` 传给 `register`、`toggle` 或 `unregister <id>`。版本已变化或包已移除时，操作会报告冲突。 |
 | 检查证据漂移 | `pnpm ec doctor [id] [--json]`；报告为 `broken` 时退出码为 1 |
 | 验证能力契约 | `pnpm ec verify [id] [--live-read-only] [--json]`；省略 ID 则验证全部，只有 `failed` 退出码为 1 |
 | 装配宿主项目 | `pnpm ec link --dir <project> [--targets mcp-json cursor zed skills] [--pkg <ids...>] [--json]`；默认仅预览全部四个目标，加 `--apply` 才写入 |
@@ -150,6 +151,7 @@ Control MCP 的 `ec_recover_toolkit` 和本地守护进程的 `POST /api/toolkit
 - 在 **我的连接 → 恢复工具包** 可以原地继续发布、恢复到其他目录或按原字节归档。恢复入口在注册表为空时也可使用。导出或恢复进行中可取消操作，结果会显示目标目录、文件清单及任何待处理的暂存文件。
 - 在 **在线试调与审批 → 任务回执** 可以按状态筛选或按 ID 查询。详情显示幂等键、执行结果和异步任务编号，已受理或已派发的回执会自动刷新。在调试表单的 **幂等调用** 中可输入原键，直接查询或重试同一次调用。
 - 在连接包卡片打开 **精修 IR**，切换 JSON / YAML、编辑能力或添加流水线，再点 **校验并热更新**。更新保留包 ID、刷新在线 MCP 和 OpenAPI 接口，并撤销受变更影响的待审批调用。
+- Control MCP 的 `ec_get_package` 可传 `includeRevision: true` 取得连接包和版本摘要。`ec_register_package`、`ec_toggle_protocols`、`ec_remove_package` 接受 `expectedRevision`，在同一个注册表写入锁内核对版本。版本冲突时请重新读取并核对修改。
 - 多个窗口同时编辑时，Studio 会核对草稿的基础版本。遇到冲突，点 **保留草稿并载入最新版本**，可在同一窗口查看原稿、合并修改再保存。若连接包已被移除，编辑器仍可复制草稿。
 - **联邦流水线**的每一步可以调用当前包或另一已注册包中的能力。Studio 按目标能力计算最低安全等级；IR 中通过步骤的 `packageId` 指定外部包，省略时使用当前包。注册表拒绝缺失依赖、跨包循环及安全等级不足的变更，也不允许删除仍被引用的包。下游能力变更会撤销受影响的高危审批；独立导出会把传递依赖一并写入 `bundled-packages.json`。
 - 用 **全部体检** 或 **证据体检** 检查漂移并展开每项能力的诊断。用 **项目宿主配置** 选择目录和目标，预览生成内容后再写入；计划有变动时须重新预览。

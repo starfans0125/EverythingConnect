@@ -23,6 +23,7 @@ it("does not fall back to an unconditional mutation on a daemon without the guar
     if (!address || typeof address === "string") throw new Error("Missing fixture port");
     await writeFile(join(stateDir, "daemon.json"), JSON.stringify({ pid: process.pid, port: address.port, token: randomBytes(32).toString("hex") }), { mode: 0o600 });
     const options = { expectedRevision: "a".repeat(64) };
+    await expect(client.updatePackage("shared", {}, options)).rejects.toMatchObject({ status: 404 });
     await expect(client.setProtocolExposure("shared", { mcp: true }, options)).rejects.toMatchObject({ status: 404 });
     await expect(client.remove("shared", options)).rejects.toMatchObject({ status: 404 });
     expect(unguarded).toBe(0);

@@ -258,7 +258,7 @@ export class DaemonClient {
   }
 
   updatePackage(id: string, pkg: unknown, options: UpdateOptions = {}): Promise<ConnectPackage> {
-    return this.apply(idPath("packages", id) + revisionQuery(options), { method: "PUT", body: pkg }, () => this.registry.update(id, pkg, options));
+    return this.apply(conditionalMutation(idPath("packages", id), options), { method: "PUT", body: pkg }, () => this.registry.update(id, pkg, options));
   }
 
   doctor(): Promise<DoctorReport> {

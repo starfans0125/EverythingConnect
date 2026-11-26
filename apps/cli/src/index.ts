@@ -5,7 +5,7 @@ import { delimiter, isAbsolute, resolve } from "node:path";
 import { Argument, Command, InvalidArgumentError, Option } from "commander";
 import { generateToolkitClientConfig, recoverStandaloneToolkit, verifyStandaloneToolkit, type ToolkitClientProtocol } from "@everything-connect/codegen";
 import {
-  conversionProfiles, DaemonClient, EverythingConnectControlMcpServer, EverythingConnectDaemon, fingerprintCapability, isPackageId,
+  conversionProfiles, DaemonClient, EverythingConnectControlMcpServer, EverythingConnectDaemon, fingerprintCapability, isPackageId, packageRevision,
   hostLinkTargets, type ControlToolMode, type DestructivePolicy, type ExportRequest, type HostLinksRequest, type IngestRequest,
   taskReceiptStates, type NativeControlRequest, type ProtocolExposure, type ReceiptKey, type TaskReceipt, type TaskReceiptState,
 } from "@everything-connect/daemon";
@@ -423,8 +423,11 @@ program.command("deconstruct-mcp").description("Serve the deconstructor as a std
 
 program.command("register <irFile>").description("Register a JSON or YAML ConnectIR package")
   .option("--replace", "Replace an already registered package")
-  .action((file: string, options: { replace?: boolean }) => useClient(async client => {
-    const pkg = await client.register(parseConnectPackage(await readFile(file, "utf8")), { replace: options.replace === true });
+  .option("--if-revision <digest>", "Replace only the revision returned by inspect --revision")
+  .action((file: string, options: { replace?: boolean; ifRevision?: string }) => useClient(async client => {
+    const input = parseConnectPackage(await readFile(file, "utf8"));
+    const pkg = options.ifRevision !== undefined ? await client.updatePackage(input.id, input, { expectedRevision: options.ifRevision })
+      : await client.register(input, { replace: options.replace === true });
     output("Registered " + pkg.id + " (" + pkg.capabilities.length + " capabilities)");
   }));
 
@@ -504,15 +507,17 @@ program.command("list").description("List registered packages").option("--json",
   }));
 
 program.command("inspect <pkgId>").description("Inspect a package, capability bindings and their evidence")
+  .addOption(new Option("--revision", "Print the current SHA-256 package revision").conflicts(["skill", "tools", "openapi", "json"]))
   .addOption(new Option("--skill", "Print SKILL.md").conflicts(["tools", "openapi", "json"]))
   .addOption(new Option("--tools", "Print TOOLS.md protocol invocation manual").conflicts(["skill", "openapi", "json"]))
   .addOption(new Option("--openapi", "Print the OpenAPI document").conflicts(["skill", "tools", "json"]))
   .option("--json", "Print JSON")
-  .action((id: string, options: { skill?: boolean; tools?: boolean; openapi?: boolean; json?: boolean }) => useClient(async client => {
+  .action((id: string, options: { skill?: boolean; tools?: boolean; openapi?: boolean; json?: boolean; revision?: boolean }) => useClient(async client => {
     if (options.skill) { output(await client.skill(id)); return; }
     if (options.tools) { output(await client.toolsManual(id)); return; }
     if (options.openapi) { json(await client.openApi(id)); return; }
     const pkg = await getPackage(client, id);
+    if (options.revision) { output(packageRevision(pkg)); return; }
     if (options.json) { json(pkg); return; }
     output(pkg.name + " (" + pkg.id + ") v" + pkg.version + "  " + formatProtocols(pkg));
     if (pkg.description) output(pkg.description);
@@ -530,11 +535,21 @@ const switchOption = (protocol: string) => new Option("--" + protocol + " <on|of
   .choices(["on", "off"]);
 program.command("toggle <pkgId>").description("Set protocol exposure on a registered package")
   .addOption(switchOption("cli")).addOption(switchOption("mcp")).addOption(switchOption("acp")).addOption(switchOption("openapi"))
-  .action((id: string, options: Partial<Record<keyof ProtocolExposure, "on" | "off">>) => useClient(async client => {
+  .option("--if-revision <digest>", "Change only the revision returned by inspect --revision")
+  .action((id: string, options: Partial<Record<keyof ProtocolExposure, "on" | "off">> & { ifRevision?: string }) => useClient(async client => {
     const exposure: ProtocolExposure = {};
     for (const key of ["cli", "mcp", "acp", "openapi"] as const) if (options[key]) exposure[key] = options[key] === "on";
-    const pkg = await client.setProtocolExposure(id, exposure);
+    const pkg = await client.setProtocolExposure(id, exposure, { expectedRevision: options.ifRevision });
     output(pkg.id + "  " + formatProtocols(pkg));
+  }));
+
+program.command("unregister <pkgId>").description("Remove a package from the local registry")
+  .option("--if-revision <digest>", "Remove only the revision returned by inspect --revision")
+  .option("--json", "Print the removal result as JSON")
+  .action((id: string, options: { ifRevision?: string; json?: boolean }) => useClient(async client => {
+    const removed = await client.remove(id, { expectedRevision: options.ifRevision });
+    if (options.json) json({ packageId: id, removed });
+    else output((removed ? "Removed " : "Already absent: ") + id);
   }));
 
 class CapabilityCommand extends Command {

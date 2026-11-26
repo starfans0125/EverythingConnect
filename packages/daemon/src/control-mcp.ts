@@ -32,7 +32,7 @@ import { generateClientConfigs, type ClientConfigOptions } from "./client-config
 import { convertSchema, convertSoftware } from "./convert.js";
 import { readReceiptHistory, ReceiptStore, taskReceiptStates, type ReceiptKey } from "./receipt-store.js";
 import { waitForTerminalReceipt } from "./receipt-wait.js";
-import { PackageRegistry, type StateOptions } from "./registry.js";
+import { PackageRegistry, packageRevision, type StateOptions } from "./registry.js";
 import {
   callCapability, doctorPackage, doctorPackages, exportPackage, exposureSchema, findCapabilityOrThrow,
   fingerprintCapability, getRunningApps, hubInstallSchema, installHubTemplate, parseRequest, requirePackage,
@@ -113,15 +113,21 @@ const dumpAxInput = z.strictObject({
 });
 
 const packageIdInput = z.strictObject({ packageId: z.string().min(1).max(128) });
+const expectedRevision = z.string().regex(/^[a-f0-9]{64}$/).optional();
+const guardedPackageInput = packageIdInput.extend({ expectedRevision });
+const getPackageInput = packageIdInput.extend({ includeRevision: z.boolean().optional() });
+const revisionProperty = { type: "string", pattern: "^[a-f0-9]{64}$", description: "Apply only to this exact package revision, returned by ec_get_package with includeRevision." };
 const optionalPackageIdInput = z.strictObject({ packageId: z.string().min(1).max(128).optional() });
 const listPackagesInput = z.strictObject({ refresh: z.boolean().optional() });
 
 const registerPackageInput = z.strictObject({
   ir: z.union([z.string().min(1), z.record(z.string(), z.unknown())]),
   replace: z.boolean().optional(),
+  expectedRevision,
 });
 
 const toggleProtocolsInput = z.strictObject({
+  expectedRevision,
   packageId: z.string().min(1).max(128),
   cli: z.boolean().optional(),
   mcp: z.boolean().optional(),
@@ -386,7 +392,7 @@ const controlTools: Tool[] = [
     description: "Return the complete ConnectIR package including all capability input schemas, bindings, and discovery evidence.",
     inputSchema: {
       type: "object",
-      properties: { packageId: { type: "string" } },
+      properties: { packageId: { type: "string" }, includeRevision: { type: "boolean", description: "Return an object containing package and revision." } },
       required: ["packageId"],
       additionalProperties: false,
     },
@@ -399,6 +405,7 @@ const controlTools: Tool[] = [
     inputSchema: {
       type: "object",
       properties: {
+        expectedRevision: revisionProperty,
         ir: { description: "ConnectIR JSON/YAML string or object." },
         replace: { type: "boolean", description: "Replace an existing package with the same ID (default true)." },
       },
@@ -414,6 +421,7 @@ const controlTools: Tool[] = [
     inputSchema: {
       type: "object",
       properties: {
+        expectedRevision: revisionProperty,
         packageId: { type: "string" },
         cli: { type: "boolean" },
         mcp: { type: "boolean" },
@@ -431,7 +439,7 @@ const controlTools: Tool[] = [
     description: "Delete a package from the EverythingConnect registry.",
     inputSchema: {
       type: "object",
-      properties: { packageId: { type: "string" } },
+      properties: { packageId: { type: "string" }, expectedRevision: revisionProperty },
       required: ["packageId"],
       additionalProperties: false,
     },
@@ -1122,28 +1130,30 @@ export class EverythingConnectControlMcpServer {
         })));
       }
       case "ec_get_package": {
-        const { packageId } = parseRequest(packageIdInput, args);
-        return jsonResult(requirePackage(this.registry, packageId));
+        const { packageId, includeRevision } = parseRequest(getPackageInput, args);
+        const pkg = requirePackage(this.registry, packageId);
+        return jsonResult(includeRevision ? { package: pkg, revision: packageRevision(pkg) } : pkg);
       }
       case "ec_register_package": {
         this.assertWritable("ec_register_package");
-        const { ir, replace = true } = parseRequest(registerPackageInput, args);
+        const { ir, replace = true, expectedRevision } = parseRequest(registerPackageInput, args);
+        if (expectedRevision && !replace) throw new Error("A revision-checked update requires replacement");
         const parsed = typeof ir === "string" ? parseConnectPackage(ir) : validateConnectPackage(ir);
-        const saved = await this.registry.register(parsed, { replace });
-        return jsonResult({ id: saved.id, name: saved.name, irVersion: saved.irVersion, capabilityCount: saved.capabilities.length, exposedProtocols: saved.exposedProtocols });
+        const saved = expectedRevision ? await this.registry.update(parsed.id, parsed, { expectedRevision }) : await this.registry.register(parsed, { replace });
+        return jsonResult({ id: saved.id, name: saved.name, revision: packageRevision(saved), irVersion: saved.irVersion, capabilityCount: saved.capabilities.length, exposedProtocols: saved.exposedProtocols });
       }
       case "ec_toggle_protocols": {
         this.assertWritable("ec_toggle_protocols");
-        const { packageId, ...patch } = parseRequest(toggleProtocolsInput, args);
+        const { packageId, expectedRevision, ...patch } = parseRequest(toggleProtocolsInput, args);
         const exposure = parseRequest(exposureSchema, patch);
-        const updated = await this.registry.setProtocolExposure(packageId, exposure);
+        const updated = await this.registry.setProtocolExposure(packageId, exposure, { expectedRevision });
         if (!updated) throw new Error("Unknown package: " + packageId);
-        return jsonResult({ id: updated.id, exposedProtocols: updated.exposedProtocols });
+        return jsonResult({ id: updated.id, revision: packageRevision(updated), exposedProtocols: updated.exposedProtocols });
       }
       case "ec_remove_package": {
         this.assertWritable("ec_remove_package");
-        const { packageId } = parseRequest(packageIdInput, args);
-        const removed = await this.registry.remove(packageId);
+        const { packageId, expectedRevision } = parseRequest(guardedPackageInput, args);
+        const removed = await this.registry.remove(packageId, { expectedRevision });
         if (!removed) throw new Error("Unknown package: " + packageId);
         return jsonResult({ removed: true, packageId });
       }
