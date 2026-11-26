@@ -208,6 +208,7 @@ it("checks a pre-existing gap before migrating an older receipt store and keeps 
   const db = new DatabaseSync(join(r.packagesDir, ".ec-imports.sqlite"));
   try {
     db.exec(`DROP TRIGGER toolkit_observe_install; DROP TRIGGER toolkit_forget_closed_edits;
+      DROP TRIGGER toolkit_capture_insert_destination; DROP TRIGGER toolkit_capture_update_destination;
       DROP TRIGGER toolkit_observe_member_insert; DROP TRIGGER toolkit_observe_member_update; DROP TRIGGER toolkit_observe_member_delete;
       DROP TABLE toolkit_member_edits;`);
     const row = db.prepare("SELECT digest,added,origin_id FROM toolkit_members WHERE installation_id=?").get(peer)!;

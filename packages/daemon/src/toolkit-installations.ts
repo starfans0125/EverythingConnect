@@ -229,7 +229,11 @@ export async function recordInstallation(db: DatabaseSync, source: InstallationS
   ensureInstallations(db);
   await observeMembershipEdits(db, peer => verifyRecordedMembership(db, peer), signal);
   const active = activeInstallation(db, source, definitions);
-  if (active && !writes.length) return active;
+  if (active && !writes.length) {
+    // A conflicting INSERT OR IGNORE can leave a before-image identical to the verified row.
+    db.prepare("DELETE FROM toolkit_member_edits WHERE installation_id=? AND package_id<>''").run(active);
+    return active;
+  }
   if (staleCatalog) throw new DaemonRequestError(412, "Package catalog changed since preview");
   if (active) db.prepare("UPDATE toolkit_installations SET status='superseded' WHERE id=?").run(active);
   const id = randomUUID();

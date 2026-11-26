@@ -4,7 +4,7 @@ import type { InstallationVerification } from "@everything-connect/daemon";
 import { api, ApiError, message } from "./api.js";
 import { useToolkitOperation } from "./useToolkitOperation.js";
 
-const actionLabels = { restore: "恢复缺失项", correct: "更正成员记录", remove: "移除多余项" } as const;
+const actionLabels = { restore: "恢复缺失项", correct: "更正成员记录", remove: "移除多余项", clear: "清除失效的差异标记" } as const;
 const pageSize = 30;
 
 export function AffectedReceiptButton({ id, open }: { id?: string; open: (id: string) => void }) {

@@ -132,6 +132,58 @@ it("keeps the original JSON plan revision and binary package ID order while merg
   expect(tuples("toolkit_members").map(tuple => tuple[0])).toEqual(["alpha", "beta", "gamma"]);
 });
 
+it.for([false, true])("preserves the first actual row across ignored, replacing and upserting statements (recursive triggers %s)", async (recursive, ctx) => {
+  const { registry, db, id } = await fixture(ctx);
+  db.exec("PRAGMA recursive_triggers=" + (recursive ? "ON" : "OFF"));
+  const get = () => db.prepare("SELECT digest,added,origin_id FROM toolkit_members WHERE installation_id=? AND package_id='alpha'").get(id)!;
+  const original = get();
+  const replace = db.prepare("INSERT OR REPLACE INTO toolkit_members VALUES (?,'alpha',?,?,?)");
+  replace.run(id, original.digest, original.added, original.origin_id);
+  expect((await registry.verifyToolkitInstallation(id)).status).toBe("verified");
+  db.prepare("INSERT OR IGNORE INTO toolkit_members VALUES (?,'alpha',?,0,NULL)").run(id, "f".repeat(64));
+  expect(get()).toEqual(original);
+  expect((await registry.verifyToolkitInstallation(id)).status).toBe("verified");
+  expect((await registry.uninstallToolkit(id)).removed).toContain("alpha");
+  replace.run(id, "a".repeat(64), 0, null);
+  replace.run(id, "b".repeat(64), 1, id);
+  db.prepare("INSERT INTO toolkit_members VALUES (?,'alpha',?,1,?) ON CONFLICT(installation_id,package_id) DO UPDATE SET digest=excluded.digest")
+    .run(id, "c".repeat(64), id);
+  const plan = await registry.verifyToolkitInstallation(id);
+  expect(plan).toMatchObject({ status: "repairable", changes: [{ packageId: "alpha", action: "correct" }] });
+  expect((await registry.verifyToolkitInstallation(id, { repair: true, expectedPlanRevision: plan.planRevision })).repaired).toBe(true);
+  expect(get()).toEqual(original);
+});
+
+it("reconstructs both original rows after an UPDATE OR REPLACE key collision", async ctx => {
+  const { registry, db, id } = await fixture(ctx);
+  const read = () => db.prepare("SELECT * FROM toolkit_members WHERE installation_id=? ORDER BY package_id COLLATE BINARY").all(id);
+  const before = read();
+  db.exec("PRAGMA recursive_triggers=OFF");
+  db.prepare("UPDATE OR REPLACE toolkit_members SET package_id='beta' WHERE installation_id=? AND package_id='alpha'").run(id);
+  expect(read().length).toBe(before.length - 1);
+  const plan = await registry.verifyToolkitInstallation(id);
+  expect(plan.changes).toEqual([{ packageId: "alpha", action: "restore" }, { packageId: "beta", action: "correct" }]);
+  await registry.verifyToolkitInstallation(id, { repair: true, expectedPlanRevision: plan.planRevision });
+  expect(read()).toEqual(before);
+});
+
+it("clears an obsolete replacement marker only when the sealed membership independently matches", async ctx => {
+  const { registry, db, id } = await fixture(ctx);
+  const rows = () => db.prepare("SELECT * FROM toolkit_members WHERE installation_id=? ORDER BY package_id").all(id);
+  const original = rows(), digest = db.prepare("SELECT ownership_digest FROM toolkit_installations WHERE id=?").get(id)!.ownership_digest;
+  db.prepare("INSERT INTO toolkit_member_edits VALUES (?,'alpha',NULL,NULL,NULL)").run(id);
+  const sealed = await registry.verifyToolkitInstallation(id);
+  expect(sealed).toMatchObject({ status: "repairable", changes: [{ action: "clear", packageId: "alpha" }] });
+  db.prepare("UPDATE toolkit_installations SET ownership_digest=NULL WHERE id=?").run(id);
+  const legacy = await registry.verifyToolkitInstallation(id);
+  expect(legacy.status).toBe("unrecoverable");
+  await expect(registry.verifyToolkitInstallation(id, { repair: true, expectedPlanRevision: legacy.planRevision })).rejects.toMatchObject({ status: 409 });
+  db.prepare("UPDATE toolkit_installations SET ownership_digest=? WHERE id=?").run(digest, id);
+  expect(await registry.verifyToolkitInstallation(id, { repair: true, expectedPlanRevision: sealed.planRevision })).toMatchObject({ repaired: true, changes: sealed.changes });
+  expect(rows()).toEqual(original);
+  expect(db.prepare("SELECT count(*) AS n FROM toolkit_member_edits WHERE installation_id=?").get(id)?.n).toBe(0);
+});
+
 it("honors cancellation inside a receipt scan without materializing the entire group", async ctx => {
   const { registry, stateDir } = await fixture(ctx);
   const group = Array.from({ length: 600 }, (_, i) => pkg("entry-" + i));
