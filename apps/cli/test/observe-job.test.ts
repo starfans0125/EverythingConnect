@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -43,6 +44,8 @@ it("uses sensitive observation context from stdin and reads the same result afte
   expect(receipt.jobMonitors).toMatchObject([{method:"GET",address:"response-header"}]); expect(JSON.stringify(receipt)).not.toMatch(/private-test|fixture-secret/);
   const args = ["observe-job",id,receipt.jobMonitors[0].id], statusUrl = origin+"/watch?code=private-test";
   expect(JSON.parse((await run(...args,"--recorded-only","--json")).stdout)).toMatchObject({source:"recorded",state:"pending"});
+  expect(JSON.parse((await run("observe-job", id, "--until-accepted", "--wait", "1000", "--json")).stdout))
+    .toMatchObject({ source: "recorded", state: "pending", monitorId: receipt.jobMonitors[0].id });
   await expect(run(...args, "--recorded-only", "--wait", "40")).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining("Wait expired") });
   await daemon.start(); done = true;
   await expect(fromInput(args,{statusUrl,args:{token:"wrong"}})).rejects.toThrow(/does not match/);
@@ -75,4 +78,10 @@ it("returns a structured registration timeout for a known active receipt", async
     { env: { ...process.env, ECONNECT_HOME: stateDir }, timeout: 4000 }).catch(error => error);
   expect(failure.code).toBe(1);
   expect(JSON.parse(failure.stdout)).toMatchObject({ ok: false, status: 408, receiptId: receipt.id, receiptState: "accepted" });
+  store.markDispatched(receipt.id);
+  const id = store.recordJobMonitor(receipt, "a".repeat(64), { packageId: "reports", capabilityId: "start", steps: [], handle: 0,
+    capabilityRevision: "b".repeat(64), proof: { version: 1, nonce: randomUUID(), requestDigest: "c".repeat(64), method: "POST", address: "template", authorization: false, notBefore: 0 } });
+  store.saveJobObservation(receipt.id, id, { state: "failed", observedAt: new Date().toISOString(), error: "remote job failed" });
+  const accepted = await promisify(execFile)(process.execPath, [cli, "observe-job", receipt.id, "--until-accepted", "--json"], { env: { ...process.env, ECONNECT_HOME: stateDir } });
+  expect(JSON.parse(accepted.stdout)).toMatchObject({ monitorId: id, state: "failed", handle: 0 });
 });

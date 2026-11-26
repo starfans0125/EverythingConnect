@@ -305,6 +305,7 @@ const controlTools: Tool[] = [
     title: "Observe a previously accepted job",
     description: "Read job evidence or check the same verified GET monitor for one receipt. Combine recordedOnly and waitMs to wait for a locally recorded outcome. Set includeOutput to request its result, and save to retain a live observation.",
     inputSchema: { type: "object", properties: { receiptId: { type: "string" }, monitorId: { type: "string" }, recordedOnly: { type: "boolean" },
+      until: { type: "string", enum: ["accepted", "outcome"], description: "Use accepted to return the verified monitor ID as soon as it is recorded, without a service request." },
       refresh: { type: "boolean" }, save: { type: "boolean" }, includeOutput: { type: "boolean" }, waitMs: { type: "integer", minimum: 1, maximum: 2147483647 },
       context: { type: "object", properties: { args: { type: "object" }, statusUrl: { type: "string" } }, additionalProperties: false } },
       required: ["receiptId"], additionalProperties: false }, annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },

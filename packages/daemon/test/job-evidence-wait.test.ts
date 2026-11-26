@@ -41,9 +41,12 @@ it("waits for another process to record a POST monitor, independently of cancell
   const stop = new AbortController();
   const cancelled = reader.observeJob(request, stop.signal).catch(error => error);
   const first = reader.observeJob(request), second = reader.observeJob({ ...request, includeOutput: false });
+  const accepted = reader.observeJob({ receiptId: r!.id, until: "accepted", waitMs: 1500 });
   accept(); await polling;
   const monitor = (await reader.getReceipt(r!.id))!.jobMonitors![0];
   expect(monitor.method).toBe("POST");
+  expect(await accepted).toMatchObject({ receiptId: r!.id, monitorId: monitor.id, state: "accepted", source: "recorded" });
+  await expect(reader.observeJob({ receiptId: r!.id, until: "accepted", refresh: true })).rejects.toMatchObject({ status: 400 });
   expect(await reader.observeJob({ ...request, waitMs: 65 })).toMatchObject({ state: "accepted", source: "recorded", waitExpired: true });
   stop.abort(); expect((await cancelled).name).toBe("AbortError");
   await expect(reader.observeJob({ ...request, save: true })).rejects.toMatchObject({ status: 400 });

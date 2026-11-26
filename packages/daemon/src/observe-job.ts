@@ -13,8 +13,9 @@ const contextSchema = z.strictObject({ args: z.record(z.string(), z.json()).opti
 export const parseJobObservationContext = (value: unknown) => parseRequest(contextSchema, value);
 export const observeJobSchema = z.strictObject({ receiptId: z.string().min(1).max(128), monitorId: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   context: contextSchema.optional(), waitMs: z.number().int().min(1).max(2_147_483_647).optional(),
+  until: z.enum(["accepted", "outcome"]).optional(),
   recordedOnly: z.boolean().optional(), refresh: z.boolean().optional(), save: z.boolean().optional(), includeOutput: z.boolean().optional(),
-}).refine(r => !r.recordedOnly || !(r.refresh || r.save || r.context), "A recorded-only read does not take live observation options");
+}).refine(r => !(r.recordedOnly || r.until === "accepted") || !(r.refresh || r.save || r.context), "A recorded-only read does not take live observation options");
 export type ObserveJobRequest = z.input<typeof observeJobSchema>;
 export interface ObservedJob {
   receiptId: string; monitorId: string; packageId: string; capabilityId: string; steps: string[]; handle?: string | number;
@@ -98,7 +99,7 @@ export async function observeRecordedJob(registry: PackageRegistry, dispatcher: 
     return { ...recordedReport(snapshot, include), ...(request.save && { saved: true }) };
   };
   if (!request.refresh && ready(bound)) return fromReceipt(bound);
-  if (request.recordedOnly && !request.waitMs) return fromReceipt(bound);
+  if (request.until === "accepted" || (request.recordedOnly && !request.waitMs)) return fromReceipt(bound);
   if (!request.recordedOnly && monitor.proof.method !== "GET") {
     throw new TaskReceiptError(409, "Live observation requires the accepted job to have a GET monitor", bound.receiptId);
   }

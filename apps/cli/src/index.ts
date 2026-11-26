@@ -1120,6 +1120,7 @@ program.command("audit [auditId]").description("List audit metadata or retrieve 
 
 program.command("observe-job <receiptId> [monitorId]").description("Observe one accepted job through its verified status monitor")
   .option("--recorded-only", "Read local receipt evidence, optionally waiting for another writer to record the job outcome")
+  .option("--until-accepted", "Return the verified job monitor as soon as it is recorded")
   .option("--refresh", "Check the service even if a terminal observation is already recorded")
   .option("--save", "Retain this observation and its eligible result")
   .option("--wait <ms>", "Wait for a terminal remote job state", integer("Wait", 1, 2_147_483_647))
@@ -1127,9 +1128,10 @@ program.command("observe-job <receiptId> [monitorId]").description("Observe one 
   .option("--metadata-only", "Omit the remote output")
   .option("--json", "Print the observation and its source as JSON")
   .action((receiptId: string, monitorId: string | undefined, options: { recordedOnly?: boolean; refresh?: boolean; save?: boolean; wait?: number;
-    contextJson?: string; metadataOnly?: boolean; json?: boolean }) => withInterrupts(signal => useClient(async client => {
+    contextJson?: string; metadataOnly?: boolean; json?: boolean; untilAccepted?: boolean }) => withInterrupts(signal => useClient(async client => {
     const context = options.contextJson === undefined ? undefined : parseJobObservationContext(await readCliJsonObject(options.contextJson, signal));
-    const seen = await client.observeJob({ receiptId, monitorId, context, recordedOnly: options.recordedOnly, refresh: options.refresh, save: options.save,
+    const seen = await client.observeJob({ receiptId, monitorId, context, recordedOnly: options.recordedOnly, until: options.untilAccepted ? "accepted" : undefined,
+      refresh: options.refresh, save: options.save,
       waitMs: options.wait, includeOutput: !options.metadataOnly }, signal).catch(error => {
       if (options.json && error instanceof DaemonRequestError) json({ ok: false, status: error.status, error: error.message,
         ...(error instanceof TaskReceiptError && { receiptId: error.receiptId, receiptState: error.receiptState }) });
@@ -1148,7 +1150,7 @@ program.command("observe-job <receiptId> [monitorId]").description("Observe one 
       if (Object.hasOwn(seen, "output")) json(seen.output);
       else if (seen.outputAvailable === false) output("  The result body was not retained");
     }
-    if (seen.state === "failed" || seen.state === "unavailable" || seen.waitExpired || seen.pollLimitReached || seen.saveError) process.exitCode = 1;
+    if ((!options.untilAccepted && (seen.state === "failed" || seen.state === "unavailable")) || seen.waitExpired || seen.pollLimitReached || seen.saveError) process.exitCode = 1;
   })));
 
 program.command("recover-receipt <receiptId>").description("Settle one task receipt in the primary database")
