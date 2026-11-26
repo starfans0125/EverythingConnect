@@ -1,0 +1,72 @@
+import { chmod, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { expect, it, type TestContext } from "vitest";
+import { AuditStore } from "../src/audit-store.js";
+import type { AuditEntry } from "../dist/index.js";
+
+const entry = (id: string): AuditEntry => ({ id, timestamp: new Date().toISOString(), packageId: "notes", capabilityId: "save", protocol: "cli",
+  safetyLevel: "mutating", args: {}, dryRun: false, status: "completed", durationMs: 1, resultSummary: "saved", evidenceUsed: [] });
+async function temporary(ctx: TestContext) {
+  const dir = await mkdtemp(join(tmpdir(), "ec-audit-store-"));
+  ctx.onTestFinished(() => rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+it("upgrades original histories in place and preserves entries across old and new writers", async ctx => {
+  const dir = await temporary(ctx), path = join(dir, "audit.sqlite");
+  const legacy = new DatabaseSync(path); await chmod(path, 0o600);
+  legacy.exec("CREATE TABLE audit_entries(sequence INTEGER PRIMARY KEY,entry TEXT NOT NULL) STRICT");
+  legacy.prepare("INSERT INTO audit_entries(entry) VALUES (?)").run(JSON.stringify(entry("old")));
+  const store = new AuditStore(path, 3);
+  try {
+    expect(store.load().map(a => a.id)).toEqual(["old"]);
+    store.append(entry("new"));
+    legacy.prepare("INSERT INTO audit_entries(entry) VALUES (?)").run(JSON.stringify(entry("older-binary")));
+    store.append(entry("latest"));
+    expect(store.load().map(a => a.id)).toEqual(["new","older-binary","latest"]);
+    legacy.exec("BEGIN IMMEDIATE");
+    const observer = new AuditStore(path, 3);
+    try { expect(observer.storeId).toBe(store.storeId); expect(observer.load()).toEqual(store.load()); }
+    finally { observer.close(); }
+  } finally { legacy.close(); store.close(); }
+});
+
+it("deduplicates retries, rejects conflicting IDs and keeps late recovery behind the retention cutoff", async ctx => {
+  const dir = await temporary(ctx), path = join(dir, "audit.sqlite"), store = new AuditStore(path, 2);
+  try {
+    const early = store.prepare(entry("early")), later = store.prepare(entry("later"));
+    store.commit(later); store.commit(early); store.commit(later);
+    expect(store.load().map(a => a.id)).toEqual(["early","later"]);
+    expect(() => store.commit({ ...later, encoded: JSON.stringify({ ...entry("later"), status: "blocked" }) })).toThrow(/different audit entry/);
+    store.append(entry("last")); store.commit(early);
+    expect(store.load().map(a => a.id)).toEqual(["later","last"]);
+    const wider = new AuditStore(path, 5);
+    try {
+      wider.commit(early); expect(wider.load().map(a => a.id)).toEqual(["later","last"]);
+    } finally { wider.close(); }
+    const foreign = new AuditStore(join(dir, "other.sqlite"), 2);
+    try { expect(() => foreign.commit(later)).toThrow(/another store/); expect(foreign.load()).toEqual([]); }
+    finally { foreign.close(); }
+  } finally { store.close(); }
+});
+
+it("preserves unrelated databases and orphan journals and detects replacement of a live audit file", async ctx => {
+  const dir = await temporary(ctx), path = join(dir, "audit.sqlite");
+  const foreign = new DatabaseSync(path); foreign.exec("CREATE TABLE notes(body TEXT);INSERT INTO notes VALUES ('keep')"); foreign.close();
+  await chmod(path, 0o600); const bytes = await readFile(path);
+  expect(() => new AuditStore(path, 5)).toThrow(/recognized audit history/);
+  expect(await readFile(path)).toEqual(bytes);
+  const missing = join(dir, "orphan.sqlite"); await writeFile(missing + "-wal", "keep", { mode: 0o600 });
+  expect(() => new AuditStore(missing, 5)).toThrow(/without its database/);
+  expect(await readFile(missing + "-wal", "utf8")).toBe("keep");
+  expect(await readdir(dir)).not.toContain("orphan.sqlite");
+  if (process.platform === "win32") return;
+  const live = join(dir, "live.sqlite"), store = new AuditStore(live, 3);
+  try {
+    await rename(live, live + "-moved"); await writeFile(live, "replacement", { mode: 0o600 });
+    expect(() => store.append(entry("new"))).toThrow(/replaced/);
+    expect(await readFile(live, "utf8")).toBe("replacement");
+  } finally { store.close(); }
+});

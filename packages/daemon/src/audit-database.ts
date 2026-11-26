@@ -1,0 +1,47 @@
+import { closeSync, constants, lstatSync, mkdirSync, openSync, type BigIntStats } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+
+const require = createRequire(import.meta.url);
+function privateFile(path: string): BigIntStats | undefined {
+  const info = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  if (info && (!info.isFile() || info.nlink !== 1n || (process.getuid && (info.uid !== BigInt(process.getuid()) || (info.mode & 0o077n))))) {
+    throw new Error("Audit database files must be private regular files: " + path);
+  }
+  return info;
+}
+
+export function verifyAuditFile(path: string, original: BigIntStats): void {
+  const current = privateFile(path);
+  if (!current || current.dev !== original.dev || current.ino !== original.ino) throw new Error("Audit database was replaced: " + path);
+}
+
+export function openAuditFile(path: string, mode: "create" | "read", timeout = 0) {
+  let info = privateFile(path);
+  for (const suffix of ["-wal", "-shm", "-journal"]) {
+    if (privateFile(path + suffix) && !info && !(info = privateFile(path))) throw new Error("Audit journal exists without its database");
+  }
+  if (!info) {
+    if (mode === "read") return;
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    try { closeSync(openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600)); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+    info = privateFile(path);
+    if (!info) throw new Error("Audit database disappeared during open");
+  }
+  const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
+  const db = new DatabaseSync(path, { readOnly: mode === "read", timeout });
+  try {
+    db.exec("PRAGMA trusted_schema=OFF");
+    verifyAuditFile(path, info);
+    return { db, info };
+  } catch (error) { db.close(); throw error; }
+}
+
+export function auditTransaction<T>(db: DatabaseSync, work: () => T): T {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const value = work(); db.exec("COMMIT"); return value;
+  } catch (error) { if (db.isTransaction) db.exec("ROLLBACK"); throw error; }
+}
