@@ -133,3 +133,26 @@ it.for(["primary","checkpoint","partial"])("flushes volatile observations to ava
     expect(saved.find(a => a.id === "first")?.auditSource).toBe(mode === "checkpoint" ? "writer-checkpoint" : undefined);
   } finally { db.close(); side.close(); }
 });
+
+it("keeps the original checkpoint when the committed primary row changes before cleanup", async ctx => {
+  const dir = await temporary(ctx), path = join(dir, "audit.sqlite"), store = new AuditStore(path, 5), db = new DatabaseSync(path);
+  db.exec("CREATE TRIGGER hold BEFORE INSERT ON audit_entries BEGIN SELECT RAISE(IGNORE); END");
+  const original = entry("observed");
+  expect(store.append(original)).toBe("writer-checkpoint");
+  const journal = new DatabaseSync(join(path + ".pending", store.storeId + ".sqlite"));
+  const commit = store.commit.bind(store); let edited = false;
+  try {
+    store.commit = record => {
+      commit(record);
+      if (!edited) { edited = true; db.prepare("UPDATE audit_entries SET entry=? WHERE json_extract(entry,'$.id')=?").run(JSON.stringify({ ...original, resultSummary: "external change" }), original.id); }
+    };
+    db.exec("DROP TRIGGER hold");
+    await expect.poll(() => edited).toBe(true);
+    expect(journal.prepare("SELECT entry FROM pending_audits WHERE id=?").get(original.id)?.entry).toBe(JSON.stringify(original));
+    expect(db.prepare("SELECT json_extract(entry,'$.resultSummary') AS s FROM audit_entries").get()?.s).toBe("external change");
+    expect(() => readAuditHistory(path, { auditId: original.id })).toThrow(/Conflicting audit observations/);
+    db.prepare("UPDATE audit_entries SET entry=? WHERE json_extract(entry,'$.id')=?").run(JSON.stringify(original), original.id);
+    await expect.poll(() => journal.prepare("SELECT count(*) AS n FROM pending_audits").get()?.n, { timeout: 3000 }).toBe(0);
+    expect(readAuditHistory(path)).toEqual([original]);
+  } finally { journal.close(); db.close(); store.close(); }
+});

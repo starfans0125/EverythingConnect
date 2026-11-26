@@ -209,6 +209,21 @@ export class AuditStore {
     }
   }
 
+  private releaseConfirmed(tokens: Pick<AuditCheckpoint, "id" | "seal">[]): number {
+    if (!tokens.length) return 0;
+    const verifyPrimary = () => verifyAuditFile(this.path, this.info);
+    verifyPrimary();
+    // The data commit has already finished. Fence primary edits while the independent cleanup transaction commits.
+    return auditTransaction(this.db, () => {
+      const meta = metadata(this.db);
+      if (meta.storeId !== this.storeId) throw new AuditConflict("Audit store identity has changed");
+      return this.checkpoints.release(tokens, record => {
+        const match = this.existing.get(record.encoded, record.id)?.identical;
+        return match === 1 || (match === null && record.order <= meta.floor);
+      }, verifyPrimary);
+    });
+  }
+
   private schedule(delay: number): void {
     if (this.timer) return;
     this.timer = setTimeout(() => {
@@ -227,7 +242,7 @@ export class AuditStore {
           } catch { /* Preserve this record and give other pending IDs a turn. */ }
           if (performance.now() >= deadline) break;
         }
-        this.checkpoints.release(acknowledged); progress += acknowledged.length;
+        progress += this.releaseConfirmed(acknowledged);
         pending = this.checkpoints.ids("", 1).length !== 0;
       } catch { pending = true; }
       const count = Math.min(8, this.volatile.size);

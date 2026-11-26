@@ -146,21 +146,31 @@ export class AuditCheckpoints {
     });
   }
 
-  release(tokens: Pick<AuditCheckpoint, "id" | "seal">[]): void {
-    if (!tokens.length || !this.available()) return;
+  release(tokens: Pick<AuditCheckpoint, "id" | "seal">[], confirmed: (record: PreparedAudit) => boolean, verifyPrimary: () => void): number {
+    if (!tokens.length || !this.available()) return 0;
     const opened = openAuditFile(this.path, "write");
-    if (!opened) return;
+    if (!opened) return 0;
     const { db, info } = opened;
     try {
-      auditTransaction(db, () => {
+      return auditTransaction(db, () => {
         if (!this.inspect(db)) throw new Error("Missing audit checkpoint store");
+        const lookup = db.prepare("SELECT id,ordering AS 'order',entry AS encoded,seal FROM pending_audits WHERE id=?");
+        lookup.setReadBigInts(true);
         const remove = db.prepare("DELETE FROM pending_audits WHERE id=? AND seal=?");
         const remaining = db.prepare("SELECT 1 FROM pending_audits WHERE id=?");
+        let released = 0;
         for (const token of tokens) {
+          const row = lookup.get(token.id);
+          if (!row || row.seal !== token.seal) continue;
+          const original = { ...row, storeId: this.storeId } as unknown as AuditCheckpoint;
+          verifyAuditCheckpoint(original);
+          if (!confirmed(original)) continue;
           remove.run(token.id, token.seal);
           if (remaining.get(token.id)) throw new Error("Audit checkpoint changed before cleanup");
+          released++;
         }
-        verifyAuditFile(this.path, info);
+        verifyAuditFile(this.path, info); verifyPrimary();
+        return released;
       });
     } finally { db.close(); }
   }
