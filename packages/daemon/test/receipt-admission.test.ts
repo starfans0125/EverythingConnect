@@ -267,3 +267,19 @@ it("rejects a substituted terminal result and recovers the original response acr
     expect(requests).toEqual(["POST /save"]);
   } finally { await next.close(); await cold.close(); }
 });
+
+it.for(["body", "key", "state", "marker", "proof"])("rejects a damaged completed receipt before replay or redelivery (%s)", async (fault, ctx) => {
+  const { client, blocker, requests } = await setup(ctx), first = await client.call(key);
+  expect(first).toMatchObject({ ok: true, receiptState: "completed" });
+  const statements = {
+    body: "UPDATE task_receipts SET result_json='{\"ok\":true,\"output\":\"changed\"}' WHERE id=?",
+    key: "UPDATE task_receipts SET idempotency_key='other' WHERE id=?",
+    state: "UPDATE task_receipts SET state='failed' WHERE id=?",
+    marker: "UPDATE task_receipts SET result_seal=NULL WHERE id=?",
+    proof: "DELETE FROM receipt_result_proofs WHERE receipt_id=?",
+  };
+  blocker.prepare(statements[fault as keyof typeof statements]).run(first.receiptId!);
+  await expect(client.call(key)).rejects.toMatchObject({ status: 503, receiptId: first.receiptId });
+  if (fault === "key") await expect(client.call({ ...key, idempotencyKey: "other" })).rejects.toMatchObject({ status: 503 });
+  expect(requests).toEqual(["POST /save"]);
+});

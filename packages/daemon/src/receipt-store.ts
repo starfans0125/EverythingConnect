@@ -3,7 +3,7 @@ import { inspectReceiptFiles, receiptFile, sqliteBusy, sqliteSuffixes } from "./
 export { sqliteBusy } from "./receipt-files.js";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { Worker } from "node:worker_threads";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
@@ -12,6 +12,7 @@ import { acquireReceiptOwner, receiptOwnerObserver, RetiredReceiptOutcomes, type
 import { DaemonRequestError, TaskReceiptError } from "./request-error.js";
 import { ReceiptJobWatches, type ReceiptDataVersion } from "./receipt-job-watch.js";
 import { ReceiptWriteWaits, type ReceiptWriteKind } from "./receipt-write-wait.js";
+import { checkResultProof, receiptKeyScope, recordResultProof } from "./receipt-result-proof.js";
 import { jobHistoryPage, parseJobHistory, type JobHistoryPage } from "./receipt-job-history.js";
 import { handleHistoryPage, parseHandleHistory, readRecordedHandle, type JobHandlePage } from "./receipt-handle-history.js";
 import { handleHistoryIndexes, historyIndexSql, monitorHistoryIndexes, receiptOrderIndex } from "./job-history-indexes.js";
@@ -105,9 +106,11 @@ function writeOutcome(db: DatabaseSync, id: string, ownerId: string, value: Prep
       .get(value.state, value.resultJson, value.errorKind, value.error, value.durationMs, value.finishedAt, ...(expected ? identityValues(expected) : [id]),
         ownerId, ...(phase ? [phase] : [])) as unknown as ReceiptRow & { previous_body: string | null } | undefined;
     if (!row) return;
+    const result = value.resultJson ?? row.previous_body;
+    recordResultProof(db, rowToReceipt(row), result);
     const confirmed = receiptStatement(db, "SELECT 1 FROM task_receipts WHERE " + identityMatch +
       " AND owner_id IS NULL AND owner_pid IS NULL AND state=? AND updated_at=? AND error_kind IS ? AND error IS ? AND duration_ms IS ? AND result_json IS ?")
-      .get(...identityValues(expected ?? rowToReceipt(row)), value.state, value.finishedAt, value.errorKind, value.error, value.durationMs, value.resultJson ?? row.previous_body);
+      .get(...identityValues(expected ?? rowToReceipt(row)), value.state, value.finishedAt, value.errorKind, value.error, value.durationMs, result);
     if (!confirmed) throw new Error("Could not verify the stored outcome for task receipt " + id);
     return row;
   };
@@ -133,9 +136,12 @@ function receiptInserter(db: DatabaseSync) {
   const insert = receiptStatement(db, insertReceipt), verify = receiptStatement(db, confirmInsert);
   return (receipt: TaskReceipt, ownerId: string) => {
     const active = receipt.state === "accepted" || receipt.state === "dispatched";
+    const result = receipt.cachedResult === undefined ? null : JSON.stringify(receipt.cachedResult);
     const values = [...identityValues(receipt), receipt.state, receipt.updatedAt, active ? process.pid : null, active ? ownerId : null,
-      receipt.cachedResult === undefined ? null : JSON.stringify(receipt.cachedResult), receipt.errorKind ?? null, receipt.error ?? null, receipt.durationMs ?? null];
-    if (insert.run(...values).changes !== 1 || !verify.get(...values)) throw new Error("Could not reserve task receipt " + receipt.id);
+      result, receipt.errorKind ?? null, receipt.error ?? null, receipt.durationMs ?? null];
+    if (insert.run(...values).changes !== 1) throw new Error("Could not reserve task receipt " + receipt.id);
+    recordResultProof(db, receipt, result);
+    if (!verify.get(...values)) throw new Error("Could not reserve task receipt " + receipt.id);
   };
 }
 
@@ -223,8 +229,8 @@ function parseCachedResult(raw: string | null | undefined): unknown {
   try { return JSON.parse(raw); } catch { return undefined; }
 }
 
-function rowToReceipt(row: ReceiptRow): TaskReceipt {
-  const cachedResult = parseCachedResult(row.result_json);
+function rowToReceipt(row: ReceiptRow, includeResult = true): TaskReceipt {
+  const cachedResult = includeResult ? parseCachedResult(row.result_json) : undefined;
   return {
     id: row.id,
     packageId: row.package_id,
@@ -288,8 +294,6 @@ export type ReceiptKey = Required<Pick<TaskReceipt, "packageId" | "capabilityId"
 export interface ReceiptHistoryQuery { receiptId?: string; byKey?: ReceiptKey; state?: TaskReceiptState; limit: number; availableJobs?: boolean }
 const keyMatch = "package_id = ? AND capability_id = ? AND idempotency_key = ?";
 const memoryKey = (packageId: string, capabilityId: string, key: string) => JSON.stringify([packageId, capabilityId, key]);
-const retryScope = (packageId: string, capabilityId: string, key: string) =>
-  createHash("sha256").update(memoryKey(packageId, capabilityId, key)).digest("hex");
 interface RetryLink { receiptId: string; scope: string }
 const hasRetries = (db: DatabaseSync) => !!receiptStatement(db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='receipt_retries'").get();
 
@@ -683,11 +687,13 @@ export class ReceiptStore {
 
   findByIdempotencyKey(packageId: string, capabilityId: string, idempotencyKey: string): TaskReceipt | undefined {
     if (this.db) {
-      const row = receiptStatement(this.db, `
-        SELECT ${receiptColumns}, result_json, owner_pid, owner_id FROM task_receipts
-        WHERE ${keyMatch}
-      `).get(packageId, capabilityId, idempotencyKey) as OwnedReceiptRow | undefined;
-      return row ? observeClaim(row, this.filePath, true) : undefined;
+      const db = this.db;
+      return readSnapshot(db, () => {
+        const row = receiptStatement(db, `SELECT ${receiptColumns}, CASE WHEN octet_length(result_json)<=${maxResultBytes} THEN result_json END AS result_json,
+          owner_pid,owner_id FROM task_receipts WHERE ${keyMatch}`).get(packageId, capabilityId, idempotencyKey) as OwnedReceiptRow | undefined;
+        checkResultProof(db, row && rowToReceipt(row, false), { packageId, capabilityId, idempotencyKey }, row?.result_json);
+        return row ? observeClaim(row, this.filePath, true) : undefined;
+      });
     }
     const entry = this.memoryByKey({ packageId, capabilityId, idempotencyKey });
     return entry && structuredClone(entry);
@@ -720,10 +726,16 @@ export class ReceiptStore {
   private readForReplay(selector: string | ReceiptKey, fingerprint: string | undefined): TaskReceipt | undefined {
     if (this.db) {
       const byId = typeof selector === "string", values = byId ? [selector] : [selector.packageId, selector.capabilityId, selector.idempotencyKey];
-      const row = receiptStatement(this.db, `SELECT ${receiptColumns},owner_pid,owner_id,
-        CASE WHEN state='completed' AND (NULLIF(request_fingerprint,'') IS NULL OR request_fingerprint=?) THEN result_json END AS result_json
-        FROM task_receipts WHERE ${byId ? "id=?" : keyMatch}`).get(fingerprint ?? null, ...values) as OwnedReceiptRow | undefined;
-      return row && observeClaim(row, this.filePath, !row.request_fingerprint || row.request_fingerprint === fingerprint, true);
+      const db = this.db;
+      const read = () => {
+        const row = receiptStatement(db, `SELECT ${receiptColumns},owner_pid,owner_id,
+          CASE WHEN state='completed' AND (NULLIF(request_fingerprint,'') IS NULL OR request_fingerprint=?) AND octet_length(result_json)<=${maxResultBytes} THEN result_json END AS result_json
+          FROM task_receipts WHERE ${byId ? "id=?" : keyMatch}`).get(fingerprint ?? null, ...values) as OwnedReceiptRow | undefined;
+        const include = !row?.request_fingerprint || row.request_fingerprint === fingerprint;
+        checkResultProof(db, row && rowToReceipt(row, false), typeof selector === "string" ? undefined : selector, include ? row?.result_json : undefined);
+        return row && observeClaim(row, this.filePath, include, true);
+      };
+      return db.isTransaction ? read() : readSnapshot(db, read);
     }
     const stored = typeof selector === "string" ? this.memory.get(selector) : this.memoryByKey(selector);
     if (!stored) return;
@@ -741,7 +753,7 @@ export class ReceiptStore {
       if (!hasRetries(this.db)) return;
       link = receiptStatement(this.db, "SELECT receipt_id AS receiptId,scope FROM receipt_retries WHERE previous_id=?").get(previousId) as unknown as RetryLink | undefined;
     } else link = this.memoryRetries.get(previousId);
-    if (!link || link.scope !== retryScope(key.packageId, key.capabilityId, key.idempotencyKey)) return;
+    if (!link || link.scope !== receiptKeyScope(key.packageId, key.capabilityId, key.idempotencyKey)) return;
     const receipt = this.readForReplay(link.receiptId, fingerprint);
     if (!receipt || receipt.packageId !== key.packageId || receipt.capabilityId !== key.capabilityId ||
         (receipt.idempotencyKey !== undefined && receipt.idempotencyKey !== key.idempotencyKey)) {
@@ -807,7 +819,7 @@ export class ReceiptStore {
         }
         throw error;
       }
-      const link = { receiptId: receipt.id, scope: retryScope(input.packageId, input.capabilityId, key) };
+      const link = { receiptId: receipt.id, scope: receiptKeyScope(input.packageId, input.capabilityId, key) };
       if (this.db) saveRetry(this.db, prior.id, link);
       else {
         this.memoryRetries.set(prior.id, link);
