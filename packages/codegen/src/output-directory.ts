@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { StandaloneExport } from "./index.js";
-import { checkStandaloneIntegrity, inspectStandaloneIntegrity, type StandaloneIntegrityManifest, type StandaloneIntegrityResult } from "./standalone.js";
+import { checkStandaloneIntegrity, inspectStandaloneIntegrity, readStandaloneManifest, stageVerifiedToolkit, type StandaloneIntegrityManifest, type StandaloneIntegrityResult } from "./standalone.js";
 
 const require = createRequire(import.meta.url);
 const emptyRequired = "Standalone output must be a new or empty directory";
@@ -214,12 +214,49 @@ async function resumePublication(outDir: string, original: BigIntStats, expected
   return { ...exportResult(outDir, manifest, integrity), alreadyPublished: true };
 }
 
-export async function recoverStandaloneToolkit(requested: string): Promise<StandaloneExport> {
+async function outputPath(requested: string): Promise<string> {
   const absolute = resolve(requested);
-  const outDir = join(await realpath(dirname(absolute)), basename(absolute));
+  return join(await realpath(dirname(absolute)), basename(absolute));
+}
+
+async function containsDirectory(root: BigIntStats, path: string): Promise<boolean> {
+  for (let current = await realpath(path);; current = dirname(current)) {
+    if (identity(await lstat(current, { bigint: true })) === identity(root)) return true;
+    if (dirname(current) === current) return false;
+  }
+}
+
+export async function recoverStandaloneToolkit(requested: string, options: { outDir?: string } = {}): Promise<StandaloneExport> {
+  const outDir = await outputPath(requested);
   const original = await infoAt(outDir);
   if (!original?.isDirectory()) throw new Error("No interrupted toolkit publication at " + outDir);
-  return resumePublication(outDir, original);
+  if (options.outDir === undefined) return resumePublication(outDir, original);
+
+  const target = await outputPath(options.outDir);
+  const targetInfo = await infoAt(target);
+  if (await containsDirectory(original, dirname(target)) || (targetInfo?.isDirectory() && await containsDirectory(targetInfo, outDir))) {
+    throw new Error("Recovery source and destination must be separate directories");
+  }
+  const pending = join(outDir, pendingName);
+  const source = await infoAt(pending) ? pending : outDir;
+  const key = source === pending ? await pendingReceipt(outDir, original) : undefined;
+  const location = pathToFileURL(join(source, "connect.ir.json"));
+  const manifest = await readStandaloneManifest(location), expected = signature(manifest);
+  if (key && key !== expected) throw new Error("Interrupted toolkit manifest changed");
+  const checkSource = async () => {
+    if (signature((await inspectStandaloneIntegrity(location)).manifest) !== expected) throw new Error("Recovery source changed");
+  };
+  if (targetInfo?.isDirectory() && !await infoAt(join(target, pendingName)) && await infoAt(join(target, "package-integrity.json"))) {
+    await checkSource();
+    return resumePublication(target, targetInfo, expected);
+  }
+  const { publish, wasPending } = await prepareOutputDirectory(target);
+  if (wasPending) await checkSource();
+  return publish(async stage => {
+    const copy = await stageVerifiedToolkit(location, stage);
+    if (signature(copy.manifest) !== expected) throw new Error("Recovery source changed");
+    return verify(stage);
+  }, manifest);
 }
 
 export async function prepareOutputDirectory(requested: string) {
@@ -271,5 +308,5 @@ export async function prepareOutputDirectory(requested: string) {
       if (ownsStage) await rm(stage, { recursive: true, force: true });
     }
   }
-  return { outDir, publish };
+  return { outDir, publish, wasPending };
 }

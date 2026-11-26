@@ -180,6 +180,19 @@ it.for(["link", "copy"])("resumes an interrupted in-place %s without replacing t
     await writeFile(note, "keep this");
     await expect(recover()).rejects.toMatchObject({ stderr: expect.stringContaining("user-note") });
     expect(await readFile(note, "utf8")).toBe("keep this");
+    const destination = join(root, "recovered");
+    await mkdir(destination, { mode: 0o750 });
+    const identity = (await stat(destination)).ino;
+    const copy = (dir: string) => run(process.execPath, [fileURLToPath(new URL("../../../apps/cli/dist/index.js", import.meta.url)),
+      "recover-toolkit", outDir, "--to", dir, "--json"]);
+    await expect(copy(join(outDir, "inside"))).rejects.toMatchObject({ stderr: expect.stringContaining("separate directories") });
+    expect(JSON.parse((await copy(destination)).stdout)).toMatchObject({ outDir: destination, integrity: { packageId: pkg.id, ok: true } });
+    expect(JSON.parse((await copy(destination)).stdout)).toMatchObject({ alreadyPublished: true });
+    expect((await stat(destination)).ino).toBe(identity);
+    expect(await readFile(note, "utf8")).toBe("keep this");
+    expect((await stat(join(outDir, "src/runtime.mjs"))).size).toBe(1024);
+    await expect(stat(join(destination, "src/user-note"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(JSON.parse((await run(process.execPath, [join(destination, "scripts/invoke.mjs"), "--check"])).stdout)).toMatchObject({ ok: true });
     await unlink(note);
     const partial = join(outDir, "src/runtime.mjs");
     const originalBytes = await readFile(partial);

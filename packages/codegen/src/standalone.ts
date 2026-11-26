@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { constants, existsSync, type BigIntStats } from "node:fs";
-import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
-import { basename, dirname, join, win32 } from "node:path";
+import { lstat, mkdir, open, realpath, writeFile, type FileHandle } from "node:fs/promises";
+import { basename, dirname, join, relative, win32 } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   compileConnectPackage, errorMessage, parseConnectPackage, validateConnectPackage, validatePackageCatalog,
@@ -119,7 +119,11 @@ function parseManifest(text: string): StandaloneIntegrityManifest {
   return manifest;
 }
 
-export async function inspectStandaloneIntegrity(location: URL): Promise<{ integrity: StandaloneIntegrityResult; manifest: StandaloneIntegrityManifest }> {
+export async function readStandaloneManifest(location: URL): Promise<StandaloneIntegrityManifest> {
+  return parseManifest(await readExportFile(new URL("./package-integrity.json", location)));
+}
+
+async function inspectTree(location: URL, stage?: string): Promise<{ integrity: StandaloneIntegrityResult; manifest: StandaloneIntegrityManifest }> {
   const rawDir = dirname(fileURLToPath(location));
   const dirStat = await lstat(rawDir, { bigint: true });
   if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
@@ -128,7 +132,8 @@ export async function inspectStandaloneIntegrity(location: URL): Promise<{ integ
   const rootDir = await realpath(rawDir);
   const ir = pathToFileURL(join(rootDir, basename(fileURLToPath(location))));
   const revisions: Revisions = new Map([[rootDir, dirStat]]);
-  const manifest = parseManifest(await readExportFile(new URL("./package-integrity.json", ir), revisions));
+  const manifestText = await readExportFile(new URL("./package-integrity.json", ir), revisions);
+  const manifest = parseManifest(manifestText);
   const pkg = parseConnectPackage(await readExportFile(ir, revisions));
   const compiled = compileConnectPackage(pkg);
   if (manifest.irVersion !== compiled.package.irVersion) throw new Error("Integrity mismatch: compiled IR version differs from the manifest");
@@ -156,6 +161,7 @@ export async function inspectStandaloneIntegrity(location: URL): Promise<{ integ
   const entries = Object.entries(manifest.files);
   const scratch = Buffer.allocUnsafe(256 * 1024);
   for (const [relPath, expected] of entries) {
+    if (stage && (relPath.startsWith(".ec-") || relPath === "package-integrity.json")) throw new Error("Reserved toolkit publication path: " + relPath);
     let parent = rootDir;
     for (const segment of relPath.split("/").slice(0, -1)) {
       parent = join(parent, segment);
@@ -163,6 +169,7 @@ export async function inspectStandaloneIntegrity(location: URL): Promise<{ integ
         const info = await lstat(parent, { bigint: true });
         if (!info.isDirectory()) throw new Error("Expected a regular standalone package directory: " + parent);
         revisions.set(parent, info);
+        if (stage) await mkdir(join(stage, relative(rootDir, parent)), { mode: 0o700 });
       }
     }
     await withRegularFile(join(rootDir, relPath), async (file, info) => {
@@ -173,12 +180,17 @@ export async function inspectStandaloneIntegrity(location: URL): Promise<{ integ
         throw new Error(`Executable permission bit missing on ${relPath}`);
       }
       const hash = createHash("sha256");
-      for (let offset = 0; offset < expected.bytes;) {
-        const { bytesRead } = await file.read(scratch, 0, Math.min(scratch.length, expected.bytes - offset), null);
-        if (!bytesRead) throw new Error("Standalone package file shortened during verification: " + relPath);
-        hash.update(scratch.subarray(0, bytesRead));
-        offset += bytesRead;
-      }
+      const copy = stage ? await open(join(stage, relPath), "wx", Number(info.mode & 0o777n)) : undefined;
+      try {
+        for (let offset = 0; offset < expected.bytes;) {
+          const { bytesRead } = await file.read(scratch, 0, Math.min(scratch.length, expected.bytes - offset), null);
+          if (!bytesRead) throw new Error("Standalone package file shortened during verification: " + relPath);
+          const chunk = scratch.subarray(0, bytesRead);
+          hash.update(chunk);
+          if (copy) await copy.writeFile(chunk);
+          offset += bytesRead;
+        }
+      } finally { await copy?.close(); }
       if (hash.digest("hex") !== expected.sha256) throw new Error("Integrity SHA-256 mismatch for " + relPath);
     }, revisions);
   }
@@ -186,6 +198,7 @@ export async function inspectStandaloneIntegrity(location: URL): Promise<{ integ
   for (const [path, previous] of revisions) {
     if (!sameRevision(previous, await lstat(path, { bigint: true }))) throw new Error("Standalone package file changed during verification: " + path);
   }
+  if (stage) await writeFile(join(stage, "package-integrity.json"), manifestText, { flag: "wx", mode: 0o600 });
 
   return { manifest, integrity: {
     ok: true,
@@ -196,6 +209,9 @@ export async function inspectStandaloneIntegrity(location: URL): Promise<{ integ
     protocols: enabled,
   } };
 }
+
+export function inspectStandaloneIntegrity(location: URL) { return inspectTree(location); }
+export function stageVerifiedToolkit(location: URL, stage: string) { return inspectTree(location, stage); }
 
 export async function checkStandaloneIntegrity(location: URL): Promise<StandaloneIntegrityResult> {
   return (await inspectStandaloneIntegrity(location)).integrity;

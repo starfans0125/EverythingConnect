@@ -862,9 +862,10 @@ program.command("toolkit-config <dir>").description("Verify an exported toolkit 
   .action(async (dir: string, options: { protocol: ToolkitClientProtocol }) => json(await generateToolkitClientConfig(dir, options.protocol)));
 
 program.command("recover-toolkit <dir>").description("Finish an interrupted publication from the verified staged files")
+  .option("--to <directory>", "Recover the verified toolkit into a separate directory")
   .option("--json", "Print the recovered file inventory and integrity result")
-  .action(async (dir: string, options: { json?: boolean }) => {
-    const result = await recoverStandaloneToolkit(dir);
+  .action(async (dir: string, options: { json?: boolean; to?: string }) => {
+    const result = await recoverStandaloneToolkit(dir, { outDir: options.to });
     if (options.json) json(result);
     else {
       output((result.alreadyPublished ? "Verified " : "Recovered ") + result.integrity.packageId + " at " + result.outDir);
