@@ -1,7 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { untilAborted } from "@everything-connect/drivers";
 import { DaemonRequestError } from "./registry.js";
-import type { ReceiptKey, TaskReceipt } from "./receipt-store.js";
+import { sqliteBusy, type ReceiptKey, type TaskReceipt } from "./receipt-store.js";
 
 export async function waitForTerminalReceipt(
   selector: string | ReceiptKey, timeoutMs: number, signal: AbortSignal,
@@ -16,7 +16,9 @@ export async function waitForTerminalReceipt(
     for (;;) {
       stop.throwIfAborted();
       // A retry may move the key to a different receipt while we wait.
-      const receipt = await untilAborted(Promise.resolve(read(last?.id ?? selector, stop)), stop);
+      let receipt: TaskReceipt | undefined;
+      try { receipt = await untilAborted(Promise.resolve(read(last?.id ?? selector, stop)), stop); }
+      catch (error) { if (!sqliteBusy(error)) throw error; }
       stop.throwIfAborted();
       if (receipt) {
         if (receipt.state !== "accepted" && receipt.state !== "dispatched") return receipt;

@@ -1016,7 +1016,8 @@ export class EverythingConnectControlMcpServer {
         const selector = req.receiptId ?? req.byKey;
         if (selector) {
           const read = (target: string | ReceiptKey) => this.receiptStore.get(target) ?? (inspectDisk
-            ? readReceiptHistory(dbPath, typeof target === "string" ? { receiptId: target, limit: 1 } : { byKey: target, limit: 1 })[0] : undefined);
+            ? readReceiptHistory(dbPath, typeof target === "string" ? { receiptId: target, limit: 1 } : { byKey: target, limit: 1 },
+              req.waitMs === undefined ? 3000 : 0)[0] : undefined);
           const receipt = req.waitMs === undefined ? read(selector) : await waitForTerminalReceipt(selector, req.waitMs, signal, read);
           if (!receipt) throw new Error(req.receiptId ? "Unknown receipt ID: " + req.receiptId : "Unknown receipt for this idempotency key");
           return jsonResult(receipt);

@@ -196,8 +196,10 @@ function prepareReceiptFile(path: string): void {
   }
 }
 
-function sqliteBusy(error: unknown): boolean {
-  return (((error as { errcode?: number }).errcode ?? 0) & 255) === 5;
+export function sqliteBusy(error: unknown): boolean {
+  if (!error || typeof error !== "object" || !("errcode" in error) || typeof error.errcode !== "number") return false;
+  const code = error.errcode & 255;
+  return code === 5 || code === 6; // SQLITE_BUSY or SQLITE_LOCKED
 }
 
 function enableReceiptWal(db: DatabaseSync): void {
@@ -253,10 +255,10 @@ function selectHistory(db: DatabaseSync, query: ReceiptHistoryQuery, projection:
 }
 
 /** Read a consistent WAL snapshot, including older schemas, without running write-side recovery. */
-export function readReceiptHistory(path: string, query: ReceiptHistoryQuery): TaskReceipt[] {
+export function readReceiptHistory(path: string, query: ReceiptHistoryQuery, busyTimeoutMs = 3000): TaskReceipt[] {
   if (!inspectReceiptFiles(path)) return [];
   const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
-  const db = new DatabaseSync(path, { readOnly: true, timeout: 3000 });
+  const db = new DatabaseSync(path, { readOnly: true, timeout: busyTimeoutMs });
   try {
     db.exec("BEGIN");
     const columns = new Set(db.prepare("PRAGMA table_info(task_receipts)").all().map(col => String(col.name)));

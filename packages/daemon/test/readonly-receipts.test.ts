@@ -82,6 +82,25 @@ it("projects interrupted legacy receipts before filtering without migrating or r
   } finally { await observer.close(); await rm(stateDir, { recursive: true, force: true }); }
 });
 
+it("lets a read-only MCP wait survive temporary exclusive access to an older receipt database", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-mcp-wait-lock-")), path = join(dir, "receipts.sqlite");
+  const store = new ReceiptStore(), observer = await control(dir);
+  try {
+    store.open(path);
+    const receipt = store.create(input);
+    store.finish(receipt.id, { state: "completed" });
+    store.close();
+    const blocker = new DatabaseSync(path);
+    try {
+      blocker.exec("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE");
+      const result = observer.query({ receiptId: receipt.id, waitMs: 1500 });
+      const release = setTimeout(() => blocker.exec("COMMIT"), 80);
+      try { expect(await result).toMatchObject({ id: receipt.id, state: "completed" }); }
+      finally { clearTimeout(release); }
+    } finally { blocker.close(); }
+  } finally { store.close(); await observer.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
 it.each([true, false])("reports an unreadable durable history with readOnly=%s", async readOnly => {
   const dir = await mkdtemp(join(tmpdir(), "ec-unreadable-history-"));
   const stateDir = join(dir, "state");

@@ -11,7 +11,7 @@ import {
 import { generateClientConfigs, type ClientConfigOptions } from "./client-configs.js";
 import { processExists, readDiscovery, socketPath, type DiscoveryRecord } from "./discovery.js";
 import { maxRequestBytes } from "./http.js";
-import { boundedReceiptLimit, readReceiptHistory, ReceiptStore, type ReceiptHistoryQuery, type ReceiptKey, type TaskReceipt, type TaskReceiptState } from "./receipt-store.js";
+import { boundedReceiptLimit, readReceiptHistory, ReceiptStore, sqliteBusy, type ReceiptHistoryQuery, type ReceiptKey, type TaskReceipt, type TaskReceiptState } from "./receipt-store.js";
 import { waitForTerminalReceipt } from "./receipt-wait.js";
 import { DaemonRequestError, hasCode, PackageRegistry, type ProtocolExposure, type QuarantinedPackage, type StateOptions, type UpdateOptions } from "./registry.js";
 import {
@@ -85,9 +85,12 @@ export class DaemonClient {
     return this.receiptStore;
   }
 
-  private readLocalReceipts(query: ReceiptHistoryQuery): TaskReceipt[] {
-    try { return readReceiptHistory(join(this.stateDir, "receipts.sqlite"), query); }
-    catch (error) { throw new DaemonRequestError(503, "Persistent task receipts unavailable: " + errorMessage(error)); }
+  private readLocalReceipts(query: ReceiptHistoryQuery, busyTimeoutMs = 3000): TaskReceipt[] {
+    try { return readReceiptHistory(join(this.stateDir, "receipts.sqlite"), query, busyTimeoutMs); }
+    catch (error) {
+      if (busyTimeoutMs === 0 && sqliteBusy(error)) throw error;
+      throw new DaemonRequestError(503, "Persistent task receipts unavailable: " + errorMessage(error));
+    }
   }
 
   private async connection(): Promise<DiscoveryRecord & { port: number }> {
@@ -206,12 +209,16 @@ export class DaemonClient {
     return this.apply("/api/receipts?" + query, {}, () => this.readLocalReceipts({ limit, state }), false);
   }
 
-  async getReceipt(selector: string | ReceiptKey, signal?: AbortSignal): Promise<TaskReceipt | undefined> {
+  getReceipt(selector: string | ReceiptKey, signal?: AbortSignal): Promise<TaskReceipt | undefined> {
+    return this.lookupReceipt(selector, signal, 3000);
+  }
+
+  private async lookupReceipt(selector: string | ReceiptKey, signal: AbortSignal | undefined, busyTimeoutMs: number): Promise<TaskReceipt | undefined> {
     const byKey = typeof selector !== "string" ? parseRequest(receiptKeySchema, selector) : undefined;
     const path = typeof selector === "string" ? idPath("receipts", selector) : "/api/receipt-lookup?" + new URLSearchParams(byKey);
     try {
       return await this.apply<TaskReceipt | undefined>(path, { signal }, () =>
-        this.readLocalReceipts({ receiptId: typeof selector === "string" ? selector : undefined, byKey, limit: 1 })[0], false);
+        this.readLocalReceipts({ receiptId: typeof selector === "string" ? selector : undefined, byKey, limit: 1 }, busyTimeoutMs)[0], false);
     } catch (error) {
       if (error instanceof DaemonRequestError && error.status === 404) return undefined;
       throw error;
@@ -220,7 +227,7 @@ export class DaemonClient {
 
   waitForReceipt(selector: string | ReceiptKey, options: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<TaskReceipt> {
     return waitForTerminalReceipt(selector, options.timeoutMs ?? 30_000, this.getSignal(options.signal), async (target, signal) => {
-      try { return await this.getReceipt(target, signal); }
+      try { return await this.lookupReceipt(target, signal, 0); }
       catch (error) {
         if (error instanceof DaemonStartingError || error instanceof DaemonUnavailableError || hasCode(error, "ECONNRESET", "EPIPE")) return undefined;
         throw error;
