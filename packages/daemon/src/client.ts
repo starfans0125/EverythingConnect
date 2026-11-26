@@ -18,7 +18,7 @@ import { catalogRevision, DaemonRequestError, hasCode, PackageRegistry, type Cat
 import {
   applyHostLinks, auditFilterSchema, callCapability, deconstructPackage, doctorPackage, doctorPackages, exportPackage,
   getKernelStatus, getRunningApps, importToolkit, ingestPackage, parseRequest, planHostLinks, receiptKeySchema, receiptStateSchema, recoverToolkit, requirePackage, rollbackToolkit, uninstallToolkit, upgradeToolkit, validateExposures, verifyPackage, verifyPackages,
-  verifyInstallation, type InstallationVerificationRequest, type ApplyHostLinksRequest, type DoctorReport, type HostLinksRequest, type KernelStatus,
+  backupInstallation, verifyInstallation, type MembershipBackupRequest, type InstallationVerificationRequest, type ApplyHostLinksRequest, type DoctorReport, type HostLinksRequest, type KernelStatus,
   type CallRequest, type CallResult, type CdpPreviewRequest, type CdpTrafficPreview, type DeconstructRequest, type ExportRequest,
   type HubInstallRequest, type IngestRequest, type ToolkitImportRequest, type ToolkitRemovalRequest, type ToolkitUpgradeRequest, type ToolkitRollbackRequest, type ToolkitRecoveryRequest, type VerifyReport, type VerifyRequest,
 } from "./runtime.js";
@@ -422,6 +422,10 @@ export class DaemonClient {
 
   getToolkitInstallation(id: string, signal?: AbortSignal) {
     return this.apply("/api/toolkits/installations/" + encodeURIComponent(id), { signal }, () => this.registry.getToolkitInstallation(id, this.getSignal(signal)), false);
+  }
+
+  backupToolkitInstallation(body: MembershipBackupRequest, signal?: AbortSignal) {
+    return this.apply("/api/toolkits/backup-membership", { method: "POST", body, signal }, () => backupInstallation(this.registry, body, this.getSignal(signal)), false);
   }
 
   verifyToolkitInstallation(body: InstallationVerificationRequest, signal?: AbortSignal) {

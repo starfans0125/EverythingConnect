@@ -66,8 +66,10 @@ const toolkitRecoverySchema = z.strictObject({ sourceDir: filePath, outDir: file
   .refine(request => !request.exact || request.outDir !== undefined, "An exact copy requires a separate destination");
 export type ToolkitRecoveryRequest = z.input<typeof toolkitRecoverySchema>;
 const sha256Digest = z.string().regex(/^[a-f0-9]{64}$/, "Expected a SHA-256 revision");
+const membershipBackupSchema = z.strictObject({ installationId: z.uuid(), outDir: filePath });
+export type MembershipBackupRequest = z.input<typeof membershipBackupSchema>;
 export const installationVerificationSchema = z.strictObject({
-  installationId: z.uuid(), sourceDir: filePath.optional(), repair: z.boolean().optional(), expectedPlanRevision: sha256Digest.optional(),
+  installationId: z.uuid(), sourceDir: filePath.optional(), backupFile: filePath.optional(), repair: z.boolean().optional(), expectedPlanRevision: sha256Digest.optional(),
 });
 export type InstallationVerificationRequest = z.input<typeof installationVerificationSchema>;
 export const toolkitImportSchema = z.strictObject({ sourceDir: filePath, apply: z.boolean().optional(),
@@ -565,9 +567,14 @@ export function uninstallToolkit(registry: PackageRegistry, value: unknown, sign
   return registry.uninstallToolkit(installationId, { apply, expectedPlanRevision, signal });
 }
 
+export function backupInstallation(registry: PackageRegistry, value: unknown, signal?: AbortSignal, cwd = process.cwd()) {
+  const { installationId, outDir } = parseRequest(membershipBackupSchema, value);
+  return registry.backupToolkitInstallation(installationId, resolve(cwd, outDir), signal);
+}
+
 export async function verifyInstallation(registry: PackageRegistry, value: unknown, signal?: AbortSignal, cwd = process.cwd()) {
-  const { installationId, sourceDir, repair, expectedPlanRevision } = parseRequest(installationVerificationSchema, value);
-  const options = { repair, expectedPlanRevision, signal };
+  const { installationId, sourceDir, backupFile, repair, expectedPlanRevision } = parseRequest(installationVerificationSchema, value);
+  const options = { repair, expectedPlanRevision, signal, backupFile: backupFile && resolve(cwd, backupFile) };
   if (!sourceDir) return registry.verifyToolkitInstallation(installationId, options);
   if (repair && expectedPlanRevision) {
     // A retry identifies an already committed transaction before trying to open the original directory again.

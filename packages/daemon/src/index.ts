@@ -19,7 +19,7 @@ export {
   type ApplyHostLinksRequest, type DoctorReport, type HostLinksRequest, type KernelStatus,
   type CallRequest, type CallResult, type CdpPreviewRequest, type CdpTrafficPreview, type DeconstructProgress, type DeconstructRequest,
   type ExportRequest, type ToolkitImportRequest, type ToolkitImportResult, type ToolkitRemovalRequest, type ToolkitUpgradeRequest, type ToolkitRollbackRequest, type ToolkitRecoveryRequest, type HubInstallRequest, type IngestRequest,
-  type InstallationVerificationRequest, type RunningAppsResult, type VerifyReport, type VerifyRequest,
+  type InstallationVerificationRequest, type MembershipBackupRequest, type RunningAppsResult, type VerifyReport, type VerifyRequest,
 } from "./runtime.js";
 export type { CapabilityVerification, PackageVerificationReport } from "@everything-connect/deconstructor";
 export {

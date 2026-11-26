@@ -142,7 +142,11 @@ HTTP 的 `POST /api/toolkits/import` 和 Control MCP 的 `ec_import_toolkit` 接
 
 连接后来被编辑或同名重建时，还可核对直接上一版的复用记录、原回执的新增数量，以及该定义唯一的历史引入记录。若有多份同内容的历史安装且无法区分其归属，校验会说明证据不足。
 
-HTTP 入口为 `POST /api/toolkits/verify-installation`，Control MCP 对应 `ec_verify_toolkit_installation`。二者接受 `installationId`、可选的原版目录 `sourceDir`、`repair` 和 `expectedPlanRevision`。只读模式可取得检查结果和修复预览。
+安装记录完整时，用 `ec backup-installation <安装编号> --out ./回执备份 --json` 保存成员归属。返回的 `filePath` 是独立的 JSON Lines 文件，含安装编号、成员标识、定义摘要、原始归属和校验摘要。可以把它单独归档。重复导出会复用内容一致的文件，同名文件内容不同时会另选文件名。整库迁移仍需备份注册表和连接定义。
+
+若多个历史安装曾引入相同定义，可用 `ec verify-installation <安装编号> --backup ./已归档回执.jsonl --json` 找回确切归属，也可同时提供 `--source`。归档必须匹配本地安装记录保留的原始摘要。确认后用相同参数加 `--repair --if-plan <planRevision>` 提交。成员归属备份不能重建已丢失的安装主记录，也不能为缺少独立归属摘要的旧格式回执补证。
+
+HTTP 的 `POST /api/toolkits/backup-membership` 和 Control MCP 的 `ec_backup_toolkit_installation` 接受 `installationId` 和 `outDir`。校验入口 `POST /api/toolkits/verify-installation` 和 `ec_verify_toolkit_installation` 接受 `installationId`、可选的 `sourceDir`、`backupFile`、`repair` 和 `expectedPlanRevision`。只读 Control MCP 可检查备份并预览修复，写入备份和提交修复需要可写模式。
 
 Studio 的「工具包安装记录」可直接「校验成员记录」。如果另一份安装的回执阻碍操作，选择「检查受影响的回执」会打开对应安装。本地证据不足时可填写「原版工具包目录」并校验。核对差异后点击「按预览修复回执」，再返回原操作重新预览。
 

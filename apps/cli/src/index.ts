@@ -65,6 +65,10 @@ function integer(label: string, minimum: number, maximum: number) {
   };
 }
 const port = integer("Port", 0, 65535);
+function localPath(value: string): string {
+  if (!value.trim() || value.includes("\0")) throw new InvalidArgumentError("Expected a local path");
+  return resolve(value);
+}
 const idOption = () => new Option("--id <id>", "Override the generated package ID");
 const saveOption = () => new Option("--save", "Register the resulting package");
 const argsOption = () => new Option("--args <items...>", "Arguments for the server (use --args=--flag for dash-prefixed values)");
@@ -956,23 +960,35 @@ for (const operation of ["upgrade", "rollback"] as const) {
     })));
 }
 
+program.command("backup-installation <installationId>").description("Save a verified installation membership and ownership backup")
+  .requiredOption("--out <directory>", "Directory for the membership backup file", localPath)
+  .option("--json", "Print the file path, size and SHA-256")
+  .action((installationId: string, options: { out: string; json?: boolean }) => withInterrupts(signal => useClient(async client => {
+    const saved = await client.backupToolkitInstallation({ installationId, outDir: options.out }, signal);
+    if (options.json) { json(saved); return; }
+    output((saved.alreadyPresent ? "Verified existing backup " : "Saved membership backup ") + saved.filePath);
+    output(saved.packageCount + " members, " + saved.bytes + " bytes, SHA-256 " + saved.sha256);
+  })));
+
 program.command("verify-installation <installationId>").description("Verify installation membership and recorded package ownership")
-  .option("--source <directory>", "Verify the original toolkit and check missing membership against its recorded ownership digest")
+  .option("--source <directory>", "Verify the original toolkit and check missing membership against its recorded ownership digest", localPath)
+  .option("--backup <file>", "Verify original member ownership using a saved membership backup", localPath)
   .option("--repair", "Apply recoverable membership corrections in one transaction")
   .option("--if-plan <digest>", "Require the reviewed repair plan")
   .option("--json", "Print the integrity result and proposed or completed corrections")
-  .action((installationId: string, options: { source?: string; repair?: boolean; ifPlan?: string; json?: boolean }) => withInterrupts(signal => useClient(async client => {
+  .action((installationId: string, options: { source?: string; backup?: string; repair?: boolean; ifPlan?: string; json?: boolean }) => withInterrupts(signal => useClient(async client => {
     const report = await client.verifyToolkitInstallation({ installationId, repair: options.repair, expectedPlanRevision: options.ifPlan,
-      ...(options.source !== undefined && { sourceDir: resolve(options.source) }) }, signal);
+      sourceDir: options.source, backupFile: options.backup }, signal);
     if (report.status !== "verified") process.exitCode = 1;
     if (options.json) { json(report); return; }
     output(report.rootId + "  " + (report.repaired ? "repaired" : report.status) + "  " + report.observedCount + "/" + report.expectedCount + " members");
     output("Evidence " + report.verification);
     if (report.originalToolkit) output("Original toolkit matched " + report.originalToolkit.matchedDefinitions + " package definitions");
+    if (report.membershipBackup) output("Membership backup matched " + report.membershipBackup.matchedMembers + " members  " + report.membershipBackup.backupRevision);
     if (report.repairReceipt) output((report.alreadyRepaired ? "Previously committed repair " : "Committed repair ") + report.repairReceipt.sequence + "  " + report.repairReceipt.planRevision);
     for (const item of report.changes) output("  " + item.action + "  " + item.packageId);
     if (report.detail) output(report.detail);
-    if (report.status === "repairable") output((report.originalToolkit ? "Rerun with the same --source directory and " : "Apply this preview with ") + "--repair --if-plan " + report.planRevision);
+    if (report.status === "repairable") output((report.originalToolkit || report.membershipBackup ? "Keep the same evidence paths and add " : "Apply this preview with ") + "--repair --if-plan " + report.planRevision);
   })));
 
 program.command("repair-receipt <installationId> [planRevision]").description("Read the latest or a specific committed membership repair")
@@ -984,6 +1000,7 @@ program.command("repair-receipt <installationId> [planRevision]").description("R
     output("Members " + receipt.beforeCount + " -> " + receipt.afterCount);
     output("Reviewed plan " + receipt.planRevision);
     if (receipt.originalToolkit) output("Original toolkit " + receipt.originalToolkit.toolkitRevision);
+    if (receipt.membershipBackup) output("Membership backup " + receipt.membershipBackup.backupRevision);
     for (const change of receipt.changes) output("  " + change.action + "  " + change.packageId);
     if (receipt.previousPlanRevision) output("Previous repair plan " + receipt.previousPlanRevision);
   })));

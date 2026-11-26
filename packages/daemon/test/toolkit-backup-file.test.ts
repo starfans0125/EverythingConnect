@@ -6,7 +6,9 @@ import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { expect, it, type TestContext } from "vitest";
-import { PackageRegistry } from "../dist/index.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { EverythingConnectControlMcpServer, PackageRegistry } from "../dist/index.js";
 
 const run = promisify(execFile), lib = new URL("../dist/index.js", import.meta.url).href;
 const pkg = (id: string) => ({ irVersion: "2.0", id, name: id, version: "1", description: "private fixture text",
@@ -158,4 +160,35 @@ it("preserves an interrupted exclusive copy and retries without the native helpe
   expect((await registry.verifyToolkitInstallation(id, { backupFile: retry.filePath })).status).toBe("verified");
   expect((await stat(partial)).size).toBe(97);
   expect(JSON.parse((await invoke("retry")).stdout)).toMatchObject({ filePath: retry.filePath, alreadyPresent: true });
+});
+
+it("resolves MCP paths in the configured directory and reserves file writes and repair for writable sessions", async ctx => {
+  const { root, stateDir, id, db } = await fixture(ctx);
+  const open = async (readOnly: boolean) => {
+    const server = new EverythingConnectControlMcpServer({ stateDir, readOnly, driverContext: { cwd: root } });
+    const client = new Client({ name: "backup-test", version: "1" }), [a, b] = InMemoryTransport.createLinkedPair();
+    await server.connect(b); await client.connect(a);
+    ctx.onTestFinished(async () => { await client.close(); await server.close(); });
+    return async (name: string, args: Record<string, unknown>) => {
+      const reply = await client.callTool({ name, arguments: { installationId: id, ...args } });
+      const text = Array.isArray(reply.content) && reply.content.find(item => item.type === "text")?.text;
+      if (reply.isError) throw new Error(text);
+      return JSON.parse(text);
+    };
+  };
+  const read = await open(true), write = await open(false);
+  await expect(read("ec_backup_toolkit_installation", { outDir: "not created" })).rejects.toThrow(/read.only/i);
+  await expect(lstat(join(root, "not created"))).rejects.toMatchObject({ code: "ENOENT" });
+  const saved = await write("ec_backup_toolkit_installation", { outDir: "mcp backups" });
+  expect(saved.filePath).toBe(join(root, "mcp backups", basename(saved.filePath)));
+  await rename(saved.filePath, join(root, "relocated.jsonl"));
+  db.prepare("DELETE FROM toolkit_members WHERE installation_id=?").run(id);
+  db.prepare("DELETE FROM toolkit_member_edits WHERE installation_id=?").run(id);
+  const args = { backupFile: "relocated.jsonl" }, verify = "ec_verify_toolkit_installation";
+  const plan = await read(verify, args);
+  expect(plan).toMatchObject({ status: "repairable", membershipBackup: { backupRevision: saved.backupRevision } });
+  const apply = { ...args, repair: true, expectedPlanRevision: plan.planRevision };
+  await expect(read(verify, apply)).rejects.toThrow(/read.only/i);
+  expect(await write(verify, apply)).toMatchObject({ repaired: true, membershipBackup: plan.membershipBackup });
+  expect(await read("ec_get_installation_repair", {})).toMatchObject({ planRevision: plan.planRevision, membershipBackup: plan.membershipBackup });
 });

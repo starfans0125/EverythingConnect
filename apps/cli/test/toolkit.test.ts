@@ -136,6 +136,54 @@ it.for([false, true])("recovers from the relocated original toolkit and rechecks
   expect(await client.getInstallationRepair(id)).toEqual(saved);
 });
 
+it.for([false, true])("backs up a callable installation and restores from a moved file through the CLI (daemon %s)", { timeout: 20_000 }, async (online, ctx) => {
+  const root = await mkdtemp(join(tmpdir(), "ec-cli-ownership-")), stateDir = join(root, "state");
+  const daemon = online ? new EverythingConnectDaemon({ stateDir, port: 0 }) : undefined;
+  const client = new DaemonClient({ stateDir, fallback: !online });
+  ctx.onTestFinished(async () => { await client.close(); await daemon?.close(); await rm(root, { recursive: true, force: true }); });
+  await daemon?.start();
+  const original = join(root, "kit"), moved = join(root, "archived backup.jsonl");
+  await exportStandalonePackage(validateConnectPackage(source), { outDir: original, target: "cli" });
+  const id = (await client.importToolkit({ sourceDir: original, apply: true })).installationId!;
+  const invoke = (...args: string[]) => run(process.execPath, [cli, ...args, "--json"], { cwd: root,
+    env: { ...process.env, ECONNECT_HOME: stateDir }, timeout: 6000 });
+  if (daemon) {
+    const denied = await fetch(daemon.url + "/api/toolkits/backup-membership", { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ installationId: id, outDir: join(root, "refused") }) });
+    expect(denied.status).toBe(401); await denied.text();
+    await expect(readdir(join(root, "refused"))).rejects.toMatchObject({ code: "ENOENT" });
+  }
+  await expect(invoke("backup-installation", id, "--out", "")).rejects.toMatchObject({ code: 1 });
+  const saved = JSON.parse((await invoke("backup-installation", id, "--out", "my backups")).stdout);
+  expect(saved).toMatchObject({ installationId: id, packageCount: 1, alreadyPresent: false, sha256: expect.stringMatching(/^[0-9a-f]{64}$/) });
+  expect((await client.backupToolkitInstallation({ installationId: id, outDir: join(root, "my backups") })).filePath).toBe(saved.filePath);
+  await rename(saved.filePath, moved);
+  const db = new DatabaseSync(join(stateDir, "packages", ".ec-imports.sqlite"));
+  try {
+    db.prepare("DELETE FROM toolkit_members WHERE installation_id=?").run(id);
+    db.prepare("DELETE FROM toolkit_member_edits WHERE installation_id=?").run(id);
+  } finally { db.close(); }
+  const preview = (args: string[]) => invoke("verify-installation", id, ...args).then(() => { throw new Error("Expected pending repair"); },
+    (error: { code: number; stdout: string }) => { expect(error.code).toBe(1); return JSON.parse(error.stdout); });
+  const evidence = ["--backup", "archived backup.jsonl"];
+  const fileOnly = await preview(evidence);
+  expect(fileOnly).toMatchObject({ status: "repairable", membershipBackup: { backupRevision: saved.backupRevision, usedForRepair: true } });
+  const combined = [...evidence, "--source", "kit"], plan = await preview(combined);
+  expect(plan.planRevision).not.toBe(fileOnly.planRevision);
+  await expect(client.verifyToolkitInstallation({ installationId: id, backupFile: moved, repair: true, expectedPlanRevision: plan.planRevision }))
+    .rejects.toMatchObject({ status: 412 });
+  const bytes = await readFile(moved); await writeFile(moved, bytes.subarray(0, 32));
+  const apply = ["verify-installation", id, ...combined, "--repair", "--if-plan", plan.planRevision];
+  await expect(invoke(...apply)).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining("backup") });
+  await writeFile(moved, bytes);
+  const result = JSON.parse((await invoke(...apply)).stdout);
+  expect(result).toMatchObject({ repaired: true, status: "verified", membershipBackup: plan.membershipBackup, originalToolkit: plan.originalToolkit });
+  await rename(original, join(root, "offline kit")); await rename(moved, join(root, "offline backup"));
+  expect(JSON.parse((await invoke(...apply)).stdout)).toMatchObject({ alreadyRepaired: true, repairReceipt: result.repairReceipt });
+  expect((await client.getInstallationRepair(id)).membershipBackup).toEqual(plan.membershipBackup);
+  expect((await client.call({ packageId: source.id, capabilityId: "version" })).ok).toBe(true);
+});
+
 it.for([false, true])("upgrades a callable toolkit and retrieves its receipt without the source (daemon %s)", { timeout: 25_000 }, async (online, ctx) => {
   const root = await mkdtemp(join(tmpdir(), "ec-upgrade-cli-")), stateDir = join(root, "state");
   const daemon = online ? new EverythingConnectDaemon({ stateDir, port: 0 }) : undefined;

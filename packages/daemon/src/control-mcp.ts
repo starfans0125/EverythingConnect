@@ -34,7 +34,7 @@ import { readReceiptHistory, ReceiptStore, taskReceiptStates, type ReceiptKey } 
 import { waitForTerminalReceipt } from "./receipt-wait.js";
 import { DaemonRequestError, PackageRegistry, packageRevision, type StateOptions } from "./registry.js";
 import {
-  callCapability, doctorPackage, doctorPackages, exportPackage, exposureSchema, findCapabilityOrThrow,
+  backupInstallation, callCapability, doctorPackage, doctorPackages, exportPackage, exposureSchema, findCapabilityOrThrow,
   fingerprintCapability, getRunningApps, hubInstallSchema, installHubTemplate, parseRequest, requirePackage,
   importToolkit, installationVerificationSchema, receiptKeySchema, receiptStateSchema, recoverToolkit, rollbackToolkit, toolkitImportSchema, toolkitRemovalSchema, toolkitUpgradeSchema, uninstallToolkit, upgradeToolkit, validateExposures, verifyInstallation, verifyPackage, verifyPackages,
 } from "./runtime.js";
@@ -70,7 +70,7 @@ const toolError = (message: string): CallToolResult => ({ isError: true, content
 const readOnlyAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
 const mutatingAnn = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
 const destructiveAnn = { readOnlyHint: false, destructiveHint: true, openWorldHint: false };
-const independentCatalogReads = new Set(["ec_get_receipt", "ec_recover_toolkit", "ec_import_toolkit", "ec_list_toolkit_installations", "ec_uninstall_toolkit", "ec_upgrade_toolkit", "ec_rollback_toolkit", "ec_toolkit_rollback_point", "ec_verify_toolkit_installation", "ec_get_installation_repair"]);
+const independentCatalogReads = new Set(["ec_get_receipt", "ec_recover_toolkit", "ec_import_toolkit", "ec_list_toolkit_installations", "ec_uninstall_toolkit", "ec_upgrade_toolkit", "ec_rollback_toolkit", "ec_toolkit_rollback_point", "ec_verify_toolkit_installation", "ec_backup_toolkit_installation", "ec_get_installation_repair"]);
 
 const nonEmptyPath = z.string().min(1).max(4096).refine(v => v.trim().length > 0 && !v.includes("\0"), "Invalid path");
 
@@ -576,10 +576,19 @@ const controlTools: Tool[] = [
     annotations: readOnlyAnn,
   },
   {
+    name: "ec_backup_toolkit_installation",
+    title: "Save installation membership",
+    description: "Save a verified membership and ownership backup in a local directory. Returns the complete file path and SHA-256.",
+    inputSchema: { type: "object", properties: { installationId: { type: "string" }, outDir: { type: "string" } },
+      required: ["installationId", "outDir"], additionalProperties: false },
+    annotations: mutatingAnn,
+  },
+  {
     name: "ec_verify_toolkit_installation",
     title: "Verify installation membership",
-    description: "Check recorded membership and ownership. Optionally verify the original toolkit directory to recover missing definitions. Preview or atomically repair the reviewed metadata.",
-    inputSchema: { type: "object", properties: { installationId: { type: "string" }, sourceDir: { type: "string", description: "Exact original toolkit directory." }, repair: { type: "boolean" },
+    description: "Check recorded membership and ownership. Supply the original toolkit directory, a saved membership file, or both to preview and apply verified metadata corrections.",
+    inputSchema: { type: "object", properties: { installationId: { type: "string" }, sourceDir: { type: "string", description: "Exact original toolkit directory." },
+      backupFile: { type: "string", description: "Path to the saved membership JSONL file." }, repair: { type: "boolean" },
       expectedPlanRevision: { type: "string" } }, required: ["installationId"], additionalProperties: false },
     annotations: mutatingAnn,
   },
@@ -1292,6 +1301,10 @@ export class EverythingConnectControlMcpServer {
         const request = parseRequest(toolkitRemovalSchema, args);
         if (request.apply) this.assertWritable(name);
         return jsonResult(await uninstallToolkit(this.registry, request, signal));
+      }
+      case "ec_backup_toolkit_installation": {
+        this.assertWritable(name);
+        return jsonResult(await backupInstallation(this.registry, args, signal, cwd));
       }
       case "ec_verify_toolkit_installation": {
         const request = parseRequest(installationVerificationSchema, args);

@@ -26,7 +26,7 @@ import {
   applyHostLinks, applyHostLinksSchema, auditFilterSchema, callCapability, callSchema, cdpPreviewSchema, deconstructPackage,
   deconstructSchema, doctorPackage, doctorPackages, exportPackage, exportSchema, exposureSchema, getKernelStatus, hostLinksSchema, planHostLinks,
   fingerprintCapability, getRunningApps, hubInstallSchema, ingestPackage, ingestSchema, installHubTemplate, parseRequest,
-  verifyInstallation,
+  backupInstallation, verifyInstallation,
   importToolkit, previewCdpTraffic, receiptKeySchema, receiptStateSchema, recoverToolkit, requirePackage, rollbackToolkit, uninstallToolkit, upgradeToolkit, validateExposures, verifyPackage, verifyPackages, verifyRequestSchema, type CallRequest, type CallResult, type DeconstructProgress,
 } from "./runtime.js";
 import { convertSchema, convertSoftware } from "./convert.js";
@@ -42,6 +42,7 @@ const toolkitRoutes = new Map<string, (registry: PackageRegistry, body: unknown,
   ["/api/toolkits/upgrade", upgradeToolkit],
   ["/api/toolkits/rollback", rollbackToolkit],
   ["/api/toolkits/verify-installation", verifyInstallation],
+  ["/api/toolkits/backup-membership", backupInstallation],
 ]);
 
 export interface DaemonOptions extends StateOptions, SafetyGuardOptions {
