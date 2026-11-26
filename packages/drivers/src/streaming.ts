@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { accessSync, constants } from "node:fs";
 import { resolve } from "node:path";
 import {
-  errorMessage, interpolateString, interpolateValue, jsonEquals, selectPointer, validateJsonStructure,
+  errorMessage, interpolateString, interpolateValue, jsonEquals, parseJsonValue, selectPointer, validateJsonStructure,
   type Binding, type Inputs,
 } from "@everything-connect/ir";
 import {
@@ -154,8 +154,7 @@ export class JsonlProcessDriver {
         if (!line.trim()) return false;
         let record: unknown;
         try {
-          record = JSON.parse(line);
-          validateJsonStructure(record);
+          record = parseJsonValue(line);
         } catch (err) {
           finish({ ok: false, output: null, errorKind: "malformed_output", error: "Invalid JSONL record: " + errorMessage(err) });
           return true;

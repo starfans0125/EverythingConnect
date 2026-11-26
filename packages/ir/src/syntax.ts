@@ -26,10 +26,55 @@ export function sha256Hex(value: string | Uint8Array): string {
  * Rejects cycles, getters, non-plain prototypes, symbol keys, sparse arrays, NaN/Infinity, and unsafe integers.
  */
 export function validateJsonStructure(value: unknown, limits: SyntaxLimits = SYNTAX_LIMITS): void {
+  checkStructure(value, limits, new Set());
+}
+
+/** Parse plain JSON and apply the same ConnectIR depth, byte, key and numeric rules. */
+export function parseJsonValue(text: string, limits: SyntaxLimits = SYNTAX_LIMITS): unknown {
+  const value: unknown = JSON.parse(text);
+  checkStructure(value, limits);
+  return value;
+}
+
+function checkStructure(value: unknown, limits: SyntaxLimits, ancestors?: Set<object>): void {
   let nodes = 0;
   let bytes = 0;
-  const ancestors = new Set<object>();
   const addBytes = (text: string) => { bytes += Buffer.byteLength(text, "utf8"); };
+
+  function visitChild(key: string, child: unknown, isArray: boolean, depth: number) {
+    if (!isArray && forbiddenKeys.has(key)) throw new Error("Unsafe JSON key: " + key);
+    addBytes(key);
+    visit(child, depth + 1);
+  }
+
+  function visitObject(item: object, depth: number) {
+    const isArr = Array.isArray(item);
+    if (isArr && item.length > limits.nodes) throw new Error("JSON array exceeds grammar node limit");
+    bytes += 2;
+    if (!ancestors) {
+      // JSON.parse without a reviver creates only own data properties and acyclic arrays/objects.
+      for (const key of Object.keys(item)) visitChild(key, (item as Record<string, unknown>)[key], isArr, depth);
+      return;
+    }
+    if (ancestors.has(item)) throw new Error("Cyclic JSON structure is not supported");
+    if (!isArr) {
+      const proto = Object.getPrototypeOf(item);
+      if (proto !== Object.prototype && proto !== null) throw new Error("Expected plain JSON objects, not class instances");
+    }
+    if (Object.getOwnPropertySymbols(item).length) throw new Error("JSON objects must not contain symbol keys");
+    const descriptors = Object.getOwnPropertyDescriptors(item);
+    if (isArr && Object.keys(descriptors).length !== item.length + 1) throw new Error("Sparse arrays or custom array properties are not valid JSON");
+    ancestors.add(item);
+    for (const [key, desc] of Object.entries(descriptors)) {
+      if (isArr && key === "length") continue;
+      if (!desc.enumerable || !("value" in desc) || (isArr && !/^(?:0|[1-9][0-9]*)$/.test(key))) {
+        throw new Error("JSON must contain only enumerable data properties");
+      }
+      if (!isArr && desc.value === undefined) continue;
+      visitChild(key, desc.value, isArr, depth);
+    }
+    ancestors.delete(item);
+  }
 
   function visit(item: unknown, depth: number): void {
     if (++nodes > limits.nodes || depth > limits.depth) {
@@ -46,37 +91,7 @@ export function validateJsonStructure(value: unknown, limits: SyntaxLimits = SYN
       }
       bytes += 24;
     } else if (typeof item === "object") {
-      if (ancestors.has(item)) throw new Error("Cyclic JSON structure is not supported");
-      const isArr = Array.isArray(item);
-      if (isArr && item.length > limits.nodes) throw new Error("JSON array exceeds grammar node limit");
-      if (!isArr) {
-        const proto = Object.getPrototypeOf(item);
-        if (proto !== Object.prototype && proto !== null) {
-          throw new Error("Expected plain JSON objects, not class instances");
-        }
-      }
-      if (Object.getOwnPropertySymbols(item).length > 0) {
-        throw new Error("JSON objects must not contain symbol keys");
-      }
-      const descriptors = Object.getOwnPropertyDescriptors(item);
-      if (isArr && Object.keys(descriptors).length !== item.length + 1) {
-        throw new Error("Sparse arrays or custom array properties are not valid JSON");
-      }
-      ancestors.add(item);
-      bytes += 2;
-      for (const [key, desc] of Object.entries(descriptors)) {
-        if (isArr && key === "length") continue;
-        if (!desc.enumerable || !("value" in desc) || (isArr && !/^(?:0|[1-9][0-9]*)$/.test(key))) {
-          throw new Error("JSON must contain only enumerable data properties");
-        }
-        if (!isArr && desc.value === undefined) continue;
-        if (!isArr && forbiddenKeys.has(key)) {
-          throw new Error("Unsafe JSON key: " + key);
-        }
-        addBytes(key);
-        visit(desc.value, depth + 1);
-      }
-      ancestors.delete(item);
+      visitObject(item, depth);
     } else {
       throw new Error("Unsupported non-JSON value type: " + typeof item);
     }
