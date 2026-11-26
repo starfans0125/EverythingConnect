@@ -1,7 +1,7 @@
 import { chmodSync, closeSync, constants, lstatSync, mkdirSync, openSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { DriverJobReference } from "@everything-connect/drivers";
 import { acquireReceiptOwner, receiptOwnerObserver, type ReceiptOwnerLease } from "./receipt-owner.js";
@@ -29,6 +29,9 @@ export interface TaskReceipt {
   state: TaskReceiptState;
   idempotencyKey?: string;
   requestFingerprint?: string;
+  /** Neighboring attempts, when known, in receipt details. */
+  retryOf?: string;
+  retriedBy?: string;
   cachedResult?: unknown;
   jobs?: DriverJobReference[];
   errorKind?: string;
@@ -177,6 +180,29 @@ export type ReceiptKey = Required<Pick<TaskReceipt, "packageId" | "capabilityId"
 export interface ReceiptHistoryQuery { receiptId?: string; byKey?: ReceiptKey; state?: TaskReceiptState; limit: number }
 const keyMatch = "package_id = ? AND capability_id = ? AND idempotency_key = ?";
 const memoryKey = (packageId: string, capabilityId: string, key: string) => JSON.stringify([packageId, capabilityId, key]);
+const retryScope = (packageId: string, capabilityId: string, key: string) =>
+  createHash("sha256").update(memoryKey(packageId, capabilityId, key)).digest("hex");
+interface RetryLink { receiptId: string; scope: string }
+const hasRetries = (db: DatabaseSync) => !!receiptStatement(db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='receipt_retries'").get();
+
+function saveRetry(db: DatabaseSync, previousId: string, link: RetryLink) {
+  // Created in the reservation transaction on the first retry. Older WAL stores stay readable under a writer lock.
+  if (!hasRetries(db)) db.exec(`CREATE TABLE receipt_retries (
+    previous_id TEXT PRIMARY KEY, receipt_id TEXT NOT NULL UNIQUE REFERENCES task_receipts(id), scope TEXT NOT NULL,
+    CHECK(previous_id <> receipt_id)
+  ) WITHOUT ROWID`);
+  const saved = receiptStatement(db, "INSERT INTO receipt_retries(previous_id,receipt_id,scope) VALUES (?,?,?)").run(previousId, link.receiptId, link.scope);
+  if (saved.changes !== 1) throw new Error("Could not record the retry of task receipt " + previousId);
+}
+
+function readRetryNeighbors(db: DatabaseSync, receipt: TaskReceipt) {
+  if (!hasRetries(db)) return;
+  const links = receiptStatement(db, "SELECT previous_id,receipt_id FROM receipt_retries WHERE previous_id=? OR receipt_id=?");
+  for (const row of links.iterate(receipt.id, receipt.id)) {
+    if (row.receipt_id === receipt.id) receipt.retryOf = String(row.previous_id);
+    else receipt.retriedBy = String(row.receipt_id);
+  }
+}
 
 const sqliteSuffixes = ["-wal", "-shm", "-journal"];
 function receiptFile(path: string) {
@@ -261,8 +287,9 @@ function selectHistory(db: DatabaseSync, query: ReceiptHistoryQuery, projection:
     receipts.push(receipt);
     if (receipts.length === limit) break;
   }
-  if ((query.receiptId !== undefined || query.byKey) && receipts.length && (!hasJobs || hasJobs())) {
-    withJobDetails(db, receipts[0]);
+  if ((query.receiptId !== undefined || query.byKey) && receipts.length) {
+    if (!hasJobs || hasJobs()) withJobDetails(db, receipts[0]);
+    readRetryNeighbors(db, receipts[0]);
   }
   return receipts;
 }
@@ -298,6 +325,8 @@ export class ReceiptStore {
   private lease?: ReceiptOwnerLease;
   private readonly memory = new Map<string, TaskReceipt>();
   private readonly memoryKeys = new Map<string, string>();
+  private readonly memoryRetries = new Map<string, RetryLink>();
+  private readonly memoryParents = new Map<string, string>();
   private readonly evictable = new Set<string>();
   private readonly maxMemoryEntries = 2048;
   private readonly pendingRepairs = new Set<string>();
@@ -348,6 +377,7 @@ export class ReceiptStore {
               if (insertJob.run(receipt.id, JSON.stringify(job)).changes !== 1) throw new Error("Could not persist job for receipt " + receipt.id);
             }
           }
+          for (const [previousId, link] of this.memoryRetries) saveRetry(db, previousId, link);
         });
       } else recoverStoppedOwners(db, path, true);
       this.db = db;
@@ -356,6 +386,8 @@ export class ReceiptStore {
       this.fullSync = dbPath !== ":memory:" ? true : undefined;
       this.memory.clear();
       this.memoryKeys.clear();
+      this.memoryRetries.clear();
+      this.memoryParents.clear();
       this.evictable.clear();
     } catch (error) {
       db.close();
@@ -486,24 +518,31 @@ export class ReceiptStore {
       (!prior.requestFingerprint || prior.requestFingerprint === input.requestFingerprint) &&
       (prior.state === "failed" || prior.state === "cancelled" || (prior.state === "unknown" && forceRetryUnknown));
     const reserve = (prior: TaskReceipt | undefined) => {
-      if (prior) {
-        if (!canReplace(prior)) return { created: false, receipt: prior };
-        if (this.db && prior.state === "unknown") {
-          // The owner may have stopped since its last committed transition.
-          this.db.prepare(interruptReceipt + " AND id = ?").run(new Date().toISOString(), prior.id);
-        }
-        this.releaseIdempotencyKey(prior.id);
-        if (!this.db) {
-          try { return { created: true, receipt: this.create(input) }; }
-          catch (error) {
-            this.memory.set(prior.id, prior);
-            this.memoryKeys.set(memoryKey(prior.packageId, prior.capabilityId, key), prior.id);
-            this.evictable.delete(prior.id);
-            throw error;
-          }
-        }
+      if (!prior) return { created: true, receipt: this.create(input) };
+      if (!canReplace(prior)) return { created: false, receipt: prior };
+      if (this.db && prior.state === "unknown") {
+        // The owner may have stopped since its last committed transition.
+        this.db.prepare(interruptReceipt + " AND id = ?").run(new Date().toISOString(), prior.id);
       }
-      return { created: true, receipt: this.create(input) };
+      this.releaseIdempotencyKey(prior.id);
+      let receipt: TaskReceipt;
+      try { receipt = this.create(input); }
+      catch (error) {
+        if (!this.db) {
+          this.memory.set(prior.id, prior);
+          this.memoryKeys.set(memoryKey(prior.packageId, prior.capabilityId, key), prior.id);
+          this.evictable.delete(prior.id);
+        }
+        throw error;
+      }
+      const link = { receiptId: receipt.id, scope: retryScope(input.packageId, input.capabilityId, key) };
+      if (this.db) saveRetry(this.db, prior.id, link);
+      else {
+        this.memoryRetries.set(prior.id, link);
+        this.memoryParents.set(receipt.id, prior.id);
+      }
+      receipt.retryOf = prior.id;
+      return { created: true, receipt };
     };
     const prior = lookup();
     if (prior && !canReplace(prior)) return { created: false, receipt: prior };
@@ -538,7 +577,7 @@ export class ReceiptStore {
       if (path && !this.lease && !db.isTransaction) writeTransaction(db, insert);
       else insert();
     } else {
-      if (this.memory.has(receipt.id)) throw new Error("Duplicate task receipt " + receipt.id);
+      if (this.memory.has(receipt.id) || this.memoryRetries.has(receipt.id)) throw new Error("Duplicate task receipt " + receipt.id);
       const key = receipt.idempotencyKey && memoryKey(receipt.packageId, receipt.capabilityId, receipt.idempotencyKey);
       if (key && this.memoryKeys.has(key)) throw new Error("Duplicate task receipt idempotency key");
       const stored = structuredClone(receipt);
@@ -547,6 +586,9 @@ export class ReceiptStore {
         if (oldest === undefined) throw new Error("In-memory task receipt capacity reached; persistent receipt storage is required");
         this.evictable.delete(oldest);
         this.memory.delete(oldest);
+        const previous = this.memoryParents.get(oldest);
+        if (previous !== undefined) this.memoryRetries.delete(previous);
+        this.memoryParents.delete(oldest);
       }
       this.memory.set(receipt.id, stored);
       if (key) this.memoryKeys.set(key, receipt.id);
@@ -703,7 +745,9 @@ export class ReceiptStore {
       finally { if (this.db.isTransaction) this.db.exec("END"); }
     }
     const mem = typeof selector === "string" ? this.memory.get(selector) : this.memoryByKey(selector);
-    return mem && { ...receiptMetadata(mem), ...(mem.jobs && { jobs: structuredClone(mem.jobs) }) };
+    if (!mem) return;
+    const retryOf = this.memoryParents.get(mem.id), retriedBy = this.memoryRetries.get(mem.id)?.receiptId;
+    return { ...receiptMetadata(mem), ...(mem.jobs && { jobs: structuredClone(mem.jobs) }), ...(retryOf && { retryOf }), ...(retriedBy && { retriedBy }) };
   }
 
   list(limit = 50, state?: TaskReceiptState): TaskReceipt[] {
