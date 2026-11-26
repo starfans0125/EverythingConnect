@@ -1,6 +1,10 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
 import { expect, it, type TestContext } from "vitest";
 import { PackageRegistry } from "../dist/index.js";
 
@@ -46,4 +50,74 @@ it("keeps mutually dependent packages with acyclic capabilities when isolating b
   expect(await readFile(join(dir, "bad.json"), "utf8")).toBe("{");
   await writeFile(join(dir, "absent.json"), JSON.stringify(pkg("absent")));
   expect((await registry.loadAll()).map(p => p.id)).toEqual(["a", "absent", "b", "needs-missing", "z"]);
+});
+
+it("accepts exactly one create-only registration from separate writers", async ctx => {
+  const stateDir = await state(ctx);
+  const writers = [new PackageRegistry({ stateDir }), new PackageRegistry({ stateDir })];
+  await Promise.all(writers.map(r => r.loadAll()));
+  const attempts = await Promise.allSettled(writers.map((r, i) => r.register({ ...pkg("shared"), name: "writer-" + i }, { createOnly: true })));
+  expect(attempts.filter(a => a.status === "fulfilled")).toHaveLength(1);
+  expect(attempts.find(a => a.status === "rejected")).toMatchObject({ reason: { status: 409 } });
+  const winner = attempts.find(a => a.status === "fulfilled");
+  expect((await writers[0].loadAll())[0].name).toBe(winner?.value.name);
+});
+
+it("lets a waiting writer continue after the process holding the catalog reservation exits", async ctx => {
+  const stateDir = await state(ctx);
+  const child = spawn(process.execPath, ["--input-type=module", "-e", `
+    import { DatabaseSync } from 'node:sqlite';
+    const db = new DatabaseSync(process.argv[1]);
+    db.exec('BEGIN IMMEDIATE');
+    process.on('message', () => process.exit(0));
+    process.send('locked');
+  `, join(stateDir, "registry-lock.sqlite")], { stdio: ["ignore", "ignore", "inherit", "ipc"] });
+  const ended = once(child, "exit");
+  try {
+    await once(child, "message", { signal: AbortSignal.timeout(4000) });
+    const registry = new PackageRegistry({ stateDir });
+    let settled = false;
+    const saving = registry.register(pkg("after-exit"), { createOnly: true }).finally(() => { settled = true; });
+    void saving.catch(() => {});
+    await delay(75);
+    expect(settled).toBe(false);
+    child.send("exit");
+    await ended;
+    expect((await saving).id).toBe("after-exit");
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await ended;
+  }
+});
+
+it("preserves another process's changes to metadata and dependencies during a stale writer's mutation", async ctx => {
+  const stateDir = await state(ctx);
+  const first = new PackageRegistry({ stateDir });
+  await first.register(pkg("source"));
+  await promisify(execFile)(process.execPath, ["--input-type=module", "-e", `
+    import { PackageRegistry } from ${JSON.stringify(new URL("../dist/index.js", import.meta.url).href)};
+    const registry = new PackageRegistry({stateDir:process.argv[1]});
+    await registry.update("source", JSON.parse(process.argv[2]));
+    await registry.register(JSON.parse(process.argv[3]));
+  `, stateDir, JSON.stringify({ ...pkg("source"), description: "new metadata" }), JSON.stringify(pkg("dependent", "source"))]);
+  expect(await first.setProtocolExposure("source", { mcp: true })).toMatchObject({ description: "new metadata", exposedProtocols: { mcp: true } });
+  await expect(first.remove("source")).rejects.toMatchObject({ status: 409 });
+  expect((await first.loadAll()).map(p => p.id)).toEqual(["dependent", "source"]);
+});
+
+it("preserves a repaired file on quarantine cleanup and requires explicit replacement of a damaged file", async ctx => {
+  const stateDir = await state(ctx);
+  const registry = new PackageRegistry({ stateDir });
+  await mkdir(registry.packagesDir);
+  const file = join(registry.packagesDir, "repair.json");
+  await writeFile(file, "broken");
+  await registry.loadAll();
+  await expect(registry.register(pkg("repair"), { createOnly: true })).rejects.toMatchObject({ status: 409 });
+  expect(await readFile(file, "utf8")).toBe("broken");
+  await writeFile(file, JSON.stringify(pkg("repair")));
+  expect(await registry.removeQuarantined("repair.json")).toBe(false);
+  expect(registry.get("repair")).toMatchObject({ id: "repair" });
+  await writeFile(file, "broken again");
+  await registry.register(pkg("repair"), { replace: true });
+  expect((await registry.loadAll()).map(p => p.id)).toEqual(["repair"]);
 });

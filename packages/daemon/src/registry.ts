@@ -2,11 +2,15 @@ import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { constants, existsSync } from "node:fs";
 import { lstat, mkdir, open, readdir, rename, unlink, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { errorMessage, parseConnectPackage, validateConnectPackage, validatePackageCatalog, type ConnectPackage } from "@everything-connect/ir";
 import { ZodError } from "zod";
+
+const require = createRequire(import.meta.url);
 
 export interface StateOptions { stateDir?: string; workspaceDir?: string }
 export type ProtocolExposure = Partial<ConnectPackage["exposedProtocols"]>;
@@ -73,6 +77,29 @@ export function checkPackage(value: unknown): ConnectPackage {
   }
 }
 
+async function acquireCatalogWriter(stateDir: string) {
+  const path = join(stateDir, "registry-lock.sqlite");
+  const info = await lstat(path).catch(error => { if (!hasCode(error, "ENOENT")) throw error; });
+  if (info && (!info.isFile() || info.nlink !== 1 || (process.getuid && (info.uid !== process.getuid() || (info.mode & 0o022))))) {
+    throw new Error("Expected a regular registry lock file owned by the current user: " + path);
+  }
+  // SQLite releases the reservation on process exit. This file holds no package data.
+  const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
+  const db = new DatabaseSync(path, { timeout: 0 });
+  const deadline = performance.now() + 5000;
+  try {
+    for (let wait = 5; ; wait = Math.min(50, wait * 2)) {
+      try { db.exec("BEGIN IMMEDIATE"); return db; }
+      catch (error) {
+        if (!(error instanceof Error && "errcode" in error && error.errcode === 5)) throw error;
+        if (performance.now() >= deadline) throw new DaemonRequestError(503, "Registry writer is busy; retry the change");
+        // Yield so a writer in this same Node process can finish its asynchronous file I/O.
+        await delay(wait);
+      }
+    }
+  } catch (error) { db.close(); throw error; }
+}
+
 export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, invalidateApprovals?: boolean] }> {
   readonly stateDir: string;
   readonly packagesDir: string;
@@ -91,6 +118,17 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     const operation = this.queue.then(work);
     this.queue = operation.then(() => undefined, () => undefined);
     return operation;
+  }
+
+  private mutate<T>(work: () => Promise<T>): Promise<T> {
+    return this.serialize(async () => {
+      await ensureStateDirectory(this.stateDir);
+      const writer = await acquireCatalogWriter(this.stateDir);
+      try {
+        await this.read();
+        return await work();
+      } finally { writer.close(); }
+    });
   }
 
   private validateSnapshot(packages: Map<string, ConnectPackage>): void {
@@ -213,8 +251,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     if (!filename || filename !== basename(filename) || !filename.endsWith(".json") || filename.startsWith(".")) {
       throw new DaemonRequestError(400, "Invalid quarantined package filename");
     }
-    return this.serialize(async () => {
-      if (!this.loaded) await this.read();
+    return this.mutate(async () => {
       if (!this.quarantined.has(filename)) return false;
       await checkStateDirectory(this.stateDir, true);
       await checkStateDirectory(this.packagesDir, true);
@@ -257,10 +294,16 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
 
   async register(value: unknown, { createOnly = false, replace }: RegisterOptions = {}): Promise<ConnectPackage> {
     const pkg = checkPackage(value);
-    return this.serialize(async () => {
-      if (!this.loaded) await this.read();
+    return this.mutate(async () => {
       if ((createOnly || replace === false) && this.packages.has(pkg.id)) {
         throw new DaemonRequestError(409, "Package is already registered: " + pkg.id);
+      }
+      const filename = pkg.id + ".json";
+      for (const existing of this.quarantined.keys()) {
+        if (existing.toLowerCase() !== filename.toLowerCase()) continue;
+        if (existing !== filename || createOnly || replace !== true) {
+          throw new DaemonRequestError(409, "Quarantined file already exists: " + existing + ". Repair it or explicitly replace the matching package ID");
+        }
       }
       return this.persist(pkg, replace === true);
     });
@@ -268,8 +311,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
 
   async update(id: string, value: unknown): Promise<ConnectPackage> {
     assertPackageId(id);
-    return this.serialize(async () => {
-      if (!this.loaded) await this.read();
+    return this.mutate(async () => {
       if (!this.packages.has(id)) throw new DaemonRequestError(404, "Unknown package: " + id);
       const pkg = checkPackage(value);
       if (pkg.id !== id) throw new DaemonRequestError(400, "Package ID must match " + id);
@@ -279,8 +321,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
 
   async remove(id: string): Promise<boolean> {
     assertPackageId(id);
-    return this.serialize(async () => {
-      if (!this.loaded) await this.read();
+    return this.mutate(async () => {
       if (!this.packages.has(id)) return false;
       const next = new Map(this.packages);
       next.delete(id);
@@ -297,8 +338,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
   async setProtocolExposure(id: string, exposure: ProtocolExposure): Promise<ConnectPackage | undefined> {
     assertPackageId(id);
     const patch = { ...exposure };
-    return this.serialize(async () => {
-      if (!this.loaded) await this.read();
+    return this.mutate(async () => {
       const pkg = this.packages.get(id);
       if (!pkg) return undefined;
       const protocols = { ...pkg.exposedProtocols };
