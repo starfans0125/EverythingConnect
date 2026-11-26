@@ -303,7 +303,7 @@ const controlTools: Tool[] = [
   {
     name: "ec_observe_job",
     title: "Observe a previously accepted job",
-    description: "Read job evidence or check the same verified GET monitor for one receipt. Set includeOutput to request its result, and save to retain a live observation.",
+    description: "Read job evidence or check the same verified GET monitor for one receipt. Combine recordedOnly and waitMs to wait for a locally recorded outcome. Set includeOutput to request its result, and save to retain a live observation.",
     inputSchema: { type: "object", properties: { receiptId: { type: "string" }, monitorId: { type: "string" }, recordedOnly: { type: "boolean" },
       refresh: { type: "boolean" }, save: { type: "boolean" }, includeOutput: { type: "boolean" }, waitMs: { type: "integer", minimum: 1, maximum: 2147483647 },
       context: { type: "object", properties: { args: { type: "object" }, statusUrl: { type: "string" } }, additionalProperties: false } },

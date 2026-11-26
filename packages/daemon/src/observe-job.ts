@@ -4,7 +4,7 @@ import { DriverDispatcher, JobObservationError, type DriverExecutionContext, typ
 import type { ConnectPackage } from "@everything-connect/ir";
 import { z } from "zod";
 import { PackageRegistry } from "./registry.js";
-import { ReceiptStore } from "./receipt-store.js";
+import { ReceiptStore, sqliteBusy } from "./receipt-store.js";
 import { jobRootRevision, type BoundJobMonitor } from "./receipt-job-monitors.js";
 import { DaemonRequestError, TaskReceiptError } from "./request-error.js";
 import { fingerprintCapability, parseRequest } from "./runtime.js";
@@ -14,7 +14,7 @@ export const parseJobObservationContext = (value: unknown) => parseRequest(conte
 export const observeJobSchema = z.strictObject({ receiptId: z.string().min(1).max(128), monitorId: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   context: contextSchema.optional(), waitMs: z.number().int().min(1).max(2_147_483_647).optional(),
   recordedOnly: z.boolean().optional(), refresh: z.boolean().optional(), save: z.boolean().optional(), includeOutput: z.boolean().optional(),
-}).refine(r => !r.recordedOnly || !(r.refresh || r.save || r.waitMs || r.context), "A recorded-only read does not take live observation options");
+}).refine(r => !r.recordedOnly || !(r.refresh || r.save || r.context), "A recorded-only read does not take live observation options");
 export type ObserveJobRequest = z.input<typeof observeJobSchema>;
 export interface ObservedJob {
   receiptId: string; monitorId: string; packageId: string; capabilityId: string; steps: string[]; handle?: string | number;
@@ -40,13 +40,23 @@ function currentLeaf(registry: PackageRegistry, bound: BoundJobMonitor): Connect
 
 const isTerminal = (state: string | undefined) => state === "completed" || state === "failed";
 
+function recordedReport(bound: BoundJobMonitor, include: boolean): ObservedJob {
+  const { monitor } = bound;
+  const report: ObservedJob = { receiptId: bound.receiptId, monitorId: bound.id, packageId: monitor.packageId, capabilityId: monitor.capabilityId,
+    steps: monitor.steps, ...(monitor.handle !== undefined && { handle: monitor.handle }), source: "recorded",
+    ...(bound.observation ?? { state: "accepted", nextCheckAt: monitor.proof.notBefore }) };
+  if (!include) { delete report.output; if (report.state === "failed") delete report.error; }
+  return report;
+}
+
 /** Inspect a job inside a specific receipt. The original task and its idempotency reservation are never transitioned here. */
 export async function observeRecordedJob(registry: PackageRegistry, dispatcher: DriverDispatcher, store: ReceiptStore, input: unknown,
   context: DriverExecutionContext = {}): Promise<ObservedJob> {
   const request = parseRequest(observeJobSchema, input), path = join(registry.stateDir, "receipts.sqlite");
-  const read = (output: boolean) => {
-    try { return store.getJobMonitor(request.receiptId, request.monitorId, path, output); }
+  const read = (output: boolean, monitorId = request.monitorId, prior?: BoundJobMonitor) => {
+    try { return store.getJobMonitor(request.receiptId, monitorId, path, output); }
     catch (error) {
+      if (prior && sqliteBusy(error)) return prior;
       if (error instanceof DaemonRequestError) throw error;
       throw new TaskReceiptError(503, "Cannot verify the recorded job monitor", request.receiptId);
     }
@@ -54,19 +64,28 @@ export async function observeRecordedJob(registry: PackageRegistry, dispatcher: 
   context.signal?.throwIfAborted();
   const include = request.includeOutput !== false;
   const bound = read(!request.refresh && (include || request.save === true)), { monitor } = bound;
+  const timer = request.waitMs ? AbortSignal.timeout(request.waitMs) : undefined;
+  const signal = context.signal && timer ? AbortSignal.any([context.signal, timer]) : timer ?? context.signal;
+  if (request.recordedOnly) {
+    let current = bound, interval = 40;
+    while (timer && !isTerminal(current.observation?.state) && !timer.aborted) {
+      try { await delay(interval, undefined, { signal }); }
+      catch (error) { context.signal?.throwIfAborted(); if (!timer.aborted) throw error; }
+      const next = read(include, bound.id, current);
+      interval = next.observation?.observedAt === current.observation?.observedAt ? Math.min(500, interval * 2) : 40;
+      current = next;
+    }
+    return { ...recordedReport(current, include), ...(timer?.aborted && !isTerminal(current.observation?.state) && { waitExpired: true }) };
+  }
   const base = { receiptId: bound.receiptId, monitorId: bound.id, packageId: monitor.packageId, capabilityId: monitor.capabilityId,
     steps: monitor.steps, ...(monitor.handle !== undefined && { handle: monitor.handle }) };
   const needsBody = request.save && monitor.proof.method === "GET" && bound.observation?.state === "completed" && !bound.observation.outputAvailable;
-  if (request.recordedOnly || (!request.refresh && !needsBody && isTerminal(bound.observation?.state))) {
-    const report: ObservedJob = { ...base, source: "recorded", ...(bound.observation ?? { state: "accepted", nextCheckAt: monitor.proof.notBefore }) };
+  if (!request.refresh && !needsBody && isTerminal(bound.observation?.state)) {
+    const report = recordedReport(bound, include);
     if (request.save) report.saved = true;
-    if (!include) delete report.output;
-    if (report.state === "failed" && !include) delete report.error;
     return report;
   }
   if (monitor.proof.method !== "GET") throw new TaskReceiptError(409, "Live observation requires the accepted job to have a GET monitor", bound.receiptId);
-  const timer = request.waitMs ? AbortSignal.timeout(request.waitMs) : undefined;
-  const signal = context.signal && timer ? AbortSignal.any([context.signal, timer]) : timer ?? context.signal;
   const recovery: JobObservationContext = request.context ?? {};
   let last: ObservedJob = { ...base, source: "observer", state: "unavailable", error: "No job status response was received" };
   let earliest = Math.max(monitor.proof.notBefore, bound.observation?.nextCheckAt ?? 0), polls = 0, transient = 0;

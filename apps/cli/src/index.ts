@@ -1119,7 +1119,7 @@ program.command("audit [auditId]").description("List audit metadata or retrieve 
   })));
 
 program.command("observe-job <receiptId> [monitorId]").description("Observe one accepted job through its verified status monitor")
-  .option("--recorded-only", "Read only the saved receipt evidence")
+  .option("--recorded-only", "Read local receipt evidence, optionally waiting for another writer to record the job outcome")
   .option("--refresh", "Check the service even if a terminal observation is already recorded")
   .option("--save", "Retain this observation and its eligible result")
   .option("--wait <ms>", "Wait for a terminal remote job state", integer("Wait", 1, 2_147_483_647))
