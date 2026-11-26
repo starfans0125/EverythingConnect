@@ -1,0 +1,75 @@
+import { writeFileSync } from "node:fs";
+import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { expect, it, type TestContext } from "vitest";
+import { EverythingConnectControlMcpServer, PackageRegistry } from "../dist/index.js";
+
+function document(id: string, capability = "read") {
+  return JSON.stringify({ irVersion: "2.0", id, name: id, version: "1", description: "Catalog fixture",
+    sourceType: "custom", sessionStrategy: "stateless", exposedProtocols: { cli: true, mcp: true, acp: false },
+    capabilities: [{ id: capability, name: "Reader", description: "Read", safetyLevel: "read-only",
+      inputSchema: { type: "object" }, binding: { type: "exec", binary: process.execPath, argsTemplate: ["--version"] }, evidence: [] }] });
+}
+
+async function fixture(ctx: TestContext) {
+  const stateDir = await mkdtemp(join(tmpdir(), "ec-mcp-catalog-"));
+  let validations = 0;
+  const registry = new PackageRegistry({ stateDir, validateSnapshot: () => { validations++; } });
+  const server = new EverythingConnectControlMcpServer({ registry, readOnly: true });
+  const client = new Client({ name: "catalog-observer", version: "1" });
+  ctx.onTestFinished(async () => { await client.close(); await server.close(); await rm(stateDir, { recursive: true, force: true }); });
+  await mkdir(registry.packagesDir);
+  return { registry, server, client, validations: () => validations,
+    path: (id: string) => join(registry.packagesDir, id + ".json"),
+    async start() {
+      const [a, b] = InMemoryTransport.createLinkedPair();
+      await server.connect(b);
+      await client.connect(a);
+    },
+    async tools() { return (await client.listTools()).tools.map(t => t.name); },
+  };
+}
+
+it("observes a package added while the previous catalog was being published", async ctx => {
+  const f = await fixture(ctx);
+  await f.registry.loadAll();
+  f.registry.once("change", () => writeFileSync(f.path("late"), document("late")));
+  await writeFile(f.path("first"), document("first"));
+  await f.start();
+  expect(await f.tools()).toContain("late.read");
+});
+
+it("detects in-place edits retaining the same file size and modification time", async ctx => {
+  const f = await fixture(ctx);
+  const timestamp = new Date("2025-01-01T00:00:00Z");
+  const path = f.path("same");
+  await writeFile(path, document("same", "old"));
+  await utimes(path, timestamp, timestamp);
+  await f.start();
+  expect(await f.tools()).toContain("same.old");
+  await writeFile(path, document("same", "new"));
+  await utimes(path, timestamp, timestamp);
+  const tools = await f.tools();
+  expect(tools).toContain("same.new");
+  expect(tools).not.toContain("same.old");
+});
+
+it("reuses the validated catalog across searches and inspections while files are unchanged", async ctx => {
+  const f = await fixture(ctx);
+  await writeFile(f.path("source"), document("source"));
+  await f.start();
+  const baseline = f.validations();
+  for (const name of ["ec_search_capabilities", "ec_list_packages", "ec_search_capabilities"]) {
+    const res = await f.client.callTool({ name, arguments: {} });
+    expect(res.isError).toBeFalsy();
+  }
+  expect(f.validations()).toBe(baseline);
+  const forced = await f.client.callTool({ name: "ec_list_packages", arguments: { refresh: true } });
+  expect(forced.isError).toBeFalsy();
+  expect(f.validations()).toBe(baseline + 1);
+  await f.tools();
+  expect(f.validations()).toBe(baseline + 1);
+});

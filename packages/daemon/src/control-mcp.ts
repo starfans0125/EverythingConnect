@@ -113,6 +113,7 @@ const dumpAxInput = z.strictObject({
 
 const packageIdInput = z.strictObject({ packageId: z.string().min(1).max(128) });
 const optionalPackageIdInput = z.strictObject({ packageId: z.string().min(1).max(128).optional() });
+const listPackagesInput = z.strictObject({ refresh: z.boolean().optional() });
 
 const registerPackageInput = z.strictObject({
   ir: z.union([z.string().min(1), z.record(z.string(), z.unknown())]),
@@ -366,7 +367,9 @@ const controlTools: Tool[] = [
     name: "ec_list_packages",
     title: "List registered EverythingConnect packages",
     description: "List all converted and registered packages, their enabled protocols, capability summaries, and any quarantined package files.",
-    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    inputSchema: { type: "object", properties: {
+      refresh: { type: "boolean", description: "Read and validate every package file again before listing." },
+    }, additionalProperties: false },
     annotations: readOnlyAnn,
   },
   {
@@ -782,7 +785,6 @@ export class EverythingConnectControlMcpServer {
   private converted: ReturnType<typeof convertedCatalog>;
   private stopped = false;
   private initialized = false;
-  private packagesStamp?: string;
 
   constructor(private readonly options: ControlMcpOptions = {}) {
     this.registry = options.registry ?? new PackageRegistry({ ...options, validateSnapshot: validateExposures });
@@ -803,24 +805,9 @@ export class EverythingConnectControlMcpServer {
     });
   }
 
-  private async computePackagesStamp(): Promise<string> {
-    const dir = this.registry.packagesDir;
-    const info = await stat(dir).catch(() => undefined);
-    if (!info) return "missing";
-    const entries = await readdir(dir).catch(() => [] as string[]);
-    const jsons = entries.filter(name => name.endsWith(".json") && !name.startsWith(".")).sort();
-    const parts = await Promise.all(
-      jsons.map(async name => {
-        const s = await stat(join(dir, name)).catch(() => undefined);
-        return s ? `${name}@${s.mtimeMs}:${s.size}` : name;
-      }),
-    );
-    return `${info.mtimeMs}:${parts.join(",")}`;
-  }
-
-  private async ensureLoaded(): Promise<void> {
+  private async ensureLoaded(force = false): Promise<void> {
+    await this.registry.refresh(force);
     if (!this.initialized) {
-      await this.registry.loadAll();
       if (this.ownsReceiptStore && !this.readOnly) {
         try {
           this.receiptStore.open(join(this.registry.stateDir, "receipts.sqlite"));
@@ -830,13 +817,6 @@ export class EverythingConnectControlMcpServer {
       }
       this.initialized = true;
       this.refreshConvertedCatalog(false);
-      this.packagesStamp = await this.computePackagesStamp();
-      return;
-    }
-    const stamp = await this.computePackagesStamp();
-    if (stamp !== this.packagesStamp) {
-      await this.registry.loadAll();
-      this.packagesStamp = await this.computePackagesStamp();
     }
   }
 
@@ -913,8 +893,8 @@ export class EverythingConnectControlMcpServer {
   }
 
   private async handleControlTool(name: string, rawArgs: unknown, signal: AbortSignal, pool: DriverSessionManager): Promise<CallToolResult> {
-    await this.ensureLoaded();
     const args = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs : {};
+    await this.ensureLoaded(name === "ec_list_packages" && parseRequest(listPackagesInput, args).refresh === true);
     const ctx = this.context(signal, pool);
     const cwd = ctx.cwd ?? process.cwd();
 
@@ -988,7 +968,6 @@ export class EverythingConnectControlMcpServer {
       }
       case "ec_generate_toolkit": {
         this.assertWritable("ec_generate_toolkit");
-        await this.registry.loadAll();
         const req = parseRequest(generateToolkitInput, args);
         const outDir = resolve(cwd, req.outDir);
         let pkg: ConnectPackage;
@@ -1020,7 +999,6 @@ export class EverythingConnectControlMcpServer {
         });
       }
       case "ec_search_capabilities": {
-        await this.registry.loadAll();
         const req = parseRequest(searchCapabilitiesInput, args);
         const matches = searchCapabilities(this.registry.list(), req);
         return jsonResult({
@@ -1119,7 +1097,6 @@ export class EverythingConnectControlMcpServer {
         return jsonResult(dump.output);
       }
       case "ec_list_packages": {
-        await this.registry.loadAll();
         return jsonResult(this.registry.list().map(pkg => ({
           id: pkg.id, name: pkg.name, version: pkg.version, irVersion: pkg.irVersion, sourceType: pkg.sourceType,
           pinned: pkg.pinned === true,
@@ -1131,7 +1108,6 @@ export class EverythingConnectControlMcpServer {
         })));
       }
       case "ec_get_package": {
-        await this.registry.loadAll();
         const { packageId } = parseRequest(packageIdInput, args);
         return jsonResult(requirePackage(this.registry, packageId));
       }
@@ -1166,14 +1142,12 @@ export class EverythingConnectControlMcpServer {
         return jsonResult({ id: saved.id, name: saved.name, capabilityCount: saved.capabilities.length, exposedProtocols: saved.exposedProtocols });
       }
       case "ec_verify_contracts": {
-        await this.registry.loadAll();
         const { packageId, liveReadOnly } = parseRequest(verifyInput, args);
         return jsonResult(packageId
           ? await verifyPackage(this.registry, packageId, { liveReadOnly }, ctx)
           : await verifyPackages(this.registry, { liveReadOnly }, ctx, signal));
       }
       case "ec_doctor": {
-        await this.registry.loadAll();
         const { packageId } = parseRequest(optionalPackageIdInput, args);
         return jsonResult(packageId
           ? await doctorPackage(this.registry, packageId, ctx)
@@ -1181,12 +1155,10 @@ export class EverythingConnectControlMcpServer {
       }
       case "ec_export_package": {
         this.assertWritable("ec_export_package");
-        await this.registry.loadAll();
         const { packageId, outDir, target = "all" } = parseRequest(exportInput, args);
         return jsonResult(await exportPackage(this.registry, { packageId, outDir: resolve(cwd, outDir), target }));
       }
       case "ec_client_configs": {
-        await this.registry.loadAll();
         const { packageId } = parseRequest(optionalPackageIdInput, args);
         return jsonResult(generateClientConfigs({
           stateDir: this.registry.stateDir,
@@ -1195,7 +1167,6 @@ export class EverythingConnectControlMcpServer {
         }));
       }
       case "ec_call_capability": {
-        await this.registry.loadAll();
         const req = parseRequest(callCapInput, args);
         const pkg = requirePackage(this.registry, req.packageId);
         const cap = findCapabilityOrThrow(pkg, req.capabilityId);

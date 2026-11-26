@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { constants, existsSync } from "node:fs";
+import { constants, existsSync, type BigIntStats } from "node:fs";
 import { lstat, mkdir, open, readdir, rename, unlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
@@ -48,16 +48,19 @@ export async function ensureStateDirectory(dir: string): Promise<void> {
   await checkStateDirectory(dir);
 }
 
-async function checkStateDirectory(dir: string, optional = false): Promise<void> {
-  const entry = await lstat(dir).catch(error => {
+async function checkStateDirectory(dir: string, optional = false) {
+  const entry = await lstat(dir, { bigint: true }).catch(error => {
     if (optional && hasCode(error, "ENOENT")) return undefined;
     throw error;
   });
   if (!entry) return;
-  if (!entry.isDirectory() || (process.getuid && (entry.uid !== process.getuid() || (entry.mode & 0o022)))) {
+  if (!entry.isDirectory() || (process.getuid && (entry.uid !== BigInt(process.getuid()) || (entry.mode & 0o022n)))) {
     throw new Error("State directory must be owned by the current user and not writable by others: " + dir);
   }
+  return entry;
 }
+
+const fileStamp = (info: BigIntStats) => `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
 
 const packageIdPattern = /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$/;
 
@@ -107,6 +110,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
   private quarantined = new Map<string, QuarantinedPackage>();
   private queue = Promise.resolve();
   private loaded = false;
+  private lastStamp?: string;
 
   constructor(private readonly options: RegistryOptions = {}) {
     super();
@@ -183,7 +187,9 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     return accepted;
   }
 
-  private async read(): Promise<void> {
+  private async read(): Promise<boolean> {
+    this.lastStamp = undefined;
+    let reusable = true;
     await checkStateDirectory(this.stateDir, true);
     await checkStateDirectory(this.packagesDir, true);
     const files = new Map<string, ConnectPackage>();
@@ -212,6 +218,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
         if (entry.name !== pkg.id + ".json") throw new Error("Filename does not match the package ID");
         files.set(pkg.id, pkg);
       } catch (error) {
+        if (error instanceof Error && "code" in error) reusable = false;
         quarantine(entry.name, error);
       }
     }
@@ -230,6 +237,39 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
       }
       for (const id of previous.keys()) if (!next.has(id)) this.emit("change", { action: "removed", packageId: id });
     }
+    return reusable;
+  }
+
+  private async directoryStamp(): Promise<string | undefined> {
+    await checkStateDirectory(this.stateDir, true);
+    const dir = await checkStateDirectory(this.packagesDir, true);
+    if (!dir) return "missing";
+    const names = (await readdir(this.packagesDir).catch(error => {
+      if (hasCode(error, "ENOENT")) return [];
+      throw error;
+    })).filter(name => name.endsWith(".json") && !name.startsWith(".")).sort();
+    const parts = [fileStamp(dir)];
+    for (let i = 0; i < names.length; i += 32) {
+      const batch = names.slice(i, i + 32);
+      const stamps = await Promise.all(batch.map(name => lstat(join(this.packagesDir, name), { bigint: true })
+        .then(fileStamp, () => undefined)));
+      for (let j = 0; j < batch.length; j++) {
+        const stamp = stamps[j];
+        if (stamp === undefined) return undefined;
+        parts.push(batch[j], stamp);
+      }
+    }
+    return parts.join("\0");
+  }
+
+  /** Refresh the in-memory catalog before a read. Explicit loadAll always revalidates the files. */
+  refresh(force = false): Promise<void> {
+    return this.serialize(async () => {
+      const before = await this.directoryStamp();
+      if (!force && this.loaded && before !== undefined && before === this.lastStamp) return;
+      // A change during the read belongs to a later snapshot and must be checked again.
+      if (await this.read()) this.lastStamp = before;
+    });
   }
 
   loadAll(): Promise<ConnectPackage[]> {

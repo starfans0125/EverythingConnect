@@ -20,6 +20,11 @@ committed receipts from other processes sharing the state directory. The reader
 uses a SQLite read-only snapshot and can inspect older schemas. SQLite may
 create WAL coordination files when opening an existing database.
 
+Control MCP refreshes the package catalog before serving a request. Repeated
+searches reuse the validated catalog while the registry files have the same
+identity and timestamps. To reread every file explicitly, call
+`ec_list_packages` with `{"refresh":true}`.
+
 Destructive calls default to `prompt`. A connected caller waits for a decision,
 cancellation, or timeout. Studio can read the queue at `GET /api/audit` and
 resolve a call at `POST /api/approvals/:id`. Trusted CLI calls can use `--yes`

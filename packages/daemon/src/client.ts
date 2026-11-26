@@ -153,7 +153,7 @@ export class DaemonClient {
     catch (error) {
       if (!(error instanceof DaemonUnavailableError) || this.options.fallback === false) throw error;
       this.getSignal(options.signal).throwIfAborted();
-      await this.registry.loadAll();
+      await this.registry.refresh();
       this.getSignal(options.signal).throwIfAborted();
       return local();
     }
