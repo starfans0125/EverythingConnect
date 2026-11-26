@@ -6,6 +6,7 @@ import type { Capability, ConnectPackage } from "@everything-connect/ir";
 import { api, json, message, route } from "./api.js";
 import { DoctorDetails, IrEditor, VerifyDetails } from "./Phase3PackageTools.js";
 import { ToolkitImport, ToolkitTransfer } from "./ToolkitTransfer.js";
+import { ToolkitInstallations } from "./ToolkitInstallations.js";
 import type { Studio } from "./useStudio.js";
 import { Badge, CopyButton, DialogSurface, DriverBadge, Empty, EvidenceList, HealthBadge, PageHead, PopoverMenu, protocols, safetyLabels, safetyTone, sourceMeta, VerifyBadge } from "./ui.js";
 
@@ -128,7 +129,7 @@ export function useMatrixActions(studio: Studio) {
 export type MatrixActions = ReturnType<typeof useMatrixActions>;
 
 export function PackageMatrixView({ studio, matrix, open, play, goLab, importGit }: { studio: Studio; matrix: MatrixActions; open: (value: PackageDialog) => void; play: (packageId: string, capabilityId?: string) => void; goLab: () => void; importGit: () => void }) {
-  const [toolkitDialog, setToolkitDialog] = useState<"recover" | "import">();
+  const [toolkitDialog, setToolkitDialog] = useState<{ view: "recover" | "import" | "installations"; installationId?: string }>();
   const unavailable = studio.health?.registryObservation?.state === "unavailable";
   const [query, setQuery] = useState("");
   const { enabled, setShowHost, checking, problem, result, liveReadOnly, setLiveReadOnly, verifyingAll, verified, catalog, checkAll, verifyAll } = matrix;
@@ -142,13 +143,14 @@ export function PackageMatrixView({ studio, matrix, open, play, goLab, importGit
     { report, signature: result.signatures.get(report.packageId) ?? "" }]));
   return <>
     <PageHead index="02" eyebrow="已连接应用" title="我的连接与协议转换" actions={<>
-      <button className="button" disabled={!studio.ready || unavailable} onClick={() => setToolkitDialog("import")}>导入工具包</button>
-      <button className="button" disabled={!studio.health?.ok} onClick={() => setToolkitDialog("recover")}>恢复工具包</button>
+      <button className="button" disabled={!studio.ready || unavailable} onClick={() => setToolkitDialog({ view: "import" })}>导入工具包</button>
+      <button className="button" disabled={!studio.health?.ok} onClick={() => setToolkitDialog({ view: "recover" })}>恢复工具包</button>
       <button className="button" disabled={!enabled} onClick={() => setShowHost(true)}><FolderOpen size={16} />批量写入宿主配置</button>
       <button className="button primary" onClick={goLab}><Plus size={17} />连接新应用</button></>} />
     <div className="matrix-toolbar"><label className="search"><Search size={16} /><input aria-label="搜索连接包、能力或证据" value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索应用、能力或协议" /></label>
       <span className="muted matrix-count">{unavailable ? "等待读取注册表" : (needle ? `${matches.length} / ${studio.packages.length}` : studio.packages.length) + " 个应用"}</span>
       <span className="matrix-spacer" />
+      <button className="button compact" disabled={!studio.health?.ok} onClick={() => setToolkitDialog({ view: "installations" })}>工具包安装记录</button>
       {current && <span className="row" role="status"><small className="muted">体检</small><HealthBadge status={result.report.status} /></span>}
       {currentVerification && <span className="row" role="status"><small className="muted">契约</small><VerifyBadge status={currentVerification.status} /></span>}
       <PopoverMenu label="批量检查" icon={ListChecks} className="button compact" items={[
@@ -167,8 +169,9 @@ export function PackageMatrixView({ studio, matrix, open, play, goLab, importGit
       : <section className="surface blank-panel"><Empty title={unavailable ? "等待读取连接包" : needle ? "没有匹配的应用" : studio.ready ? "还没有连接任何应用" : "注册表尚未连接"}>
         {unavailable ? <span className="muted">守护进程正在重试。</span> : needle ? <button className="button" onClick={() => setQuery("")}>清除搜索</button> : <div className="row wrap"><button className="button primary" onClick={goLab}><Plus size={16} />前往「开始连接」</button><button className="button" disabled={!studio.ready} onClick={importGit}><Terminal size={16} />快速导入 Git CLI</button></div>}
       </Empty></section>}
-    {toolkitDialog && <DialogSurface title={toolkitDialog === "import" ? "导入工具包" : "恢复工具包"} close={() => setToolkitDialog(undefined)}>
-      {toolkitDialog === "import" ? <ToolkitImport installed={studio.reloadPackages} /> : <ToolkitTransfer />}
+    {toolkitDialog && <DialogSurface title={{ import: "导入工具包", recover: "恢复工具包", installations: "工具包安装记录" }[toolkitDialog.view]} close={() => setToolkitDialog(undefined)}>
+      {toolkitDialog.view === "installations" ? <ToolkitInstallations initialId={toolkitDialog.installationId} updated={studio.reloadPackages} /> :
+        toolkitDialog.view === "import" ? <ToolkitImport installed={studio.reloadPackages} showInstallation={installationId => setToolkitDialog({ view: "installations", installationId })} /> : <ToolkitTransfer />}
     </DialogSurface>}
   </>;
 }

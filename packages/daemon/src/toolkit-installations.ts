@@ -84,15 +84,21 @@ export function recordRemoval(db: DatabaseSync, result: ToolkitRemoval): void {
   if (changes !== 1) throw new DaemonRequestError(412, "Installation changed before removal");
 }
 
+export function activeInstallation(db: DatabaseSync, source: InstallationSource, definitions: string): string | undefined {
+  if (!tracked(db)) return undefined;
+  const active = db.prepare("SELECT id,root_id,definitions FROM toolkit_installations WHERE revision=? AND status='active'").get(source.toolkitRevision);
+  if (active && (active.root_id !== source.rootId || active.definitions !== definitions)) throw new DaemonRequestError(409, "Toolkit revision has different package definitions");
+  return active ? String(active.id) : undefined;
+}
+
 /** Save only identifiers, digests and ownership. Package rows and their receipt share the transaction. */
 export async function recordInstallation(db: DatabaseSync, source: InstallationSource, definitions: string, members: InstallationMember[],
   writes: ImportWrite[], staleCatalog: boolean, signal?: AbortSignal): Promise<string> {
   ensureInstallations(db);
-  const active = db.prepare("SELECT id,root_id,definitions FROM toolkit_installations WHERE revision=? AND status='active'").get(source.toolkitRevision);
-  if (active && (active.root_id !== source.rootId || active.definitions !== definitions)) throw new DaemonRequestError(409, "Toolkit revision has different package definitions");
-  if (active && !writes.length) return String(active.id);
+  const active = activeInstallation(db, source, definitions);
+  if (active && !writes.length) return active;
   if (staleCatalog) throw new DaemonRequestError(412, "Package catalog changed since preview");
-  if (active) db.prepare("UPDATE toolkit_installations SET status='superseded' WHERE id=?").run(active.id);
+  if (active) db.prepare("UPDATE toolkit_installations SET status='superseded' WHERE id=?").run(active);
   const id = randomUUID();
   db.prepare("INSERT INTO toolkit_installations (id,root_id,revision,definitions,installed_at,status,package_count,added_count) VALUES (?,?,?,?,?,'active',?,?)")
     .run(id, source.rootId, source.toolkitRevision, definitions, new Date().toISOString(), members.length, writes.length);

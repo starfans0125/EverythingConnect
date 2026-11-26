@@ -94,8 +94,12 @@ it("commits import membership with the package rows and rediscovers the original
   const reopened = new PackageRegistry({ stateDir });
   const replay = await reopened.registerBatch(members, { source, expectedCatalogRevision: preview.beforeRevision });
   expect(replay).toMatchObject({ added: [], reused: ["local", "new"], installationId: first.installationId });
+  expect((await reopened.registerBatch(members, { source, preview: true })).installationId).toBe(first.installationId);
   expect(await reopened.listToolkitInstallations()).toMatchObject([{ ...source, id: first.installationId, status: "active", addedCount: 1, packageCount: 2 }]);
   const newSource = { rootId: "new", toolkitRevision: "b".repeat(64) };
+  const reusedPreview = await reopened.registerBatch(members, { source: newSource, preview: true });
+  expect(reusedPreview).toMatchObject({ added: [], reused: ["local", "new"] });
+  expect(reusedPreview.installationId).toBeUndefined();
   await expect(registry.registerBatch(members, { source: newSource, expectedCatalogRevision: preview.beforeRevision })).rejects.toMatchObject({ status: 412 });
   await reopened.remove("new");
   const repaired = await reopened.registerBatch(members, { source });

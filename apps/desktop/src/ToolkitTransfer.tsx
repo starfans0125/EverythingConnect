@@ -27,7 +27,7 @@ function DirectoryField({ label, value, source, busy, change, report }: { label:
   </div>;
 }
 
-function useToolkitOperation(cancelHint: string, describeError = message) {
+export function useToolkitOperation(cancelHint: string, describeError = message) {
   const [busy, setBusy] = useState(false), [stopping, setStopping] = useState(false), [notice, setNotice] = useState("");
   const [problem, setProblem] = useState("");
   const active = useRef<Transfer>(undefined);
@@ -65,12 +65,13 @@ function useToolkitOperation(cancelHint: string, describeError = message) {
   return { busy, stopping, notice, problem, setProblem, clear, run, cancel };
 }
 
-export function ToolkitImport({ installed }: { installed: () => Promise<void> }) {
+export function ToolkitImport({ installed, showInstallation }: { installed: () => Promise<void>; showInstallation: (id: string) => void }) {
   const [sourceDir, setSourceDir] = useState(""), [result, setResult] = useState<ToolkitImportResult>();
   const operation = useToolkitOperation("可重新预览以核对已注册的连接。", error =>
     error instanceof ApiError && error.status === 412 ? "工具包或注册表已变化，请重新预览。" : message(error));
   const pendingCount = result && !result.applied ? result.added.length : 0;
-  const apply = pendingCount > 0;
+  const installationId = result?.installationId;
+  const apply = !!result && !result.applied && !installationId;
   function submit(event: FormEvent) {
     event.preventDefault();
     if (operation.busy || !sourceDir.trim()) return;
@@ -86,16 +87,17 @@ export function ToolkitImport({ installed }: { installed: () => Promise<void> })
     <DirectoryField label="工具包目录" source value={sourceDir} busy={operation.busy} report={operation.setProblem}
       change={value => { setSourceDir(value); setResult(undefined); operation.clear(); }} />
     {result && <div className="form" role="status">
-      <strong>{result.applied ? "已导入" : result.added.length ? "导入预览" : "连接已是当前版本"} · {result.integrity.packageId}</strong>
+      <strong>{result.applied ? "已导入" : result.installationId ? "连接已是当前版本" : "导入预览"} · {result.integrity.packageId}</strong>
       {result.added.length > 0 && <div>{result.applied ? "已新增" : "将新增"}（{result.added.length}）<pre>{result.added.join("\n")}</pre></div>}
       {result.reused.length > 0 && <div>复用已有连接（{result.reused.length}）<pre>{result.reused.join("\n")}</pre></div>}
     </div>}
     <div className="row wrap">
       <button className="button primary" disabled={operation.busy || !sourceDir.trim()}>
         {operation.busy && <LoaderCircle size={16} className="spin" />}
-        {operation.busy ? "正在处理" : apply ? `确认导入 ${pendingCount} 个连接包` : result ? "重新预览" : "校验并预览"}
+        {operation.busy ? "正在处理" : apply ? (pendingCount ? `确认导入 ${pendingCount} 个连接包` : "登记此工具包") : result ? "重新预览" : "校验并预览"}
       </button>
       {operation.busy && <button className="button" type="button" disabled={operation.stopping} onClick={operation.cancel}>{operation.stopping ? "正在取消" : "取消操作"}</button>}
+      {installationId && <button className="button" type="button" onClick={() => showInstallation(installationId)}>查看安装记录</button>}
     </div>
     {operation.notice && <p className="muted" role="status">{operation.notice}</p>}
     {operation.problem && <p className="error" role="alert">{operation.problem}</p>}

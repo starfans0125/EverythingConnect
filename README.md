@@ -140,6 +140,8 @@ HTTP 的 `POST /api/toolkits/import` 和 Control MCP 的 `ec_import_toolkit` 接
 
 HTTP 提供 `GET /api/toolkits/installations` 和 `POST /api/toolkits/uninstall`。Control MCP 对应 `ec_list_toolkit_installations` 和 `ec_uninstall_toolkit`，只读模式可以查询和预览。撤回接受 `installationId`、`apply` 和可选的 `expectedPlanRevision`。早期版本导入的包缺少安装回执，继续使用原有的单包管理方式。
 
+在 Studio 的「我的连接」打开「工具包安装记录」，选中安装后可预览移除项和保留原因，再确认撤回。勾选「包含历史记录」可查询已提交的撤回结果。
+
 用相同内容重试中断的原地导出时，会直接校验并复用先前的暂存文件。若工具包已完整发布，再次执行 `recover-toolkit` 会重新校验并返回 `alreadyPublished: true`。
 
 要保留冲突现场，可以运行 `ec recover-toolkit <原目录> --to <另一个目录> --json`。该命令从通过校验的暂存文件或已发布工具包生成独立副本，仅复制清单列出的内容。新位置也会经过完整性校验。

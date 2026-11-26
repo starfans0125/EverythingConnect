@@ -10,7 +10,7 @@ import { untilAborted } from "@everything-connect/drivers";
 import { errorMessage, parseConnectPackage, sha256Hex, validateConnectPackage, validatePackageCatalog, type ConnectPackage } from "@everything-connect/ir";
 import { ZodError } from "zod";
 import { applyImportWrites, hasImportSchema, importedCatalogRevision, importStoreName, importStoreStamp, readImportStore, retryRegistryBusy, transactionRevision, visitImportedPackages, writeImportedPackages, writeImportTransaction, type ImportTransactionOptions, type ImportWrite } from "./registry-imports.js";
-import { hasInstallation, installationSummaries, recordInstallation, recordRemoval, removalState, type InstallationSource, type ToolkitInstallation } from "./toolkit-installations.js";
+import { activeInstallation, hasInstallation, installationSummaries, recordInstallation, recordRemoval, removalState, type InstallationSource, type ToolkitInstallation } from "./toolkit-installations.js";
 import { classifyRemoval, removalDigest, type ToolkitRemoval } from "./toolkit-removal.js";
 import { sqliteBusy } from "./receipt-store.js";
 import { DaemonRequestError } from "./request-error.js";
@@ -738,7 +738,13 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
       }
       const next = additions.length ? this.planChanges(additions.map(pkg => ({ filename: pkg.id + ".json", replacement: pkg, imported: true }))) : undefined;
       let installationId: string | undefined;
-      if (!preview && (next || toolkit)) {
+      if (preview && toolkit && !next) {
+        const definitions = hashCatalog(incoming.map(pkg => [pkg.id, this.hashPackage(pkg)]));
+        installationId = await this.readInstallations(undefined, db => {
+          if (transactionRevision(db) !== this.observedImportRevision) throw new DaemonRequestError(412, "Toolkit installations changed during preview");
+          return activeInstallation(db, toolkit, definitions);
+        }, signal);
+      } else if (!preview && (next || toolkit)) {
         const path = join(this.packagesDir, importStoreName), options = await this.guardedImportTransaction(signal);
         if (toolkit) {
           const addedIds = new Set(additions.map(pkg => pkg.id));
