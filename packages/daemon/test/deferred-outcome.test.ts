@@ -126,7 +126,7 @@ it.for(["close", "crash"])("preserves an observed response after writer %s and r
   const raw = () => db.prepare("SELECT id,state,owner_id FROM task_receipts WHERE idempotency_key='restart'").get()!;
   const id = String(raw().id);
   expect(raw().state).toBe("dispatched");
-  expect(await client.getReceipt(key)).toMatchObject({ id, state: "completed" });
+  expect(await client.getReceipt(key)).toMatchObject({ id, state: "completed", outcomeSource: "writer-checkpoint" });
   expect(await client.getReceipt(id)).not.toHaveProperty("cachedResult");
   expect(await client.listReceipts(1, "completed")).toMatchObject([{ id }]);
   expect(await client.listReceipts(10, "dispatched")).toMatchObject([{ id: unrelated.id }]);
@@ -140,6 +140,7 @@ it.for(["close", "crash"])("preserves an observed response after writer %s and r
   try {
     reopened.open(path);
     expect(raw()).toMatchObject({ state: "completed", owner_id: null });
+    expect(reopened.get(id)).not.toHaveProperty("outcomeSource");
     expect(reopened.findByIdempotencyKey("notes", "save", "restart")?.cachedResult).toMatchObject({ ok: true, output: { note: "saved" } });
     expect(reopened.get(unrelated.id)?.state).toBe("dispatched");
     const cleanup = reopened.create(input); reopened.finish(cleanup.id, { state: "completed" });
@@ -148,7 +149,7 @@ it.for(["close", "crash"])("preserves an observed response after writer %s and r
   expect(writes).toBe(1);
 });
 
-it.for(["before", "after"])("only recovers a committed terminal observation when the writer exits %s the witness commit", async (phase, ctx) => {
+it.for(["before", "hot rollback journal", "after"])("only recovers a committed terminal observation when the writer exits at %s", async (phase, ctx) => {
   const { db, dir, path } = await fixture(ctx), key = { ...input, idempotencyKey: "boundary" };
   db.exec(blockTerminal);
   const writer = run(process.execPath, ["--input-type=module", "-e", `
@@ -160,11 +161,16 @@ it.for(["before", "after"])("only recovers a committed terminal observation when
     let saving = false;
     StatementSync.prototype.run = function(...args) {
       const info = run.apply(this, args);
-      if (this.sourceSQL.startsWith("INSERT INTO terminal_outcomes")) { saving = true; if (phase === "before") stop(); }
+      if (this.sourceSQL.startsWith("INSERT INTO terminal_outcomes")) { saving = true; if (phase !== "after") stop(); }
       return info;
     };
-    DatabaseSync.prototype.exec = function(sql) { const r = execute.call(this, sql); if (saving && sql === "COMMIT") stop(); return r; };
-    store.finishExecution(receipt, "dispatched", { state: "completed", cachedResult: { ok: true, output: "saved" } });
+    DatabaseSync.prototype.exec = function(sql) {
+      if (phase === "hot rollback journal" && sql === "BEGIN IMMEDIATE" && this.prepare("PRAGMA application_id").get().application_id === 0x45435731) {
+        execute.call(this, "PRAGMA cache_size=2; PRAGMA cache_spill=ON");
+      }
+      const r = execute.call(this, sql); if (saving && sql === "COMMIT") stop(); return r;
+    };
+    store.finishExecution(receipt, "dispatched", { state: "completed", cachedResult: { ok: true, output: phase === "hot rollback journal" ? "x".repeat(470000) : "saved" } });
   `, lib, path, JSON.stringify(key), phase], { timeout: 8000 });
   await expect(writer).rejects.toMatchObject(process.platform === "win32" ? { code: 71 } : { signal: "SIGKILL" });
   const raw = () => db.prepare("SELECT state FROM task_receipts WHERE idempotency_key='boundary'").get()?.state;
@@ -172,16 +178,43 @@ it.for(["before", "after"])("only recovers a committed terminal observation when
   const observer = new DaemonClient({ stateDir: dir });
   ctx.onTestFinished(() => observer.close());
   const expected = phase === "after" ? "completed" : "unknown";
-  expect(await observer.getReceipt({ packageId: key.packageId, capabilityId: key.capabilityId, idempotencyKey: key.idempotencyKey })).toMatchObject({ state: expected });
+  const lookup = () => observer.getReceipt({ packageId: key.packageId, capabilityId: key.capabilityId, idempotencyKey: key.idempotencyKey });
+  if (phase === "hot rollback journal") await expect(lookup()).rejects.toMatchObject({ status: 503, message: expect.stringContaining("writable receipt store") });
+  else expect(await lookup()).toMatchObject({ state: expected });
   expect(raw()).toBe("dispatched");
   db.exec("DROP TRIGGER blocked_terminal");
   const cold = new ReceiptStore();
   try {
-    cold.open(path); expect(raw()).toBe(expected);
+    cold.open(path); expect(raw()).toBe(expected); expect(await lookup()).toMatchObject({ state: expected });
     const replay = cold.claim(key); expect(replay).toMatchObject({ created: false, receipt: { state: expected } });
     if (phase === "after") expect(replay.receipt.cachedResult).toEqual({ ok: true, output: "saved" });
     else expect(replay.receipt).not.toHaveProperty("cachedResult");
   } finally { cold.close(); }
+});
+
+it("drains retired outcomes in bounded batches after startup, including after a locked or damaged row", async ctx => {
+  const { store, db, path } = await fixture(ctx);
+  db.exec(blockTerminal);
+  for (let i = 0; i < 28; i++) {
+    const receipt = store.create({ ...input, id: "note-" + String(i).padStart(2, "0") });
+    store.markDispatched(receipt.id);
+    expect(() => store.finishExecution(receipt, "dispatched", { state: "completed", durationMs: i })).toThrow();
+  }
+  store.close();
+  const count = () => db.prepare("SELECT count(*) AS n FROM task_receipts WHERE state='completed'").get()?.n;
+  db.exec("DROP TRIGGER blocked_terminal; CREATE TRIGGER blocked_first BEFORE UPDATE OF state ON task_receipts WHEN OLD.id='note-00' BEGIN SELECT RAISE(IGNORE); END");
+  const cold = new ReceiptStore(); ctx.onTestFinished(() => cold.close());
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    cold.open(path); expect(count()).toBe(0);
+    expect(cold.get("note-27")).toMatchObject({ state: "completed", outcomeSource: "writer-checkpoint" });
+  } finally { db.exec("COMMIT"); }
+  await expect.poll(count, { timeout: 3500 }).toBe(27);
+  expect(cold.get("note-00")?.outcomeSource).toBe("writer-checkpoint");
+  expect(cold.get("note-27")).not.toHaveProperty("outcomeSource");
+  db.exec("DROP TRIGGER blocked_first");
+  await expect.poll(count, { timeout: 3500 }).toBe(28);
+  expect(cold.get("note-00")).not.toHaveProperty("outcomeSource");
 });
 
 it("preserves inconsistent checkpoint evidence and never converts it into permission to send a new write", async ctx => {

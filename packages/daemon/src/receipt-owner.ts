@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { closeSync, constants, lstatSync, mkdirSync, openSync, opendirSync, unlinkSync, type BigIntStats } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readSync, unlinkSync, type BigIntStats } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -12,6 +12,7 @@ const uuid = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const ownerPattern = new RegExp("^ecw1:(" + uuid + "):(\\d+):(\\d+)$");
 const filePattern = new RegExp("^(" + uuid + ")\\.sqlite$");
 const applicationId = 0x45435731; // ECW1
+const readonlyRollback = 776; // SQLITE_READONLY_ROLLBACK
 const heldHere = new Set<string>();
 const inspect = (path: string) => lstatSync(path, { bigint: true, throwIfNoEntry: false });
 const privateEntry = (info: BigIntStats) => !process.getuid || (info.uid === BigInt(process.getuid()) && !(info.mode & 0o077n));
@@ -22,18 +23,49 @@ function checkCompanions(file: string): void {
   if ((journal && !regular(journal)) || inspect(file + "-wal") || inspect(file + "-shm")) throw new Error("Unexpected receipt outcome database companion");
 }
 
-/** Only a readable, unlocked file with our application ID proves release. I/O errors are inconclusive. */
-function released(path: string): boolean {
-  if (heldHere.has(path)) return false;
+function openWitnessReader(path: string, expected: BigIntStats, allowRollback: boolean): DatabaseSync {
   const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
+  checkCompanions(path);
+  const db = new DatabaseSync(path, { readOnly: true, timeout: 0 });
   try {
-    const db = new DatabaseSync(path, { readOnly: true, timeout: 0 });
-    try { return db.prepare("PRAGMA application_id").get()?.application_id === applicationId; }
-    finally { db.close(); }
+    db.exec("PRAGMA trusted_schema=OFF; BEGIN");
+    if (db.prepare("PRAGMA application_id").get()?.application_id !== applicationId) throw new Error("Invalid receipt owner database");
+    const current = inspect(path);
+    if (!regular(current) || current.dev !== expected.dev || current.ino !== expected.ino) throw new Error("Receipt owner file was replaced");
+    return db;
+  } catch (error) {
+    db.close();
+    if ((error as { errcode?: number }).errcode !== readonlyRollback) throw error;
+    if (!allowRollback) throw new Error("Receipt writer checkpoint needs SQLite rollback recovery by a writable receipt store");
+  }
+  // Check the physical SQLite application_id before allowing SQLite to restore any pages from its hot journal.
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const current = fstatSync(fd, { bigint: true }), header = Buffer.alloc(100), journal = inspect(path + "-journal");
+    if (!regular(current) || current.dev !== expected.dev || current.ino !== expected.ino || !regular(journal) || !journal.size ||
+        readSync(fd, header, 0, header.length, 0) !== header.length || header.toString("ascii", 0, 16) !== "SQLite format 3\0" ||
+        header.readUInt32BE(68) !== applicationId) throw new Error("Cannot verify the receipt writer's interrupted checkpoint");
+    checkCompanions(path);
+    const named = inspect(path);
+    if (!regular(named) || named.dev !== expected.dev || named.ino !== expected.ino) throw new Error("Receipt owner file changed before rollback recovery");
+    const restored = new DatabaseSync(path, { timeout: 0 });
+    try {
+      restored.exec("PRAGMA trusted_schema=OFF");
+      if (restored.prepare("PRAGMA application_id").get()?.application_id !== applicationId) throw new Error("Invalid recovered receipt owner database");
+    } finally { restored.close(); }
+  } finally { closeSync(fd); }
+  return openWitnessReader(path, expected, false);
+}
+
+/** Only a readable, unlocked file with our application ID proves release. I/O errors are inconclusive. */
+function released(path: string, info: BigIntStats, allowRollback: boolean): boolean {
+  if (heldHere.has(path)) return false;
+  try {
+    openWitnessReader(path, info, allowRollback).close(); return true;
   } catch { return false; }
 }
 
-export function receiptOwnerObserver(databasePath?: string): (pid: number, id: string | null) => boolean {
+export function receiptOwnerObserver(databasePath?: string, allowRollback = false): (pid: number, id: string | null) => boolean {
   const pids = new Map<number, boolean>(), owners = new Map<string, boolean>();
   return (pid, id) => {
     if (!pids.has(pid)) pids.set(pid, processExists(pid));
@@ -48,7 +80,7 @@ export function receiptOwnerObserver(databasePath?: string): (pid: number, id: s
       const dir = databasePath + ".owners", path = join(dir, match[1] + ".sqlite");
       if (!heldHere.has(path)) {
         const parent = inspect(dir), info = parent?.isDirectory() && privateEntry(parent) ? inspect(path) : undefined;
-        if (regular(info) && String(info.dev) === match[2] && String(info.ino) === match[3]) alive = !released(path);
+        if (regular(info) && String(info.dev) === match[2] && String(info.ino) === match[3]) alive = !released(path, info, allowRollback);
       }
     } catch { /* Keep the reservation when its witness cannot be inspected. */ }
     owners.set(id, alive);
@@ -81,7 +113,7 @@ function removeIfSame(path: string, original: BigIntStats): void {
 /** A stopped writer can leave a committed terminal observation in its independently locked witness. */
 export class RetiredReceiptOutcomes {
   private readonly readers = new Map<string, DatabaseSync | null>();
-  constructor(private readonly mainPath?: string) {}
+  constructor(private readonly mainPath?: string, private readonly allowRollback = false) {}
 
   private remember(owner: string, db: DatabaseSync | null): DatabaseSync | null {
     if (this.readers.size >= 16) {
@@ -105,12 +137,8 @@ export class RetiredReceiptOutcomes {
     const info = parent && inspect(file);
     if (!info) return this.remember(owner, null);
     if (!regular(info) || tag(match[1], info) !== owner) throw new Error("Cannot verify the original receipt owner file");
-    checkCompanions(file);
-    const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
-    const db = new DatabaseSync(file, { readOnly: true, timeout: 0 });
+    const db = openWitnessReader(file, info, this.allowRollback);
     try {
-      db.exec("PRAGMA trusted_schema=OFF; BEGIN");
-      if (db.prepare("PRAGMA application_id").get()?.application_id !== applicationId) throw new Error("Invalid receipt owner database");
       const current = inspect(file);
       if (!regular(current) || tag(match[1], current) !== owner) throw new Error("Receipt owner file changed while reading");
       const version = db.prepare("PRAGMA user_version").get()?.user_version;
@@ -126,6 +154,10 @@ export class RetiredReceiptOutcomes {
   candidates(owner: string | null): Iterable<{ id: string }> {
     const db = this.reader(owner);
     return db ? db.prepare("SELECT id FROM terminal_outcomes ORDER BY finished_at DESC,id").iterate() as unknown as Iterable<{ id: string }> : [];
+  }
+
+  hasOutcomes(owner: string | null): boolean {
+    return !!this.reader(owner)?.prepare("SELECT 1 FROM terminal_outcomes LIMIT 1").get();
   }
 
   get(owner: string | null, receipt: TaskReceipt, phase: DispatchPhase, includeResult: boolean): PreparedOutcome | undefined {
@@ -149,7 +181,7 @@ function reclaimUnused(dir: string, main: DatabaseSync, mainPath: string): void 
       const path = join(dir, entry.name);
       if (heldHere.has(path)) continue;
       const info = inspect(path);
-      if (!regular(info) || !released(path)) continue;
+      if (!regular(info) || !released(path, info, true)) continue;
       const remaining = main.prepare("SELECT 1 FROM task_receipts WHERE owner_id = ? AND state IN ('accepted','dispatched') LIMIT 1").get(tag(name, info));
       if (!remaining) {
         // The caller is inside a write transaction. Its own uncommitted recovery cannot authorize deletion.
