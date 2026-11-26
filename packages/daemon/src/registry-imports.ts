@@ -1,0 +1,100 @@
+import { closeSync, constants, lstatSync, openSync } from "node:fs";
+import { createRequire } from "node:module";
+import type { DatabaseSync } from "node:sqlite";
+import { setImmediate as yieldToLoop } from "node:timers/promises";
+import { sha256Hex } from "@everything-connect/ir";
+
+const require = createRequire(import.meta.url);
+export const importStoreName = ".ec-imports.sqlite";
+const applicationId = 0x45434931;
+const suffixes = ["", "-journal", "-wal", "-shm"];
+
+/** The database and rollback journal are part of the same catalog observation. */
+export function importStoreStamp(path: string): string | undefined {
+  const parts: string[] = [];
+  let main = false;
+  let hasSidecar = false;
+  for (const suffix of suffixes) {
+    const info = lstatSync(path + suffix, { bigint: true, throwIfNoEntry: false });
+    if (!info) continue;
+    if (!info.isFile() || info.nlink !== 1n || (process.getuid && (info.uid !== BigInt(process.getuid()) || (info.mode & 0o022n)))) {
+      throw new Error("Expected a regular imported-package database file owned by the current user: " + path + suffix);
+    }
+    if (!suffix) main = true;
+    else hasSidecar = true;
+    if (suffix !== "-shm") parts.push(suffix, String(info.dev), String(info.ino), String(info.size), String(info.mtimeNs), String(info.ctimeNs));
+  }
+  if (hasSidecar && !main) throw new Error("Found a journal without its imported-package database");
+  return main ? parts.join(":") : undefined;
+}
+
+function hasSchema(db: DatabaseSync): boolean {
+  const id = db.prepare("PRAGMA application_id").get()?.application_id;
+  const version = db.prepare("PRAGMA user_version").get()?.user_version;
+  if (id === applicationId && version === 1) return true;
+  if (id === 0 && version === 0 && !db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()) return false;
+  throw new Error("Unrecognized imported-package database format");
+}
+
+/** Read revisions and fetch definitions on demand from a single SQLite snapshot. */
+export function visitImportedPackages(path: string, visit: (id: string, digest: string, load: () => string) => void): void {
+  const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
+  // A surviving rollback journal may require SQLite to recover a departed writer.
+  const journal = lstatSync(path + "-journal", { throwIfNoEntry: false });
+  const db = new DatabaseSync(path, { readOnly: !journal, timeout: 500 });
+  try {
+    db.exec("PRAGMA trusted_schema = OFF; BEGIN");
+    if (!hasSchema(db)) return;
+    const lookup = db.prepare("SELECT CASE WHEN length(CAST(definition AS BLOB)) <= 8388608 THEN definition END AS definition FROM packages WHERE id = ?");
+    for (const { id, digest } of db.prepare("SELECT id, digest FROM packages ORDER BY id").iterate()) {
+      if (typeof id !== "string" || typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest)) throw new Error("Invalid imported-package record");
+      visit(id, digest, () => {
+        const data = lookup.get(id)?.definition;
+        if (typeof data !== "string" || sha256Hex(data) !== digest) throw new Error("Invalid imported-package definition: " + id);
+        return data;
+      });
+    }
+  } finally { db.close(); }
+}
+
+export type ImportWrite = { action: "insert" | "update"; id: string; data: string } | { action: "delete"; id: string };
+
+/** Called under the registry writer lock. All members become visible at COMMIT. */
+export async function writeImportedPackages(path: string, writes: ImportWrite[], signal?: AbortSignal, beforeCommit?: () => Promise<void>): Promise<void> {
+  signal?.throwIfAborted();
+  if (!importStoreStamp(path)) {
+    closeSync(openSync(path, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600));
+  }
+  const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
+  const opened = lstatSync(path, { bigint: true });
+  const db = new DatabaseSync(path, { timeout: 500 });
+  try {
+    db.exec("PRAGMA trusted_schema = OFF; PRAGMA synchronous = FULL");
+    if (process.platform === "darwin") db.exec("PRAGMA fullfsync = ON");
+    db.exec("BEGIN IMMEDIATE");
+    if (!hasSchema(db)) {
+      db.exec("CREATE TABLE packages (id TEXT PRIMARY KEY COLLATE NOCASE, digest TEXT NOT NULL, definition TEXT NOT NULL) WITHOUT ROWID");
+      db.exec("PRAGMA application_id = " + applicationId + "; PRAGMA user_version = 1");
+    }
+    const insert = db.prepare("INSERT INTO packages (digest, definition, id) VALUES (?, ?, ?)");
+    const update = db.prepare("UPDATE packages SET digest = ?, definition = ? WHERE id = ?");
+    const remove = db.prepare("DELETE FROM packages WHERE id = ?");
+    let lastYield = performance.now();
+    for (const item of writes) {
+      if (performance.now() - lastYield >= 12) {
+        await yieldToLoop();
+        lastYield = performance.now();
+        signal?.throwIfAborted();
+      }
+      const result = item.action === "delete" ? remove.run(item.id) :
+        (item.action === "insert" ? insert : update).run(sha256Hex(item.data), item.data, item.id);
+      if (result.changes !== 1) throw new Error("Imported package changed before commit: " + item.id);
+    }
+    if (signal) await yieldToLoop();
+    if (beforeCommit) await beforeCommit();
+    signal?.throwIfAborted();
+    const current = lstatSync(path, { bigint: true });
+    if (current.dev !== opened.dev || current.ino !== opened.ino || current.nlink !== 1n) throw new Error("Imported-package database was replaced during a change");
+    db.exec("COMMIT");
+  } finally { db.close(); } // Closing an uncommitted transaction rolls back its entire batch.
+}

@@ -1,6 +1,7 @@
 import { watch, type FSWatcher } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { hasCode, type PackageRegistry } from "./registry.js";
+import { importStoreName } from "./registry-imports.js";
 
 /** Watch JSON edits on the current directory and rebind when the directory itself changes. */
 export async function watchPackageRegistry(registry: PackageRegistry): Promise<() => Promise<void>> {
@@ -37,7 +38,7 @@ export async function watchPackageRegistry(registry: PackageRegistry): Promise<(
   function attach() {
     try {
       const watcher = watch(dir, { persistent: false }, (_event, name) => {
-        if (!name || (!name.startsWith(".") && name.endsWith(".json"))) schedule();
+        if (!name || name === importStoreName || name === importStoreName + "-journal" || (!name.startsWith(".") && name.endsWith(".json"))) schedule();
       });
       files = watcher;
       watcher.on("error", () => {

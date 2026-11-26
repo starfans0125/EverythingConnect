@@ -8,6 +8,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { errorMessage, parseConnectPackage, sha256Hex, validateConnectPackage, validatePackageCatalog, type ConnectPackage } from "@everything-connect/ir";
 import { ZodError } from "zod";
+import { importStoreName, importStoreStamp, visitImportedPackages, writeImportedPackages } from "./registry-imports.js";
 
 const require = createRequire(import.meta.url);
 
@@ -15,7 +16,14 @@ export interface StateOptions { stateDir?: string; workspaceDir?: string }
 export type ProtocolExposure = Partial<ConnectPackage["exposedProtocols"]>;
 export interface RegisterOptions { createOnly?: boolean; replace?: boolean }
 export interface UpdateOptions { expectedRevision?: string }
+export interface BatchRegisterOptions { preview?: boolean; expectedCatalogRevision?: string; signal?: AbortSignal }
+export interface BatchRegistration { applied: boolean; beforeRevision: string; revision: string; added: string[]; reused: string[] }
 export const packageRevision = (pkg: ConnectPackage): string => sha256Hex(JSON.stringify(pkg));
+function encodeRecord(pkg: ConnectPackage): string {
+  const data = JSON.stringify(pkg);
+  if (Buffer.byteLength(data) + 1 > 8 * 1024 * 1024) throw new DaemonRequestError(413, "Package exceeds 8 MiB");
+  return data;
+}
 export type CatalogSyncResult =
   | { mode: "full"; revision: string; packages: ConnectPackage[] }
   | { mode: "delta"; baseRevision: string; revision: string; packages: ConnectPackage[]; removed: string[] }
@@ -71,8 +79,8 @@ async function checkStateDirectory(dir: string, optional = false) {
 const fileStamp = (info: BigIntStats) => `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
 
 interface CatalogFile { name: string; info: BigIntStats; stamp: string }
-interface CatalogInventory { stamp: string; files: CatalogFile[] }
-type ParsedFile = { stamp: string; pkg: ConnectPackage } | { stamp: string; reason: string };
+interface CatalogInventory { stamp: string; flatStamp: string; files: CatalogFile[]; importStamp?: string }
+type ParsedFile = { stamp: string; imported?: true } & ({ pkg: ConnectPackage } | { reason: string });
 interface CatalogSnapshot { parsed: Map<string, ParsedFile>; packages: Map<string, ConnectPackage>; quarantined: Map<string, QuarantinedPackage> }
 class CatalogChangedDuringRead extends Error {}
 
@@ -170,6 +178,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
   private snapshotAt?: string;
   private version = 0;
   private lastStamp?: string;
+  private lastFlatStamp?: string;
 
   get catalogVersion(): number { return this.version; }
   get needsRefresh(): boolean { return this.failedObservation; }
@@ -226,10 +235,10 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     return operation;
   }
 
-  private mutate<T>(work: () => Promise<T>, target: { filename: string; missing?: () => T }): Promise<T> {
+  private mutate<T>(work: () => Promise<T>, target?: { filename: string; missing?: () => T }): Promise<T> {
     this.pendingRead = undefined; // A read requested after this writer must wait for its result.
     return this.serialize(async () => {
-      if (target.missing) {
+      if (target?.missing) {
         const file = await lstat(join(this.packagesDir, target.filename)).catch(error => {
           if (!hasCode(error, "ENOENT")) throw error;
         });
@@ -242,7 +251,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
       await ensureStateDirectory(this.stateDir);
       const writer = await acquireCatalogWriter(this.stateDir);
       try {
-        await this.read(false, target.filename);
+        await this.read(false, target?.filename);
         return await work();
       } finally { writer.close(); }
     });
@@ -343,16 +352,33 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
       const cached = !force && entry.name !== verifyFile ? this.parsedFiles.get(entry.name) : undefined;
       parsed.set(entry.name, cached?.stamp === entry.stamp ? cached : await this.decode(entry));
     }
-    return this.admitFiles(parsed);
+    if (!inventory.importStamp) return this.admitFiles(parsed);
+    const flatNames = new Set([...parsed.keys()].map(name => name.toLowerCase()));
+    try {
+      visitImportedPackages(join(this.packagesDir, importStoreName), (id, digest, load) => {
+        assertPackageId(id);
+        const filename = id + ".json";
+        if (flatNames.has(filename.toLowerCase())) throw new Error("Both the imported catalog and a package file claim " + id);
+        const stamp = "import:" + digest;
+        const cached = !force && filename !== verifyFile ? this.parsedFiles.get(filename) : undefined;
+        if (cached?.stamp === stamp) { parsed.set(filename, cached); return; }
+        const pkg = checkPackage(JSON.parse(load()));
+        if (pkg.id !== id) throw new Error("Imported package ID does not match its record: " + id);
+        parsed.set(filename, { stamp, imported: true, pkg });
+      });
+    } catch (error) { throw new DaemonRequestError(503, "Cannot read imported packages: " + errorMessage(error)); }
+    return this.admitFiles(new Map([...parsed].sort(([a], [b]) => a.localeCompare(b))));
   }
 
-  private planChange(filename: string, replacement?: ConnectPackage): CatalogSnapshot {
+  private planChanges(changes: { filename: string; replacement?: ConnectPackage; imported?: true }[]): CatalogSnapshot {
     const parsed = new Map(this.parsedFiles), packages = new Map(this.packages);
-    if (replacement) {
-      // A subsequent disk observation must identify the newly written inode before reusing its decode.
-      parsed.set(filename, { stamp: "", pkg: replacement });
-      packages.set(replacement.id, replacement);
-    } else { parsed.delete(filename); packages.delete(filename.slice(0, -5)); }
+    for (const { filename, replacement, imported } of changes) {
+      if (replacement) {
+        // A subsequent observation must identify the committed record before reusing its decode.
+        parsed.set(filename, { stamp: "", pkg: replacement, imported: imported ?? parsed.get(filename)?.imported });
+        packages.set(replacement.id, replacement);
+      } else { parsed.delete(filename); packages.delete(filename.slice(0, -5)); }
+    }
     if (!this.quarantined.size) {
       this.validateSnapshot(packages);
       return { parsed, packages, quarantined: new Map() };
@@ -364,14 +390,15 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     return next;
   }
 
-  private installSnapshot({ packages: next, quarantined, parsed }: CatalogSnapshot, stamp?: string,
+  private installSnapshot({ packages: next, quarantined, parsed }: CatalogSnapshot, inventory?: CatalogInventory,
     mutation?: { id: string; invalidateApprovals: boolean }): void {
     const previous = this.loaded ? this.packages : undefined;
     const recovered = this.failedObservation;
     this.parsedFiles = parsed;
     this.packages = next;
     this.quarantined = quarantined;
-    this.lastStamp = stamp;
+    this.lastStamp = inventory?.stamp;
+    this.lastFlatStamp = inventory?.flatStamp;
     this.loaded = true;
     this.failedObservation = false;
     this.snapshotAt = new Date().toISOString();
@@ -393,8 +420,14 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
   private async inventory(): Promise<CatalogInventory> {
     await checkStateDirectory(this.stateDir, true);
     const dir = await checkStateDirectory(this.packagesDir, true);
-    if (!dir) return { stamp: "missing", files: [] };
-    const names = (await readdir(this.packagesDir)).filter(name => name.endsWith(".json") && !name.startsWith("."))
+    if (!dir) return { stamp: "missing", flatStamp: "missing", files: [] };
+    const entries = await readdir(this.packagesDir);
+    let importStamp: string | undefined;
+    if (entries.some(name => name === importStoreName || name.startsWith(importStoreName + "-"))) {
+      try { importStamp = importStoreStamp(join(this.packagesDir, importStoreName)); }
+      catch (error) { throw new DaemonRequestError(503, "Cannot inspect imported packages: " + errorMessage(error)); }
+    }
+    const names = entries.filter(name => name.endsWith(".json") && !name.startsWith("."))
       .sort((a, b) => a.localeCompare(b));
     const files: CatalogFile[] = [];
     const parts = [`${dir.dev}:${dir.ino}:${dir.birthtimeNs}`];
@@ -405,7 +438,8 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
       }));
       for (const entry of batch) { files.push(entry); parts.push(entry.name, entry.stamp); }
     }
-    return { stamp: parts.join("\0"), files };
+    const flatStamp = parts.join("\0");
+    return { stamp: importStamp ? flatStamp + "\0imports\0" + importStamp : flatStamp, flatStamp, files, importStamp };
   }
 
   private async read(force: boolean, verifyFile?: string): Promise<void> {
@@ -415,7 +449,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
         if (!force && this.loaded && before.stamp === this.lastStamp && !verifyFile) return;
         const next = await this.readCandidate(before, force || this.failedObservation, verifyFile);
         if ((await this.inventory()).stamp !== before.stamp) throw new CatalogChangedDuringRead();
-        this.installSnapshot(next, before.stamp);
+        this.installSnapshot(next, before);
         return;
       } catch (error) {
         this.lastStamp = undefined;
@@ -491,10 +525,8 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     }
     return this.mutate(async () => {
       if (!this.quarantined.has(filename)) return false;
-      const next = this.planChange(filename);
-      await checkStateDirectory(this.stateDir, true);
-      await checkStateDirectory(this.packagesDir, true);
-      await unlink(join(this.packagesDir, filename)).catch(error => { if (!hasCode(error, "ENOENT")) throw error; });
+      const next = this.planChanges([{ filename }]);
+      await this.deleteRecord(filename);
       this.installSnapshot(next);
       return true;
     }, { filename, missing: () => false });
@@ -508,17 +540,26 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     return pkg && structuredClone(pkg);
   }
 
+  private async deleteRecord(filename: string): Promise<void> {
+    await checkStateDirectory(this.stateDir, true);
+    await checkStateDirectory(this.packagesDir, true);
+    if (this.parsedFiles.get(filename)?.imported) {
+      await writeImportedPackages(join(this.packagesDir, importStoreName), [{ action: "delete", id: filename.slice(0, -5) }]);
+    } else await unlink(join(this.packagesDir, filename)).catch(error => { if (!hasCode(error, "ENOENT")) throw error; });
+  }
+
   private async persist(pkg: ConnectPackage, invalidateApprovals = false): Promise<ConnectPackage> {
     const filename = pkg.id + ".json";
-    const next = this.planChange(filename, pkg);
+    const next = this.planChanges([{ filename, replacement: pkg }]);
     await ensureStateDirectory(this.stateDir);
     await ensureStateDirectory(this.packagesDir);
     const file = join(this.packagesDir, filename);
     const temporary = join(this.packagesDir, "." + randomUUID() + ".tmp");
-    const data = JSON.stringify(pkg) + "\n";
-    if (Buffer.byteLength(data) > 8 * 1024 * 1024) throw new DaemonRequestError(413, "Package exceeds 8 MiB");
-    try {
-      await writeFile(temporary, data, { flag: "wx", mode: 0o600, flush: true });
+    const data = encodeRecord(pkg);
+    if (this.parsedFiles.get(filename)?.imported) {
+      await writeImportedPackages(join(this.packagesDir, importStoreName), [{ action: "update", id: pkg.id, data }]);
+    } else try {
+      await writeFile(temporary, data + "\n", { flag: "wx", mode: 0o600, flush: true });
       await rename(temporary, file);
     } finally {
       await unlink(temporary).catch(error => { if (!hasCode(error, "ENOENT")) throw error; });
@@ -544,6 +585,57 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     }, { filename: pkg.id + ".json" });
   }
 
+  async registerBatch(values: readonly unknown[], { preview, expectedCatalogRevision, signal }: BatchRegisterOptions = {}): Promise<BatchRegistration> {
+    signal?.throwIfAborted();
+    validateRevision(expectedCatalogRevision);
+    const incoming = values.map(checkPackage);
+    const ids = new Set(incoming.map(pkg => pkg.id.toLowerCase()));
+    if (!incoming.length || ids.size !== incoming.length) throw new DaemonRequestError(400, "Expected a nonempty batch with distinct package IDs");
+    const apply = async () => {
+      signal?.throwIfAborted();
+      const beforeRevision = this.hashSnapshot(this.packages);
+      if (expectedCatalogRevision !== undefined && expectedCatalogRevision !== beforeRevision) {
+        // A lost success response can be retried with the original preview if it now requires zero writes.
+        const alreadyPresent = incoming.every(pkg => {
+          const current = this.packages.get(pkg.id);
+          return current && this.hashPackage(current) === this.hashPackage(pkg);
+        });
+        if (preview || !alreadyPresent) throw new DaemonRequestError(412, "Package catalog changed since preview");
+      }
+      const existing = new Set([...this.parsedFiles.keys()].map(name => name.toLowerCase()));
+      const quarantined = new Set([...this.quarantined.keys()].map(name => name.toLowerCase()));
+      const additions: ConnectPackage[] = [], reused: string[] = [];
+      for (const pkg of incoming) {
+        const key = pkg.id.toLowerCase() + ".json";
+        if (quarantined.has(key)) throw new DaemonRequestError(409, "Import conflicts with quarantined package: " + pkg.id);
+        const current = this.packages.get(pkg.id);
+        if (current && this.hashPackage(current) === this.hashPackage(pkg)) { reused.push(pkg.id); continue; }
+        if (existing.has(key)) throw new DaemonRequestError(409, "Import conflicts with existing package: " + pkg.id);
+        additions.push(pkg);
+      }
+      const writes = additions.map(pkg => ({ action: "insert" as const, id: pkg.id, data: encodeRecord(pkg) }));
+      const next = additions.length ? this.planChanges(additions.map(pkg => ({ filename: pkg.id + ".json", replacement: pkg, imported: true }))) : undefined;
+      if (next && !preview) {
+        await ensureStateDirectory(this.packagesDir);
+        const changed = () => new DaemonRequestError(412, "Package files changed during import; retry from the current catalog");
+        let expected = this.lastFlatStamp;
+        if (expected === "missing") {
+          const created = await this.inventory();
+          if (created.files.length || created.importStamp) throw changed();
+          expected = created.flatStamp;
+        }
+        await writeImportedPackages(join(this.packagesDir, importStoreName), writes, signal, async () => {
+          if ((await this.inventory()).flatStamp !== expected) throw changed();
+        });
+        this.installSnapshot(next);
+      }
+      return { applied: !preview, beforeRevision, revision: next ? this.hashSnapshot(next.packages) : beforeRevision,
+        added: additions.map(pkg => pkg.id).sort(), reused: reused.sort() };
+    };
+    if (!preview) return this.mutate(apply);
+    return this.serialize(async () => { await this.read(false); return apply(); });
+  }
+
   async update(id: string, value: unknown, { expectedRevision }: UpdateOptions = {}): Promise<ConnectPackage> {
     assertPackageId(id);
     validateRevision(expectedRevision);
@@ -564,10 +656,9 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     validateRevision(expectedRevision);
     return this.mutate(async () => {
       if (!atRevision(id, this.packages.get(id), expectedRevision)) return false;
-      const next = this.planChange(id + ".json");
-      await checkStateDirectory(this.stateDir, true);
-      await checkStateDirectory(this.packagesDir, true);
-      await unlink(join(this.packagesDir, id + ".json")).catch(error => { if (!hasCode(error, "ENOENT")) throw error; });
+      const filename = id + ".json";
+      const next = this.planChanges([{ filename }]);
+      await this.deleteRecord(filename);
       this.installSnapshot(next, undefined, { id, invalidateApprovals: true });
       return true;
     }, { filename: id + ".json", missing: () => { atRevision(id, undefined, expectedRevision); return false; } });

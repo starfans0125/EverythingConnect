@@ -37,6 +37,109 @@ it("restores a valid federated catalog independently of filename order and valid
   expect(validations).toBe(1);
 });
 
+it("previews without creating state and installs mutually referring packages in a single catalog change", async ctx => {
+  const parent = await state(ctx), stateDir = join(parent, "isolated"), registry = new PackageRegistry({ stateDir });
+  const pair = [pkg("left", "right"), pkg("right", "left")];
+  const plan = await registry.registerBatch(pair, { preview: true });
+  expect(plan).toMatchObject({ applied: false, added: ["left", "right"], reused: [] });
+  expect(await readdir(parent)).toEqual([]);
+  const snapshots: string[][] = [];
+  registry.on("catalogChanged", () => snapshots.push(registry.list().map(item => item.id)));
+  expect(await registry.registerBatch(pair, { expectedCatalogRevision: plan.beforeRevision })).toEqual({ ...plan, applied: true });
+  expect(snapshots).toEqual([["left", "right"]]);
+  const retry = await registry.registerBatch(pair, { expectedCatalogRevision: plan.beforeRevision });
+  expect(retry).toMatchObject({ beforeRevision: plan.revision, revision: plan.revision, added: [], reused: ["left", "right"] });
+  expect(snapshots).toHaveLength(1);
+  const cold = new PackageRegistry({ stateDir });
+  expect((await cold.loadAll()).map(item => item.id)).toEqual(["left", "right"]);
+  await expect(cold.remove("left")).rejects.toMatchObject({ status: 409 });
+  await cold.update("right", pkg("right"));
+  await cold.remove("left");
+  await cold.setProtocolExposure("right", { acp: true });
+  expect(await registry.loadAll()).toMatchObject([{ id: "right", exposedProtocols: { acp: true } }]);
+  expect(await readdir(registry.packagesDir)).toEqual([".ec-imports.sqlite"]);
+});
+
+it("reuses matching legacy definitions and preserves conflicting or quarantined files across a failed batch", async ctx => {
+  const stateDir = await state(ctx), registry = new PackageRegistry({ stateDir });
+  await registry.register(pkg("legacy"));
+  const original = await readFile(join(registry.packagesDir, "legacy.json"), "utf8");
+  const plan = await registry.registerBatch([pkg("new"), pkg("legacy")], { preview: true });
+  await registry.register(pkg("other"));
+  await expect(registry.registerBatch([pkg("new"), pkg("legacy")], { expectedCatalogRevision: plan.beforeRevision })).rejects.toMatchObject({ status: 412 });
+  for (const conflict of [pkg("Legacy"), { ...pkg("legacy"), name: "different" }]) {
+    await expect(registry.registerBatch([pkg("new"), conflict])).rejects.toMatchObject({ status: 409 });
+  }
+  await writeFile(join(registry.packagesDir, "damaged.json"), "original damaged bytes");
+  await expect(registry.registerBatch([pkg("new"), pkg("damaged")])).rejects.toMatchObject({ status: 409 });
+  expect(await readdir(registry.packagesDir)).not.toContain(".ec-imports.sqlite");
+  expect(registry.get("new")).toBeUndefined();
+  expect(await registry.registerBatch([pkg("new"), pkg("legacy")])).toMatchObject({ added: ["new"], reused: ["legacy"] });
+  expect(await readFile(join(registry.packagesDir, "legacy.json"), "utf8")).toBe(original);
+  expect(await readFile(join(registry.packagesDir, "damaged.json"), "utf8")).toBe("original damaged bytes");
+});
+
+it("preserves the old snapshot for an independent reader during an import and rolls back a killed writer", async ctx => {
+  const stateDir = await state(ctx), registry = new PackageRegistry({ stateDir });
+  await registry.registerBatch([pkg("prior")]);
+  const pair = [pkg("left", "right"), pkg("right", "left")];
+  const child = spawn(process.execPath, ["--input-type=module", "-e", `
+    import { StatementSync } from 'node:sqlite';
+    import { PackageRegistry } from ${JSON.stringify(new URL("../dist/index.js", import.meta.url).href)};
+    const run = StatementSync.prototype.run;
+    StatementSync.prototype.run = function (...args) {
+      const result = run.apply(this, args);
+      if (this.sourceSQL.startsWith("INSERT INTO packages")) {
+        process.send("inserted");
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15000);
+      }
+      return result;
+    };
+    await new PackageRegistry({stateDir:process.argv[1]}).registerBatch(JSON.parse(process.argv[2]));
+  `, stateDir, JSON.stringify(pair)], { stdio: ["ignore", "ignore", "inherit", "ipc"] });
+  const ended = once(child, "exit");
+  try {
+    expect(await once(child, "message", { signal: AbortSignal.timeout(5000) })).toEqual(["inserted", undefined]);
+    expect((await registry.loadAll()).map(item => item.id)).toEqual(["prior"]);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await ended;
+  }
+  const cold = new PackageRegistry({ stateDir });
+  expect((await cold.loadAll()).map(item => item.id)).toEqual(["prior"]);
+  const results = await Promise.all([cold.registerBatch(pair), registry.registerBatch(pair)]);
+  expect(results.map(result => result.added.length).sort()).toEqual([0, 2]);
+  expect((await cold.loadAll()).map(item => item.id)).toEqual(["left", "prior", "right"]);
+});
+
+it("rolls back staged rows on cancellation or a concurrent edit to a legacy file", async ctx => {
+  const stateDir = await state(ctx);
+  const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", `
+    import { StatementSync } from 'node:sqlite';
+    import { writeFileSync } from 'node:fs';
+    import { join } from 'node:path';
+    import { PackageRegistry } from ${JSON.stringify(new URL("../dist/index.js", import.meta.url).href)};
+    const registry=new PackageRegistry({stateDir:process.argv[1]}), base=JSON.parse(process.argv[2]);
+    await registry.register(base);
+    const run=StatementSync.prototype.run, controller=new AbortController();
+    let mode='cancel';
+    StatementSync.prototype.run=function(...args) {
+      const result=run.apply(this,args);
+      if(this.sourceSQL.startsWith('INSERT INTO packages') && args[2]==='first') {
+        if(mode==='cancel') setImmediate(()=>controller.abort());
+        else writeFileSync(join(registry.packagesDir,base.id+'.json'), JSON.stringify({...base,name:'hand edit'}));
+      }
+      return result;
+    };
+    const incoming=[{...base,id:'first'},{...base,id:'second'}];
+    const cancelled=await registry.registerBatch(incoming,{signal:controller.signal}).then(()=>false,e=>e.name==='AbortError');
+    mode='edit';
+    const status=await registry.registerBatch(incoming).then(()=>0,e=>e.status);
+    console.log(JSON.stringify({cancelled,status,packages:(await registry.loadAll()).map(p=>[p.id,p.name])}));
+  `, stateDir, JSON.stringify(pkg("original"))]);
+  expect(JSON.parse(stdout)).toEqual({ cancelled: true, status: 412, packages: [["original", "hand edit"]] });
+});
+
 it("admits repaired dependency groups in the same publication as the local write", async ctx => {
   const stateDir = await state(ctx), registry = new PackageRegistry({ stateDir });
   await mkdir(registry.packagesDir, { mode: 0o700 });

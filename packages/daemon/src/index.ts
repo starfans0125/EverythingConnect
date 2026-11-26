@@ -3,6 +3,7 @@ export { generateClientConfigs, type ClientConfigs, type ClientConfigOptions } f
 export { ReceiptStore, taskReceiptStates, type ReceiptKey, type TaskReceipt, type TaskReceiptState } from "./receipt-store.js";
 export {
   DaemonRequestError, PackageRegistry, catalogRevision, isPackageId, packageRevision, resolveStateDir, type CatalogSyncResult, type ProtocolExposure, type QuarantinedPackage, type RegisterOptions, type UpdateOptions,
+  type BatchRegisterOptions, type BatchRegistration,
   type RegistryChange, type RegistryOptions, type StateOptions,
 } from "./registry.js";
 export {
