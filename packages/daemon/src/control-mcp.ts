@@ -981,7 +981,7 @@ export class EverythingConnectControlMcpServer {
         const outDir = resolve(cwd, req.outDir);
         const target = req.exportTarget ?? "all";
         const exported = req.packageId
-          ? await exportStandalonePackage(requirePackage(this.registry, req.packageId), { outDir, target, bundlePackages: this.registry.list() })
+          ? await exportStandalonePackage(requirePackage(this.registry, req.packageId), { outDir, target, bundlePackages: this.registry.list(), signal })
           : (await convertSoftware(this.registry, {
             target: req.target!, register: req.register ?? true, replace: true, cwd, exportOutDir: outDir, exportTarget: target,
           }, ctx)).exported;
@@ -1158,7 +1158,7 @@ export class EverythingConnectControlMcpServer {
       case "ec_export_package": {
         this.assertWritable("ec_export_package");
         const { packageId, outDir, target = "all" } = parseRequest(exportInput, args);
-        return jsonResult(await exportPackage(this.registry, { packageId, outDir: resolve(cwd, outDir), target }));
+        return jsonResult(await exportPackage(this.registry, { packageId, outDir: resolve(cwd, outDir), target }, signal));
       }
       case "ec_client_configs": {
         const { packageId } = parseRequest(optionalPackageIdInput, args);

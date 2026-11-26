@@ -414,7 +414,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
           event => this.broadcast({ type: "deconstruct:progress", timestamp: new Date().toISOString(), ...event }));
         respond(res, 200, result); return;
       }
-      if (path === "/api/export") { respond(res, 200, await exportPackage(this.registry, parseRequest(exportSchema, await requestJson(req)))); return; }
+      if (path === "/api/export") { respond(res, 200, await exportPackage(this.registry, parseRequest(exportSchema, await requestJson(req)), context.signal)); return; }
     }
     throw new DaemonRequestError(404, "Unknown API route or method");
   }

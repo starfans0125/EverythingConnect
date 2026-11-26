@@ -144,6 +144,7 @@ export async function unpackSoftware(
     const standaloneDir = join(canonicalOut, "standalone");
     const exported = await exportStandalonePackage(conversion.package, {
       outDir: standaloneDir,
+      signal: context.signal,
       target: req.exportTarget ?? "all",
       bundlePackages: registry.list(),
     });

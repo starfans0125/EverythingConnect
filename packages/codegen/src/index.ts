@@ -25,6 +25,7 @@ export interface StandaloneExportOptions {
   target: ExportTarget;
   bundlePackages?: readonly ConnectPackage[];
   bundleNativeProbes?: boolean;
+  signal?: AbortSignal;
 }
 export interface StandaloneExport {
   outDir: string;
@@ -35,12 +36,12 @@ export interface StandaloneExport {
   cleanupWarning?: string;
 }
 
-async function versionOf(from: string, name: string, specifier = name): Promise<string> {
+async function versionOf(from: string, name: string, specifier = name, signal?: AbortSignal): Promise<string> {
   const local = createRequire(from);
   let dir = dirname(local.resolve(specifier));
   for (;;) {
     try {
-      const manifest = JSON.parse(await readFile(join(dir, "package.json"), "utf8"));
+      const manifest = JSON.parse(await readFile(join(dir, "package.json"), { encoding: "utf8", signal }));
       if (manifest.name === name && typeof manifest.version === "string") return manifest.version;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -51,7 +52,7 @@ async function versionOf(from: string, name: string, specifier = name): Promise<
   }
 }
 
-async function runtimeDependencies(): Promise<Record<string, string>> {
+async function runtimeDependencies(signal?: AbortSignal): Promise<Record<string, string>> {
   const ir = import.meta.resolve("@everything-connect/ir");
   const drivers = import.meta.resolve("@everything-connect/drivers");
   const specs = [
@@ -59,7 +60,7 @@ async function runtimeDependencies(): Promise<Record<string, string>> {
     [drivers, "ws"], [drivers, "@agentclientprotocol/sdk"],
     [drivers, "@modelcontextprotocol/sdk", "@modelcontextprotocol/sdk/client/index.js"],
   ] as const;
-  return Object.fromEntries(await Promise.all(specs.map(async ([from, name, spec]) => [name, await versionOf(from, name, spec)])));
+  return Object.fromEntries(await Promise.all(specs.map(async ([from, name, spec]) => [name, await versionOf(from, name, spec, signal)])));
 }
 
 function packageName(id: string): string {
@@ -387,35 +388,38 @@ function buildInvokeCmd(): string {
   ].join("\r\n");
 }
 
-async function readOptionalNativeProbe(probePath: string, requireExecBit = true): Promise<Buffer | undefined> {
+async function readOptionalNativeProbe(probePath: string, requireExecBit = true, signal?: AbortSignal): Promise<Buffer | undefined> {
   try {
     if (!existsSync(probePath)) return undefined;
     const info = await stat(probePath);
     if (!info.isFile()) return undefined;
     await access(probePath, requireExecBit && process.platform !== "win32" ? constants.X_OK : constants.R_OK);
-    return await readFile(probePath);
+    return await readFile(probePath, { signal });
   } catch {
+    signal?.throwIfAborted();
     return undefined;
   }
 }
 
-export async function verifyStandaloneToolkit(outDir: string): Promise<StandaloneIntegrityResult> {
+export async function verifyStandaloneToolkit(outDir: string, signal?: AbortSignal): Promise<StandaloneIntegrityResult> {
   const irFile = join(resolve(outDir), "connect.ir.json");
-  return checkStandaloneIntegrity(pathToFileURL(irFile));
+  return checkStandaloneIntegrity(pathToFileURL(irFile), signal);
 }
 
-export function generateToolkitClientConfig(outDir: string, protocol: ToolkitClientProtocol) {
-  return getStandaloneClientConfig(pathToFileURL(join(resolve(outDir), "connect.ir.json")), protocol);
+export function generateToolkitClientConfig(outDir: string, protocol: ToolkitClientProtocol, signal?: AbortSignal) {
+  return getStandaloneClientConfig(pathToFileURL(join(resolve(outDir), "connect.ir.json")), protocol, signal);
 }
 
 export async function exportStandalonePackage(value: ConnectPackage, options: StandaloneExportOptions): Promise<StandaloneExport> {
+  const { signal } = options;
+  signal?.throwIfAborted();
   const pkg = validateConnectPackage(value);
   if (options.target !== "all" && !protocols.includes(options.target)) throw new Error("Unknown standalone export target");
   const selected = protocols.filter(protocol => Boolean(pkg.exposedProtocols[protocol]) &&
     (options.target === "all" || options.target === protocol));
   if (!selected.length) throw new Error("Requested export protocols are disabled in this package");
   if (!options.outDir) throw new Error("Missing export directory");
-  const { outDir, publish } = await prepareOutputDirectory(options.outDir);
+  const { outDir, publish } = await prepareOutputDirectory(options.outDir, signal);
   const bundled = bundledDependencies(pkg, options.bundlePackages ?? []);
   const sqlite = [pkg, ...bundled].some(usesSqlite);
   const needsProbes = options.bundleNativeProbes ?? [pkg, ...bundled].some(usesOsAx);
@@ -436,7 +440,7 @@ export async function exportStandalonePackage(value: ConnectPackage, options: St
   const files = new Map<string, { data: string | Buffer; mode: number }>();
   const add = (path: string, data: string | Buffer, mode = 0o600) => files.set(path, { data, mode });
 
-  add("src/runtime.mjs", await readFile(new URL("./standalone/runtime.mjs", import.meta.url)));
+  add("src/runtime.mjs", await readFile(new URL("./standalone/runtime.mjs", import.meta.url), { signal }));
   add("connect.ir.json", serializeConnectPackage(visiblePackage));
   if (bundled.length) add("bundled-packages.json", JSON.stringify(bundled, null, 2) + "\n");
   add("README.md", readme(visiblePackage, selected, sqlite, bundled.length > 0));
@@ -451,8 +455,8 @@ export async function exportStandalonePackage(value: ConnectPackage, options: St
   if (needsProbes) {
     if (process.platform === "darwin") {
       const [axBuf, ocrBuf] = await Promise.all([
-        readOptionalNativeProbe(resolveAxProbe()),
-        readOptionalNativeProbe(resolveVisionOcr()),
+        readOptionalNativeProbe(resolveAxProbe(), true, signal),
+        readOptionalNativeProbe(resolveVisionOcr(), true, signal),
       ]);
       if (axBuf) add("bin/ec-ax-probe", axBuf, 0o700);
       if (ocrBuf) add("bin/ec-vision-ocr", ocrBuf, 0o700);
@@ -474,7 +478,7 @@ export async function exportStandalonePackage(value: ConnectPackage, options: St
       return undefined;
     })();
     if (winProbeCandidate) {
-      const winBuf = await readOptionalNativeProbe(winProbeCandidate, false);
+      const winBuf = await readOptionalNativeProbe(winProbeCandidate, false, signal);
       if (winBuf) add("bin/ec-win-probe.ps1", winBuf, 0o600);
     }
   }
@@ -503,7 +507,7 @@ export async function exportStandalonePackage(value: ConnectPackage, options: St
     engines: { node: sqlite ? ">=24.10" : ">=22" },
     ...(selected.includes("cli") ? { bin: { [name]: "./bin/cli.mjs" } } : {}),
     scripts: scriptsObj,
-    dependencies: await runtimeDependencies(),
+    dependencies: await runtimeDependencies(signal),
   }, null, 2) + "\n");
 
   const integrityEntries: StandaloneIntegrityManifest["files"] = {};
@@ -531,8 +535,9 @@ export async function exportStandalonePackage(value: ConnectPackage, options: St
       await mkdir(join(stage, dir), { recursive: true, mode: 0o700 });
     }
     for (const [file, { data, mode }] of files) {
-      await writeFile(join(stage, file), data, { flag: "wx", mode });
+      signal?.throwIfAborted();
+      await writeFile(join(stage, file), data, { flag: "wx", mode, signal });
     }
-    return verifyStandaloneToolkit(stage);
+    return verifyStandaloneToolkit(stage, signal);
   }, integrityManifest);
 }

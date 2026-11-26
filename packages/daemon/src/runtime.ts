@@ -511,7 +511,7 @@ export async function getRunningApps(context: DriverExecutionContext = {}): Prom
   };
 }
 
-export function exportPackage(registry: PackageRegistry, value: ExportRequest) {
+export function exportPackage(registry: PackageRegistry, value: ExportRequest, signal?: AbortSignal) {
   const { packageId, outDir, target } = parseRequest(exportSchema, value);
-  return exportStandalonePackage(requirePackage(registry, packageId), { outDir, target, bundlePackages: registry.list() });
+  return exportStandalonePackage(requirePackage(registry, packageId), { outDir, target, bundlePackages: registry.list(), signal });
 }

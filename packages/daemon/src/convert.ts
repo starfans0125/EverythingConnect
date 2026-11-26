@@ -751,12 +751,14 @@ export async function convertSoftware(
     if (request.exportOutDir) {
       exported = await exportStandalonePackage(pkg, {
         outDir: resolve(cwd, request.exportOutDir),
+        signal,
         target: request.exportTarget ?? "all",
         bundlePackages: registry.list(),
       });
       strategies.push("standalone-export:" + (request.exportTarget ?? "all"));
     }
     if (request.register) {
+      signal.throwIfAborted();
       try { pkg = await registry.register(pkg, { replace: request.replace }); }
       catch (error) {
         if (!exported) throw error;

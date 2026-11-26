@@ -1,5 +1,6 @@
-import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,6 +14,49 @@ const source = { irVersion: "2.0", id: "toolkit-input", name: "From file", versi
   sourceType: "custom", sessionStrategy: "stateless", exposedProtocols: { cli: true, mcp: true, acp: false },
   capabilities: [{ id: "version", name: "Version", description: "Node version", safetyLevel: "read-only",
     inputSchema: { type: "object" }, binding: { type: "exec", binary: process.execPath, argsTemplate: ["--version"] }, evidence: [] }] };
+
+it.skipIf(process.platform === "win32")("propagates a CLI termination to an active HTTP export and removes its unpublished stage", async () => {
+  const root = await mkdtemp(join(tmpdir(), "ec-cancel-toolkit-")), stateDir = join(root, "state");
+  const output = join(root, "output"), hook = join(root, "pause-write.mjs");
+  const client = new DaemonClient({ stateDir });
+  const env = { ...process.env, ECONNECT_HOME: stateDir };
+  try {
+    await mkdir(output);
+    await client.register(source);
+    await writeFile(hook, `
+      import fs from 'node:fs/promises'; import { writeFileSync } from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      const write = fs.writeFile;
+      fs.writeFile = async (file, data, options) => {
+        if (String(file).endsWith('/src/runtime.mjs')) {
+          writeFileSync(${JSON.stringify(join(root, "staged"))}, 'ready');
+          await new Promise(resolve => {
+            const timer = setTimeout(resolve, 4000);
+            const stop = () => { clearTimeout(timer); writeFileSync(${JSON.stringify(join(root, "aborted"))}, 'stopped'); resolve(); };
+            if (options?.signal?.aborted) stop(); else options?.signal?.addEventListener('abort', stop, { once: true });
+          });
+        }
+        return write(file, data, options);
+      };
+      syncBuiltinESMExports();
+    `);
+    const server = spawn(process.execPath, ["--import", hook, cli, "serve", "daemon", "--port", "0"], { env, stdio: "ignore" });
+    const stopped = once(server, "exit");
+    try {
+      await expect.poll(() => client.health(), { timeout: 4000 }).toMatchObject({ ok: true });
+      const exporter = spawn(process.execPath, [cli, "export", source.id, "--out", join(output, "result")], { env, stdio: "ignore" });
+      const exited = once(exporter, "exit");
+      try {
+        await expect.poll(() => readFile(join(root, "staged"), "utf8").catch(() => ""), { timeout: 4000 }).toBe("ready");
+        exporter.kill("SIGTERM");
+        expect(await exited).toEqual([143, null]);
+        await expect.poll(() => readFile(join(root, "aborted"), "utf8").catch(() => "")).toBe("stopped");
+        await expect.poll(() => readdir(output)).toEqual([]);
+        expect(await client.health()).toMatchObject({ ok: true });
+      } finally { if (exporter.exitCode === null && exporter.signalCode === null) exporter.kill("SIGKILL"); await exited; }
+    } finally { if (server.exitCode === null && server.signalCode === null) server.kill("SIGTERM"); await stopped; }
+  } finally { await client.close(); await rm(root, { recursive: true, force: true }); }
+}, 15_000);
 
 it.for(["direct", "HTTP"])("exports the raw conversion with --no-save and preserves a same-ID registry entry in %s mode", { timeout: 20_000 }, async (mode, ctx) => {
   const root = await mkdtemp(join(tmpdir(), "ec-toolkit-cli-"));

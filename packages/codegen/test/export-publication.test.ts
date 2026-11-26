@@ -46,6 +46,41 @@ it.for([false, true])("can retry after a writer exits mid-export (pre-existing d
   expect(config.mcpServers.fixture.args).toEqual([join(outDir, "src/mcp-server.mjs")]);
 });
 
+it.for(["staging", "publishing"])("cancels an export during %s and keeps its publication boundary recoverable", async (phase, ctx) => {
+  const root = await scratch(ctx), outDir = join(root, "toolkit");
+  await mkdir(outDir);
+  const script = `
+    import fs from 'node:fs/promises';
+    import { join } from 'node:path';
+    import { syncBuiltinESMExports } from 'node:module';
+    const [lib,pkg,dir,phase] = process.argv.slice(1);
+    const stop = new AbortController(), write = fs.writeFile, make = fs.mkdir;
+    fs.writeFile = async (file,...args) => {
+      const value = await write(file,...args);
+      if (phase === 'staging' && String(file).endsWith('runtime.mjs')) stop.abort(new Error('cancel fixture'));
+      return value;
+    };
+    fs.mkdir = async (file,...args) => {
+      const value = await make(file,...args);
+      if (phase === 'publishing' && file === join(dir,'bin')) stop.abort(new Error('cancel fixture'));
+      return value;
+    };
+    syncBuiltinESMExports();
+    const { exportStandalonePackage } = await import(lib);
+    await exportStandalonePackage(JSON.parse(pkg), { outDir:dir, target:'cli', signal:stop.signal });
+  `;
+  await expect(run(process.execPath, ["--input-type=module", "-e", script, codegen, JSON.stringify(pkg), outDir, phase]))
+    .rejects.toMatchObject({ stderr: expect.stringContaining("cancel fixture") });
+  await expect(stat(join(outDir, "connect.ir.json"))).rejects.toMatchObject({ code: "ENOENT" });
+  if (phase === "staging") expect(await readdir(outDir)).toEqual([]);
+  else {
+    expect(await readdir(outDir)).toContain(".ec-toolkit-pending");
+    await run(process.execPath, [fileURLToPath(new URL("../../../apps/cli/dist/index.js", import.meta.url)), "recover-toolkit", outDir]);
+    expect((await verifyStandaloneToolkit(outDir)).ok).toBe(true);
+  }
+  expect(await readdir(root)).toEqual(["toolkit"]);
+});
+
 it("publishes a single complete winner when separate processes export into the same empty directory", async ctx => {
   const root = await scratch(ctx);
   const outDir = join(root, "shared");

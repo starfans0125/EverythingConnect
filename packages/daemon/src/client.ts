@@ -239,8 +239,8 @@ export class DaemonClient {
     return this.apply("/api/packages", { signal }, () => this.registry.list());
   }
 
-  async getPackage(id: string): Promise<ConnectPackage | undefined> {
-    try { return await this.apply(idPath("packages", id), {}, () => requirePackage(this.registry, id)); }
+  async getPackage(id: string, signal?: AbortSignal): Promise<ConnectPackage | undefined> {
+    try { return await this.apply(idPath("packages", id), { signal }, () => requirePackage(this.registry, id)); }
     catch (error) {
       if (error instanceof DaemonRequestError && error.status === 404) return undefined;
       throw error;
@@ -374,8 +374,8 @@ export class DaemonClient {
     return this.apply("/api/system/running-apps", {}, () => getRunningApps({ ...this.options.driverContext, signal: this.stop.signal }));
   }
 
-  export(body: ExportRequest) {
-    return this.apply("/api/export", { method: "POST", body }, () => exportPackage(this.registry, body));
+  export(body: ExportRequest, signal?: AbortSignal) {
+    return this.apply("/api/export", { method: "POST", body, signal }, () => exportPackage(this.registry, body, this.getSignal(signal)));
   }
 
   skill(id: string): Promise<string> {

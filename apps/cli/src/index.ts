@@ -35,6 +35,11 @@ async function useClient<T>(run: (client: DaemonClient) => Promise<T>): Promise<
   finally { await client.close(); }
 }
 
+async function withInterrupts(run: (signal: AbortSignal) => Promise<void>): Promise<void> {
+  const code = await withCliSignals(async signal => { await run(signal); return 0; });
+  if (code) process.exitCode = code;
+}
+
 function requirePackage(pkg: ConnectPackage | undefined, id: string): ConnectPackage {
   if (!pkg) throw new Error("Unknown package: " + id);
   return pkg;
@@ -800,31 +805,31 @@ program.command("export <pkgId>").description("Export a zero-install standalone 
   .requiredOption("--out <dir>", "New or empty output directory")
   .addOption(new Option("--target <protocol>", "Export target").choices(["cli", "mcp", "acp", "openapi", "all"]).default("all"))
   .option("--json", "Print JSON")
-  .action((packageId: string, options: { out: string; target: ExportRequest["target"]; json?: boolean }) => useClient(async client => {
-    const result = await client.export({ packageId, outDir: resolve(options.out), target: options.target });
+  .action((packageId: string, options: { out: string; target: ExportRequest["target"]; json?: boolean }) => withInterrupts(signal => useClient(async client => {
+    const result = await client.export({ packageId, outDir: resolve(options.out), target: options.target }, signal);
     if (options.json) json(result);
     else {
       output("Exported " + result.files.length + " files to " + result.outDir);
       if (result.cleanupWarning) process.stderr.write(result.cleanupWarning + "\n");
     }
-  }));
+  })));
 
 program.command("toolkit <targetOrPkgId>").description("Convert or select a package and generate a verified zero-install protocol script & AI documentation bundle")
   .requiredOption("--out <dir>", "New or empty output directory")
   .addOption(new Option("--target <protocol>", "Export target").choices(["cli", "mcp", "acp", "openapi", "all"]).default("all"))
   .option("--no-save", "Do not register when converting a raw target")
   .option("--json", "Print JSON")
-  .action((targetOrPkgId: string, options: { out: string; target: ExportRequest["target"]; save: boolean; json?: boolean }) => useClient(async client => {
+  .action((targetOrPkgId: string, options: { out: string; target: ExportRequest["target"]; save: boolean; json?: boolean }) => withInterrupts(signal => useClient(async client => {
     const outDir = resolve(options.out);
-    const existing = isPackageId(targetOrPkgId) ? await client.getPackage(targetOrPkgId) : undefined;
+    const existing = isPackageId(targetOrPkgId) ? await client.getPackage(targetOrPkgId, signal) : undefined;
     const exported = existing
-      ? await client.export({ packageId: existing.id, outDir, target: options.target })
+      ? await client.export({ packageId: existing.id, outDir, target: options.target }, signal)
       : (await client.convert({
         target: targetOrPkgId, register: options.save, replace: true, cwd, exportOutDir: outDir, exportTarget: options.target,
-      })).exported;
+      }, signal)).exported;
     if (!exported) throw new Error("Conversion did not produce a toolkit");
     // Older running daemons return only the path and file list for converted exports.
-    const integrity = exported.integrity ?? await verifyStandaloneToolkit(exported.outDir);
+    const integrity = exported.integrity ?? await verifyStandaloneToolkit(exported.outDir, signal);
     const pkgId = integrity.packageId;
     if (options.json) {
       json({ ...exported, configFingerprint: integrity.configFingerprint, packageId: pkgId, integrity });
@@ -834,7 +839,7 @@ program.command("toolkit <targetOrPkgId>").description("Convert or select a pack
       output("Manual: " + resolve(exported.outDir, "TOOLS.md"));
       if (exported.cleanupWarning) process.stderr.write(exported.cleanupWarning + "\n");
     }
-  }));
+  })));
 
 program.command("compile <irFile>").description("Validate, migrate (1.0 -> 2.0), and canonically compile a ConnectIR JSON/YAML file offline")
   .option("--out <file>", "Write canonical ConnectIR v2.0 output to a file")
@@ -859,28 +864,28 @@ program.command("compile <irFile>").description("Validate, migrate (1.0 -> 2.0),
 
 program.command("toolkit-config <dir>").description("Verify an exported toolkit and print a client configuration for its current location")
   .addOption(new Option("--protocol <name>", "Host protocol").choices(["mcp", "acp"]).default("mcp"))
-  .action(async (dir: string, options: { protocol: ToolkitClientProtocol }) => json(await generateToolkitClientConfig(dir, options.protocol)));
+  .action((dir: string, options: { protocol: ToolkitClientProtocol }) => withInterrupts(async signal => json(await generateToolkitClientConfig(dir, options.protocol, signal))));
 
 program.command("recover-toolkit <dir>").description("Finish an interrupted publication from the verified staged files")
   .option("--to <directory>", "Recover the verified toolkit into a separate directory")
   .option("--exact", "Preserve original host config paths and manifest bytes with --to")
   .option("--json", "Print the recovered file inventory and integrity result")
-  .action(async (dir: string, options: { json?: boolean; to?: string; exact?: boolean }) => {
-    const result = await recoverStandaloneToolkit(dir, { outDir: options.to, exact: options.exact });
+  .action((dir: string, options: { json?: boolean; to?: string; exact?: boolean }) => withInterrupts(async signal => {
+    const result = await recoverStandaloneToolkit(dir, { outDir: options.to, exact: options.exact, signal });
     if (options.json) json(result);
     else {
       output((result.alreadyPublished ? "Verified " : "Recovered ") + result.integrity.packageId + " at " + result.outDir);
       if (result.cleanupWarning) process.stderr.write(result.cleanupWarning + "\n");
     }
-  });
+  }));
 
 program.command("check-package <dir>").description("Verify SHA-256 integrity, executable bits, and ConnectIR fingerprint of an exported standalone toolkit")
   .option("--json", "Print JSON")
-  .action(async (dir: string, options: { json?: boolean }) => {
-    const result = await verifyStandaloneToolkit(resolve(dir));
+  .action((dir: string, options: { json?: boolean }) => withInterrupts(async signal => {
+    const result = await verifyStandaloneToolkit(resolve(dir), signal);
     if (options.json) json(result);
     else output(`OK ${result.packageId} (irVersion=${result.irVersion}, files=${result.filesChecked}, sha256=${result.configFingerprint})`);
-  });
+  }));
 
 program.command("kernel").description("Inspect ConnectIR kernel runtime, native AX/OCR probes, and registry quarantine health")
   .option("--json", "Print JSON")

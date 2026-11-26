@@ -19,7 +19,7 @@ const code = (error: unknown) => (error as NodeJS.ErrnoException)?.code;
 const identity = (info: BigIntStats) => [info.dev, info.ino].join("-");
 const buildPrefix = (info: BigIntStats) => ".ec-toolkit-build-" + identity(info) + "-";
 const signature = (m: StandaloneIntegrityManifest) => createHash("sha256").update(JSON.stringify([m.packageId, m.configFingerprint, m.files])).digest("hex");
-const verify = (dir: string) => checkStandaloneIntegrity(pathToFileURL(join(dir, "connect.ir.json")));
+const verify = (dir: string, signal?: AbortSignal) => checkStandaloneIntegrity(pathToFileURL(join(dir, "connect.ir.json")), signal);
 function exportResult(outDir: string, manifest: StandaloneIntegrityManifest, integrity: StandaloneIntegrityResult): StandaloneExport {
   return { outDir, files: [...Object.keys(manifest.files), "package-integrity.json"], configFingerprint: integrity.configFingerprint, integrity };
 }
@@ -66,12 +66,13 @@ async function stageFor(parent: string, outDir: string, original?: BigIntStats) 
   return mkdtemp(join(outDir, buildPrefix(original)));
 }
 
-async function digestFile(path: string, limit?: number): Promise<string> {
+async function digestFile(path: string, signal?: AbortSignal, limit?: number): Promise<string> {
+  signal?.throwIfAborted();
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     if (!(await file.stat()).isFile()) throw new Error("Expected a regular toolkit file: " + path);
     const hash = createHash("sha256");
-    if (limit !== 0) for await (const chunk of file.createReadStream({ autoClose: false, end: limit === undefined ? undefined : limit - 1 })) hash.update(chunk);
+    if (limit !== 0) for await (const chunk of file.createReadStream({ autoClose: false, end: limit === undefined ? undefined : limit - 1, signal })) hash.update(chunk);
     return hash.digest("hex");
   } finally { await file.close(); }
 }
@@ -79,7 +80,8 @@ async function digestFile(path: string, limit?: number): Promise<string> {
 const copyTicket = (file: string) => ".ec-copy-" + createHash("sha256").update(file).digest("hex");
 const linkUnsupported = (error: unknown) => ["ENOTSUP", "EOPNOTSUPP", "EPERM", "EXDEV", "ENOSYS", "EMLINK"].includes(code(error) ?? "");
 
-async function prepareDelivery(stage: string, files: string[]): Promise<Delivery> {
+async function prepareDelivery(stage: string, files: string[], signal?: AbortSignal): Promise<Delivery> {
+  signal?.throwIfAborted();
   const probe = join(stage, ".ec-link-probe");
   try { await link(join(stage, "connect.ir.json"), probe); }
   catch (error) { if (linkUnsupported(error)) return "copy"; throw error; }
@@ -87,17 +89,21 @@ async function prepareDelivery(stage: string, files: string[]): Promise<Delivery
   const delivery = join(stage, deliveryName);
   await mkdir(delivery, { mode: 0o700 });
   // A linked output can be edited before recovery. Keep the verified source inode private.
-  for (const file of files) await copyFile(join(stage, file), join(delivery, copyTicket(file)), constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+  for (const file of files) {
+    signal?.throwIfAborted();
+    await copyFile(join(stage, file), join(delivery, copyTicket(file)), constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+  }
   return "links";
 }
 
-async function appendFrom(source: string, target: FileHandle, start: number) {
+async function appendFrom(source: string, target: FileHandle, start: number, signal?: AbortSignal) {
   const input = await open(source, constants.O_RDONLY | constants.O_NOFOLLOW);
-  try { for await (const chunk of input.createReadStream({ start, autoClose: false })) await target.writeFile(chunk); }
+  try { for await (const chunk of input.createReadStream({ start, autoClose: false, signal })) await target.writeFile(chunk); }
   finally { await input.close(); }
 }
 
-async function installFile(pending: string, outDir: string, file: string, expectedHash: string, recovery: boolean, delivery: Delivery): Promise<void> {
+async function installFile(pending: string, outDir: string, file: string, expectedHash: string, recovery: boolean, delivery: Delivery, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
   const source = join(pending, file), target = join(outDir, file);
   const copyRecord = join(pending, copyTicket(file));
   try {
@@ -105,16 +111,18 @@ async function installFile(pending: string, outDir: string, file: string, expect
       if (delivery === "links") {
         const dir = join(pending, deliveryName), ready = join(dir, copyTicket(file));
         if (!(await infoAt(dir))?.isDirectory()) throw new Error("Staging installation directory changed");
-        if (!recovery || ((await infoAt(ready))?.isFile() && await digestFile(ready) === expectedHash)) {
+        if (!recovery || ((await infoAt(ready))?.isFile() && await digestFile(ready, signal) === expectedHash)) {
+          signal?.throwIfAborted();
           try { await link(ready, target); return; }
           catch (error) { if (!linkUnsupported(error)) throw error; }
         }
       }
       const info = await lstat(source);
+      signal?.throwIfAborted();
       const output = await open(target, constants.O_CREAT | constants.O_EXCL | constants.O_APPEND | constants.O_WRONLY, info.mode & 0o777);
       try {
         await writeFile(copyRecord, identity(await output.stat({ bigint: true })), { flag: "wx", mode: 0o600, flush: true });
-        await appendFrom(source, output, 0);
+        await appendFrom(source, output, 0, signal);
       } finally { await output.close(); }
       return;
     }
@@ -125,16 +133,16 @@ async function installFile(pending: string, outDir: string, file: string, expect
   const prepared = await infoAt(source);
   if (prior?.isFile() && prepared?.isFile()) {
     if (prior.dev === prepared.dev && prior.ino === prepared.ino) return;
-    if (prior.size === prepared.size && await digestFile(target) === expectedHash) return;
+    if (prior.size === prepared.size && await digestFile(target, signal) === expectedHash) return;
     const record = await infoAt(copyRecord);
     const ticket = record?.isFile() && record.nlink === 1n && record.size <= 128n ? await readFile(copyRecord, "utf8") : undefined;
     if (ticket === identity(prior) && prior.size < prepared.size &&
-        await digestFile(target) === await digestFile(source, Number(prior.size))) {
+        await digestFile(target, signal) === await digestFile(source, signal, Number(prior.size))) {
       const output = await open(target, constants.O_APPEND | constants.O_WRONLY | constants.O_NOFOLLOW);
       try {
         const now = await output.stat({ bigint: true });
         if (identity(now) === ticket && now.size === prior.size && now.ctimeNs === prior.ctimeNs) {
-          await appendFrom(source, output, Number(now.size));
+          await appendFrom(source, output, Number(now.size), signal);
           return;
         }
       } finally { await output.close(); }
@@ -166,7 +174,8 @@ async function retire(pending: string, outDir: string, root: BigIntStats, files:
   }
 }
 
-async function finishPending(outDir: string, original: BigIntStats, recovery: boolean, expected?: StandaloneIntegrityManifest): Promise<StandaloneExport> {
+async function finishPending(outDir: string, original: BigIntStats, recovery: boolean, expected?: StandaloneIntegrityManifest, signal?: AbortSignal): Promise<StandaloneExport> {
+  signal?.throwIfAborted();
   const pending = join(outDir, pendingName);
   const lockPath = join(pending, lockName);
   const lockInfo = await infoAt(lockPath);
@@ -186,7 +195,7 @@ async function finishPending(outDir: string, original: BigIntStats, recovery: bo
     const record = await pendingReceipt(outDir, original);
     const key = record.signature;
     delivery = record.delivery;
-    manifest = expected && !recovery ? expected : (await inspectStandaloneIntegrity(pathToFileURL(join(pending, "connect.ir.json")))).manifest;
+    manifest = expected && !recovery ? expected : (await inspectStandaloneIntegrity(pathToFileURL(join(pending, "connect.ir.json")), signal)).manifest;
     if (signature(manifest) !== key || (expected && signature(expected) !== key)) throw new Error("Interrupted toolkit manifest changed");
     if (Object.keys(manifest.files).some(path => path.startsWith(".ec-") || path === "package-integrity.json")) {
       throw new Error("Interrupted toolkit includes a reserved publication path");
@@ -198,6 +207,7 @@ async function finishPending(outDir: string, original: BigIntStats, recovery: bo
     if (recovery) {
       const allowed = new Set([...files, ...dirs, pendingName]);
       for (const dir of ["", ...dirs]) {
+        signal?.throwIfAborted();
         if (dir) {
           const info = await infoAt(join(outDir, dir));
           if (!info) continue;
@@ -213,19 +223,23 @@ async function finishPending(outDir: string, original: BigIntStats, recovery: bo
       throw new DestinationOccupied();
     }
     for (const dir of dirs) {
+      signal?.throwIfAborted();
       const path = join(outDir, dir);
       try { await mkdir(path, { mode: 0o700 }); }
       catch (error) { if (!recovery || code(error) !== "EEXIST" || !(await infoAt(path))?.isDirectory()) throw error; }
     }
-    for (const file of files) await installFile(pending, outDir, file, manifest.files[file]?.sha256 ?? await digestFile(join(pending, file)), recovery, delivery);
-    committed = await verify(outDir);
+    for (const file of files) await installFile(pending, outDir, file, manifest.files[file]?.sha256 ?? await digestFile(join(pending, file), signal), recovery, delivery, signal);
+    committed = await verify(outDir, signal);
   } finally { db.close(); }
 
   const cleanupWarning = await retire(pending, outDir, original, files, dirs, delivery);
   return { ...exportResult(outDir, manifest, committed), ...(cleanupWarning && { cleanupWarning }) };
 }
 
-async function resumePublication(outDir: string, original: BigIntStats, expectedKey?: string, expected?: StandaloneIntegrityManifest): Promise<StandaloneExport> {
+async function resumePublication(outDir: string, original: BigIntStats, options: { expectedKey?: string; expected?: StandaloneIntegrityManifest; signal?: AbortSignal }): Promise<StandaloneExport> {
+  const { expected, signal } = options;
+  let { expectedKey } = options;
+  signal?.throwIfAborted();
   const root = await infoAt(outDir);
   if (!root?.isDirectory() || identity(root) !== identity(original)) throw new Error("Standalone output changed during recovery");
   const pending = join(outDir, pendingName);
@@ -234,8 +248,9 @@ async function resumePublication(outDir: string, original: BigIntStats, expected
       const { signature: key } = await pendingReceipt(outDir, original);
       if (expectedKey && expectedKey !== key) throw new Error("Output contains an interrupted export with different contents");
       expectedKey = key;
-      return await finishPending(outDir, original, true, expected);
+      return await finishPending(outDir, original, true, expected, signal);
     } catch (error) {
+      signal?.throwIfAborted();
       if (await infoAt(pending)) throw error;
     }
   }
@@ -243,7 +258,7 @@ async function resumePublication(outDir: string, original: BigIntStats, expected
   if (!current?.isDirectory() || identity(current) !== identity(original) || !await infoAt(join(outDir, "package-integrity.json"))) {
     throw new Error("No interrupted toolkit publication at " + outDir);
   }
-  const { manifest, integrity } = await inspectStandaloneIntegrity(pathToFileURL(join(outDir, "connect.ir.json")));
+  const { manifest, integrity } = await inspectStandaloneIntegrity(pathToFileURL(join(outDir, "connect.ir.json")), signal);
   if (expectedKey && signature(manifest) !== expectedKey) throw new Error("Completed toolkit differs from the interrupted export");
   return { ...exportResult(outDir, manifest, integrity), alreadyPublished: true };
 }
@@ -260,12 +275,14 @@ async function containsDirectory(root: BigIntStats, path: string): Promise<boole
   }
 }
 
-export async function recoverStandaloneToolkit(requested: string, options: { outDir?: string; exact?: boolean } = {}): Promise<StandaloneExport> {
+export async function recoverStandaloneToolkit(requested: string, options: { outDir?: string; exact?: boolean; signal?: AbortSignal } = {}): Promise<StandaloneExport> {
+  const { signal } = options;
+  signal?.throwIfAborted();
   if (options.exact && options.outDir === undefined) throw new Error("--exact requires a separate recovery destination");
   const outDir = await outputPath(requested);
   const original = await infoAt(outDir);
   if (!original?.isDirectory()) throw new Error("No interrupted toolkit publication at " + outDir);
-  if (options.outDir === undefined) return resumePublication(outDir, original);
+  if (options.outDir === undefined) return resumePublication(outDir, original, { signal });
 
   const target = await outputPath(options.outDir);
   const targetInfo = await infoAt(target);
@@ -276,26 +293,27 @@ export async function recoverStandaloneToolkit(requested: string, options: { out
   const source = await infoAt(pending) ? pending : outDir;
   const key = source === pending ? (await pendingReceipt(outDir, original)).signature : undefined;
   const location = pathToFileURL(join(source, "connect.ir.json"));
-  const manifest = await readStandaloneManifest(location), expected = signature(manifest);
+  const manifest = await readStandaloneManifest(location, signal), expected = signature(manifest);
   if (key && key !== expected) throw new Error("Interrupted toolkit manifest changed");
-  const copyPlan = options.exact ? { manifest, replacements: undefined } : await relocatedSnapshot(location, manifest, target);
+  const copyPlan = options.exact ? { manifest, replacements: undefined } : await relocatedSnapshot(location, manifest, target, signal);
   const checkSource = async () => {
-    if (signature((await inspectStandaloneIntegrity(location)).manifest) !== expected) throw new Error("Recovery source changed");
+    if (signature((await inspectStandaloneIntegrity(location, signal)).manifest) !== expected) throw new Error("Recovery source changed");
   };
   if (targetInfo?.isDirectory() && !await infoAt(join(target, pendingName)) && await infoAt(join(target, "package-integrity.json"))) {
     await checkSource();
-    return resumePublication(target, targetInfo, signature(copyPlan.manifest));
+    return resumePublication(target, targetInfo, { expectedKey: signature(copyPlan.manifest), signal });
   }
-  const { publish, wasPending } = await prepareOutputDirectory(target);
+  const { publish, wasPending } = await prepareOutputDirectory(target, signal);
   if (wasPending) await checkSource();
   return publish(async stage => {
-    const copy = await stageVerifiedToolkit(location, stage, copyPlan.replacements);
+    const copy = await stageVerifiedToolkit(location, stage, copyPlan.replacements, signal);
     if (signature(copy.manifest) !== expected) throw new Error("Recovery source changed");
-    return verify(stage);
+    return verify(stage, signal);
   }, copyPlan.manifest);
 }
 
-export async function prepareOutputDirectory(requested: string) {
+export async function prepareOutputDirectory(requested: string, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   const absolute = resolve(requested);
   if (absolute === dirname(absolute)) throw new Error(emptyRequired);
   const parent = await realpath(dirname(absolute));
@@ -308,13 +326,15 @@ export async function prepareOutputDirectory(requested: string) {
   if (entries.length && !wasPending) throw new Error(emptyRequired);
 
   async function publish(write: (stage: string) => Promise<StandaloneIntegrityResult>, manifest: StandaloneIntegrityManifest) {
-    if (original && wasPending) return resumePublication(outDir, original, signature(manifest), manifest);
+    signal?.throwIfAborted();
+    if (original && wasPending) return resumePublication(outDir, original, { expectedKey: signature(manifest), expected: manifest, signal });
     const stage = await stageFor(parent, outDir, original);
     const pending = join(outDir, pendingName);
     let ownsStage = true;
     try {
       const prepared = await write(stage);
       const current = await infoAt(outDir);
+      signal?.throwIfAborted();
       if (original ? !current || identity(current) !== identity(original) : !!current) throw new Error("Standalone output changed during export");
       if (!original) {
         await rename(stage, outDir);
@@ -327,15 +347,16 @@ export async function prepareOutputDirectory(requested: string) {
       if (names.includes(pendingName)) throw new Error("Another writer is publishing this toolkit");
       if (names.length) throw new Error(emptyRequired);
       const paths = [...Object.keys(manifest.files), "package-integrity.json"];
-      const delivery = await prepareDelivery(stage, paths);
+      const delivery = await prepareDelivery(stage, paths, signal);
       await writeFile(join(stage, receiptName), JSON.stringify({ format: "ec-toolkit-publication/2", root: identity(original), signature: key, delivery }), { flag: "wx", mode: 0o600 });
       await writeFile(join(stage, lockName), "", { flag: "wx", mode: 0o600 });
       const destination = await infoAt(outDir);
       if (!destination?.isDirectory() || identity(destination) !== identity(original)) throw new Error("Standalone output changed during export");
+      signal?.throwIfAborted();
       await rename(stage, pending);
       ownsStage = false;
 
-      try { return await finishPending(outDir, original, false, manifest); }
+      try { return await finishPending(outDir, original, false, manifest, signal); }
       catch (error) {
         if (error instanceof DestinationOccupied) {
           const warning = await retire(pending, outDir, original, paths, directories(paths), delivery);

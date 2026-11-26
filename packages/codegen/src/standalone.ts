@@ -59,8 +59,9 @@ async function withRegularFile<T>(filePath: string, read: (file: FileHandle, inf
   }
 }
 
-async function readExportFile(location: URL, revisions?: Revisions): Promise<string> {
-  return withRegularFile(fileURLToPath(location), file => file.readFile("utf8"), revisions);
+async function readExportFile(location: URL, revisions?: Revisions, signal?: AbortSignal): Promise<string> {
+  signal?.throwIfAborted();
+  return withRegularFile(fileURLToPath(location), file => file.readFile({ encoding: "utf8", signal }), revisions);
 }
 
 function defaultBundledProbePaths(location: URL): Pick<DriverExecutionContext, "axProbeBinaryPath" | "visionOcrBinaryPath"> {
@@ -80,8 +81,8 @@ function defaultBundledProbePaths(location: URL): Pick<DriverExecutionContext, "
   };
 }
 
-async function readCatalog(location: URL, pkg: ConnectPackage, revisions?: Revisions) {
-  const bundledFile = await readExportFile(new URL("./bundled-packages.json", location), revisions).catch(error => {
+async function readCatalog(location: URL, pkg: ConnectPackage, revisions?: Revisions, signal?: AbortSignal) {
+  const bundledFile = await readExportFile(new URL("./bundled-packages.json", location), revisions, signal).catch(error => {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     return "[]";
   });
@@ -119,11 +120,11 @@ function parseManifest(text: string): StandaloneIntegrityManifest {
   return manifest;
 }
 
-export async function readStandaloneManifest(location: URL): Promise<StandaloneIntegrityManifest> {
-  return parseManifest(await readExportFile(new URL("./package-integrity.json", location)));
+export async function readStandaloneManifest(location: URL, signal?: AbortSignal): Promise<StandaloneIntegrityManifest> {
+  return parseManifest(await readExportFile(new URL("./package-integrity.json", location), undefined, signal));
 }
 
-export async function relocatedSnapshot(location: URL, source: StandaloneIntegrityManifest, target: string) {
+export async function relocatedSnapshot(location: URL, source: StandaloneIntegrityManifest, target: string, signal?: AbortSignal) {
   const files = { ...source.files }, replacements = new Map<string, string>();
   for (const [protocol, path, group] of [
     ["mcp", "schemas/mcp-config.json", "mcpServers"], ["acp", "schemas/acp-client.json", "agent_servers"],
@@ -131,7 +132,7 @@ export async function relocatedSnapshot(location: URL, source: StandaloneIntegri
     const expected = files[path];
     const raw = await withRegularFile(fileURLToPath(new URL("./" + path, location)), async (file, info) => {
       if (!expected || info.size !== BigInt(expected.bytes)) throw new Error("Integrity size mismatch for " + path);
-      return file.readFile("utf8");
+      return file.readFile({ encoding: "utf8", signal });
     });
     if (createHash("sha256").update(raw).digest("hex") !== expected.sha256) throw new Error("Integrity SHA-256 mismatch for " + path);
     const config = JSON.parse(raw), servers = config?.[group];
@@ -152,7 +153,8 @@ export async function relocatedSnapshot(location: URL, source: StandaloneIntegri
   return { manifest, replacements };
 }
 
-async function inspectTree(location: URL, stage?: string, replacements?: ReadonlyMap<string, string>): Promise<{ integrity: StandaloneIntegrityResult; manifest: StandaloneIntegrityManifest }> {
+async function inspectTree(location: URL, signal?: AbortSignal, stage?: string, replacements?: ReadonlyMap<string, string>): Promise<{ integrity: StandaloneIntegrityResult; manifest: StandaloneIntegrityManifest }> {
+  signal?.throwIfAborted();
   const rawDir = dirname(fileURLToPath(location));
   const dirStat = await lstat(rawDir, { bigint: true });
   if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
@@ -161,9 +163,9 @@ async function inspectTree(location: URL, stage?: string, replacements?: Readonl
   const rootDir = await realpath(rawDir);
   const ir = pathToFileURL(join(rootDir, basename(fileURLToPath(location))));
   const revisions: Revisions = new Map([[rootDir, dirStat]]);
-  const manifestText = await readExportFile(new URL("./package-integrity.json", ir), revisions);
+  const manifestText = await readExportFile(new URL("./package-integrity.json", ir), revisions, signal);
   const manifest = parseManifest(manifestText);
-  const pkg = parseConnectPackage(await readExportFile(ir, revisions));
+  const pkg = parseConnectPackage(await readExportFile(ir, revisions, signal));
   const compiled = compileConnectPackage(pkg);
   if (manifest.irVersion !== compiled.package.irVersion) throw new Error("Integrity mismatch: compiled IR version differs from the manifest");
   if (manifest.packageId !== pkg.id) {
@@ -190,6 +192,7 @@ async function inspectTree(location: URL, stage?: string, replacements?: Readonl
   const entries = Object.entries(manifest.files);
   const scratch = Buffer.allocUnsafe(256 * 1024);
   for (const [relPath, expected] of entries) {
+    signal?.throwIfAborted();
     if (stage && (relPath.startsWith(".ec-") || relPath === "package-integrity.json")) throw new Error("Reserved toolkit publication path: " + relPath);
     let parent = rootDir;
     for (const segment of relPath.split("/").slice(0, -1)) {
@@ -213,6 +216,7 @@ async function inspectTree(location: URL, stage?: string, replacements?: Readonl
       const replacement = replacements?.get(relPath);
       try {
         for (let offset = 0; offset < expected.bytes;) {
+          signal?.throwIfAborted();
           const { bytesRead } = await file.read(scratch, 0, Math.min(scratch.length, expected.bytes - offset), null);
           if (!bytesRead) throw new Error("Standalone package file shortened during verification: " + relPath);
           const chunk = scratch.subarray(0, bytesRead);
@@ -225,11 +229,13 @@ async function inspectTree(location: URL, stage?: string, replacements?: Readonl
       } finally { await copy?.close(); }
     }, revisions);
   }
-  await readCatalog(ir, pkg, revisions);
+  await readCatalog(ir, pkg, revisions, signal);
   for (const [path, previous] of revisions) {
+    signal?.throwIfAborted();
     if (!sameRevision(previous, await lstat(path, { bigint: true }))) throw new Error("Standalone package file changed during verification: " + path);
   }
-  if (stage) await writeFile(join(stage, "package-integrity.json"), replacements?.get("package-integrity.json") ?? manifestText, { flag: "wx", mode: 0o600 });
+  if (stage) await writeFile(join(stage, "package-integrity.json"), replacements?.get("package-integrity.json") ?? manifestText, { flag: "wx", mode: 0o600, signal });
+  signal?.throwIfAborted();
 
   return { manifest, integrity: {
     ok: true,
@@ -241,16 +247,18 @@ async function inspectTree(location: URL, stage?: string, replacements?: Readonl
   } };
 }
 
-export function inspectStandaloneIntegrity(location: URL) { return inspectTree(location); }
-export function stageVerifiedToolkit(location: URL, stage: string, replacements?: ReadonlyMap<string, string>) { return inspectTree(location, stage, replacements); }
-
-export async function checkStandaloneIntegrity(location: URL): Promise<StandaloneIntegrityResult> {
-  return (await inspectStandaloneIntegrity(location)).integrity;
+export function inspectStandaloneIntegrity(location: URL, signal?: AbortSignal) { return inspectTree(location, signal); }
+export function stageVerifiedToolkit(location: URL, stage: string, replacements?: ReadonlyMap<string, string>, signal?: AbortSignal) {
+  return inspectTree(location, signal, stage, replacements);
 }
 
-export async function getStandaloneClientConfig(location: URL, protocol: ToolkitClientProtocol) {
+export async function checkStandaloneIntegrity(location: URL, signal?: AbortSignal): Promise<StandaloneIntegrityResult> {
+  return (await inspectStandaloneIntegrity(location, signal)).integrity;
+}
+
+export async function getStandaloneClientConfig(location: URL, protocol: ToolkitClientProtocol, signal?: AbortSignal) {
   if (protocol !== "mcp" && protocol !== "acp") throw new Error("Choose mcp or acp for the client configuration");
-  const checked = await checkStandaloneIntegrity(location);
+  const checked = await checkStandaloneIntegrity(location, signal);
   if (!checked.protocols.includes(protocol)) throw new Error(protocol.toUpperCase() + " is disabled in this toolkit");
   const dir = await realpath(dirname(fileURLToPath(location)));
   return toolkitClientConfig(checked.packageId, dir, protocol, true, {
