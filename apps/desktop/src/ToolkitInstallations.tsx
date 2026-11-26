@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { LoaderCircle } from "lucide-react";
-import type { InstallationPage, ToolkitInstallation, ToolkitRemoval, ToolkitRemovalRequest } from "@everything-connect/daemon";
+import type { InstallationPage, ToolkitInstallation, ToolkitRemoval, ToolkitRemovalRequest, ToolkitRollbackPoint } from "@everything-connect/daemon";
 import { api, ApiError, message } from "./api.js";
 import { retainedPackageReason, useToolkitOperation } from "./ToolkitTransfer.js";
 import { ToolkitUpgradeView } from "./ToolkitUpgrade.js";
@@ -14,7 +14,8 @@ export function ToolkitInstallations({ initialId, updated }: { initialId?: strin
   const cursor = pages.at(-1), focusId = useRef(initialId);
   const [loading, setLoading] = useState(true), [loadError, setLoadError] = useState("");
   const [result, setResult] = useState<ToolkitRemoval>();
-  const [upgrading, setUpgrading] = useState<ToolkitInstallation>();
+  const [versionView, setVersionView] = useState<{ installation: ToolkitInstallation; point?: ToolkitRollbackPoint }>();
+  const [recovery, setRecovery] = useState<{ id: string; point?: ToolkitRollbackPoint; error?: string }>();
   const operation = useToolkitOperation("可重新预览以核对安装记录。", error => {
     if (error instanceof ApiError && error.status === 412) {
       focusId.current = id;
@@ -49,6 +50,16 @@ export function ToolkitInstallations({ initialId, updated }: { initialId?: strin
   }, [history, cursor, reload]);
 
   const selected = items.find(item => item.id === id), preview = result?.installationId === id ? result : undefined;
+  const activeId = selected?.status === "active" ? selected.id : undefined;
+  useEffect(() => {
+    if (!activeId) return;
+    const controller = new AbortController(), signal = controller.signal;
+    void api<ToolkitRollbackPoint>("toolkits/installations/" + encodeURIComponent(activeId) + "/rollback-point", { signal })
+      .then(point => { if (!signal.aborted) setRecovery({ id: activeId, point }); })
+      .catch(error => { if (!signal.aborted) setRecovery({ id: activeId, error: error instanceof ApiError && error.status === 404 ? undefined : message(error) }); });
+    return () => controller.abort();
+  }, [activeId, reload]);
+  const point = activeId && recovery?.id === activeId ? recovery.point : undefined;
   const applying = !!preview && !preview.applied && !preview.alreadyRemoved && selected?.status === "active";
   const roots = useMemo(() => new Map(items.map(item => [item.id, item.rootId])), [items]);
   const busy = loading || operation.busy;
@@ -68,9 +79,9 @@ export function ToolkitInstallations({ initialId, updated }: { initialId?: strin
       }
     });
   }
-  if (upgrading) return <ToolkitUpgradeView key={upgrading.id} installation={upgrading} roots={roots} updated={updated} back={target => {
+  if (versionView) return <ToolkitUpgradeView key={versionView.installation.id} installation={versionView.installation} initialPoint={versionView.point} roots={roots} updated={updated} back={target => {
     focusId.current = target; setId(target); setPages([]); setLoading(true); setReload(value => value + 1);
-    setResult(undefined); operation.clear(); setUpgrading(undefined);
+    setResult(undefined); operation.clear(); setVersionView(undefined);
   }} />;
   return <form className="form" onSubmit={submit}>
     <div className="row wrap"><label className="row"><input type="checkbox" checked={history} disabled={busy} onChange={event => {
@@ -105,9 +116,10 @@ export function ToolkitInstallations({ initialId, updated }: { initialId?: strin
         {preview.missing.length > 0 && <div>原本已缺失（{preview.missing.length}）<pre>{preview.missing.join("\n")}</pre></div>}
       </div>}
       <div className="row wrap">
-        {selected.status !== "removed" && !applying && <button type="button" className="button" disabled={operation.busy} onClick={() => setUpgrading(selected)}>
-          {selected.status === "active" ? "升级工具包" : "查看升级结果"}
+        {selected.status !== "removed" && !applying && <button type="button" className="button" disabled={operation.busy} onClick={() => setVersionView({ installation: selected })}>
+          {selected.status === "active" ? "升级工具包" : "查看版本记录"}
         </button>}
+        {point && !applying && <button type="button" className="button" disabled={operation.busy} onClick={() => setVersionView({ installation: selected, point })}>回退上一版</button>}
         {selected.status !== "superseded" && <button className={applying ? "button danger" : "button primary"} disabled={operation.busy}>
           {operation.busy && <LoaderCircle size={16} className="spin" />}
           {operation.busy ? "正在处理" : applying ? "确认撤回安装" : selected.status === "removed" ? "查看撤回结果" : "预览撤回"}
@@ -115,6 +127,7 @@ export function ToolkitInstallations({ initialId, updated }: { initialId?: strin
         {operation.busy && <button type="button" className="button" onClick={operation.cancel} disabled={operation.stopping}>{operation.stopping ? "正在取消" : "取消操作"}</button>}
       </div>
     </div>}
+    {activeId && recovery?.id === activeId && recovery.error && <p className="error" role="alert">{recovery.error}</p>}
     {operation.notice && <p className="muted" role="status">{operation.notice}</p>}
     {operation.problem && <p className="error" role="alert">{operation.problem}</p>}
   </form>;

@@ -156,6 +156,8 @@ HTTP 提供 `GET /api/toolkits/installations` 和 `POST /api/toolkits/uninstall`
 
 HTTP 入口为 `POST /api/toolkits/rollback` 以及 `GET`、`DELETE /api/toolkits/installations/<id>/rollback-point`。Control MCP 对应 `ec_rollback_toolkit` 和 `ec_toolkit_rollback_point`，只读模式支持查询与预览。回退的作用范围是本地连接注册表，外部软件的执行结果以其自身记录为准。
 
+Studio 的升级预览可勾选「保留当前版定义以便离线回退」。在新安装的记录中打开「回退上一版」，核对上一版安装编号、连接变更和保留原因后再确认。此处也可释放本地还原点。状态查询显示存储元数据，实际回退时会校验历史成员和定义内容。
+
 用相同内容重试中断的原地导出时，会直接校验并复用先前的暂存文件。若工具包已完整发布，再次执行 `recover-toolkit` 会重新校验并返回 `alreadyPublished: true`。
 
 要保留冲突现场，可以运行 `ec recover-toolkit <原目录> --to <另一个目录> --json`。该命令从通过校验的暂存文件或已发布工具包生成独立副本，仅复制清单列出的内容。新位置也会经过完整性校验。
