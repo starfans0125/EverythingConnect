@@ -132,6 +132,8 @@ OpenAPI 监听地址和规范 URL 由启动命令输出；`GET /openapi.json` �
 
 HTTP 的 `POST /api/toolkits/import` 和 Control MCP 的 `ec_import_toolkit` 接受 `sourceDir`、`apply` 和两个可选条件 `expectedCatalogRevision`、`expectedToolkitRevision`。默认预览，Control MCP 只读模式支持预览。导入的定义保存在状态目录的 `packages/.ec-imports.sqlite`，原有单包 JSON 文件仍可直接编辑。迁移整个注册表时应包含隐藏文件。
 
+在 Studio 的「我的连接」选择「导入工具包」，选取目录后点「校验并预览」。确认新增列表后再导入。预览后来源或注册表发生变化时，可以在同一窗口重新预览。
+
 用相同内容重试中断的原地导出时，会直接校验并复用先前的暂存文件。若工具包已完整发布，再次执行 `recover-toolkit` 会重新校验并返回 `alreadyPublished: true`。
 
 要保留冲突现场，可以运行 `ec recover-toolkit <原目录> --to <另一个目录> --json`。该命令从通过校验的暂存文件或已发布工具包生成独立副本，仅复制清单列出的内容。新位置也会经过完整性校验。
