@@ -44,9 +44,10 @@ ipcMain.handle(channels.pickAppOrFile, async event => {
   });
   return result.canceled ? null : result.filePaths[0] ?? null;
 });
-ipcMain.handle(channels.pickExportDirectory, async event => {
+ipcMain.handle(channels.pickExportDirectory, async (event, kind?: string) => {
   const result = await dialog.showOpenDialog(frame(event), {
-    title: "选择空目录", properties: ["openDirectory", "createDirectory", "dontAddToRecent"],
+    title: kind === "source" ? "选择工具包原目录" : "选择输出目录",
+    properties: kind === "source" ? ["openDirectory", "dontAddToRecent"] : ["openDirectory", "createDirectory", "dontAddToRecent"],
   });
   return result.canceled ? null : result.filePaths[0] ?? null;
 });

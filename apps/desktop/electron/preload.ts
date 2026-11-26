@@ -6,7 +6,7 @@ const desktop: DesktopBridge = {
   initialTheme: initialTheme === "light" || initialTheme === "dark" || initialTheme === "system" ? initialTheme : undefined,
   getDroppedFilePath: file => webUtils.getPathForFile(file),
   pickAppOrFile: () => ipcRenderer.invoke(channels.pickAppOrFile),
-  pickExportDirectory: () => ipcRenderer.invoke(channels.pickExportDirectory),
+  pickExportDirectory: kind => ipcRenderer.invoke(channels.pickExportDirectory, kind),
   revealInFinder: path => ipcRenderer.invoke(channels.revealInFinder, path),
   copyText: text => ipcRenderer.invoke(channels.copyText, text),
   setTheme: theme => ipcRenderer.invoke(channels.setTheme, theme),

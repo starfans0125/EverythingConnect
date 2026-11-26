@@ -12,7 +12,7 @@ export interface DesktopBridge {
   initialTheme?: Theme;
   getDroppedFilePath(file: File): string;
   pickAppOrFile(): Promise<string | null>;
-  pickExportDirectory(): Promise<string | null>;
+  pickExportDirectory(kind?: "source" | "destination"): Promise<string | null>;
   revealInFinder(path: string): Promise<void>;
   copyText(text: string): Promise<void>;
   setTheme(theme: Theme): Promise<void>;

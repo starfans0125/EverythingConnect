@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Activity, ArrowDownToLine, ArrowRight, Boxes, Check, FileCode2, FileJson2, FlaskConical, FolderOpen, Link2, ListChecks, LoaderCircle, MoreHorizontal, PencilLine, Play, Plus, Search, Terminal } from "lucide-react";
-import type { ClientConfigs, DoctorReport, ExportRequest, PackageVerificationReport, VerifyReport } from "@everything-connect/daemon";
+import type { ClientConfigs, DoctorReport, PackageVerificationReport, VerifyReport } from "@everything-connect/daemon";
 import type { PackageHealthReport } from "@everything-connect/deconstructor";
 import type { Capability, ConnectPackage } from "@everything-connect/ir";
-import { api, json, message, route, type ExportResult } from "./api.js";
+import { api, json, message, route } from "./api.js";
 import { DoctorDetails, IrEditor, VerifyDetails } from "./Phase3PackageTools.js";
+import { ToolkitTransfer } from "./ToolkitTransfer.js";
 import type { Studio } from "./useStudio.js";
 import { Badge, CopyButton, DialogSurface, DriverBadge, Empty, EvidenceList, HealthBadge, PageHead, PopoverMenu, protocols, safetyLabels, safetyTone, sourceMeta, VerifyBadge } from "./ui.js";
 
@@ -127,6 +128,7 @@ export function useMatrixActions(studio: Studio) {
 export type MatrixActions = ReturnType<typeof useMatrixActions>;
 
 export function PackageMatrixView({ studio, matrix, open, play, goLab, importGit }: { studio: Studio; matrix: MatrixActions; open: (value: PackageDialog) => void; play: (packageId: string, capabilityId?: string) => void; goLab: () => void; importGit: () => void }) {
+  const [recoveryOpen, setRecoveryOpen] = useState(false);
   const [query, setQuery] = useState("");
   const { enabled, setShowHost, checking, problem, result, liveReadOnly, setLiveReadOnly, verifyingAll, verified, catalog, checkAll, verifyAll } = matrix;
   const currentVerification = verified?.catalog === catalog ? verified.report : undefined;
@@ -139,6 +141,7 @@ export function PackageMatrixView({ studio, matrix, open, play, goLab, importGit
     { report, signature: result.signatures.get(report.packageId) ?? "" }]));
   return <>
     <PageHead index="02" eyebrow="已连接应用" title="我的连接与协议转换" actions={<>
+      <button className="button" disabled={!studio.ready} onClick={() => setRecoveryOpen(true)}>恢复工具包</button>
       <button className="button" disabled={!enabled} onClick={() => setShowHost(true)}><FolderOpen size={16} />批量写入宿主配置</button>
       <button className="button primary" onClick={goLab}><Plus size={17} />连接新应用</button></>} />
     <div className="matrix-toolbar"><label className="search"><Search size={16} /><input aria-label="搜索连接包、能力或证据" value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索应用、能力或协议" /></label>
@@ -162,6 +165,7 @@ export function PackageMatrixView({ studio, matrix, open, play, goLab, importGit
       : <section className="surface blank-panel"><Empty title={needle ? "没有匹配的应用" : studio.ready ? "还没有连接任何应用" : "注册表尚未连接"}>
         {needle ? <button className="button" onClick={() => setQuery("")}>清除搜索</button> : <div className="row wrap"><button className="button primary" onClick={goLab}><Plus size={16} />前往「开始连接」</button><button className="button" disabled={!studio.ready} onClick={importGit}><Terminal size={16} />快速导入 Git CLI</button></div>}
       </Empty></section>}
+    {recoveryOpen && <DialogSurface title="恢复工具包" close={() => setRecoveryOpen(false)}><ToolkitTransfer /></DialogSurface>}
   </>;
 }
 
@@ -232,31 +236,6 @@ function Configs({ id }: { id: string }) {
   </div>;
 }
 
-function Export({ pkg }: { pkg: ConnectPackage }) {
-  const [path, setPath] = useState("");
-  const [target, setTarget] = useState<ExportRequest["target"]>("all");
-  const [busy, setBusy] = useState(false);
-  const [problem, setProblem] = useState("");
-  const [done, setDone] = useState<ExportResult>();
-  const enabled = protocols.filter(protocol => Boolean(pkg.exposedProtocols[protocol]));
-  async function submit(event: FormEvent) {
-    event.preventDefault(); setBusy(true); setDone(undefined); setProblem("");
-    try { setDone(await api<ExportResult>("export", { method: "POST", body: { packageId: pkg.id, outDir: path.trim(), target } satisfies ExportRequest })); }
-    catch (error) { setProblem(message(error)); }
-    finally { setBusy(false); }
-  }
-  return <form className="form" onSubmit={event => void submit(event)}>
-    <label className="field">导出协议<select value={target} onChange={event => setTarget(event.target.value as ExportRequest["target"])}><option value="all">全部已启用协议</option>{enabled.map(protocol => <option value={protocol} key={protocol}>{protocol.toUpperCase()}</option>)}</select></label>
-    <label className="field">新目录或空目录的路径<input value={path} onChange={event => setPath(event.target.value)} placeholder="/本机路径/连接包" required /></label>
-    <div className="row wrap">{window.ecDesktop && <button type="button" className="button" onClick={async () => {
-      try { const selected = await window.ecDesktop?.pickExportDirectory(); if (selected) setPath(selected); }
-      catch (error) { setProblem(message(error)); }
-    }}><FolderOpen size={16} />选择目录</button>}<button className="button primary" disabled={busy || !path.trim() || !enabled.length}><ArrowDownToLine size={16} />{busy ? "正在导出" : "导出独立代码包"}</button></div>
-    {problem && <p className="error" role="alert">{problem}</p>}
-    {done && <><div className="row wrap"><Badge tone="mint">已导出 {done.files.length} 个文件</Badge>{window.ecDesktop && <button type="button" className="button" onClick={() => void window.ecDesktop?.revealInFinder(done.outDir).catch(error => setProblem(message(error)))}><FolderOpen size={16} />在访达中显示</button>}</div><pre>{done.outDir}{"\n\n"}{done.files.join("\n")}</pre></>}
-  </form>;
-}
-
 function LoadState({ problem }: { problem: string }) {
   return problem ? <p className="error" role="alert">{problem}</p> : <p className="row muted"><LoaderCircle className="spin" size={16} />正在读取…</p>;
 }
@@ -276,6 +255,6 @@ export function PackageOverlay({ pkg, allPackages, state, close, play, save }: {
     {state.kind === "inspect" && <Inspector pkg={pkg} initial={state.capabilityId} play={play} />}
     {(state.kind === "skill" || state.kind === "tools" || state.kind === "openapi") && <Preview kind={state.kind} id={pkg.id} />}
     {state.kind === "clients" && <Configs id={pkg.id} />}
-    {state.kind === "export" && <Export pkg={pkg} />}
+    {state.kind === "export" && <ToolkitTransfer pkg={pkg} />}
   </DialogSurface>;
 }

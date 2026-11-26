@@ -16,10 +16,14 @@ export class ApiError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
 
-export async function api<T>(path: string, options: { method?: string; body?: unknown; text?: boolean; signal?: AbortSignal } = {}): Promise<T> {
+export async function api<T>(path: string, options: { method?: string; body?: unknown; text?: boolean; signal?: AbortSignal;
+  toolkitOperation?: string; keepalive?: boolean } = {}): Promise<T> {
   const response = await fetch("/api/" + path, {
     method: options.method ?? "GET", signal: options.signal, credentials: "same-origin", cache: "no-store",
-    ...(options.body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(options.body) }),
+    keepalive: options.keepalive,
+    headers: { ...(options.body !== undefined && { "Content-Type": "application/json" }),
+      ...(options.toolkitOperation && { "X-EC-Toolkit-Operation": options.toolkitOperation }) },
+    ...(options.body !== undefined && { body: JSON.stringify(options.body) }),
   });
   if (!response.ok) {
     const problem = await response.json().catch(() => null);

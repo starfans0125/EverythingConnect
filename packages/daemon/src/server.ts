@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { WebSocket, WebSocketServer } from "ws";
 import { z } from "zod";
 import { synthesizeCapabilityInput } from "@everything-connect/deconstructor";
-import { DriverDispatcher, type DriverDispatcherOptions, type DriverExecutionContext, type DriverLoad } from "@everything-connect/drivers";
+import { DriverDispatcher, untilAborted, type DriverDispatcherOptions, type DriverExecutionContext, type DriverLoad } from "@everything-connect/drivers";
 import { errorMessage } from "@everything-connect/ir";
 import {
   exportOpenApiSpec, exportSkillMarkdown, exportToolsManualMarkdown,
@@ -19,6 +19,7 @@ import { generateClientConfigs, type ClientConfigOptions } from "./client-config
 import { claimDiscovery, newToken, socketPath } from "./discovery.js";
 import { closeServer, listen, requestJson, resolveStudioRoot, respond, serveStatic } from "./http.js";
 import { ReceiptStore } from "./receipt-store.js";
+import { ToolkitOperations } from "./toolkit-operations.js";
 import { DaemonRequestError, hasCode, PackageRegistry, packageRevision, type RegistryChange, type StateOptions } from "./registry.js";
 import { watchPackageRegistry } from "./registry-watcher.js";
 import {
@@ -109,6 +110,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
   readonly receiptStore = new ReceiptStore();
   readonly dispatcher: DriverDispatcher;
   private readonly stop = new AbortController();
+  private readonly toolkitOperations = new ToolkitOperations();
   private readonly sockets = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024, perMessageDeflate: false });
   private readonly jobs = new Set<Promise<void>>();
   private readonly studioSession = newToken();
@@ -264,6 +266,12 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
     const auth = this.authority(req, unix);
     if (!auth) throw new DaemonRequestError(401, "Daemon credentials are required");
     if (auth === "studio" && method !== "GET" && req.headers.origin !== this.url) throw new DaemonRequestError(403, "Studio requests require a matching Origin");
+    if (method === "POST" && path === "/api/toolkits/operations") {
+      parseRequest(z.strictObject({}), await requestJson(req, true));
+      respond(res, 201, this.toolkitOperations.reserve(auth)); return;
+    }
+    const cancellation = method === "DELETE" && /^\/api\/toolkits\/operations\/([0-9a-f-]{36})$/.exec(path);
+    if (cancellation) { respond(res, 200, this.toolkitOperations.cancel(cancellation[1], auth)); return; }
     if (path === "/api/studio/launch" && method === "POST") {
       if (auth !== "control") throw new DaemonRequestError(403, "Studio launch requires daemon control credentials");
       const url = this.createStudioLaunchUrl();
@@ -414,8 +422,15 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
           event => this.broadcast({ type: "deconstruct:progress", timestamp: new Date().toISOString(), ...event }));
         respond(res, 200, result); return;
       }
-      if (path === "/api/export") { respond(res, 200, await exportPackage(this.registry, parseRequest(exportSchema, await requestJson(req)), context.signal)); return; }
-      if (path === "/api/toolkits/recover") { respond(res, 200, await recoverToolkit(await requestJson(req), context.signal)); return; }
+      if (path === "/api/export" || path === "/api/toolkits/recover") {
+        const result = await this.toolkitOperations.run(req.headers["x-ec-toolkit-operation"], auth, context.signal, async signal => {
+          const reading = requestJson(req);
+          const body = signal ? await untilAborted(reading, signal) : await reading;
+          signal?.throwIfAborted();
+          return path === "/api/export" ? exportPackage(this.registry, parseRequest(exportSchema, body), signal) : recoverToolkit(body, signal);
+        });
+        respond(res, 200, result); return;
+      }
     }
     throw new DaemonRequestError(404, "Unknown API route or method");
   }

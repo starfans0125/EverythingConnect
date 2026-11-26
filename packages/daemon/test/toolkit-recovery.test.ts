@@ -1,4 +1,6 @@
 import { access, mkdtemp, readFile, rm } from "node:fs/promises";
+import { once } from "node:events";
+import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -18,6 +20,33 @@ it("recovers a toolkit through HTTP and Control MCP without its registry entry",
     { outDir: source, target: "all" });
     await daemon.start();
     expect(await http.listPackages()).toEqual([]);
+    const { token } = JSON.parse(await readFile(join(stateDir, "daemon.json"), "utf8"));
+    const headers = { Authorization: "Bearer " + token, "Content-Type": "application/json" };
+    const reservation = await fetch(daemon.url + "/api/toolkits/operations", { method: "POST", headers });
+    expect(reservation.status).toBe(201);
+    const { id } = await reservation.json() as { id: string };
+    const stopped = await fetch(daemon.url + "/api/toolkits/operations/" + id, { method: "DELETE", headers });
+    expect(await stopped.json()).toEqual({ state: "cancelled-before-start" });
+    const late = await fetch(daemon.url + "/api/toolkits/recover", { method: "POST", headers: { ...headers, "X-EC-Toolkit-Operation": id },
+      body: JSON.stringify({ sourceDir: source, outDir: destination }) });
+    expect(late.status).toBe(409);
+    await late.text();
+    await expect(access(destination)).rejects.toMatchObject({ code: "ENOENT" });
+    const next = await fetch(daemon.url + "/api/toolkits/operations", { method: "POST", headers });
+    const { id: active } = await next.json() as { id: string };
+    const body = JSON.stringify({ sourceDir: source, outDir: destination });
+    const pending = request(daemon.url + "/api/toolkits/recover", { method: "POST", headers: { ...headers,
+      Expect: "100-continue", "Content-Length": Buffer.byteLength(body), "X-EC-Toolkit-Operation": active } });
+    const continued = once(pending, "continue"), response = once(pending, "response");
+    try {
+      pending.flushHeaders(); await continued;
+      const ack = await fetch(daemon.url + "/api/toolkits/operations/" + active, { method: "DELETE", headers });
+      expect(await ack.json()).toEqual({ state: "cancellation-requested" });
+      const [reply] = await response;
+      expect(reply.statusCode).toBe(409); reply.resume();
+      pending.end();
+      await expect(access(destination)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally { pending.destroy(); }
     await expect(http.recoverToolkit({ sourceDir: source, exact: true })).rejects.toMatchObject({ status: 400 });
     expect(await http.recoverToolkit({ sourceDir: source, outDir: destination })).toMatchObject({ integrity: { ok: true, packageId: "portable" } });
     expect((await verifyStandaloneToolkit(destination)).ok).toBe(true);
