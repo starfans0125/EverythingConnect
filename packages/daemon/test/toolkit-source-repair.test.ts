@@ -1,14 +1,13 @@
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
-import { expect, it, type TestContext } from "vitest";
+import { DatabaseSync, StatementSync } from "node:sqlite";
+import { expect, it, vi, type TestContext } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { exportStandalonePackage, readVerifiedToolkitCatalog } from "@everything-connect/codegen";
 import { validateConnectPackage } from "@everything-connect/ir";
-import { EverythingConnectControlMcpServer } from "../dist/index.js";
-import { PackageRegistry, type BatchRegistration } from "../dist/index.js";
+import { EverythingConnectControlMcpServer, PackageRegistry, type BatchRegistration } from "../dist/index.js";
 
 const pkg = (id: string, version = "1") => ({ irVersion: "2.0", id, name: id, version, description: "", sourceType: "custom", sessionStrategy: "stateless",
   exposedProtocols: { cli: true, mcp: false, acp: false }, capabilities: [] });
@@ -192,4 +191,43 @@ it("lets read-only Control MCP check an original in its own working directory an
       } else expect(await call(request)).toMatchObject({ repaired: true, status: "verified" });
     } finally { await client.close(); await server.close(); }
   }
+});
+
+it("avoids loading an upgrade body when the original and current generation independently prove the only missing row", async ctx => {
+  const { registry: r, open } = await fixture(ctx), rootId = "entry-0";
+  const group = (v: string) => Array.from({ length: 200 }, (_, i) => pkg("entry-" + i, v));
+  const old = kit(rootId, "a", group("1")), original = kit(rootId, "b", group("2"));
+  const first = installation(await r.registerBatch(old.packages, { source: old.source }));
+  const id = installation(await r.upgradeBatch(first, original.packages, original.source, { apply: true })), db = open();
+  db.prepare("DELETE FROM toolkit_members WHERE installation_id=? AND package_id='entry-1'").run(id);
+  db.prepare("DELETE FROM toolkit_member_edits WHERE installation_id=?").run(id);
+  let receipts = 0, liveRows = 0;
+  const get = StatementSync.prototype.get;
+  const lookups = vi.spyOn(StatementSync.prototype, "get").mockImplementation(function (this: StatementSync, ...args) {
+    const row = get.apply(this, args);
+    if (row?.outcome) receipts++;
+    if (this.sourceSQL.includes("SELECT o.installation_id AS origin FROM packages p")) liveRows++;
+    return row;
+  });
+  try {
+    const plan = await r.verifyToolkitInstallation(id, { original });
+    expect(plan).toMatchObject({ status: "repairable", changes: [{ packageId: "entry-1", action: "restore" }] });
+    expect(receipts).toBe(0); expect(liveRows).toBe(1);
+    db.prepare("UPDATE toolkit_upgrades SET outcome='damaged secondary receipt' WHERE previous_id=?").run(first);
+    expect((await r.verifyToolkitInstallation(id, { original, repair: true, expectedPlanRevision: plan.planRevision })).repaired).toBe(true);
+  } finally { lookups.mockRestore(); }
+  await expect(r.findToolkitUpgrade(first)).rejects.toMatchObject({ status: 503 });
+});
+
+it("can cancel while validating the supplied definitions, before reading the rest of a large source", async ctx => {
+  const { registry: r } = await fixture(ctx), group = Array.from({ length: 600 }, (_, i) => pkg("p" + i));
+  const original = kit("p0", "f", group), id = installation(await r.registerBatch(group, { source: original.source }));
+  const controller = new AbortController(), inputs = [...group]; let inspected = 0;
+  for (let i = 0; i < inputs.length; i++) Object.defineProperty(inputs, i, { get() {
+    if (++inspected === 1) setImmediate(() => controller.abort());
+    return group[i];
+  } });
+  await expect(r.verifyToolkitInstallation(id, { original: { ...original, packages: inputs }, repair: true, signal: controller.signal })).rejects.toMatchObject({ name: "AbortError" });
+  expect(inspected).toBeGreaterThan(0); expect(inspected).toBeLessThanOrEqual(128);
+  expect((await r.verifyToolkitInstallation(id)).observedCount).toBe(group.length);
 });

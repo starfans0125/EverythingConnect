@@ -18,6 +18,7 @@ import { matchesRollback, rollbackHistory, rollbackPointInfo, rollbackTarget, ty
 import { checkpointBytes, retainPrevious, retainedDefinitions } from "./toolkit-checkpoint.js";
 import { inspectMembership, repairMembership, type InstallationVerification } from "./toolkit-repair.js";
 import type { MembershipSource } from "./toolkit-repair-source.js";
+import { MembershipRowsDigest, scanMembershipRows } from "./toolkit-membership-digest.js";
 import { sqliteBusy } from "./receipt-store.js";
 import { DaemonRequestError } from "./request-error.js";
 export { DaemonRequestError } from "./request-error.js";
@@ -157,14 +158,18 @@ export function checkPackage(value: unknown): ConnectPackage {
   }
 }
 
-function checkBatch(values: readonly unknown[], toolkit?: InstallationSource): ConnectPackage[] {
-  const incoming = values.map(checkPackage);
+function checkBatchIdentity(incoming: readonly { id: string }[], toolkit?: InstallationSource): void {
   if (!incoming.length || new Set(incoming.map(pkg => pkg.id.toLowerCase())).size !== incoming.length) {
     throw new DaemonRequestError(400, "Expected a nonempty batch with distinct package IDs");
   }
   if (toolkit && (!/^[a-f0-9]{64}$/.test(toolkit.toolkitRevision) || !incoming.some(pkg => pkg.id === toolkit.rootId))) {
     throw new DaemonRequestError(400, "Invalid toolkit identity for this package group");
   }
+}
+
+function checkBatch(values: readonly unknown[], toolkit?: InstallationSource): ConnectPackage[] {
+  const incoming = values.map(checkPackage);
+  checkBatchIdentity(incoming, toolkit);
   return incoming;
 }
 
@@ -736,9 +741,16 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     signal?.throwIfAborted(); validateRevision(expectedPlanRevision);
     let source: MembershipSource | undefined;
     if (original) {
-      const identity = { ...original.source }, packages = checkBatch(original.packages, identity);
-      const members = packages.map(pkg => ({ id: pkg.id, digest: this.hashPackage(pkg) })).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
-      source = { ...identity, members, definitionsRevision: hashCatalog(members.map(m => [m.id, m.digest])) };
+      const identity = { ...original.source }, members: { id: string; digest: string }[] = [];
+      await scanMembershipRows(original.packages, value => {
+        const pkg = checkPackage(value);
+        members.push({ id: pkg.id, digest: this.hashPackage(pkg) });
+      }, signal);
+      checkBatchIdentity(members, identity);
+      members.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+      const definitions = new MembershipRowsDigest();
+      await scanMembershipRows(members, m => definitions.add([m.id, m.digest]), signal);
+      source = { ...identity, members, definitionsRevision: definitions.finish() };
     }
     const report = await this.readInstallations(undefined, async db => (await inspectMembership(db, id, signal, source)).report, signal);
     if (!report) throw new DaemonRequestError(404, "Unknown toolkit installation: " + id);

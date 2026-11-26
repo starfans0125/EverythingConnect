@@ -19,9 +19,14 @@ const validAllocation = (row: Allocation, id: string) => (row.origin === null ||
 function upgradeAllocations(db: DatabaseSync, id: string) {
   if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='toolkit_upgrades'").get()) return;
   const links = db.prepare("SELECT previous_id FROM toolkit_upgrades WHERE successor_id=? LIMIT 2").all(id);
-  if (!links.length) return;
-  const receipt = links.length === 1 && storedUpgrade(db, String(links[0].previous_id));
-  if (!receipt || receipt.installationId !== id) throw new DaemonRequestError(503, "Cannot verify the upgrade that created installation " + id);
+  if (links.length !== 1) return;
+  let receipt;
+  try { receipt = storedUpgrade(db, String(links[0].previous_id)); }
+  catch (error) {
+    if (error instanceof DaemonRequestError && error.status === 503) return; // A damaged secondary receipt supplies no allocation evidence.
+    throw error;
+  }
+  if (!receipt || receipt.installationId !== id) return;
   return { previousId: receipt.fromInstallationId, added: new Set(receipt.added), updated: new Set(receipt.updated.map(p => p.id)) };
 }
 
@@ -54,10 +59,10 @@ export async function sourceCorrections(db: DatabaseSync, id: string, header: Me
     }
   }, signal);
   const allAdded = header.addedCount === header.packageCount;
-  const upgrade = allAdded ? undefined : upgradeAllocations(db, id);
+  let upgrade: ReturnType<typeof upgradeAllocations>;
   const live = db.prepare(`SELECT o.installation_id AS origin FROM packages p LEFT JOIN toolkit_origins o ON o.package_id=p.id
     WHERE p.id=? AND p.digest=?`);
-  const predecessorMember = upgrade && db.prepare("SELECT origin_id AS origin FROM toolkit_members WHERE installation_id=? AND package_id=? AND digest=?");
+  const predecessorMember = db.prepare("SELECT origin_id AS origin FROM toolkit_members WHERE installation_id=? AND package_id=? AND digest=?");
   const origins = db.prepare(`SELECT m.installation_id AS origin FROM toolkit_members m JOIN toolkit_installations i ON i.id=m.installation_id
     WHERE m.package_id=? AND m.digest=? AND m.origin_id=m.installation_id AND m.installation_id<>? ORDER BY m.installation_id LIMIT 2`);
   const liveHints = new Map<string, string | null | undefined>(), historyHints = new Map<string, string | null | undefined>();
@@ -70,7 +75,7 @@ export async function sourceCorrections(db: DatabaseSync, id: string, header: Me
   }
   function historicalOrigin(name: string, digest: string) {
     if (!historyHints.has(name)) {
-      let found = upgrade && predecessorMember?.get(upgrade.previousId, name, digest)?.origin;
+      let found = upgrade && predecessorMember.get(upgrade.previousId, name, digest)?.origin;
       if (found === undefined) {
         const matches = origins.all(name, digest, id);
         if (matches.length === 1) found = matches[0].origin;
@@ -81,7 +86,10 @@ export async function sourceCorrections(db: DatabaseSync, id: string, header: Me
   }
   const recordedIds = new Set(source.members.map(member => member.id.toLowerCase()));
   // Try a bounded set of evidence orderings. Ambiguous historical owners never become candidates by enumeration.
-  for (const mode of allAdded ? ["recorded"] : ["recorded", "live", "historical"]) {
+  for (const mode of allAdded ? ["recorded"] : ["recorded", "live", "recorded-with-history", "historical"]) {
+    const useRecorded = mode === "recorded" || mode === "recorded-with-history";
+    const useHistory = mode === "historical" || mode === "recorded-with-history";
+    if (mode === "recorded-with-history") upgrade = upgradeAllocations(db, id);
     const candidate: RecordedMember[] = [], unknown: UnknownAddition[] = [];
     let additions = 0;
     await scanMembershipRows(source.members, member => {
@@ -92,13 +100,12 @@ export async function sourceCorrections(db: DatabaseSync, id: string, header: Me
       if (allAdded || upgrade?.added.has(member.id)) { added = 1; origin = id; }
       else if (upgrade?.updated.has(member.id)) { added = 0; origin = id; }
       else {
-        if (mode === "recorded" && hint) origin = hint.origin;
-        if (origin === undefined && mode === "historical") origin = historicalOrigin(member.id, member.digest);
+        if (useRecorded && hint) origin = hint.origin;
+        if (origin === undefined && useHistory) origin = historicalOrigin(member.id, member.digest);
         if (origin === undefined) origin = liveOrigin(member.id, member.digest);
-        if (origin === undefined && mode !== "live") origin = historicalOrigin(member.id, member.digest);
-        if (origin === undefined && mode === "historical" && hint) origin = hint.origin;
+        if (origin === undefined && useHistory && hint) origin = hint.origin;
         if (upgrade || header.addedCount === 0) added = 0;
-        else if (mode === "recorded" && hint) added = hint.added;
+        else if (useRecorded && hint) added = hint.added;
       }
       if (added === undefined) unknown.push({ index: candidate.length, originKnown: origin !== undefined });
       additions += added ?? 0;
