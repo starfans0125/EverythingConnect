@@ -34,6 +34,7 @@ import { readReceiptHistory, ReceiptStore, taskReceiptStates, type ReceiptKey } 
 import { waitForTerminalReceipt } from "./receipt-wait.js";
 import { TaskReceiptError } from "./request-error.js";
 import { observeJobSchema, observeRecordedJob } from "./observe-job.js";
+import { jobHistoryStates } from "./receipt-job-history.js";
 import { readAuditHistory } from "./audit-store.js";
 import { mergeAuditSnapshot, summarizeAudit } from "./audit-history.js";
 import { DaemonRequestError, PackageRegistry, packageRevision, type StateOptions } from "./registry.js";
@@ -75,7 +76,7 @@ const toolError = (message: string): CallToolResult => ({ isError: true, content
 const readOnlyAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
 const mutatingAnn = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
 const destructiveAnn = { readOnlyHint: false, destructiveHint: true, openWorldHint: false };
-const independentCatalogReads = new Set(["ec_get_receipt", "ec_observe_job", "ec_get_call_audit", "ec_recover_task_receipt", "ec_recover_toolkit", "ec_import_toolkit", "ec_list_toolkit_installations", "ec_uninstall_toolkit", "ec_upgrade_toolkit", "ec_rollback_toolkit", "ec_toolkit_rollback_point", "ec_verify_toolkit_installation", "ec_backup_toolkit_installation", "ec_get_installation_repair"]);
+const independentCatalogReads = new Set(["ec_get_receipt", "ec_list_jobs", "ec_observe_job", "ec_get_call_audit", "ec_recover_task_receipt", "ec_recover_toolkit", "ec_import_toolkit", "ec_list_toolkit_installations", "ec_uninstall_toolkit", "ec_upgrade_toolkit", "ec_rollback_toolkit", "ec_toolkit_rollback_point", "ec_verify_toolkit_installation", "ec_backup_toolkit_installation", "ec_get_installation_repair"]);
 
 const nonEmptyPath = z.string().min(1).max(4096).refine(v => v.trim().length > 0 && !v.includes("\0"), "Invalid path");
 
@@ -299,6 +300,16 @@ const controlTools: Tool[] = [
       additionalProperties: false,
     },
     annotations: readOnlyAnn,
+  },
+  {
+    name: "ec_list_jobs",
+    title: "Find recorded remote jobs",
+    description: "Search locally retained job metadata across receipts, even when only a service handle is known. Open includes accepted, pending and unavailable. Use the returned receiptId and monitorId with ec_observe_job.",
+    inputSchema: { type: "object", properties: {
+      state: { type: "string", enum: [...jobHistoryStates] }, packageId: { type: "string", description: "Package owning the job step" },
+      capabilityId: { type: "string", description: "Capability owning the job step" }, handle: { type: "string", description: "Exact service job identifier as text" },
+      limit: { type: "integer", minimum: 1, maximum: 100 }, cursor: { type: "string", description: "Continue with the same filters" },
+    }, additionalProperties: false }, annotations: readOnlyAnn,
   },
   {
     name: "ec_observe_job",
@@ -1155,6 +1166,10 @@ export class EverythingConnectControlMcpServer {
           matchCount: matches.length,
           matches,
         });
+      }
+      case "ec_list_jobs": {
+        signal?.throwIfAborted();
+        return jsonResult(this.receiptStore.pageJobs(args, join(this.registry.stateDir, "receipts.sqlite")));
       }
       case "ec_observe_job": {
         const request = parseRequest(observeJobSchema, args);

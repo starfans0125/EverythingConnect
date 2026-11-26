@@ -30,6 +30,9 @@ it("lets read-only MCP check the verified status and reserves archiving for a wr
       await server.connect(b); await agent.connect(a);
       const invoke=(options:Record<string,unknown>)=>agent.callTool({name,arguments:{receiptId,...options}});
       const content=(reply:Awaited<ReturnType<typeof invoke>>)=>JSON.parse(Array.isArray(reply.content)&&reply.content.find(i=>i.type==="text")?.text);
+      const page = content(await agent.callTool({ name: "ec_list_jobs", arguments: { state: "all", handle: "t1", limit: 1 } }));
+      expect(page.items).toMatchObject([{ receiptId, handle: "t1", packageId: "reports", capabilityId: "new" }]);
+      expect(JSON.stringify(page)).not.toMatch(/private job output|requestDigest|nonce/);
       if(readOnly && reads===1) {
         expect((await invoke({save:true})).isError).toBe(true); expect(reads).toBe(1);
         expect(content(await invoke({ recordedOnly: true, waitMs: 50 }))).toMatchObject({ state: "pending", source: "recorded", waitExpired: true });
@@ -39,6 +42,7 @@ it("lets read-only MCP check the verified status and reserves archiving for a wr
       } else if(!readOnly) {
         expect(content(await invoke({save:true,includeOutput:true,waitMs:1200}))).toMatchObject({state:"completed",output:"private job output",saved:true});
       } else {
+        expect(content(await agent.callTool({ name: "ec_list_jobs", arguments: {} })).items).toHaveLength(0);
         const result=content(await invoke({recordedOnly:true})); expect(result).toMatchObject({source:"recorded",state:"completed"});expect(result).not.toHaveProperty("output");
       }
     } finally { await agent.close();await server.close(); }

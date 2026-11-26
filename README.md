@@ -129,7 +129,7 @@ Studio 的「任务回执」会标出来自原执行进程的结果，并刷新�
 
 向 `POST /api/jobs/observe` 提交 `receiptId` 可查询单个任务，有多个监视器时还需提供 `monitorId`。已记录的终态优先返回。实际访问原服务仅使用核对通过的 GET，允许重定向的绑定在恢复查询时限于监视器的原始同源地址。`recordedOnly` 只读本地证据，`refresh` 主动查询服务，`waitMs` 按原轮询配置及服务的 Retry-After 等待，`save` 保存本次观测。动态地址或授权依赖的输入可通过 `context.args` 和 `context.statusUrl` 提供。观测单个远端步骤不会执行后续步骤，也不会改变原调用回执。升级前只有任务编号的回执仍可用来人工核对。
 
-用 `ec observe-job <回执ID> [监视器ID] --json` 查远端任务，`--recorded-only` 可离线查证。`--wait 30000 --save` 等待并保留原任务的观测，`--refresh` 重新核对服务。需要补充原上下文时，`--context-json -` 从标准输入读取含 `args` 或 `statusUrl` 的 JSON 对象。等待期限或轮询次数耗尽、远端失败、服务不可达或保存失败时，CLI 退出码为 1。Control MCP 的 `ec_observe_job` 默认返回状态元数据，`includeOutput: true` 可读取结果，保存需要可写模式。
+用 `ec observe-job <回执ID> [监视器ID] --json` 查远端任务，`--recorded-only` 可离线查证。`--wait 30000 --save` 等待并保留原任务的观测，`--refresh` 重新核对服务。需要补充原上下文时，`--context-json -` 从标准输入读取含 `args` 或 `statusUrl` 的 JSON 对象。等待期限或轮询次数耗尽、远端失败、服务不可达或保存失败时，CLI 退出码为 1。只读 Control MCP 可用 `ec_list_jobs` 查找任务，再用 `ec_observe_job` 查证。默认返回状态元数据，`includeOutput: true` 可读取结果，保存需要可写模式。
 
 服务已返回而本地写入失败时，响应保留本次远端状态和所请求的输出，并给出 `saved: false`、`saveStatus` 和 `saveError`。已归档的结果正文损坏时，可用 `--refresh --save` 从原服务恢复与留存摘要一致的正文。远端后来给出不同结果时，本次响应会报告冲突，原终态证据仍可查。可离线读取的正文上限为 512 KiB，`outputAvailable` 标明正文是否已归档。
 

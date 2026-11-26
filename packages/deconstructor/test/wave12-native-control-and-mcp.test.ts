@@ -472,7 +472,8 @@ it("exposes EverythingConnect itself over stdio (`ec mcp`) and Streamable HTTP C
     expect(initialTools).toContain("ec_recover_task_receipt");
     expect(initialTools).toContain("ec_get_call_audit");
     expect(initialTools).toContain("ec_observe_job");
-    expect(initialTools.filter(n => n.startsWith("ec_"))).toHaveLength(34);
+    expect(initialTools).toContain("ec_list_jobs");
+    expect(initialTools.filter(n => n.startsWith("ec_"))).toHaveLength(35);
 
     // Overview resource + control prompt
     const resources = await stdioClient.listResources();

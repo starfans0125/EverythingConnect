@@ -330,7 +330,8 @@ describe("Universal protocol compilers, Host Linker 8-target matrix, and Smart H
       expect(listed).toContain("ec_recover_task_receipt");
       expect(listed).toContain("ec_get_call_audit");
       expect(listed).toContain("ec_observe_job");
-      expect(listed.filter(name => name.startsWith("ec_"))).toHaveLength(34);
+      expect(listed).toContain("ec_list_jobs");
+      expect(listed.filter(name => name.startsWith("ec_"))).toHaveLength(35);
       expect(listed.filter(name => !name.startsWith("ec_"))).toHaveLength(3);
 
       const searchRaw = await client.callTool({
