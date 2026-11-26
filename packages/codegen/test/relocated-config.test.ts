@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,7 +8,7 @@ import { promisify } from "node:util";
 import { expect, it } from "vitest";
 import { validateConnectPackage } from "@everything-connect/ir";
 import { connectAcp, connectMcp } from "@everything-connect/drivers";
-import { exportStandalonePackage } from "../dist/index.js";
+import { exportStandalonePackage, recoverStandaloneToolkit, verifyStandaloneToolkit } from "../dist/index.js";
 
 const run = promisify(execFile);
 const cli = fileURLToPath(new URL("../../../apps/cli/dist/index.js", import.meta.url));
@@ -49,4 +50,40 @@ it("advertises only exported launchers and gives usable manual commands for an M
   expect(manual).toContain("scripts/invoke.mjs");
   await expect(run(process.execPath, [join(outDir, "scripts/invoke.mjs"), "--client-config", "acp"]))
     .rejects.toMatchObject({ code: 2, stdout: expect.stringMatching(/ACP.*disabled/i) });
+});
+
+it("ships usable static host configs in recovered copies and preserves archive bytes on request", async ctx => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "ec-restored-config-")));
+  ctx.onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const source = join(root, "old root"), target = join(root, "恢复 #%"), archive = join(root, "archive");
+  const original = await exportStandalonePackage(pkg, { outDir: source, target: "all" });
+  const configPath = "schemas/mcp-config.json", manifestPath = join(source, "package-integrity.json");
+  const config = JSON.parse(await readFile(join(source, configPath), "utf8"));
+  config.mcpServers.portable.args.unshift("--no-warnings");
+  config.mcpServers.portable.env = { FIXTURE_COLOR: "blue" };
+  config.mcpServers.additional = { command: "another-tool", args: ["other"] };
+  const text = JSON.stringify(config) + "\n", manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+  manifest.files[configPath] = { ...manifest.files[configPath], bytes: Buffer.byteLength(text), sha256: createHash("sha256").update(text).digest("hex") };
+  await writeFile(join(source, configPath), text);
+  await writeFile(manifestPath, JSON.stringify(manifest) + "\n");
+  const restored = JSON.parse((await run(process.execPath, [cli, "recover-toolkit", source, "--to", target, "--json"])).stdout);
+  expect(restored.configFingerprint).toBe(original.configFingerprint);
+  expect((await recoverStandaloneToolkit(source, { outDir: target })).alreadyPublished).toBe(true);
+  await run(process.execPath, [cli, "recover-toolkit", source, "--to", archive, "--exact", "--json"]);
+  expect(await readFile(join(archive, "package-integrity.json"), "utf8")).toBe(await readFile(join(source, "package-integrity.json"), "utf8"));
+  const hosts = JSON.parse(await readFile(join(target, configPath), "utf8")).mcpServers;
+  const mcp = hosts.portable;
+  const acp = JSON.parse(await readFile(join(target, "schemas/acp-client.json"), "utf8")).agent_servers.portable;
+  expect(mcp.args).toEqual(["--no-warnings", join(target, "src/mcp-server.mjs")]);
+  expect(mcp.env).toEqual({ FIXTURE_COLOR: "blue" });
+  expect(hosts.additional).toEqual(config.mcpServers.additional);
+  expect(acp.args).toEqual([join(target, "src/acp-agent.mjs")]);
+  await rename(source, join(root, "source-offline"));
+  expect((await verifyStandaloneToolkit(target)).ok).toBe(true);
+  const mcpClient = await connectMcp({ transport: "stdio", endpoint: mcp.command, args: mcp.args }, { cwd: root });
+  try { expect((await mcpClient.client.callTool({ name: "version", arguments: {} })).isError).not.toBe(true); }
+  finally { await mcpClient.close(); }
+  const acpClient = await connectAcp({ command: acp.command, args: acp.args, cwd: root });
+  try { expect(await acpClient.prompt("/version", AbortSignal.timeout(3000))).toMatchObject({ ok: true }); }
+  finally { await acpClient.close(); }
 });

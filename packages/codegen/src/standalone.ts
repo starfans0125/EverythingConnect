@@ -123,7 +123,36 @@ export async function readStandaloneManifest(location: URL): Promise<StandaloneI
   return parseManifest(await readExportFile(new URL("./package-integrity.json", location)));
 }
 
-async function inspectTree(location: URL, stage?: string): Promise<{ integrity: StandaloneIntegrityResult; manifest: StandaloneIntegrityManifest }> {
+export async function relocatedSnapshot(location: URL, source: StandaloneIntegrityManifest, target: string) {
+  const files = { ...source.files }, replacements = new Map<string, string>();
+  for (const [protocol, path, group] of [
+    ["mcp", "schemas/mcp-config.json", "mcpServers"], ["acp", "schemas/acp-client.json", "agent_servers"],
+  ] as const) {
+    const expected = files[path];
+    const raw = await withRegularFile(fileURLToPath(new URL("./" + path, location)), async (file, info) => {
+      if (!expected || info.size !== BigInt(expected.bytes)) throw new Error("Integrity size mismatch for " + path);
+      return file.readFile("utf8");
+    });
+    if (createHash("sha256").update(raw).digest("hex") !== expected.sha256) throw new Error("Integrity SHA-256 mismatch for " + path);
+    const config = JSON.parse(raw), servers = config?.[group];
+    if (!servers || !Object.hasOwn(servers, source.packageId)) continue;
+    const args: unknown = servers[source.packageId]?.args;
+    if (!Array.isArray(args)) continue;
+    const launcher = protocolEntries[protocol];
+    const positions = args.flatMap((arg, i) => typeof arg === "string" &&
+      (arg === launcher || arg.replaceAll("\\", "/").endsWith("/" + launcher)) ? [i] : []);
+    if (positions.length !== 1 || args[positions[0]] === join(target, launcher)) continue;
+    args[positions[0]] = join(target, launcher);
+    const text = JSON.stringify(config, null, 2) + "\n";
+    replacements.set(path, text);
+    files[path] = { ...expected, bytes: Buffer.byteLength(text), sha256: createHash("sha256").update(text).digest("hex") };
+  }
+  const manifest = { ...source, files };
+  if (replacements.size) replacements.set("package-integrity.json", JSON.stringify(manifest, null, 2) + "\n");
+  return { manifest, replacements };
+}
+
+async function inspectTree(location: URL, stage?: string, replacements?: ReadonlyMap<string, string>): Promise<{ integrity: StandaloneIntegrityResult; manifest: StandaloneIntegrityManifest }> {
   const rawDir = dirname(fileURLToPath(location));
   const dirStat = await lstat(rawDir, { bigint: true });
   if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
@@ -181,24 +210,26 @@ async function inspectTree(location: URL, stage?: string): Promise<{ integrity: 
       }
       const hash = createHash("sha256");
       const copy = stage ? await open(join(stage, relPath), "wx", Number(info.mode & 0o777n)) : undefined;
+      const replacement = replacements?.get(relPath);
       try {
         for (let offset = 0; offset < expected.bytes;) {
           const { bytesRead } = await file.read(scratch, 0, Math.min(scratch.length, expected.bytes - offset), null);
           if (!bytesRead) throw new Error("Standalone package file shortened during verification: " + relPath);
           const chunk = scratch.subarray(0, bytesRead);
           hash.update(chunk);
-          if (copy) await copy.writeFile(chunk);
+          if (copy && replacement === undefined) await copy.writeFile(chunk);
           offset += bytesRead;
         }
+        if (hash.digest("hex") !== expected.sha256) throw new Error("Integrity SHA-256 mismatch for " + relPath);
+        if (copy && replacement !== undefined) await copy.writeFile(replacement);
       } finally { await copy?.close(); }
-      if (hash.digest("hex") !== expected.sha256) throw new Error("Integrity SHA-256 mismatch for " + relPath);
     }, revisions);
   }
   await readCatalog(ir, pkg, revisions);
   for (const [path, previous] of revisions) {
     if (!sameRevision(previous, await lstat(path, { bigint: true }))) throw new Error("Standalone package file changed during verification: " + path);
   }
-  if (stage) await writeFile(join(stage, "package-integrity.json"), manifestText, { flag: "wx", mode: 0o600 });
+  if (stage) await writeFile(join(stage, "package-integrity.json"), replacements?.get("package-integrity.json") ?? manifestText, { flag: "wx", mode: 0o600 });
 
   return { manifest, integrity: {
     ok: true,
@@ -211,7 +242,7 @@ async function inspectTree(location: URL, stage?: string): Promise<{ integrity: 
 }
 
 export function inspectStandaloneIntegrity(location: URL) { return inspectTree(location); }
-export function stageVerifiedToolkit(location: URL, stage: string) { return inspectTree(location, stage); }
+export function stageVerifiedToolkit(location: URL, stage: string, replacements?: ReadonlyMap<string, string>) { return inspectTree(location, stage, replacements); }
 
 export async function checkStandaloneIntegrity(location: URL): Promise<StandaloneIntegrityResult> {
   return (await inspectStandaloneIntegrity(location)).integrity;

@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { StandaloneExport } from "./index.js";
-import { checkStandaloneIntegrity, inspectStandaloneIntegrity, readStandaloneManifest, stageVerifiedToolkit, type StandaloneIntegrityManifest, type StandaloneIntegrityResult } from "./standalone.js";
+import { checkStandaloneIntegrity, inspectStandaloneIntegrity, readStandaloneManifest, relocatedSnapshot, stageVerifiedToolkit, type StandaloneIntegrityManifest, type StandaloneIntegrityResult } from "./standalone.js";
 
 const require = createRequire(import.meta.url);
 const emptyRequired = "Standalone output must be a new or empty directory";
@@ -260,7 +260,8 @@ async function containsDirectory(root: BigIntStats, path: string): Promise<boole
   }
 }
 
-export async function recoverStandaloneToolkit(requested: string, options: { outDir?: string } = {}): Promise<StandaloneExport> {
+export async function recoverStandaloneToolkit(requested: string, options: { outDir?: string; exact?: boolean } = {}): Promise<StandaloneExport> {
+  if (options.exact && options.outDir === undefined) throw new Error("--exact requires a separate recovery destination");
   const outDir = await outputPath(requested);
   const original = await infoAt(outDir);
   if (!original?.isDirectory()) throw new Error("No interrupted toolkit publication at " + outDir);
@@ -277,20 +278,21 @@ export async function recoverStandaloneToolkit(requested: string, options: { out
   const location = pathToFileURL(join(source, "connect.ir.json"));
   const manifest = await readStandaloneManifest(location), expected = signature(manifest);
   if (key && key !== expected) throw new Error("Interrupted toolkit manifest changed");
+  const copyPlan = options.exact ? { manifest, replacements: undefined } : await relocatedSnapshot(location, manifest, target);
   const checkSource = async () => {
     if (signature((await inspectStandaloneIntegrity(location)).manifest) !== expected) throw new Error("Recovery source changed");
   };
   if (targetInfo?.isDirectory() && !await infoAt(join(target, pendingName)) && await infoAt(join(target, "package-integrity.json"))) {
     await checkSource();
-    return resumePublication(target, targetInfo, expected);
+    return resumePublication(target, targetInfo, signature(copyPlan.manifest));
   }
   const { publish, wasPending } = await prepareOutputDirectory(target);
   if (wasPending) await checkSource();
   return publish(async stage => {
-    const copy = await stageVerifiedToolkit(location, stage);
+    const copy = await stageVerifiedToolkit(location, stage, copyPlan.replacements);
     if (signature(copy.manifest) !== expected) throw new Error("Recovery source changed");
     return verify(stage);
-  }, manifest);
+  }, copyPlan.manifest);
 }
 
 export async function prepareOutputDirectory(requested: string) {
