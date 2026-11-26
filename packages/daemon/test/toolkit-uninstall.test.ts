@@ -162,6 +162,68 @@ it("refuses incomplete membership and leaves a nonexistent registry untouched", 
   expect(await r.listToolkitInstallations()).toMatchObject([{ id, status: "active" }]);
 });
 
+it("keeps a shared dependency when another active receipt loses its claim, and accepts an exact repair", async ctx => {
+  const r = await registry(ctx);
+  const owner = await install(r, [pkg("owner", ["shared"]), pkg("shared")]);
+  const peer = await install(r, [pkg("shared")], "b");
+  const independent = await install(r, [pkg("other")], "c");
+  const reviewed = await r.uninstallToolkit(owner);
+  expect(reviewed.retained).toEqual([{ id: "shared", reason: "shared", requiredBy: peer }]);
+  const db = new DatabaseSync(join(r.packagesDir, ".ec-imports.sqlite"));
+  try {
+    const original = db.prepare("SELECT digest,added,origin_id FROM toolkit_members WHERE installation_id=?").get(peer)!;
+    db.prepare("DELETE FROM toolkit_members WHERE installation_id=?").run(peer);
+    const cold = new PackageRegistry({ stateDir: r.stateDir });
+    await expect(cold.uninstallToolkit(owner, { apply: true })).rejects.toMatchObject({ status: 503, message: expect.stringContaining("shared") });
+    await expect(cold.upgradeBatch(owner, [pkg("owner")], { rootId: "owner", toolkitRevision: "d".repeat(64) }, { apply: true }))
+      .rejects.toMatchObject({ status: 503 });
+    expect((await cold.uninstallToolkit(independent, { apply: true })).removed).toEqual(["other"]);
+    expect((await cold.loadAll()).map(p => p.id)).toEqual(["owner", "shared"]);
+    db.prepare("INSERT INTO toolkit_members VALUES (?,?,?,?,?)").run(peer, "shared", original.digest, original.added, original.origin_id);
+    const repaired = await cold.uninstallToolkit(owner);
+    expect(repaired.retained).toEqual(reviewed.retained);
+    expect((await cold.uninstallToolkit(owner, { apply: true, expectedPlanRevision: repaired.planRevision })).removed).toEqual(["owner"]);
+    expect((await cold.uninstallToolkit(peer, { apply: true })).removed).toEqual(["shared"]);
+  } finally { db.close(); }
+});
+
+it("tracks both names of a moved claim and clears its evidence after it is moved back", async ctx => {
+  const r = await registry(ctx);
+  const owner = await install(r, [pkg("root", ["shared"]), pkg("shared")]);
+  const peer = await install(r, [pkg("shared")], "b");
+  const db = new DatabaseSync(join(r.packagesDir, ".ec-imports.sqlite"));
+  try {
+    const move = db.prepare("UPDATE toolkit_members SET package_id=? WHERE installation_id=?");
+    move.run("elsewhere", peer);
+    await expect(r.uninstallToolkit(owner, { apply: true })).rejects.toMatchObject({ status: 503 });
+    move.run("shared", peer);
+    expect(db.prepare("SELECT count(*) AS n FROM toolkit_member_edits").get()?.n).toBe(0);
+    expect((await r.uninstallToolkit(owner)).retained).toEqual([{ id: "shared", reason: "shared", requiredBy: peer }]);
+  } finally { db.close(); }
+});
+
+it("checks a pre-existing gap before migrating an older receipt store and keeps it visible until repaired", async ctx => {
+  const r = await registry(ctx);
+  const owner = await install(r, [pkg("main", ["shared"]), pkg("shared")]), peer = await install(r, [pkg("shared")], "b");
+  const db = new DatabaseSync(join(r.packagesDir, ".ec-imports.sqlite"));
+  try {
+    db.exec(`DROP TRIGGER toolkit_observe_install; DROP TRIGGER toolkit_forget_closed_edits;
+      DROP TRIGGER toolkit_observe_member_insert; DROP TRIGGER toolkit_observe_member_update; DROP TRIGGER toolkit_observe_member_delete;
+      DROP TABLE toolkit_member_edits;`);
+    const row = db.prepare("SELECT digest,added,origin_id FROM toolkit_members WHERE installation_id=?").get(peer)!;
+    db.prepare("DELETE FROM toolkit_members WHERE installation_id=?").run(peer);
+    const cold = new PackageRegistry({ stateDir: r.stateDir });
+    await expect(cold.uninstallToolkit(owner)).rejects.toMatchObject({ status: 503 });
+    expect(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='toolkit_member_edits'").get()).toBeUndefined();
+    await install(cold, [pkg("local")], "c");
+    expect(db.prepare("SELECT installation_id,package_id FROM toolkit_member_edits").all()).toEqual([{ installation_id: peer, package_id: "" }]);
+    await expect(cold.uninstallToolkit(owner, { apply: true })).rejects.toMatchObject({ status: 503 });
+    db.prepare("INSERT INTO toolkit_members VALUES (?,?,?,?,?)").run(peer, "shared", row.digest, row.added, row.origin_id);
+    expect((await cold.uninstallToolkit(owner, { apply: true })).retained[0]).toEqual({ id: "shared", reason: "shared", requiredBy: peer });
+    expect(db.prepare("SELECT count(*) AS n FROM toolkit_member_edits").get()?.n).toBe(0);
+  } finally { db.close(); }
+});
+
 it("checks the stored bytes of surviving managed packages before removing dependencies", async ctx => {
   const r = await registry(ctx), id = await install(r, [pkg("mine")]);
   await r.registerBatch([pkg("other")]);

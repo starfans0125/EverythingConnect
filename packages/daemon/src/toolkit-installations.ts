@@ -5,6 +5,7 @@ import { sha256Hex } from "@everything-connect/ir";
 import { applyImportWrites, type ImportWrite } from "./registry-imports.js";
 import { DaemonRequestError } from "./request-error.js";
 import { removalDigest, removalSchema, type RemovalMember, type ToolkitRemoval } from "./toolkit-removal.js";
+import { checkMembershipEdits, observeMembershipEdits } from "./toolkit-membership-observation.js";
 
 export interface InstallationSource { rootId: string; toolkitRevision: string }
 export interface ToolkitInstallation extends InstallationSource {
@@ -166,6 +167,7 @@ SELECT CASE WHEN peer=live THEN peer WHEN turn=8 AND peer IS NOT NULL AND live I
 export function removalState(db: DatabaseSync, id: string): { previous: ToolkitRemoval } | { rootId: string; toolkitRevision: string; members: RemovalMember[] } {
   const header = withdrawalHeader(db, id);
   if ("previous" in header) return header;
+  checkMembershipEdits(db, id, true, peer => recordedMembership(db, peer));
   const members = db.prepare(`SELECT m.package_id AS id, m.digest, m.added, m.origin_id AS origin, o.installation_id AS currentOrigin,
     CASE WHEN m.origin_id=o.installation_id THEN (${firstLiveMember}) END AS sharedWith
     FROM toolkit_members m LEFT JOIN toolkit_origins o ON o.package_id=m.package_id WHERE m.installation_id=?
@@ -174,8 +176,9 @@ export function removalState(db: DatabaseSync, id: string): { previous: ToolkitR
   return { rootId: header.rootId, toolkitRevision: header.toolkitRevision, members };
 }
 
-export function recordRemoval(db: DatabaseSync, result: ToolkitRemoval): void {
+export async function recordRemoval(db: DatabaseSync, result: ToolkitRemoval, signal?: AbortSignal): Promise<void> {
   ensureInstallationIndexes(db);
+  await observeMembershipEdits(db, peer => recordedMembership(db, peer), signal);
   const changes = db.prepare("UPDATE toolkit_installations SET status='removed',removal=? WHERE id=? AND status='active'")
     .run(JSON.stringify(result), result.installationId).changes;
   if (changes !== 1) throw new DaemonRequestError(412, "Installation changed before removal");
@@ -186,6 +189,7 @@ export function activeInstallation(db: DatabaseSync, source: InstallationSource,
   const active = db.prepare("SELECT id,root_id,definitions FROM toolkit_installations WHERE revision=? AND status='active'").get(source.toolkitRevision);
   if (!active) return;
   const id = String(active.id);
+  checkMembershipEdits(db, id, false, peer => recordedMembership(db, peer));
   recordedMembership(db, id);
   if (active.root_id !== source.rootId || active.definitions !== definitions) throw new DaemonRequestError(409, "Toolkit revision has different package definitions");
   return id;
@@ -195,6 +199,7 @@ export function activeInstallation(db: DatabaseSync, source: InstallationSource,
 export async function recordInstallation(db: DatabaseSync, source: InstallationSource, definitions: string, members: InstallationMember[],
   writes: ImportWrite[], staleCatalog: boolean, signal?: AbortSignal): Promise<string> {
   ensureInstallations(db);
+  await observeMembershipEdits(db, peer => recordedMembership(db, peer), signal);
   const active = activeInstallation(db, source, definitions);
   if (active && !writes.length) return active;
   if (staleCatalog) throw new DaemonRequestError(412, "Package catalog changed since preview");

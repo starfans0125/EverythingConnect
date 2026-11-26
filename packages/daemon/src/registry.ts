@@ -762,7 +762,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     return this.changeInstallation(id, apply, signal, plan, async (db, result) => {
       if (!result.alreadyRemoved) {
         await applyImportWrites(db, result.removed.map(packageId => ({ action: "delete", id: packageId })), signal);
-        recordRemoval(db, result);
+        await recordRemoval(db, result, signal);
       }
       return result;
     });
