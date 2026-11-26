@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { expect, it, type TestContext } from "vitest";
-import { PtyTerminalDriver } from "../dist/index.js";
+import { connectAcp, PtyTerminalDriver, type AcpSession } from "../dist/index.js";
 
 async function scratch(ctx: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), "ec-stream-worker-"));
@@ -87,3 +87,50 @@ it.skipIf(process.platform === "win32")("releases a live PTY group when its Node
     await exited;
   }
 });
+
+it.skipIf(process.platform === "win32").for(["close", "agent-exit", "cancel-setup"])(
+  "releases the ACP worker group and inherited stdout on %s", async (mode, ctx) => {
+    const dir = await scratch(ctx);
+    const script = join(dir, "agent.mjs"), marker = join(dir, "pids"), stopFile = join(dir, "stop");
+    await writeFile(script, [
+      'import { spawn } from "node:child_process";',
+      'import { writeFileSync } from "node:fs";',
+      'import { createInterface } from "node:readline";',
+      'const [mode, marker, stop] = process.argv.slice(2);',
+      'const helper = spawn(process.execPath, ["-e", "setInterval(()=>{if(require(\'node:fs\').existsSync(process.argv[1]))process.exit()},25);setTimeout(()=>process.exit(),6000)", stop], { stdio: ["ignore","inherit","ignore"] });',
+      'writeFileSync(marker, JSON.stringify([process.pid, helper.pid]));',
+      'for await (const line of createInterface({ input: process.stdin })) {',
+      '  const { id, method, params } = JSON.parse(line);',
+      '  if (id === undefined || mode === "cancel-setup") continue;',
+      '  if (method === "session/prompt" && mode === "agent-exit") process.exit(0);',
+      '  const result = method === "initialize" ? { protocolVersion: params.protocolVersion, agentCapabilities: {} }',
+      '    : method === "session/new" ? { sessionId: "local" } : { stopReason: "end_turn" };',
+      '  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n");',
+      '}',
+    ].join("\n"));
+    const controller = new AbortController();
+    let session: AcpSession | undefined;
+    const opening = connectAcp({ command: process.execPath, args: [script, mode, marker, stopFile] }, { signal: controller.signal, timeoutMs: 3000 });
+    void opening.catch(() => {});
+    try {
+      await expect.poll(() => readFile(marker, "utf8").catch(() => ""), { timeout: 2500 }).toMatch(/^\[/);
+      const pids = JSON.parse(await readFile(marker, "utf8")) as number[];
+      if (mode === "cancel-setup") {
+        controller.abort(new Error("stop setup"));
+        await expect(opening).rejects.toThrow();
+      } else {
+        session = await opening;
+        if (mode === "close") {
+          expect(await session.prompt("hello", AbortSignal.timeout(1500))).toMatchObject({ ok: true });
+          await session.close();
+        } else await expect(session.prompt("exit", AbortSignal.timeout(1500))).rejects.toThrow();
+      }
+      await expect.poll(() => pids.filter(alive), { timeout: 900 }).toEqual([]);
+    } finally {
+      controller.abort();
+      await session?.close();
+      await writeFile(stopFile, "");
+      await opening.catch(() => {});
+    }
+  },
+);

@@ -10,7 +10,7 @@ import { AGENT_METHODS, CLIENT_METHODS, PROTOCOL_VERSION, client, ndJsonStream,
   type AvailableCommand, type ClientConnection, type InitializeRequest, type InitializeResponse,
   type SessionUpdate, type SendRequestOptions } from "@agentclientprotocol/sdk";
 import { inputValue, scalarText, type Binding, type Inputs } from "@everything-connect/ir";
-import { deadline, MAX_OUTPUT_BYTES, untilAborted, withSession,
+import { deadline, killProcessGroupSafe, MAX_OUTPUT_BYTES, untilAborted, withSession,
   type DriverExecutionContext, type DriverOutcome, type DriverSession } from "./core.js";
 
 export type McpEndpoint = Pick<Binding<"mcp-client">, "transport" | "endpoint" | "args" | "env">;
@@ -89,7 +89,9 @@ export async function connectAcp(config: AcpEndpoint, ctx: DriverExecutionContex
   signal = deadline(ctx)): Promise<AcpSession> {
   signal.throwIfAborted();
   const cwd = resolve(config.cwd ?? ctx.cwd ?? process.cwd());
-  const child = spawn(config.command, config.args ?? [], { cwd, stdio: ["pipe", "pipe", "ignore"], shell: false });
+  const child = spawn(config.command, config.args ?? [], {
+    cwd, stdio: ["pipe", "pipe", "ignore"], shell: false, detached: process.platform !== "win32", windowsHide: true,
+  });
   const advertised = new Map<string, AvailableCommand[]>();
   let indicateCommands: (() => void) | undefined;
   type Capture = { updates: SessionUpdate[]; bytes: number; overflow: AbortController };
@@ -116,9 +118,17 @@ export async function connectAcp(config: AcpEndpoint, ctx: DriverExecutionContex
 
   child.on("error", error => connection.close(error));
   child.stdin.on("error", error => connection.close(error));
+  let stopped = false;
+  const stopWorker = () => {
+    if (stopped) return;
+    stopped = true;
+    killProcessGroupSafe(child);
+  };
+  // A helper can inherit stdout and keep the protocol pipe open after the agent exits.
+  child.once("exit", stopWorker);
   const close = () => {
     connection.close();
-    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    stopWorker();
   };
   void connection.closed.then(close, close);
   try {
@@ -131,7 +141,7 @@ export async function connectAcp(config: AcpEndpoint, ctx: DriverExecutionContex
     const commands = () => advertised.get(session.sessionId) ?? [];
     return {
       connection, initialization, sessionId, commands, close,
-      isAlive: () => !connection.signal.aborted,
+      isAlive: () => child.exitCode === null && child.signalCode === null && !connection.signal.aborted,
       async waitForCommands(ms, signal) {
         if (advertised.has(session.sessionId) || ms === 0) return commands();
         const timer = new AbortController();

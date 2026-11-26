@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { errorMessage, type ConnectPackage, type Evidence, type SafetyLevel } from "@everything-connect/ir";
 
 export interface DriverJobReference {
@@ -105,23 +105,32 @@ export function redactDiagnostic(text: string, maxChars = 2000): string {
   return text.replace(secretTokenPattern, "$1[REDACTED]").trim().slice(0, maxChars);
 }
 
-export function killProcessGroupSafe(pid: number | undefined, sig: NodeJS.Signals = "SIGKILL"): void {
+export function killProcessGroupSafe(target: number | ChildProcess | undefined, sig: NodeJS.Signals = "SIGKILL"): void {
+  const child = typeof target === "object" ? target : undefined;
+  const pid = typeof target === "number" ? target : child?.pid;
   if (!pid || pid <= 1) return;
+  const signalLeader = () => {
+    try {
+      if (!child) process.kill(pid, sig);
+      else if (child.exitCode === null && child.signalCode === null) child.kill(sig);
+    } catch { /* Already exited. */ }
+  };
   if (process.platform === "win32") {
+    if (child && (child.exitCode !== null || child.signalCode !== null)) return;
     try {
       const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
         shell: false,
         stdio: "ignore",
         windowsHide: true,
       });
-      killer.once("error", () => undefined);
+      // Give taskkill a live root from which to enumerate descendants.
+      killer.once("error", signalLeader);
+      killer.once("exit", code => { if (code !== 0 && child) signalLeader(); });
       killer.unref();
-    } catch { /* Fall back to direct PID kill below. */ }
-    try { process.kill(pid, sig); } catch { /* Already exited. */ }
+    } catch { signalLeader(); }
     return;
   }
-  try { process.kill(-pid, sig); return; } catch { /* Fall back to direct PID kill if not group leader. */ }
-  try { process.kill(pid, sig); } catch { /* Already exited. */ }
+  try { process.kill(-pid, sig); } catch { signalLeader(); }
 }
 
 export function runFile(binary: string, args: readonly string[], options: DriverExecutionContext & {
@@ -152,9 +161,11 @@ export function runFile(binary: string, args: readonly string[], options: Driver
       windowsHide: true,
     });
 
+    let stopping = false;
     const terminate = () => {
-      killProcessGroupSafe(child.pid, "SIGKILL");
-      try { child.kill("SIGKILL"); } catch { /* Ignore */ }
+      if (stopping) return;
+      stopping = true;
+      killProcessGroupSafe(child);
       child.stdout?.destroy();
       child.stderr?.destroy();
     };

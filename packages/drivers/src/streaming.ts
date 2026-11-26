@@ -138,8 +138,7 @@ export class JsonlProcessDriver {
       });
 
       const cleanup = () => {
-        killProcessGroupSafe(child.pid, "SIGKILL");
-        try { child.kill("SIGKILL"); } catch { /* Ignore */ }
+        killProcessGroupSafe(child);
         child.stdout?.destroy();
         child.stderr?.destroy();
       };
@@ -392,8 +391,7 @@ export class PtyTerminalDriver {
       });
 
       const cleanup = () => {
-        killProcessGroupSafe(child.pid, "SIGKILL");
-        try { child.kill("SIGKILL"); } catch { /* Ignore */ }
+        killProcessGroupSafe(child);
         child.stdout?.destroy();
         child.stderr?.destroy();
       };
