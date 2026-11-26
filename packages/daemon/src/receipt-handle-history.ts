@@ -3,6 +3,7 @@ import { sha256Hex } from "@everything-connect/ir";
 import { z } from "zod";
 import { addHandleFilter, decodeJobCursor, encodeJobCursor, jobPageFields, jobTextOrder, maxJobPageBytes, missingJobAnchor } from "./job-history-page.js";
 import { maxResultBytes } from "./receipt-outcome.js";
+import { handleFieldSql, receiptOrderIndex } from "./job-history-indexes.js";
 import { DaemonRequestError } from "./request-error.js";
 import type { TaskReceipt } from "./receipt-store.js";
 
@@ -25,7 +26,6 @@ interface Entry { owner: Owner; order: bigint; local: boolean; tag: string; byte
 const tag = (raw: string | null) => raw === null ? "oversized" : sha256Hex(raw);
 const compareOwners = (a: Owner, b: Owner) => jobTextOrder(b.createdAt, a.createdAt) || jobTextOrder(b.id, a.id);
 const safeReference = "CASE WHEN octet_length(j.reference)<=" + maxResultBytes + " THEN j.reference END";
-const jsonRef = "CASE WHEN json_valid(" + safeReference + ") THEN j.reference END";
 
 function collect(owner: Owner, raw: string | null, order: bigint, local: boolean, q: Page): Entry | undefined {
   let ref: z.infer<typeof reference> | undefined;
@@ -71,11 +71,20 @@ export function handleHistoryPage(db: DatabaseSync | undefined, memory: Readonly
   }
   if (hasTable) {
     const where: string[] = [], args: (string | number | bigint)[] = [];
-    for (const name of ["packageId", "capabilityId"] as const) if (q[name]) { where.push("json_extract(" + jsonRef + ",'$." + name + "')=?"); args.push(q[name]); }
-    if (q.handle !== undefined) addHandleFilter("json_extract(" + jsonRef + ",'$.handle')", q.handle, where, args);
-    if (q.after) { where.push("(r.created_at,r.id,j.sequence)<(?,?,?)"); args.push(q.after[0], q.after[1], afterSequence); }
+    const indexes = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE type='index' AND name GLOB 'ec_job_history_*'").all().map(r => r.name));
+    const selective = q.handle !== undefined ? "ec_job_history_ref_handle" : q.packageId ? "ec_job_history_ref_leaf" : undefined;
+    const byTime = !selective && indexes.has(receiptOrderIndex);
+    const from = byTime ? " FROM task_receipts r INDEXED BY " + receiptOrderIndex + " CROSS JOIN receipt_jobs j ON j.receipt_id=r.id" :
+      selective && indexes.has(selective) ? " FROM receipt_jobs j INDEXED BY " + selective + " CROSS JOIN task_receipts r ON r.id=j.receipt_id" :
+        " FROM receipt_jobs j JOIN task_receipts r ON r.id=j.receipt_id";
+    for (const name of ["packageId", "capabilityId"] as const) if (q[name]) { where.push(handleFieldSql(name, "j.") + "=?"); args.push(q[name]); }
+    if (q.handle !== undefined) addHandleFilter(handleFieldSql("handle", "j."), q.handle, where, args);
+    if (q.after) {
+      if (byTime) { where.push("(r.created_at,r.id)<=(?,?)"); args.push(q.after[0], q.after[1]); }
+      where.push("(r.created_at,r.id,j.sequence)<(?,?,?)"); args.push(q.after[0], q.after[1], afterSequence);
+    }
     if (memory.size) { where.push("r.id NOT IN (SELECT value FROM json_each(?))"); args.push(JSON.stringify([...memory.keys()])); }
-    const select = "SELECT CAST(j.sequence AS TEXT) AS seq," + safeReference + " AS ref,r.id,r.created_at,r.package_id,r.capability_id FROM receipt_jobs j JOIN task_receipts r ON r.id=j.receipt_id" +
+    const select = "SELECT CAST(j.sequence AS TEXT) AS seq," + safeReference + " AS ref,r.id,r.created_at,r.package_id,r.capability_id" + from +
       (where.length ? " WHERE " + where.join(" AND ") : "") + " ORDER BY r.created_at DESC,r.id DESC,j.sequence DESC LIMIT ?";
     let diskBytes = 0, count = 0;
     for (const r of db.prepare(select).iterate(...args, q.limit + 1)) {

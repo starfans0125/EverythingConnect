@@ -5,7 +5,7 @@ import { parentPort, workerData } from "node:worker_threads";
 import { historyIndexSql } from "./job-history-indexes.js";
 import { inspectReceiptFiles, sqliteBusy } from "./receipt-files.js";
 
-const { path, dev, ino, cancellation } = workerData as { path: string; dev: number; ino: number; cancellation: SharedArrayBuffer };
+const { path, dev, ino, cancellation, missing } = workerData as { path: string; dev: number; ino: number; cancellation: SharedArrayBuffer; missing: string[] };
 const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
 const stopped = new Int32Array(cancellation), stop = new AbortController();
 parentPort!.once("message", () => stop.abort());
@@ -14,7 +14,9 @@ const original = () => { const info = inspectReceiptFiles(path); return info?.de
 async function build(): Promise<boolean> {
   // mode=rw cannot create a different database if the selected state directory is moved during startup.
   const url = pathToFileURL(path); url.searchParams.set("mode", "rw");
-  for (const [name, sql] of Object.entries(historyIndexSql)) {
+  for (const name of missing) {
+    if (!Object.hasOwn(historyIndexSql, name)) throw new Error("Unknown job history index");
+    const sql = historyIndexSql[name];
     let interval = 25;
     for (;;) {
       if (Atomics.load(stopped, 0) || !original()) return false;

@@ -82,7 +82,7 @@ it("returns the same pages with analyzed indexes and older writable schemas", as
   const db = new DatabaseSync(path);
   try {
     const indexes = db.prepare("SELECT name FROM sqlite_schema WHERE type='index' AND name GLOB 'ec_job_history_*' ORDER BY name").all().map(r => String(r.name));
-    expect(indexes).toEqual(["ec_job_history_handle", "ec_job_history_leaf", "ec_job_history_receipts", "ec_job_history_state"]);
+    expect(indexes).toEqual(["ec_job_history_handle", "ec_job_history_leaf", "ec_job_history_receipts", "ec_job_history_ref_handle", "ec_job_history_ref_leaf", "ec_job_history_ref_order", "ec_job_history_state"]);
     db.exec("ANALYZE");
     const capture = () => {
       const all = store.pageJobs({ state: "all", limit: 1 });
@@ -113,7 +113,7 @@ it("serves an old database during an independent writer lock and resumes stopped
     await first.close(); expect(await stopped).toBe(false);
     await next.start(); const prepared = next.receiptStore.prepareJobHistoryIndexes();
     expect((await client.health())?.ok).toBe(true);
-    db.exec("COMMIT"); expect(await prepared).toBe(true); expect(names()).toHaveLength(4);
+    db.exec("COMMIT"); expect(await prepared).toBe(true); expect(names()).toHaveLength(7);
     expect((await client.listJobs({ handle: "original" })).items).toMatchObject([{ receiptId: r.id, monitorId: id }]);
   } finally { db.close(); }
 });

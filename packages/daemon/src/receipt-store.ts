@@ -13,7 +13,7 @@ import { DaemonRequestError, TaskReceiptError } from "./request-error.js";
 import { ReceiptJobWatches, type ReceiptDataVersion } from "./receipt-job-watch.js";
 import { jobHistoryPage, parseJobHistory, type JobHistoryPage } from "./receipt-job-history.js";
 import { handleHistoryPage, parseHandleHistory, type JobHandlePage } from "./receipt-handle-history.js";
-import { historyIndexSql, receiptOrderIndex } from "./job-history-indexes.js";
+import { handleHistoryIndexes, historyIndexSql, monitorHistoryIndexes, receiptOrderIndex } from "./job-history-indexes.js";
 import { maxResultBytes, prepareOutcome, type DispatchPhase, type PreparedOutcome, type ReceiptOutcome } from "./receipt-outcome.js";
 import { hasJobMonitors, insertMonitor, MissingJobMonitor, monitorSummaries, monitorSummary, nextObservation, prepareMonitor, readMonitorRow, selectMonitor,
   unpackMonitor, updateObservation, type BoundJobMonitor, type JobMonitorSummary, type MonitorRow, type SavedJobObservation } from "./receipt-job-monitors.js";
@@ -543,6 +543,7 @@ export class ReceiptStore {
 
   private initializeSchema(db: DatabaseSync): void {
     const newReceipts = !db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_receipts'").get();
+    const newHandles = !db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='receipt_jobs'").get();
     db.exec(`
       CREATE TABLE IF NOT EXISTS task_receipts (
         id TEXT PRIMARY KEY,
@@ -571,6 +572,7 @@ export class ReceiptStore {
       );
     `);
     if (newReceipts) db.exec(historyIndexSql[receiptOrderIndex]);
+    if (newHandles) for (const sql of Object.values(handleHistoryIndexes)) db.exec(sql);
     const existingColumns = new Set(
       (db.prepare("PRAGMA table_info(task_receipts)").all() as Array<{ name: string }>).map(col => col.name),
     );
@@ -945,16 +947,16 @@ export class ReceiptStore {
     const db = this.db, path = this.filePath;
     if (!db || !path) return Promise.resolve(false);
     try {
-      const ready = withoutBusyWait(db, () => {
-        if (!hasJobMonitors(db)) return true;
+      const missing = withoutBusyWait(db, () => {
         const indexes = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE type='index' AND name GLOB 'ec_job_history_*'").all().map(r => r.name));
-        return Object.keys(historyIndexSql).every(name => indexes.has(name));
+        const wanted = [receiptOrderIndex, ...Object.keys(handleHistoryIndexes), ...(hasJobMonitors(db) ? Object.keys(monitorHistoryIndexes) : [])];
+        return wanted.filter(name => !indexes.has(name));
       });
-      if (ready) return Promise.resolve(true);
+      if (!missing.length) return Promise.resolve(true);
       const info = inspectReceiptFiles(path);
       if (!info) return Promise.resolve(false);
       const cancellation = new SharedArrayBuffer(4);
-      const worker = new Worker(new URL("./job-history-index-worker.js", import.meta.url), { execArgv: [], workerData: { path, dev: info.dev, ino: info.ino, cancellation } });
+      const worker = new Worker(new URL("./job-history-index-worker.js", import.meta.url), { execArgv: [], workerData: { path, dev: info.dev, ino: info.ino, cancellation, missing } });
       const done = new Promise<boolean>((resolve, reject) => {
         let complete = false, failure: Error | undefined;
         worker.once("message", value => { complete = value === true; }); worker.once("error", error => { failure = error; });
