@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, ChevronRight, RefreshCw } from "lucide-react";
-import type { ReceiptKey, TaskReceipt, TaskReceiptState } from "@everything-connect/daemon";
+import type { JobMonitorSummary, ReceiptKey, TaskReceipt, TaskReceiptState } from "@everything-connect/daemon";
 import { api, ApiError, message, route } from "./api.js";
 import { Badge, CopyButton, DialogSurface } from "./ui.js";
 import { ReceiptAudit } from "./CallAuditView.js";
+import { ReceiptJobs, RemoteJob } from "./ReceiptJobs.js";
 
 export type ReceiptTarget = string | ReceiptKey;
 interface RetrySelection { scope: ReceiptKey; choose: (receipt: TaskReceipt) => void }
@@ -28,9 +29,10 @@ function ReceiptDetail({ target, select, review }: { target: ReceiptTarget; sele
   const [recoveryId, setRecoveryId] = useState<string>(), [recovering, setRecovering] = useState(false);
   const [recoveryProblem, setRecoveryProblem] = useState(""), [primaryConfirmed, setPrimaryConfirmed] = useState(false);
   const [auditOpen, setAuditOpen] = useState(false);
+  const [job, setJob] = useState<JobMonitorSummary>();
   useEffect(() => () => recoveryRequest.current?.abort(), []);
   useEffect(() => {
-    if (recovering || auditOpen) return;
+    if (recovering || auditOpen || job) return;
     const controller = new AbortController();
     readRequest.current = controller;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -58,7 +60,7 @@ function ReceiptDetail({ target, select, review }: { target: ReceiptTarget; sele
     }
     void read();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [target, reload, recovering, auditOpen]);
+  }, [target, reload, recovering, auditOpen, job]);
   async function recover() {
     if (!recoveryId || recoveryRequest.current) return;
     readRequest.current?.abort();
@@ -75,6 +77,7 @@ function ReceiptDetail({ target, select, review }: { target: ReceiptTarget; sele
   const canChoose = retryable && review && receipt.idempotencyKey === review.scope.idempotencyKey &&
     receipt.packageId === review.scope.packageId && receipt.capabilityId === review.scope.capabilityId && !receipt.retriedBy;
   if (auditOpen && receipt) return <ReceiptAudit id={receipt.id} back={() => setAuditOpen(false)} />;
+  if (job && receipt) return <RemoteJob receiptId={receipt.id} monitor={job} back={() => setJob(undefined)} />;
   return <div className="form">
     {problem && <div className="form"><p role="alert" className="error">{problem}</p>
       <button className="button compact" onClick={() => setReload(n => n + 1)}><RefreshCw size={14} />重新查询</button></div>}
@@ -101,11 +104,7 @@ function ReceiptDetail({ target, select, review }: { target: ReceiptTarget; sele
       {receipt.state === "unknown" && <p className="warning">请先到目标软件核对这次操作的结果，再决定是否重试。</p>}
       {canChoose && <button type="button" className="button compact" onClick={() => review.choose(receipt)}>用此回执准备重试</button>}
       {receipt.error && <p className="receipt-message">{receipt.error}</p>}
-      {!!receipt.jobs?.length && <section className="form"><h3>异步任务</h3>{receipt.jobs.map(job =>
-        <div className="receipt-job" key={JSON.stringify(job)}>
-          <span className="muted">{job.packageId} / {job.capabilityId}{job.steps.length ? " · " + job.steps.join(" / ") : ""}</span>
-          <div className="row wrap"><code>{String(job.handle)}</code><CopyButton value={String(job.handle)} label="复制任务编号" className="button compact" /></div>
-        </div>)}</section>}
+      <ReceiptJobs receipt={receipt} open={setJob} />
     </>}
   </div>;
 }
