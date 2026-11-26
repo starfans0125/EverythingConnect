@@ -5,7 +5,7 @@ const initialTheme = process.argv.find(arg => arg.startsWith("--ec-theme="))?.sl
 const desktop: DesktopBridge = {
   initialTheme: initialTheme === "light" || initialTheme === "dark" || initialTheme === "system" ? initialTheme : undefined,
   getDroppedFilePath: file => webUtils.getPathForFile(file),
-  pickAppOrFile: () => ipcRenderer.invoke(channels.pickAppOrFile),
+  pickAppOrFile: kind => ipcRenderer.invoke(channels.pickAppOrFile, kind),
   pickExportDirectory: kind => ipcRenderer.invoke(channels.pickExportDirectory, kind),
   revealInFinder: path => ipcRenderer.invoke(channels.revealInFinder, path),
   copyText: text => ipcRenderer.invoke(channels.copyText, text),

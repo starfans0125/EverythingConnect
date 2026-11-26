@@ -26,8 +26,11 @@ function frame(event: IpcMainInvokeEvent): BrowserWindow {
   return window;
 }
 
-ipcMain.handle(channels.pickAppOrFile, async event => {
-  const result = await dialog.showOpenDialog(frame(event), {
+ipcMain.handle(channels.pickAppOrFile, async (event, kind?: string) => {
+  const result = await dialog.showOpenDialog(frame(event), kind === "membership-backup" ? {
+    title: "选择成员归属备份文件", properties: ["openFile", "dontAddToRecent"],
+    filters: [{ name: "成员归属备份", extensions: ["jsonl"] }, { name: "所有文件", extensions: ["*"] }],
+  } : {
     title: "选择应用、安装包归档、ASAR、协议规范、脚本、Plist 或 SQLite 文件",
     properties: ["openFile", "dontAddToRecent"], // Omitting treatPackageAsDirectory makes .app selectable on macOS.
     filters: [

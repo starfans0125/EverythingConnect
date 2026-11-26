@@ -148,7 +148,7 @@ HTTP 的 `POST /api/toolkits/import` 和 Control MCP 的 `ec_import_toolkit` 接
 
 HTTP 的 `POST /api/toolkits/backup-membership` 和 Control MCP 的 `ec_backup_toolkit_installation` 接受 `installationId` 和 `outDir`。校验入口 `POST /api/toolkits/verify-installation` 和 `ec_verify_toolkit_installation` 接受 `installationId`、可选的 `sourceDir`、`backupFile`、`repair` 和 `expectedPlanRevision`。只读 Control MCP 可检查备份并预览修复，写入备份和提交修复需要可写模式。
 
-Studio 的「工具包安装记录」可直接「校验成员记录」。如果另一份安装的回执阻碍操作，选择「检查受影响的回执」会打开对应安装。本地证据不足时可填写「原版工具包目录」并校验。核对差异后点击「按预览修复回执」，再返回原操作重新预览。
+Studio 的「工具包安装记录」可直接「校验成员记录」。成员与归属摘要校验通过后，点「保存成员备份」选择目录，保存结果中可复制文件路径。如果另一份安装的回执阻碍操作，选择「检查受影响的回执」会打开对应安装。本地证据不足时可选择原版目录、之前保存的成员备份文件，或同时校验两者。核对差异后点击「按预览修复回执」，再返回原操作重新预览。
 
 修复计划绑定这份安装自己的成员版本。同一差异修好后再次发生，需要重新预览。其他安装的独立改动可以继续进行。
 

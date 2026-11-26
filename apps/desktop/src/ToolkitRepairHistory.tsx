@@ -44,10 +44,12 @@ export function ToolkitRepairHistory({ id, initialPlan, back }: { id: string; in
       <time className="muted" dateTime={receipt.completedAt}>提交于 {new Date(receipt.completedAt).toLocaleString()}</time>
       <span>成员记录 {receipt.beforeCount} 项 → {receipt.afterCount} 项</span>
       {receipt.originalToolkit && <span>提交时已匹配原版工具包的 {receipt.originalToolkit.matchedDefinitions} 个定义</span>}
+      {receipt.membershipBackup && <span>提交时已核对备份中的 {receipt.membershipBackup.matchedMembers} 项成员归属</span>}
       <MembershipChanges key={receipt.receiptRevision} changes={receipt.changes} completed />
       <details className="details"><summary>校验摘要</summary>
         <div className="form"><span>原计划</span><code className="break-text">{receipt.planRevision}</code>
-          <span>修复记录</span><code className="break-text">{receipt.receiptRevision}</code></div>
+          <span>修复记录</span><code className="break-text">{receipt.receiptRevision}</code>
+          {receipt.membershipBackup && <><span>成员备份</span><code className="break-text">{receipt.membershipBackup.backupRevision}</code></>}</div>
       </details>
     </div>}
     <div className="row wrap">
