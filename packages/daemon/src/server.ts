@@ -132,18 +132,21 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
   private boundPort?: number;
   private endpoint?: string;
   private openapiUrl?: string;
-  private readonly onCatalogChanged = () => {
+  private readonly updateGateways = () => {
     if (this.stop.signal.aborted || (!this.gateway && !this.openapiGateway)) return;
     const packages = this.registry.needsRefresh ? [] : this.registry.list();
     this.gateway?.updatePackages(packages);
     this.openapiGateway?.updatePackages(packages);
   };
-  private readonly onPackageChange = ({ action, packageId }: RegistryChange, invalidateApprovals?: boolean) => {
-    this.safetyGuard.invalidateStaleApprovals(packageId, invalidateApprovals === true);
+  private readonly onCatalogChanged = (deferOwnApprovalsFor?: string) => {
+    this.safetyGuard.invalidateStaleApprovals(deferOwnApprovalsFor, deferOwnApprovalsFor === undefined);
+    this.updateGateways();
+  };
+  private readonly onPackageChange = ({ action, packageId }: RegistryChange) => {
     this.broadcast({ type: "package:updated", timestamp: new Date().toISOString(), action, packageId });
   };
   private readonly onObservation = (observation: PackageRegistry["observation"]) => {
-    this.onCatalogChanged();
+    this.updateGateways();
     this.broadcast({ type: "registry:observation", timestamp: new Date().toISOString(), observation });
   };
 

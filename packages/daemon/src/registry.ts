@@ -165,7 +165,7 @@ async function acquireCatalogWriter(stateDir: string, signal?: AbortSignal) {
   }
 }
 
-export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, invalidateApprovals?: boolean]; catalogChanged: []; observation: [RegistryObservation] }> {
+export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, invalidateApprovals?: boolean]; catalogChanged: [deferOwnApprovalsFor?: string]; observation: [RegistryObservation] }> {
   readonly stateDir: string;
   readonly packagesDir: string;
   private packages = new Map<string, ConnectPackage>();
@@ -292,7 +292,9 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
   private publishChanges(changes: RegistryChange[], invalidateApprovals?: boolean): void {
     if (!changes.length) return;
     this.version++;
-    this.emit("catalogChanged");
+    // Preserve implicit single-package registration's decision-time check. Other changes can settle stale requests now.
+    const deferred = changes.length === 1 && invalidateApprovals === false && changes[0].action === "updated" ? changes[0].packageId : undefined;
+    this.emit("catalogChanged", deferred);
     for (const change of changes) {
       const event = change.package ? { ...change, package: structuredClone(change.package) } : change;
       this.emit("change", event, invalidateApprovals);

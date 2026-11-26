@@ -206,7 +206,7 @@ async function launch(): Promise<void> {
   };
   void update();
   refresh = setInterval(() => void update(), 5_000);
-  ownedDaemon?.registry.on("change", () => void update());
+  ownedDaemon?.registry.on("catalogChanged", () => void update());
 }
 
 app.setName("EverythingConnect");

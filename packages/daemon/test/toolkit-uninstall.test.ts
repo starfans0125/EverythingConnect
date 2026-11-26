@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { expect, it, vi, type TestContext } from "vitest";
-import { PackageRegistry } from "../dist/index.js";
+import { DaemonClient, EverythingConnectDaemon, PackageRegistry } from "../dist/index.js";
 
 async function registry(ctx: TestContext) {
   const parent = await mkdtemp(join(tmpdir(), "ec-uninstall-"));
@@ -245,4 +245,38 @@ it("rolls back the whole removal if its process stops after the first row", asyn
   expect(await cold.listToolkitInstallations()).toMatchObject([{ id, status: "active" }]);
   expect((await cold.uninstallToolkit(id, { apply: true })).removed).toEqual(["leaf", "root"]);
   expect(await r.loadAll()).toEqual([]);
+});
+
+it("rechecks approvals once per publication and retires a withdrawn package's pending request", async ctx => {
+  const { stateDir } = await registry(ctx);
+  const daemon = new EverythingConnectDaemon({ stateDir, port: 0, interactive: true });
+  const client = new DaemonClient({ stateDir, fallback: false });
+  try {
+    await daemon.start();
+    const scans = vi.spyOn(daemon.safetyGuard, "invalidateStaleApprovals");
+    await daemon.registry.registerBatch(Array.from({ length: 64 }, (_, i) => pkg("unrelated" + i)));
+    expect(scans).toHaveBeenCalledTimes(1);
+    const gated = (id: string) => {
+      const item = pkg(id);
+      item.capabilities[0].safetyLevel = "destructive";
+      return item;
+    };
+    const owner = await install(daemon.registry, [gated("withdrawn")]);
+    await daemon.registry.register(gated("survivor"));
+    async function waiting(id: string) {
+      const pending = once(daemon.safetyGuard, "approval:pending", { signal: AbortSignal.timeout(4000) });
+      const result = client.call({ packageId: id, capabilityId: "read" });
+      void result.catch(() => undefined);
+      const [approval] = await pending;
+      return { id: approval.id as string, result };
+    }
+    const stay = await waiting("survivor"), stop = await waiting("withdrawn");
+    await daemon.registry.uninstallToolkit(owner, { apply: true });
+    expect(daemon.safetyGuard.listPendingApprovals().map(item => item.id)).toEqual([stay.id]);
+    expect(await stop.result).toMatchObject({ ok: false, error: expect.stringMatching(/changed while the call was pending/) });
+    expect(daemon.safetyGuard.resolveApproval(stop.id, true)).toBe(false);
+    daemon.safetyGuard.resolveApproval(stay.id, false);
+    expect((await stay.result).ok).toBe(false);
+    scans.mockRestore();
+  } finally { await client.close(); await daemon.close(); }
 });

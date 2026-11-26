@@ -138,7 +138,7 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
     return { entries: this.listAudit(filter), pendingApprovals: [...this.pending.values()].map(({ summary }) => structuredClone(summary)) };
   }
 
-  invalidateStaleApprovals(packageId: string, includeOwnPackage = true): void {
+  invalidateStaleApprovals(packageId?: string, includeOwnPackage = true): void {
     for (const request of this.pending.values()) {
       if ((includeOwnPackage || request.summary.packageId !== packageId) && request.isCurrent?.() === false) {
         request.settle(false, "Capability changed while the call was pending; retry against the current package");
