@@ -5,6 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { DriverJobReference } from "@everything-connect/drivers";
 import { acquireReceiptOwner, receiptOwnerObserver, type ReceiptOwnerLease } from "./receipt-owner.js";
+import { DaemonRequestError } from "./request-error.js";
 
 const require = createRequire(import.meta.url);
 const liveStatements = new WeakMap<DatabaseSync, Map<string, StatementSync>>();
@@ -105,6 +106,11 @@ function writeTransaction<T>(db: DatabaseSync, work: () => T): T {
     if (db.isTransaction) db.exec("ROLLBACK");
     throw error;
   }
+}
+
+function readSnapshot<T>(db: DatabaseSync, read: () => T): T {
+  db.exec("BEGIN");
+  try { return read(); } finally { if (db.isTransaction) db.exec("END"); }
 }
 
 function recoverStoppedOwners(db: DatabaseSync, path?: string, opportunistic = false): void {
@@ -510,16 +516,57 @@ export class ReceiptStore {
     }
   }
 
-  claim(input: ReceiptInput, forceRetryUnknown = false): { created: boolean; receipt: TaskReceipt } {
+  private retrySuccessor(previousId: string, key: ReceiptKey): TaskReceipt | undefined {
+    let link: RetryLink | undefined;
+    if (this.db) {
+      if (!hasRetries(this.db)) return;
+      link = receiptStatement(this.db, "SELECT receipt_id AS receiptId,scope FROM receipt_retries WHERE previous_id=?").get(previousId) as unknown as RetryLink | undefined;
+    } else link = this.memoryRetries.get(previousId);
+    if (!link || link.scope !== retryScope(key.packageId, key.capabilityId, key.idempotencyKey)) return;
+    let receipt: TaskReceipt | undefined;
+    if (this.db) {
+      const row = receiptStatement(this.db, `SELECT ${receiptColumns},result_json,owner_pid,owner_id FROM task_receipts WHERE id=?`)
+        .get(link.receiptId) as OwnedReceiptRow | undefined;
+      if (row) receipt = observeReceipt(row, receiptOwnerObserver(this.filePath));
+    } else {
+      const stored = this.memory.get(link.receiptId);
+      if (stored) receipt = structuredClone(stored);
+    }
+    if (!receipt || receipt.packageId !== key.packageId || receipt.capabilityId !== key.capabilityId ||
+        (receipt.idempotencyKey !== undefined && receipt.idempotencyKey !== key.idempotencyKey)) {
+      throw new DaemonRequestError(503, "Incomplete retry history for task receipt " + previousId);
+    }
+    return receipt;
+  }
+
+  private isRetry(id: string): boolean {
+    return this.db ? hasRetries(this.db) && !!receiptStatement(this.db, "SELECT 1 FROM receipt_retries WHERE receipt_id=?").get(id) : this.memoryParents.has(id);
+  }
+
+  claim(input: ReceiptInput, forceRetryUnknown = false, retryOf?: string): { created: boolean; receipt: TaskReceipt } {
     const key = input.idempotencyKey;
+    if (retryOf !== undefined && (!key || typeof retryOf !== "string" || !retryOf.length || retryOf.length > 128)) {
+      throw new DaemonRequestError(400, "A reviewed retry requires an idempotency key and a receipt ID");
+    }
     if (!key) return { created: true, receipt: this.create(input) };
-    const lookup = () => this.findByIdempotencyKey(input.packageId, input.capabilityId, key);
-    const canReplace = (prior: TaskReceipt) =>
-      (!prior.requestFingerprint || prior.requestFingerprint === input.requestFingerprint) &&
-      (prior.state === "failed" || prior.state === "cancelled" || (prior.state === "unknown" && forceRetryUnknown));
-    const reserve = (prior: TaskReceipt | undefined) => {
+    type Decision = { reuse: TaskReceipt } | { previous?: TaskReceipt };
+    const select = (): Decision => {
+      if (retryOf !== undefined) {
+        const successor = this.retrySuccessor(retryOf, { packageId: input.packageId, capabilityId: input.capabilityId, idempotencyKey: key });
+        if (successor) return { reuse: successor };
+      }
+      const prior = this.findByIdempotencyKey(input.packageId, input.capabilityId, key);
+      if (retryOf !== undefined && prior?.id !== retryOf) throw new DaemonRequestError(412, "Reviewed receipt does not match this idempotency key");
+      if (!prior) return {};
+      if (prior.requestFingerprint && prior.requestFingerprint !== input.requestFingerprint) return { reuse: prior };
+      if (prior.state === "failed" || prior.state === "cancelled" ||
+          (prior.state === "unknown" && (retryOf !== undefined || (forceRetryUnknown && !this.isRetry(prior.id))))) return { previous: prior };
+      return { reuse: prior };
+    };
+    const reserve = (decision: Decision) => {
+      if ("reuse" in decision) return { created: false, receipt: decision.reuse };
+      const prior = decision.previous;
       if (!prior) return { created: true, receipt: this.create(input) };
-      if (!canReplace(prior)) return { created: false, receipt: prior };
       if (this.db && prior.state === "unknown") {
         // The owner may have stopped since its last committed transition.
         this.db.prepare(interruptReceipt + " AND id = ?").run(new Date().toISOString(), prior.id);
@@ -544,12 +591,11 @@ export class ReceiptStore {
       receipt.retryOf = prior.id;
       return { created: true, receipt };
     };
-    const prior = lookup();
-    if (prior && !canReplace(prior)) return { created: false, receipt: prior };
-    if (!this.db) return reserve(prior);
+    const decision = this.db && retryOf !== undefined ? readSnapshot(this.db, select) : select();
+    if ("reuse" in decision || !this.db) return reserve(decision);
     this.setWriteDurability(true);
     // Only reservations need the write lock. Re-read after acquiring it to arbitrate competing retries.
-    return writeTransaction(this.db, () => reserve(lookup()));
+    return writeTransaction(this.db, () => reserve(select()));
   }
 
   create(input: ReceiptInput): TaskReceipt {
@@ -740,9 +786,8 @@ export class ReceiptStore {
   get(selector: string | ReceiptKey): TaskReceipt | undefined {
     if (this.db) {
       const query = typeof selector === "string" ? { receiptId: selector } : { byKey: selector };
-      this.db.exec("BEGIN");
-      try { return selectHistory(this.db, { ...query, limit: 1 }, receiptColumns + ", owner_pid, owner_id", this.filePath)[0]; }
-      finally { if (this.db.isTransaction) this.db.exec("END"); }
+      const db = this.db;
+      return readSnapshot(db, () => selectHistory(db, { ...query, limit: 1 }, receiptColumns + ", owner_pid, owner_id", this.filePath)[0]);
     }
     const mem = typeof selector === "string" ? this.memory.get(selector) : this.memoryByKey(selector);
     if (!mem) return;

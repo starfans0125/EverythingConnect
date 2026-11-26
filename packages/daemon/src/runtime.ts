@@ -44,6 +44,7 @@ export const callSchema = z.strictObject({
   expectedCapability: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   idempotencyKey: z.string().min(1).max(256).regex(/^[A-Za-z0-9_.:-]+$/).optional(),
   forceRetryUnknown: z.boolean().optional(),
+  retryOf: z.string().min(1).max(128).optional(),
 });
 export const receiptKeySchema = callSchema.pick({ packageId: true, capabilityId: true, idempotencyKey: true }).required();
 export const exposureSchema = z.strictObject({ cli: z.boolean().optional(), mcp: z.boolean().optional(), acp: z.boolean().optional(), openapi: z.boolean().optional() });
@@ -298,6 +299,7 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
   request = parseRequest(callSchema, request);
   if (registry.needsRefresh) await registry.refresh();
   if (request.forceRetryUnknown && !request.idempotencyKey) throw new DaemonRequestError(400, "forceRetryUnknown requires an idempotency key");
+  if (request.retryOf !== undefined && !request.idempotencyKey) throw new DaemonRequestError(400, "retryOf requires an idempotency key");
   const protocol = request.protocol ?? "http";
   const pkg = requirePackage(registry, request.packageId);
   const capability = findCapabilityOrThrow(pkg, request.capabilityId);
@@ -319,8 +321,11 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
     claim = receiptStore?.claim({
       packageId: pkg.id, capabilityId: capability.id, protocol, dryRun: request.dryRun,
       idempotencyKey: request.idempotencyKey, requestFingerprint,
-    }, request.forceRetryUnknown);
-  } catch (error) { throw new DaemonRequestError(503, "Could not reserve a task receipt: " + errorMessage(error)); }
+    }, request.forceRetryUnknown, request.retryOf);
+  } catch (error) {
+    if (error instanceof DaemonRequestError) throw error;
+    throw new DaemonRequestError(503, "Could not reserve a task receipt: " + errorMessage(error));
+  }
   if (claim && !claim.created) {
     const prior = claim.receipt;
     if (prior.requestFingerprint && prior.requestFingerprint !== requestFingerprint) {
@@ -334,7 +339,10 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
     if (prior.state === "unknown") {
       throw new DaemonRequestError(409,
         "Previous call with idempotencyKey '" + request.idempotencyKey + "' ended in 'unknown' state (receipt " + prior.id +
-        "); verify external state first or pass forceRetryUnknown: true");
+        "); verify external state and set retryOf to that receipt ID. Unscoped forceRetryUnknown is limited to the first retry");
+    }
+    if (prior.state === "failed" || prior.state === "cancelled") {
+      throw new DaemonRequestError(409, "The reviewed retry already ended in '" + prior.state + "' state (receipt " + prior.id + ")");
     }
     throw new DaemonRequestError(409, "A call with idempotencyKey '" + request.idempotencyKey + "' is already in flight (receipt " + prior.id + ")");
   }
