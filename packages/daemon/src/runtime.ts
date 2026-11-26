@@ -72,8 +72,9 @@ export type ToolkitImportRequest = z.input<typeof toolkitImportSchema>;
 export type ToolkitImportResult = Awaited<ReturnType<typeof importToolkit>>;
 export const toolkitRemovalSchema = z.strictObject({ installationId: z.uuid(), apply: z.boolean().optional(), expectedPlanRevision: sha256Digest.optional() });
 export type ToolkitRemovalRequest = z.input<typeof toolkitRemovalSchema>;
-export const toolkitUpgradeSchema = toolkitRemovalSchema.extend({ sourceDir: filePath.optional(), expectedToolkitRevision: sha256Digest.optional() });
+export const toolkitUpgradeSchema = toolkitRemovalSchema.extend({ sourceDir: filePath.optional(), expectedToolkitRevision: sha256Digest.optional(), keepPrevious: z.boolean().optional() });
 export type ToolkitUpgradeRequest = z.input<typeof toolkitUpgradeSchema>;
+export type ToolkitRollbackRequest = ToolkitUpgradeRequest;
 export const auditFilterSchema = z.strictObject({
   packageId: text.max(128).optional(),
   protocol: callSchema.shape.protocol,
@@ -561,16 +562,29 @@ export function uninstallToolkit(registry: PackageRegistry, value: unknown, sign
 }
 
 export async function upgradeToolkit(registry: PackageRegistry, value: unknown, signal?: AbortSignal, cwd = process.cwd()) {
-  const { installationId, sourceDir, apply, expectedPlanRevision, expectedToolkitRevision } = parseRequest(toolkitUpgradeSchema, value);
+  const { installationId, sourceDir, apply, expectedPlanRevision, expectedToolkitRevision, keepPrevious } = parseRequest(toolkitUpgradeSchema, value);
   if (!sourceDir || expectedPlanRevision !== undefined || expectedToolkitRevision !== undefined) {
     const previous = await registry.findToolkitUpgrade(installationId, signal);
     if (previous) {
       if (expectedPlanRevision !== undefined && expectedPlanRevision !== previous.planRevision) throw new DaemonRequestError(412, "Committed upgrade has a different plan revision");
       if (expectedToolkitRevision !== undefined && expectedToolkitRevision !== previous.toolkitRevision) throw new DaemonRequestError(412, "Committed upgrade has a different toolkit revision");
+      if (keepPrevious && !previous.rollbackPoint) throw new DaemonRequestError(412, "Committed upgrade did not retain the previous definitions");
       return previous;
     }
     if (!sourceDir) throw new DaemonRequestError(404, "No committed upgrade receipt for installation " + installationId);
   }
   const { integrity, packages, toolkitRevision } = await verifiedSource(resolve(cwd, sourceDir), expectedToolkitRevision, signal);
-  return registry.upgradeBatch(installationId, packages, { rootId: integrity.packageId, toolkitRevision }, { apply, expectedPlanRevision, signal });
+  return registry.upgradeBatch(installationId, packages, { rootId: integrity.packageId, toolkitRevision }, { apply, expectedPlanRevision, keepPrevious, signal });
+}
+
+export async function rollbackToolkit(registry: PackageRegistry, value: unknown, signal?: AbortSignal, cwd = process.cwd()) {
+  const { installationId, sourceDir, ...conditions } = parseRequest(toolkitUpgradeSchema, value);
+  const options = { ...conditions, signal };
+  if (!sourceDir) return registry.rollbackToolkit(installationId, undefined, options);
+  if (conditions.expectedPlanRevision !== undefined || conditions.expectedToolkitRevision !== undefined) {
+    const previous = await registry.findToolkitUpgrade(installationId, signal);
+    if (previous) return registry.rollbackToolkit(installationId, undefined, options);
+  }
+  const { integrity, toolkitRevision, packages } = await verifiedSource(resolve(cwd, sourceDir), conditions.expectedToolkitRevision, signal);
+  return registry.rollbackToolkit(installationId, { source: { rootId: integrity.packageId, toolkitRevision }, packages }, options);
 }

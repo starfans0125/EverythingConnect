@@ -150,6 +150,12 @@ HTTP 提供 `GET /api/toolkits/installations` 和 `POST /api/toolkits/uninstall`
 
 在 Studio 的「工具包安装记录」选中当前安装，点击「升级工具包」并选择新版目录。预览会显示能力、协议和依赖变更。确认后可直接查看新版安装，或在旧安装的历史记录中查阅升级结果。
 
+升级时加 `--keep-previous`，可将上一版的完整连接定义保存在当前用户的本地状态库中。预览和确认都使用该选项。默认只记录安装成员和摘要。相同内容在多个还原点之间共享，安装被替换或撤回后会释放它持有的定义。运行 `ec rollback-point <当前安装编号> --json` 可查看上一版编号、包数量和保留字节数，加 `--discard` 可提前释放本次保留的定义。
+
+`ec rollback-toolkit <当前安装编号> --json` 预览回退到直接上一版。可以使用本地还原点、注册表中仍与上一版完全相符的定义，或在命令末尾提供原版工具包目录。目录中的清单和整组定义必须与上一版记录匹配。核对后加 `--apply --if-plan <planRevision> --if-toolkit <toolkitRevision>`。发生版本切换时会产生新的安装编号，保留后续工作流和共享依赖。若还需要恢复这次切换前的版本，回退时也可加 `--keep-previous`。
+
+HTTP 入口为 `POST /api/toolkits/rollback` 以及 `GET`、`DELETE /api/toolkits/installations/<id>/rollback-point`。Control MCP 对应 `ec_rollback_toolkit` 和 `ec_toolkit_rollback_point`，只读模式支持查询与预览。回退的作用范围是本地连接注册表，外部软件的执行结果以其自身记录为准。
+
 用相同内容重试中断的原地导出时，会直接校验并复用先前的暂存文件。若工具包已完整发布，再次执行 `recover-toolkit` 会重新校验并返回 `alreadyPublished: true`。
 
 要保留冲突现场，可以运行 `ec recover-toolkit <原目录> --to <另一个目录> --json`。该命令从通过校验的暂存文件或已发布工具包生成独立副本，仅复制清单列出的内容。新位置也会经过完整性校验。

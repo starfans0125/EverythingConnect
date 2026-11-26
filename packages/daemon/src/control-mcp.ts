@@ -36,7 +36,7 @@ import { DaemonRequestError, PackageRegistry, packageRevision, type StateOptions
 import {
   callCapability, doctorPackage, doctorPackages, exportPackage, exposureSchema, findCapabilityOrThrow,
   fingerprintCapability, getRunningApps, hubInstallSchema, installHubTemplate, parseRequest, requirePackage,
-  importToolkit, receiptKeySchema, receiptStateSchema, recoverToolkit, toolkitImportSchema, toolkitRemovalSchema, toolkitUpgradeSchema, uninstallToolkit, upgradeToolkit, validateExposures, verifyPackage, verifyPackages,
+  importToolkit, receiptKeySchema, receiptStateSchema, recoverToolkit, rollbackToolkit, toolkitImportSchema, toolkitRemovalSchema, toolkitUpgradeSchema, uninstallToolkit, upgradeToolkit, validateExposures, verifyPackage, verifyPackages,
 } from "./runtime.js";
 import { SafetyGuard } from "./safety-guard.js";
 import { unpackSchema, unpackSoftware } from "./unpack.js";
@@ -70,7 +70,7 @@ const toolError = (message: string): CallToolResult => ({ isError: true, content
 const readOnlyAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
 const mutatingAnn = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
 const destructiveAnn = { readOnlyHint: false, destructiveHint: true, openWorldHint: false };
-const independentCatalogReads = new Set(["ec_get_receipt", "ec_recover_toolkit", "ec_import_toolkit", "ec_list_toolkit_installations", "ec_uninstall_toolkit", "ec_upgrade_toolkit"]);
+const independentCatalogReads = new Set(["ec_get_receipt", "ec_recover_toolkit", "ec_import_toolkit", "ec_list_toolkit_installations", "ec_uninstall_toolkit", "ec_upgrade_toolkit", "ec_rollback_toolkit", "ec_toolkit_rollback_point"]);
 
 const nonEmptyPath = z.string().min(1).max(4096).refine(v => v.trim().length > 0 && !v.includes("\0"), "Invalid path");
 
@@ -547,7 +547,25 @@ const controlTools: Tool[] = [
     title: "Upgrade a toolkit installation",
     description: "Preview changes from a verified toolkit directory. Apply the reviewed plan in one transaction or omit the directory to read a committed upgrade.",
     inputSchema: { type: "object", properties: { installationId: { type: "string" }, sourceDir: { type: "string" }, apply: { type: "boolean" },
+      keepPrevious: { type: "boolean", description: "Retain the current definitions in a local rollback point. Defaults to false." },
       expectedPlanRevision: { type: "string" }, expectedToolkitRevision: { type: "string" } }, required: ["installationId"], additionalProperties: false },
+    annotations: destructiveAnn,
+  },
+  {
+    name: "ec_rollback_toolkit",
+    title: "Roll back an installed toolkit",
+    description: "Preview restoration of the recorded predecessor from a local rollback point, matching live definitions or the original toolkit directory.",
+    inputSchema: { type: "object", properties: { installationId: { type: "string" }, sourceDir: { type: "string" },
+      apply: { type: "boolean" }, keepPrevious: { type: "boolean" }, expectedPlanRevision: { type: "string" },
+      expectedToolkitRevision: { type: "string" } }, required: ["installationId"], additionalProperties: false },
+    annotations: destructiveAnn,
+  },
+  {
+    name: "ec_toolkit_rollback_point",
+    title: "Inspect or release a local rollback point",
+    description: "Return predecessor identity and retained size. Set discard to release this installation's saved definitions.",
+    inputSchema: { type: "object", properties: { installationId: { type: "string" }, discard: { type: "boolean" } },
+      required: ["installationId"], additionalProperties: false },
     annotations: destructiveAnn,
   },
   {
@@ -1264,6 +1282,16 @@ export class EverythingConnectControlMcpServer {
         const request = parseRequest(toolkitUpgradeSchema, args);
         if (request.apply && request.sourceDir) this.assertWritable(name);
         return jsonResult(await upgradeToolkit(this.registry, request, signal, cwd));
+      }
+      case "ec_rollback_toolkit": {
+        const request = parseRequest(toolkitUpgradeSchema, args);
+        if (request.apply) this.assertWritable(name);
+        return jsonResult(await rollbackToolkit(this.registry, request, signal, cwd));
+      }
+      case "ec_toolkit_rollback_point": {
+        const { installationId, discard } = parseRequest(z.strictObject({ installationId: z.uuid(), discard: z.boolean().optional() }), args);
+        if (discard) this.assertWritable(name);
+        return jsonResult(discard ? await this.registry.discardRollbackPoint(installationId, signal) : await this.registry.getRollbackPoint(installationId, signal));
       }
       case "ec_client_configs": {
         const { packageId } = parseRequest(optionalPackageIdInput, args);

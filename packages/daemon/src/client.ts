@@ -17,10 +17,10 @@ import type { InstallationPageQuery } from "./toolkit-installations.js";
 import { catalogRevision, DaemonRequestError, hasCode, PackageRegistry, type CatalogSyncResult, type ProtocolExposure, type QuarantinedPackage, type StateOptions, type UpdateOptions } from "./registry.js";
 import {
   applyHostLinks, auditFilterSchema, callCapability, deconstructPackage, doctorPackage, doctorPackages, exportPackage,
-  getKernelStatus, getRunningApps, importToolkit, ingestPackage, parseRequest, planHostLinks, receiptKeySchema, receiptStateSchema, recoverToolkit, requirePackage, uninstallToolkit, upgradeToolkit, validateExposures, verifyPackage, verifyPackages,
+  getKernelStatus, getRunningApps, importToolkit, ingestPackage, parseRequest, planHostLinks, receiptKeySchema, receiptStateSchema, recoverToolkit, requirePackage, rollbackToolkit, uninstallToolkit, upgradeToolkit, validateExposures, verifyPackage, verifyPackages,
   type ApplyHostLinksRequest, type DoctorReport, type HostLinksRequest, type KernelStatus,
   type CallRequest, type CallResult, type CdpPreviewRequest, type CdpTrafficPreview, type DeconstructRequest, type ExportRequest,
-  type HubInstallRequest, type IngestRequest, type ToolkitImportRequest, type ToolkitRemovalRequest, type ToolkitUpgradeRequest, type ToolkitRecoveryRequest, type VerifyReport, type VerifyRequest,
+  type HubInstallRequest, type IngestRequest, type ToolkitImportRequest, type ToolkitRemovalRequest, type ToolkitUpgradeRequest, type ToolkitRollbackRequest, type ToolkitRecoveryRequest, type VerifyReport, type VerifyRequest,
 } from "./runtime.js";
 import { convertSoftware, type ConvertRequest, type ConvertResult } from "./convert.js";
 import {
@@ -425,6 +425,20 @@ export class DaemonClient {
 
   upgradeToolkit(body: ToolkitUpgradeRequest, signal?: AbortSignal) {
     return this.apply("/api/toolkits/upgrade", { method: "POST", body, signal }, () => upgradeToolkit(this.registry, body, this.getSignal(signal)), false);
+  }
+
+  rollbackToolkit(body: ToolkitRollbackRequest, signal?: AbortSignal) {
+    return this.apply("/api/toolkits/rollback", { method: "POST", body, signal }, () => rollbackToolkit(this.registry, body, this.getSignal(signal)), false);
+  }
+
+  getRollbackPoint(id: string, signal?: AbortSignal) {
+    return this.apply("/api/toolkits/installations/" + encodeURIComponent(id) + "/rollback-point", { signal },
+      () => this.registry.getRollbackPoint(id, this.getSignal(signal)), false);
+  }
+
+  discardRollbackPoint(id: string, signal?: AbortSignal) {
+    return this.apply("/api/toolkits/installations/" + encodeURIComponent(id) + "/rollback-point", { method: "DELETE", signal },
+      () => this.registry.discardRollbackPoint(id, this.getSignal(signal)), false);
   }
 
   skill(id: string): Promise<string> {

@@ -78,11 +78,11 @@ it.for([false, true])("upgrades a callable toolkit and retrieves its receipt wit
   })).stdout);
   const original = await invoke("import-toolkit", "one", "--apply");
   const upgrade = (...args: string[]) => invoke("upgrade-toolkit", original.installationId, ...args);
-  const preview = await upgrade("two");
+  const preview = await upgrade("two", "--keep-previous");
   expect(preview.updated.map((item: { id: string }) => item.id)).toEqual(["provider", "report"]);
   expect(JSON.stringify((await invoke("call", "report", "run")).output)).toContain("release-one");
   await expect(upgrade("one", "--apply", "--if-toolkit", preview.toolkitRevision)).rejects.toMatchObject({ stderr: expect.stringContaining("changed since preview") });
-  const guards = ["--apply", "--if-toolkit", preview.toolkitRevision, "--if-plan", preview.planRevision];
+  const guards = ["--apply", "--keep-previous", "--if-toolkit", preview.toolkitRevision, "--if-plan", preview.planRevision];
   const done = await upgrade("two", ...guards);
   expect(done).toEqual({ ...preview, applied: true, installationId: expect.any(String) });
   await rename(join(root, "two"), join(root, "moved"));
@@ -91,6 +91,25 @@ it.for([false, true])("upgrades a callable toolkit and retrieves its receipt wit
   expect(await upgrade()).toEqual({ ...done, alreadyApplied: true });
   await expect(upgrade("--if-plan", "0".repeat(64))).rejects.toMatchObject({ stderr: expect.stringContaining("different plan revision") });
   expect(await invoke("toolkit-installations")).toMatchObject([{ id: done.installationId, rootId: "report" }]);
+  const point = () => invoke("rollback-point", done.installationId);
+  const rollback = (...args: string[]) => invoke("rollback-toolkit", done.installationId, ...args);
+  expect(await point()).toMatchObject({ previousInstallationId: original.installationId, packageCount: 2, retained: true });
+  if (online) {
+    const denied = await fetch(daemon!.url + "/api/toolkits/installations/" + done.installationId + "/rollback-point", { method: "DELETE" });
+    expect(denied.status).toBe(401); await denied.text();
+    expect(await invoke("rollback-point", done.installationId, "--discard")).toMatchObject({ discarded: true });
+    await expect(rollback()).rejects.toMatchObject({ stderr: expect.stringContaining("original toolkit directory") });
+  } else await rename(join(root, "one"), join(root, "archived"));
+  const from = online ? ["one"] : [];
+  const review = await rollback(...from);
+  expect(review).toMatchObject({ restoresInstallationId: original.installationId, applied: false, toolkitRevision: original.toolkitRevision });
+  const conditions = ["--apply", "--if-plan", review.planRevision, "--if-toolkit", review.toolkitRevision];
+  const restored = await rollback(...from, ...conditions);
+  expect([original.installationId, done.installationId]).not.toContain(restored.installationId);
+  expect(JSON.stringify((await invoke("call", "report", "run")).output)).toContain("release-one");
+  if (online) await rename(join(root, "one"), join(root, "archived"));
+  expect(await rollback(...from, ...conditions)).toEqual({ ...restored, alreadyApplied: true });
+  expect((await point()).retained).toBe(false);
 });
 
 it.skipIf(process.platform === "win32")("propagates a CLI termination to an active HTTP export and removes its unpublished stage", async () => {

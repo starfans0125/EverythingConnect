@@ -14,7 +14,7 @@ export {
   callCapability, fingerprintCapability, getKernelStatus, hostLinkTargets,
   type ApplyHostLinksRequest, type DoctorReport, type HostLinksRequest, type KernelStatus,
   type CallRequest, type CallResult, type CdpPreviewRequest, type CdpTrafficPreview, type DeconstructProgress, type DeconstructRequest,
-  type ExportRequest, type ToolkitImportRequest, type ToolkitImportResult, type ToolkitRemovalRequest, type ToolkitUpgradeRequest, type ToolkitRecoveryRequest, type HubInstallRequest, type IngestRequest,
+  type ExportRequest, type ToolkitImportRequest, type ToolkitImportResult, type ToolkitRemovalRequest, type ToolkitUpgradeRequest, type ToolkitRollbackRequest, type ToolkitRecoveryRequest, type HubInstallRequest, type IngestRequest,
   type RunningAppsResult, type VerifyReport, type VerifyRequest,
 } from "./runtime.js";
 export type { CapabilityVerification, PackageVerificationReport } from "@everything-connect/deconstructor";

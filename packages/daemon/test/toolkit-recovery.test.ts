@@ -99,11 +99,38 @@ it("previews and replays upgrades through read-only Control MCP while reserving 
       };
       if (mode === "history") expect(await call({})).toMatchObject({ alreadyApplied: true, updated: [{ id: "portable" }] });
       else {
-        const preview = await call({ sourceDir: "2" });
+        const preview = await call({ sourceDir: "2", keepPrevious: true });
         expect(preview.applied).toBe(false);
-        const apply = { sourceDir: "2", apply: true, expectedPlanRevision: preview.planRevision, expectedToolkitRevision: preview.toolkitRevision };
+        const apply = { sourceDir: "2", keepPrevious: true, apply: true, expectedPlanRevision: preview.planRevision, expectedToolkitRevision: preview.toolkitRevision };
         if (mode === "preview") await expect(call(apply)).rejects.toThrow(/read.only/i);
         else expect(await call(apply)).toMatchObject({ applied: true, fromInstallationId: id, updated: [{ fromVersion: "1", toVersion: "2" }] });
+      }
+    } finally { await client.close(); await mcp.close(); }
+  }
+  for (const readOnly of [true, false]) {
+    const mcp = new EverythingConnectControlMcpServer({ stateDir, readOnly, driverContext: { cwd: root } });
+    const client = new Client({ name: "rollback-test", version: "1" });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    try {
+      await mcp.connect(b); await client.connect(a);
+      const call = async (name: string, args: Record<string, unknown>) => {
+        const reply = await client.callTool({ name, arguments: args });
+        const value = Array.isArray(reply.content) && reply.content.find(item => item.type === "text")?.text;
+        if (reply.isError) throw new Error(value);
+        return JSON.parse(value);
+      };
+      const { installationId } = await call("ec_upgrade_toolkit", { installationId: id });
+      const info = await call("ec_toolkit_rollback_point", { installationId });
+      expect(info).toMatchObject({ retained: true, rootId: "portable", previousInstallationId: id });
+      const plan = await call("ec_rollback_toolkit", { installationId });
+      expect(plan.applied).toBe(false);
+      const apply = { installationId, apply: true, expectedPlanRevision: plan.planRevision };
+      if (readOnly) {
+        await expect(call("ec_rollback_toolkit", apply)).rejects.toThrow(/read.only/i);
+        await expect(call("ec_toolkit_rollback_point", { installationId, discard: true })).rejects.toThrow(/read.only/i);
+      } else {
+        expect(await call("ec_rollback_toolkit", apply)).toMatchObject({ restoresInstallationId: id, applied: true });
+        expect(await call("ec_toolkit_rollback_point", { installationId, discard: true })).toMatchObject({ retained: false, discarded: false });
       }
     } finally { await client.close(); await mcp.close(); }
   }

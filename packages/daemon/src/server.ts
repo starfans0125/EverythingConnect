@@ -26,7 +26,7 @@ import {
   applyHostLinks, applyHostLinksSchema, auditFilterSchema, callCapability, callSchema, cdpPreviewSchema, deconstructPackage,
   deconstructSchema, doctorPackage, doctorPackages, exportPackage, exportSchema, exposureSchema, getKernelStatus, hostLinksSchema, planHostLinks,
   fingerprintCapability, getRunningApps, hubInstallSchema, ingestPackage, ingestSchema, installHubTemplate, parseRequest,
-  importToolkit, previewCdpTraffic, receiptKeySchema, receiptStateSchema, recoverToolkit, requirePackage, uninstallToolkit, upgradeToolkit, validateExposures, verifyPackage, verifyPackages, verifyRequestSchema, type CallRequest, type CallResult, type DeconstructProgress,
+  importToolkit, previewCdpTraffic, receiptKeySchema, receiptStateSchema, recoverToolkit, requirePackage, rollbackToolkit, uninstallToolkit, upgradeToolkit, validateExposures, verifyPackage, verifyPackages, verifyRequestSchema, type CallRequest, type CallResult, type DeconstructProgress,
 } from "./runtime.js";
 import { convertSchema, convertSoftware } from "./convert.js";
 import { executeNativeControl, nativeControlSchema, unpackSchema, unpackSoftware } from "./unpack.js";
@@ -287,6 +287,9 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
     }
     const cancellation = method === "DELETE" && /^\/api\/toolkits\/operations\/([0-9a-f-]{36})$/.exec(path);
     if (cancellation) { respond(res, 200, this.toolkitOperations.cancel(cancellation[1], auth)); return; }
+    const point = /^\/api\/toolkits\/installations\/([^/]+)\/rollback-point$/.exec(path);
+    if (point && method === "GET") { respond(res, 200, await this.registry.getRollbackPoint(point[1], context.signal)); return; }
+    if (point && method === "DELETE") { respond(res, 200, await this.registry.discardRollbackPoint(point[1], context.signal)); return; }
     if (path === "/api/studio/launch" && method === "POST") {
       if (auth !== "control") throw new DaemonRequestError(403, "Studio launch requires daemon control credentials");
       const url = this.createStudioLaunchUrl();
@@ -456,7 +459,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
           event => this.broadcast({ type: "deconstruct:progress", timestamp: new Date().toISOString(), ...event }));
         respond(res, 200, result); return;
       }
-      if (path === "/api/export" || path === "/api/toolkits/recover" || path === "/api/toolkits/import" || path === "/api/toolkits/uninstall" || path === "/api/toolkits/upgrade") {
+      if (path === "/api/export" || path === "/api/toolkits/recover" || path === "/api/toolkits/import" || path === "/api/toolkits/uninstall" || path === "/api/toolkits/upgrade" || path === "/api/toolkits/rollback") {
         const result = await this.toolkitOperations.run(req.headers["x-ec-toolkit-operation"], auth, context.signal, async signal => {
           const reading = requestJson(req);
           const body = signal ? await untilAborted(reading, signal) : await reading;
@@ -465,6 +468,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
           if (path === "/api/toolkits/import") return importToolkit(this.registry, body, signal);
           if (path === "/api/toolkits/uninstall") return uninstallToolkit(this.registry, body, signal);
           if (path === "/api/toolkits/upgrade") return upgradeToolkit(this.registry, body, signal);
+          if (path === "/api/toolkits/rollback") return rollbackToolkit(this.registry, body, signal);
           return recoverToolkit(body, signal);
         });
         respond(res, 200, result); return;
