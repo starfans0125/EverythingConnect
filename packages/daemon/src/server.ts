@@ -80,6 +80,11 @@ export type DaemonEvent =
   { [K in keyof SafetyEvents]: { type: K; timestamp: string } & SafetyEvents[K][0] }[keyof SafetyEvents];
 
 const approvalSchema = z.strictObject({ approve: z.boolean() });
+
+function availableJobEvidence(value?: string | null): boolean {
+  if (value != null && value !== "false" && value !== "true") throw new DaemonRequestError(400, "availableJobs must be true or false");
+  return value === "true";
+}
 const cookieName = "econnect_studio";
 function equalsToken(candidate: string | null | undefined, token: string): boolean {
   return !!candidate && /^[a-f0-9]{64}$/.test(candidate) &&
@@ -397,7 +402,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
         if (collection === "openapi") { respond(res, 200, exportOpenApiSpec(requirePackage(this.registry, id))); return; }
         if (collection === "client-configs") { respond(res, 200, this.configs(url.searchParams.get("all") === "true" ? undefined : id)); return; }
         if (collection === "receipts") {
-          const receipt = this.receiptStore.get(id);
+          const receipt = availableJobEvidence(url.searchParams.get("availableJobs")) ? this.receiptStore.get(id, true) : this.receiptStore.get(id);
           if (!receipt) throw new DaemonRequestError(404, "Unknown receipt: " + id);
           respond(res, 200, receipt); return;
         }
@@ -421,8 +426,9 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       if (path === "/api/kernel") { respond(res, 200, await getKernelStatus(this.registry, context)); return; }
       if (path === "/api/quarantine") { respond(res, 200, this.registry.listQuarantined()); return; }
       if (path === "/api/receipt-lookup") {
-        const key = parseRequest(receiptKeySchema, Object.fromEntries(url.searchParams));
-        const receipt = this.receiptStore.get(key);
+        const { availableJobs, ...selector } = Object.fromEntries(url.searchParams);
+        const key = parseRequest(receiptKeySchema, selector);
+        const receipt = availableJobEvidence(availableJobs) ? this.receiptStore.get(key, true) : this.receiptStore.get(key);
         if (!receipt) throw new DaemonRequestError(404, "Unknown receipt for this idempotency key");
         respond(res, 200, receipt); return;
       }

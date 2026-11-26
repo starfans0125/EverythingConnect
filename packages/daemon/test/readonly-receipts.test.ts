@@ -27,6 +27,19 @@ async function control(stateDir: string, readOnly = true) {
 }
 const input = { packageId: "demo", capabilityId: "read", protocol: "mcp" };
 
+it("returns the readable part of a selected receipt only when requested", async ctx => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-mcp-available-jobs-")), path = join(dir, "receipts.sqlite");
+  const observer = await control(dir), writer = new ReceiptStore();
+  ctx.onTestFinished(async () => { writer.close(); await observer.close(); await rm(dir, { recursive: true, force: true }); });
+  writer.open(path); const r = writer.create(input); writer.markDispatched(r.id);
+  writer.recordJob(r.id, { packageId: "demo", capabilityId: "read", steps: [], handle: 0 }); writer.finish(r.id, { state: "unknown" });
+  const db = new DatabaseSync(path);
+  try { db.prepare("INSERT INTO receipt_jobs(receipt_id,reference) VALUES(?,?)").run(r.id, "{}"); } finally { db.close(); }
+  await expect(observer.query({ receiptId: r.id })).rejects.toThrow(/verify/);
+  expect(await observer.query({ receiptId: r.id, availableJobs: true })).toMatchObject({ id: r.id, jobs: [{ handle: 0 }], jobEvidenceIssues: [{ kind: "handle", ordinal: 2 }] });
+  await expect(observer.query({ availableJobs: true })).rejects.toThrow(/selector/);
+});
+
 it("permits inspection in read-only mode and reserves primary receipt recovery for writable MCP", async ctx => {
   const dir = await mkdtemp(join(tmpdir(), "ec-mcp-receipt-recovery-")), path = join(dir, "receipts.sqlite");
   const read = await control(dir, true), write = await control(dir, false), owner = new ReceiptStore();

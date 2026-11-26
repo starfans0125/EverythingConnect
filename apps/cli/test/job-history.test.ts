@@ -3,6 +3,7 @@ import { createServer } from "node:http";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { expect, it } from "vitest";
@@ -43,4 +44,9 @@ it("finds an unkeyed accepted job by service identifier in the authenticated dae
   expect(await run("jobs", "--state", "completed")).toEqual({ items: [] }); expect(calls).toBe(2);
   expect(await run("jobs", "--recorded-handles", "--handle", "old-17")).toEqual(handlePage);
   expect(handlePage.items[0]).not.toHaveProperty("monitorId");
+  const db = new DatabaseSync(join(stateDir, "receipts.sqlite"));
+  try { db.prepare("INSERT INTO receipt_jobs(receipt_id,reference) VALUES(?,?)").run(old.id, "{}"); } finally { db.close(); }
+  const failure = await run("receipt", old.id, "--available-jobs").catch(error => error);
+  expect(failure.code).toBe(1);
+  expect(JSON.parse(failure.stdout)).toMatchObject({ id: old.id, jobs: [{ handle: "old-17" }], jobEvidenceIssues: [{ kind: "handle", ordinal: 2 }] });
 }, 10_000);

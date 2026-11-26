@@ -1085,15 +1085,16 @@ function printReceipt(receipt: TaskReceipt, asJson?: boolean): void {
     output(`  ${job.packageId}:${job.capabilityId}  handle=${JSON.stringify(job.handle)}${job.steps.length ? "  steps=" + job.steps.join("/") : ""}`);
   }
   for (const job of receipt.jobMonitors ?? []) output("  Monitor " + job.id + "  " + job.method + "  " + (job.observation?.state ?? "accepted"));
+  for (const issue of receipt.jobEvidenceIssues ?? []) process.stderr.write("Unreadable " + (issue.kind === "handle" ? "handle record " + issue.ordinal : "monitor " + (issue.monitorId ?? "(unknown ID)")) + "\n");
 }
 
-async function inspectReceipt(client: DaemonClient, selector: string | ReceiptKey, options: { wait?: number; json?: boolean }): Promise<void> {
+async function inspectReceipt(client: DaemonClient, selector: string | ReceiptKey, options: { wait?: number; json?: boolean; availableJobs?: boolean }): Promise<void> {
   const code = await withCliSignals(async signal => {
-    const receipt = options.wait === undefined ? await client.getReceipt(selector, signal)
-      : await client.waitForReceipt(selector, { timeoutMs: options.wait, signal });
+    const receipt = options.wait === undefined ? await client.getReceipt(selector, { signal, availableJobs: options.availableJobs })
+      : await client.waitForReceipt(selector, { timeoutMs: options.wait, signal, availableJobs: options.availableJobs });
     if (!receipt) throw new Error(typeof selector === "string" ? "Unknown receipt ID: " + selector : "Unknown receipt for this idempotency key");
     printReceipt(receipt, options.json);
-    return 0;
+    return receipt.jobEvidenceIssues?.length ? 1 : 0;
   });
   if (code) process.exitCode = code;
 }
@@ -1190,18 +1191,21 @@ program.command("recover-receipt <receiptId>").description("Settle one task rece
   })));
 
 program.command("receipt-key <key> <packageId> <capabilityId>").description("Find the current receipt for a call-once key")
+  .option("--available-jobs", "Show readable job entries and identify damaged records")
   .option("--wait <ms>", "Wait for a terminal receipt state", integer("Wait", 1, 2_147_483_647))
   .option("--json", "Print JSON")
   .action((idempotencyKey: string, packageId: string, capabilityId: string, options: { json?: boolean; wait?: number }) =>
     useClient(client => inspectReceipt(client, { packageId, capabilityId, idempotencyKey }, options)));
 
 program.command("receipt [receiptId]").description("Inspect a Task Receipt by ID or list recent Task Receipts")
+  .option("--available-jobs", "Show readable job entries and identify damaged records")
   .option("--limit <count>", "Max receipts to list", integer("Limit", 1, 200), 20)
   .addOption(new Option("--state <state>", "Filter the receipt list by execution state").choices([...taskReceiptStates]))
   .addOption(new Option("--wait <ms>", "Wait for a terminal receipt state").argParser(integer("Wait", 1, 2_147_483_647)).conflicts(["limit", "state"]))
   .option("--json", "Print JSON")
-  .action((receiptId: string | undefined, options: { limit: number; state?: TaskReceiptState; wait?: number; json?: boolean }) => useClient(async client => {
+  .action((receiptId: string | undefined, options: { limit: number; state?: TaskReceiptState; wait?: number; json?: boolean; availableJobs?: boolean }) => useClient(async client => {
     if (receiptId) return inspectReceipt(client, receiptId, options);
+    if (options.availableJobs) throw new Error("Pass a receipt ID to use --available-jobs");
     if (options.wait !== undefined) throw new Error("Pass a receipt ID to use --wait");
     const list = await client.listReceipts(options.limit, options.state);
     if (options.json) { json(list); return; }

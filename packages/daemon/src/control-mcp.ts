@@ -171,11 +171,13 @@ const searchCapabilitiesInput = z.strictObject({
 
 const receiptQueryInput = z.strictObject({
   receiptId: z.string().min(1).max(128).optional(),
+  availableJobs: z.boolean().optional(),
   byKey: receiptKeySchema.optional(),
   waitMs: z.number().int().min(1).max(2_147_483_647).optional(),
   state: receiptStateSchema.optional(),
   limit: z.number().int().min(1).max(200).optional(),
-}).refine(q => !q.byKey || !(q.receiptId || q.state || q.limit !== undefined), "Use byKey as the only selector")
+}).refine(q => !q.availableJobs || !!(q.receiptId || q.byKey), "availableJobs requires a receipt selector")
+  .refine(q => !q.byKey || !(q.receiptId || q.state || q.limit !== undefined), "Use byKey as the only selector")
   .refine(q => q.waitMs === undefined || (!!(q.receiptId || q.byKey) && !q.state && q.limit === undefined), "Waiting requires one receipt selector");
 
 const callCapInput = z.strictObject({
@@ -345,6 +347,7 @@ const controlTools: Tool[] = [
       type: "object",
       properties: {
         receiptId: { type: "string", description: "Specific receipt ID returned by ec_call_capability. Omit to list recent receipts." },
+        availableJobs: { type: "boolean", description: "Return independently readable job records and identify damaged entries in jobEvidenceIssues." },
         byKey: { type: "object", description: "Look up the current receipt for a call-once key.",
           properties: { packageId: { type: "string" }, capabilityId: { type: "string" }, idempotencyKey: { type: "string" } },
           required: ["packageId", "capabilityId", "idempotencyKey"], additionalProperties: false },
@@ -1203,8 +1206,8 @@ export class EverythingConnectControlMcpServer {
         if (this.ownsReceiptStore && !this.readOnly) this.receiptStore.open(dbPath);
         const selector = req.receiptId ?? req.byKey;
         if (selector) {
-          const read = (target: string | ReceiptKey) => this.receiptStore.get(target) ?? (inspectDisk
-            ? readReceiptHistory(dbPath, typeof target === "string" ? { receiptId: target, limit: 1 } : { byKey: target, limit: 1 },
+          const read = (target: string | ReceiptKey) => (req.availableJobs ? this.receiptStore.get(target, true) : this.receiptStore.get(target)) ?? (inspectDisk
+            ? readReceiptHistory(dbPath, { ...(typeof target === "string" ? { receiptId: target } : { byKey: target }), availableJobs: req.availableJobs, limit: 1 },
               req.waitMs === undefined ? 3000 : 0)[0] : undefined);
           const receipt = req.waitMs === undefined ? read(selector) : await waitForTerminalReceipt(selector, req.waitMs, signal, read);
           if (!receipt) throw new Error(req.receiptId ? "Unknown receipt ID: " + req.receiptId : "Unknown receipt for this idempotency key");

@@ -40,7 +40,7 @@ function ReceiptDetail({ target, select, review }: { target: ReceiptTarget; sele
     let checkpointInterval = 1000;
     async function read() {
       const current = pinned.current ?? target;
-      const path = typeof current === "string" ? route("receipts", current) : "receipt-lookup?" + new URLSearchParams(current);
+      const path = typeof current === "string" ? route("receipts", current) + "?availableJobs=true" : "receipt-lookup?" + new URLSearchParams({ ...current, availableJobs: "true" });
       try {
         const next = await api<TaskReceipt>(path, { signal: controller.signal });
         if (controller.signal.aborted) return;
@@ -75,7 +75,7 @@ function ReceiptDetail({ target, select, review }: { target: ReceiptTarget; sele
     finally { recoveryRequest.current = undefined; if (!controller.signal.aborted) setRecovering(false); }
   }
   const retryable = receipt && ["unknown", "failed", "cancelled"].includes(receipt.state);
-  const canChoose = retryable && review && receipt.idempotencyKey === review.scope.idempotencyKey &&
+  const canChoose = retryable && !receipt.jobEvidenceIssues?.length && review && receipt.idempotencyKey === review.scope.idempotencyKey &&
     receipt.packageId === review.scope.packageId && receipt.capabilityId === review.scope.capabilityId && !receipt.retriedBy;
   if (auditOpen && receipt) return <ReceiptAudit id={receipt.id} back={() => setAuditOpen(false)} />;
   if (job && receipt) return <RemoteJob receiptId={receipt.id} monitor={job} back={() => setJob(undefined)} />;
@@ -105,6 +105,10 @@ function ReceiptDetail({ target, select, review }: { target: ReceiptTarget; sele
       {receipt.state === "unknown" && <p className="warning">请先到目标软件核对这次操作的结果，再决定是否重试。</p>}
       {canChoose && <button type="button" className="button compact" onClick={() => review.choose(receipt)}>用此回执准备重试</button>}
       {receipt.error && <p className="receipt-message">{receipt.error}</p>}
+      {!!receipt.jobEvidenceIssues?.length && <section className="form" aria-label="无法读取的任务记录">
+        <p className="error" role="alert">{receipt.jobEvidenceIssues.length} 条异步任务记录无法校验。</p>
+        {receipt.jobEvidenceIssues.map((issue, i) => <span key={i} className="muted break-text">{issue.kind === "handle" ? "任务编号记录 #" + issue.ordinal : "监视器 " + (issue.monitorId ?? "（ID 无法读取）")}</span>)}
+      </section>}
       <ReceiptJobs receipt={receipt} open={setJob} />
     </>}
   </div>;

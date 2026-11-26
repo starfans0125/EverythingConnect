@@ -27,9 +27,12 @@ const tag = (raw: string | null) => raw === null ? "oversized" : sha256Hex(raw);
 const compareOwners = (a: Owner, b: Owner) => jobTextOrder(b.createdAt, a.createdAt) || jobTextOrder(b.id, a.id);
 const safeReference = "CASE WHEN octet_length(j.reference)<=" + maxResultBytes + " THEN j.reference END";
 
+export function readRecordedHandle(raw: string | null): z.infer<typeof reference> | undefined {
+  try { if (raw !== null) return reference.parse(JSON.parse(raw)); } catch { /* The caller reports the affected record. */ }
+}
+
 function collect(owner: Owner, raw: string | null, order: bigint, local: boolean, q: Page): Entry | undefined {
-  let ref: z.infer<typeof reference> | undefined;
-  try { if (raw !== null) ref = reference.parse(JSON.parse(raw)); } catch { /* Expose a locator for the unreadable reference. */ }
+  const ref = readRecordedHandle(raw);
   if (!ref) return { owner, order, local, tag: tag(raw), bytes: 160 };
   if ((q.packageId && ref.packageId !== q.packageId) || (q.capabilityId && ref.capabilityId !== q.capabilityId) ||
       (q.handle !== undefined && String(ref.handle) !== q.handle)) return;

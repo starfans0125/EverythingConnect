@@ -247,8 +247,9 @@ export class DaemonClient {
       this.receiptStore.pageJobHandles(query, join(this.stateDir, "receipts.sqlite")), false);
   }
 
-  getReceipt(selector: string | ReceiptKey, signal?: AbortSignal): Promise<TaskReceipt | undefined> {
-    return this.lookupReceipt(selector, signal, 3000);
+  getReceipt(selector: string | ReceiptKey, options?: AbortSignal | { signal?: AbortSignal; availableJobs?: boolean }): Promise<TaskReceipt | undefined> {
+    if (!options || "aborted" in options) return this.lookupReceipt(selector, options, 3000);
+    return this.lookupReceipt(selector, options.signal, 3000, options.availableJobs);
   }
 
   recoverReceipt(id: string, signal?: AbortSignal): Promise<TaskReceipt> {
@@ -271,21 +272,23 @@ export class DaemonClient {
       observeRecordedJob(this.registry, this.dispatcher, this.receiptStore, body, { ...this.options.driverContext, signal: this.getSignal(signal) }), false);
   }
 
-  private async lookupReceipt(selector: string | ReceiptKey, signal: AbortSignal | undefined, busyTimeoutMs: number): Promise<TaskReceipt | undefined> {
+  private async lookupReceipt(selector: string | ReceiptKey, signal: AbortSignal | undefined, busyTimeoutMs: number, availableJobs = false): Promise<TaskReceipt | undefined> {
     const byKey = typeof selector !== "string" ? parseRequest(receiptKeySchema, selector) : undefined;
-    const path = typeof selector === "string" ? idPath("receipts", selector) : "/api/receipt-lookup?" + new URLSearchParams(byKey);
+    const params = new URLSearchParams(byKey);
+    if (availableJobs) params.set("availableJobs", "true");
+    const path = (typeof selector === "string" ? idPath("receipts", selector) : "/api/receipt-lookup") + (params.size ? "?" + params : "");
     try {
       return await this.apply<TaskReceipt | undefined>(path, { signal }, () =>
-        this.readLocalReceipts({ receiptId: typeof selector === "string" ? selector : undefined, byKey, limit: 1 }, busyTimeoutMs)[0], false);
+        this.readLocalReceipts({ receiptId: typeof selector === "string" ? selector : undefined, byKey, availableJobs, limit: 1 }, busyTimeoutMs)[0], false);
     } catch (error) {
       if (error instanceof DaemonRequestError && error.status === 404) return undefined;
       throw error;
     }
   }
 
-  waitForReceipt(selector: string | ReceiptKey, options: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<TaskReceipt> {
+  waitForReceipt(selector: string | ReceiptKey, options: { timeoutMs?: number; signal?: AbortSignal; availableJobs?: boolean } = {}): Promise<TaskReceipt> {
     return waitForTerminalReceipt(selector, options.timeoutMs ?? 30_000, this.getSignal(options.signal), async (target, signal) => {
-      try { return await this.lookupReceipt(target, signal, 0); }
+      try { return await this.lookupReceipt(target, signal, 0, options.availableJobs); }
       catch (error) {
         if (error instanceof DaemonStartingError || error instanceof DaemonUnavailableError || hasCode(error, "ECONNRESET", "EPIPE")) return undefined;
         throw error;

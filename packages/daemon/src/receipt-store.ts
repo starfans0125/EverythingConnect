@@ -12,10 +12,10 @@ import { acquireReceiptOwner, receiptOwnerObserver, RetiredReceiptOutcomes, type
 import { DaemonRequestError, TaskReceiptError } from "./request-error.js";
 import { ReceiptJobWatches, type ReceiptDataVersion } from "./receipt-job-watch.js";
 import { jobHistoryPage, parseJobHistory, type JobHistoryPage } from "./receipt-job-history.js";
-import { handleHistoryPage, parseHandleHistory, type JobHandlePage } from "./receipt-handle-history.js";
+import { handleHistoryPage, parseHandleHistory, readRecordedHandle, type JobHandlePage } from "./receipt-handle-history.js";
 import { handleHistoryIndexes, historyIndexSql, monitorHistoryIndexes, receiptOrderIndex } from "./job-history-indexes.js";
 import { maxResultBytes, prepareOutcome, type DispatchPhase, type PreparedOutcome, type ReceiptOutcome } from "./receipt-outcome.js";
-import { hasJobMonitors, insertMonitor, MissingJobMonitor, monitorSummaries, monitorSummary, nextObservation, prepareMonitor, readMonitorRow, selectMonitor,
+import { hasJobMonitors, insertMonitor, MissingJobMonitor, monitorSummaries, summarizeMonitorRows, nextObservation, prepareMonitor, readMonitorRow, selectMonitor,
   unpackMonitor, updateObservation, type BoundJobMonitor, type JobMonitorSummary, type MonitorRow, type SavedJobObservation } from "./receipt-job-monitors.js";
 export type { ReceiptOutcome } from "./receipt-outcome.js";
 
@@ -50,6 +50,7 @@ export interface TaskReceipt {
   cachedResult?: unknown;
   jobs?: DriverJobReference[];
   jobMonitors?: JobMonitorSummary[];
+  jobEvidenceIssues?: ({ kind: "monitor"; monitorId?: string } | { kind: "handle"; ordinal: number })[];
   errorKind?: string;
   error?: string;
   durationMs?: number;
@@ -235,13 +236,22 @@ function observeClaim(row: OwnedReceiptRow, path: string | undefined, includeRes
   try { return projectStopped(row, proofs, includeResult)!; } finally { proofs.close(); }
 }
 
-function receiptMetadata({ cachedResult: _, jobs: _jobs, jobMonitors: _monitors, ...metadata }: TaskReceipt): TaskReceipt {
+function receiptMetadata({ cachedResult: _, jobs: _jobs, jobMonitors: _monitors, jobEvidenceIssues: _issues, ...metadata }: TaskReceipt): TaskReceipt {
   return metadata;
 }
 
-function withJobDetails(db: DatabaseSync, receipt: TaskReceipt): TaskReceipt {
-  const rows = receiptStatement(db, "SELECT reference FROM receipt_jobs WHERE receipt_id = ? ORDER BY sequence").all(receipt.id);
-  if (rows.length) receipt.jobs = rows.map(row => JSON.parse(String(row.reference)) as DriverJobReference);
+function includeHandle(receipt: TaskReceipt, raw: string | null, ordinal: number, availableJobs: boolean): void {
+  const job = readRecordedHandle(raw);
+  if (job) (receipt.jobs ??= []).push(job);
+  else if (availableJobs) (receipt.jobEvidenceIssues ??= []).push({ kind: "handle", ordinal });
+  else throw new TaskReceiptError(503, "Cannot verify a recorded service handle for this receipt", receipt.id);
+}
+
+function withJobDetails(db: DatabaseSync, receipt: TaskReceipt, availableJobs = false): TaskReceipt {
+  const value = availableJobs ? "CASE WHEN octet_length(reference)<=" + maxResultBytes + " THEN reference END" : "reference";
+  const rows = receiptStatement(db, "SELECT " + value + " AS ref FROM receipt_jobs WHERE receipt_id = ? ORDER BY sequence").iterate(receipt.id);
+  let ordinal = 0;
+  for (const row of rows) includeHandle(receipt, row.ref as string | null, ++ordinal, availableJobs);
   return receipt;
 }
 
@@ -250,7 +260,7 @@ export function boundedReceiptLimit(limit: number): number {
 }
 
 export type ReceiptKey = Required<Pick<TaskReceipt, "packageId" | "capabilityId" | "idempotencyKey">>;
-export interface ReceiptHistoryQuery { receiptId?: string; byKey?: ReceiptKey; state?: TaskReceiptState; limit: number }
+export interface ReceiptHistoryQuery { receiptId?: string; byKey?: ReceiptKey; state?: TaskReceiptState; limit: number; availableJobs?: boolean }
 const keyMatch = "package_id = ? AND capability_id = ? AND idempotency_key = ?";
 const memoryKey = (packageId: string, capabilityId: string, key: string) => JSON.stringify([packageId, capabilityId, key]);
 const retryScope = (packageId: string, capabilityId: string, key: string) =>
@@ -373,9 +383,9 @@ function selectHistory(db: DatabaseSync, query: ReceiptHistoryQuery, projection:
     }
   } finally { proofs.close(); }
   if ((query.receiptId !== undefined || query.byKey) && receipts.length) {
-    if (!hasJobs || hasJobs()) withJobDetails(db, receipts[0]);
+    if (!hasJobs || hasJobs()) withJobDetails(db, receipts[0], query.availableJobs);
     readRetryNeighbors(db, receipts[0]);
-    const monitors = monitorSummaries(db, receipts[0]);
+    const monitors = monitorSummaries(db, receipts[0], query.availableJobs);
     if (monitors.length) receipts[0].jobMonitors = monitors;
   }
   return receipts;
@@ -1236,18 +1246,23 @@ export class ReceiptStore {
     }
   }
 
-  get(selector: string | ReceiptKey): TaskReceipt | undefined {
+  get(selector: string | ReceiptKey, availableJobs = false): TaskReceipt | undefined {
     if (this.db) {
       const query = typeof selector === "string" ? { receiptId: selector } : { byKey: selector };
       const db = this.db;
-      return readSnapshot(db, () => selectHistory(db, { ...query, limit: 1 }, receiptColumns + ", owner_pid, owner_id", this.filePath)[0]);
+      return readSnapshot(db, () => selectHistory(db, { ...query, availableJobs, limit: 1 }, receiptColumns + ", owner_pid, owner_id", this.filePath)[0]);
     }
     const mem = typeof selector === "string" ? this.memory.get(selector) : this.memoryByKey(selector);
     if (!mem) return;
     const retryOf = this.memoryParents.get(mem.id), retriedBy = this.memoryRetries.get(mem.id)?.receiptId;
-    const monitors = [...(this.memoryMonitors.get(mem.id)?.values() ?? [])].map(row => monitorSummary(unpackMonitor(mem, row)));
-    return { ...receiptMetadata(mem), ...(mem.jobs && { jobs: structuredClone(mem.jobs) }), ...(monitors.length && { jobMonitors: monitors }),
-      ...(retryOf && { retryOf }), ...(retriedBy && { retriedBy }) };
+    const receipt = { ...receiptMetadata(mem), ...(retryOf && { retryOf }), ...(retriedBy && { retriedBy }) };
+    for (const [i, job] of (mem.jobs ?? []).entries()) {
+      const raw = JSON.stringify(job);
+      includeHandle(receipt, availableJobs && Buffer.byteLength(raw) > maxResultBytes ? null : raw, i + 1, availableJobs);
+    }
+    const monitors = summarizeMonitorRows(receipt, this.memoryMonitors.get(mem.id)?.values() ?? [], availableJobs);
+    if (monitors.length) receipt.jobMonitors = monitors;
+    return receipt;
   }
 
   list(limit = 50, state?: TaskReceiptState): TaskReceipt[] {

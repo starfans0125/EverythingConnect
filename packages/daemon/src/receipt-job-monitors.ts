@@ -113,8 +113,20 @@ function rows(db: DatabaseSync, receiptId: string, includeResult: boolean, id?: 
   return loaded.all(...(id ? [receiptId, id] : [receiptId])) as unknown as MonitorRow[];
 }
 
-export function monitorSummaries(db: DatabaseSync, receipt: TaskReceipt): JobMonitorSummary[] {
-  return rows(db, receipt.id, false).map(row => monitorSummary(unpackMonitor(receipt, row)));
+export function summarizeMonitorRows(receipt: TaskReceipt, records: Iterable<MonitorRow>, availableJobs = false): JobMonitorSummary[] {
+  const summaries: JobMonitorSummary[] = [];
+  for (const row of records) {
+    try { summaries.push(monitorSummary(unpackMonitor(receipt, row))); }
+    catch (error) {
+      if (!availableJobs) throw error instanceof DaemonRequestError ? error : invalid(receipt.id);
+      (receipt.jobEvidenceIssues ??= []).push({ kind: "monitor", ...(hash.safeParse(row.id).success && { monitorId: row.id }) });
+    }
+  }
+  return summaries;
+}
+
+export function monitorSummaries(db: DatabaseSync, receipt: TaskReceipt, availableJobs = false): JobMonitorSummary[] {
+  return summarizeMonitorRows(receipt, rows(db, receipt.id, false), availableJobs);
 }
 
 export function selectMonitor(receiptId: string, ids: Iterable<string>, requested?: string): string {

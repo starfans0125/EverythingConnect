@@ -159,3 +159,30 @@ it("pages past an unreadable handle with a large SQLite sequence and refuses an 
     expect(db.prepare("SELECT count(*) AS n FROM receipt_jobs WHERE receipt_id=?").get(r.id)?.n).toBe(3);
   } finally { db.close(); }
 });
+
+it("reports damaged siblings separately in an explicitly partial receipt over local and HTTP reads", async ctx => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-job-history-partial-")), path = join(dir, "receipts.sqlite"), store = new ReceiptStore();
+  const client = new DaemonClient({ stateDir: dir }), daemon = new EverythingConnectDaemon({ stateDir: dir, port: 0 });
+  ctx.onTestFinished(async () => { await client.close(); await daemon.close(); store.close(); await rm(dir, { recursive: true, force: true }); });
+  store.open(path); const key = { packageId: "flow", capabilityId: "batch", idempotencyKey: "one" };
+  const r = store.create({ ...key, protocol: "cli" }); store.markDispatched(r.id);
+  const good = add(store, r, "good", 0), damaged = add(store, r, "other", 1);
+  store.recordJob(r.id, { packageId: "reports", capabilityId: "make", steps: ["good"], handle: 0 });
+  store.saveJobObservation(r.id, good, { state: "completed", observedAt: time, output: false }, true);
+  store.finish(r.id, { state: "unknown" }); store.close();
+  const db = new DatabaseSync(path);
+  try {
+    db.prepare("INSERT INTO receipt_jobs(receipt_id,reference) VALUES(?,?)").run(r.id, '{"unreadable":"private fixture"}');
+    db.prepare("UPDATE receipt_job_monitors SET observation='{}',seal='invalid' WHERE id=?").run(damaged);
+  } finally { db.close(); }
+  for (const online of [false, true]) {
+    if (online) await daemon.start();
+    await expect(client.getReceipt(r.id)).rejects.toMatchObject({ status: 503 });
+    const partial = await client.getReceipt(key, { availableJobs: true });
+    expect(partial).toMatchObject({ id: r.id, state: "unknown", jobs: [{ handle: 0 }], jobMonitors: [{ id: good, observation: { state: "completed" } }],
+      jobEvidenceIssues: [{ kind: "handle", ordinal: 2 }, { kind: "monitor", monitorId: damaged }] });
+    expect(JSON.stringify(partial)).not.toContain("private fixture");
+    await expect(client.observeJob({ receiptId: r.id, monitorId: damaged, recordedOnly: true })).rejects.toMatchObject({ status: 503 });
+    expect(await client.observeJob({ receiptId: r.id, monitorId: good, recordedOnly: true })).toMatchObject({ state: "completed", output: false });
+  }
+});
