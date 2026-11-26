@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
-import { abortKind, deadline, DriverSessionManager, type DriverErrorKind, type DriverExecutionContext, type DriverExecutionResult, type DriverJobReference, type DriverOutcome } from "./core.js";
+import { abortKind, deadline, DriverSessionManager, interruptWith, type DriverErrorKind, type DriverExecutionContext, type DriverExecutionResult, type DriverJobReference, type DriverOutcome } from "./core.js";
 import { ExecDriver, OsAutomationDriver, ScriptHookDriver, L4HookDriver, L4PluginRegistry } from "./local.js";
 import { CdpDriver, HttpWsDriver } from "./network.js";
 import { AcpClientDriver, McpClientDriver } from "./protocol-clients.js";
@@ -48,38 +48,38 @@ function applyResponseProjection(outcome: DriverOutcome, cap: Capability): Drive
 
 class PackageConcurrencyLimiter {
   private readonly active = new Map<string, number>();
-  private readonly queues = new Map<string, Array<{ wake: () => void; cancel: (reason: unknown) => void }>>();
+  private readonly queues = new Map<string, Set<() => void>>();
 
-  constructor(private readonly maxPerPackage = 16) {
+  constructor(private readonly maxPerPackage = 16, private readonly maxQueued = 256) {
     if (!Number.isSafeInteger(maxPerPackage) || maxPerPackage < 1) throw new RangeError("maxConcurrentPerPackage must be a positive integer");
+    if (!Number.isSafeInteger(maxQueued) || maxQueued < 0) throw new RangeError("maxQueuedPerPackage must be a nonnegative integer");
   }
 
-  async run<T>(packageId: string, signal: AbortSignal | undefined, task: () => Promise<T>): Promise<T> {
+  load(): DriverLoad {
+    let active = 0, queued = 0;
+    for (const value of this.active.values()) active += value;
+    for (const queue of this.queues.values()) queued += queue.size;
+    return { active, queued, maxConcurrentPerPackage: this.maxPerPackage, maxQueuedPerPackage: this.maxQueued };
+  }
+
+  async run(packageId: string, signal: AbortSignal | undefined, task: () => Promise<DriverOutcome>): Promise<DriverOutcome> {
     signal?.throwIfAborted();
     const current = this.active.get(packageId) ?? 0;
     if (current >= this.maxPerPackage) {
+      const queue = this.queues.get(packageId) ?? new Set<() => void>();
+      if (queue.size >= this.maxQueued) return { ok: false, output: null, errorKind: "queue_full", error: "Driver queue is full for package " + packageId };
       await new Promise<void>((resolveWait, rejectWait) => {
-        const waiter = {
-          wake: () => {
-            signal?.removeEventListener("abort", onAbort);
-            resolveWait();
-          },
-          cancel: (reason: unknown) => {
-            rejectWait(reason);
-          },
+        const wake = () => {
+          signal?.removeEventListener("abort", onAbort);
+          resolveWait();
         };
         const onAbort = () => {
-          const q = this.queues.get(packageId);
-          if (q) {
-            const idx = q.indexOf(waiter);
-            if (idx >= 0) q.splice(idx, 1);
-            if (!q.length) this.queues.delete(packageId);
-          }
-          waiter.cancel(signal!.reason);
+          queue.delete(wake);
+          if (!queue.size) this.queues.delete(packageId);
+          rejectWait(signal?.reason);
         };
-        const q = this.queues.get(packageId) ?? [];
-        q.push(waiter);
-        this.queues.set(packageId, q);
+        queue.add(wake);
+        this.queues.set(packageId, queue);
         if (signal) {
           if (signal.aborted) onAbort();
           else signal.addEventListener("abort", onAbort, { once: true });
@@ -94,10 +94,11 @@ class PackageConcurrencyLimiter {
       return await task();
     } finally {
       const q = this.queues.get(packageId);
-      const next = q?.shift();
-      if (q && !q.length) this.queues.delete(packageId);
-      if (next) {
-        next.wake();
+      const next = q?.values().next().value;
+      if (q && next) {
+        q.delete(next);
+        if (!q.size) this.queues.delete(packageId);
+        next();
       } else {
         const rem = (this.active.get(packageId) ?? 1) - 1;
         if (rem <= 0) this.active.delete(packageId);
@@ -156,7 +157,15 @@ function inferStepDependencies(
 
 export interface DriverDispatcherOptions {
   maxConcurrentPerPackage?: number;
+  maxQueuedPerPackage?: number;
   maxResultCacheEntries?: number;
+}
+
+export interface DriverLoad {
+  active: number;
+  queued: number;
+  maxConcurrentPerPackage: number;
+  maxQueuedPerPackage: number;
 }
 
 export class DriverDispatcher {
@@ -178,10 +187,14 @@ export class DriverDispatcher {
   private cacheGeneration = 0;
   private readonly cachePoolIds = new WeakMap<DriverSessionManager, string>();
   private readonly maxCacheEntries: number;
+  private readonly stop = new AbortController();
+  private executing = 0;
+  private onIdle?: () => void;
+  private closing?: Promise<void>;
 
   constructor(readonly plugins = new L4PluginRegistry(), options: DriverDispatcherOptions = {}) {
     this.hook = new L4HookDriver(plugins);
-    this.bulkhead = new PackageConcurrencyLimiter(options.maxConcurrentPerPackage ?? 16);
+    this.bulkhead = new PackageConcurrencyLimiter(options.maxConcurrentPerPackage, options.maxQueuedPerPackage);
     this.maxCacheEntries = options.maxResultCacheEntries ?? 256;
     if (!Number.isSafeInteger(this.maxCacheEntries) || this.maxCacheEntries < 0) {
       throw new RangeError("maxResultCacheEntries must be a nonnegative integer");
@@ -193,19 +206,27 @@ export class DriverDispatcher {
     this.cacheGeneration++;
   }
 
-  async close(): Promise<void> {
+  getLoad(): DriverLoad { return this.bulkhead.load(); }
+
+  close(): Promise<void> {
+    if (this.closing) return this.closing;
+    const idle = this.executing ? new Promise<void>(resolve => { this.onIdle = resolve; }) : Promise.resolve();
+    this.closing = Promise.all([idle, Promise.resolve().then(() => this.sessionPool.close())]).then(() => undefined);
+    this.stop.abort(new Error("Driver dispatcher is closed"));
     this.clearResultCache();
-    await this.sessionPool.close();
+    return this.closing;
   }
 
   async executeCapability(pkg: ConnectPackage, capabilityId: string, args: unknown = {},
     ctx: DriverExecutionContext = {}): Promise<DriverExecutionResult> {
     const start = performance.now();
+    if (this.stop.signal.aborted) return { ok: false, output: null, errorKind: "cancelled", error: "Driver dispatcher is closed", durationMs: 0 };
+    this.executing++;
     try {
       let cap = pkg.capabilities.find(c => c.id === capabilityId);
       if (!cap) throw new Error("Unknown capability: " + capabilityId);
       let jobs: DriverJobReference[] | undefined;
-      const context = { ...ctx, signal: deadline(ctx), sessionPool: ctx.dryRun ? undefined : ctx.sessionPool,
+      const context = { ...ctx, signal: interruptWith(deadline(ctx), this.stop.signal), sessionPool: ctx.dryRun ? undefined : ctx.sessionPool,
         onJobAccepted: (job: DriverJobReference) => { (jobs ??= []).push(job); ctx.onJobAccepted?.(job); },
       };
       if (cap.binding.type === "pipeline") {
@@ -220,7 +241,7 @@ export class DriverDispatcher {
     } catch (error) {
       return { ok: false, output: null, errorKind: "driver_error", error: errorMessage(error), durationMs: performance.now() - start,
         dryRun: ctx.dryRun || undefined, evidenceUsed: undefined };
-    }
+    } finally { if (--this.executing === 0) this.onIdle?.(); }
   }
 
   private resultCacheKey(pkg: ConnectPackage, cap: Capability, input: Inputs, context: DriverExecutionContext): string {
@@ -288,6 +309,8 @@ export class DriverDispatcher {
       }
 
       const runLeaf = async (): Promise<DriverOutcome> => {
+        context.signal?.throwIfAborted();
+        context.beforeDriverStart?.({ packageId: pkg.id, capabilityId: cap.id, safetyLevel: cap.safetyLevel });
         switch (binding.type) {
           case "exec": return this.exec.execute(binding, input, context, cap.inputSchema);
           case "http": return this.net.execute(binding, input, context, cap.inputSchema,
@@ -474,7 +497,7 @@ export class DriverDispatcher {
 
     for (const wave of this.buildExecutionWaves(pkg, binding, context)) {
       const stop = wave.length > 1 ? new AbortController() : undefined;
-      const waveContext = stop ? { ...context, signal: context.signal ? AbortSignal.any([context.signal, stop.signal]) : stop.signal } : context;
+      const waveContext = stop ? { ...context, signal: context.signal ? interruptWith(context.signal, stop.signal) : stop.signal } : context;
       let failedStep: string | undefined;
       const run = async (step: Binding<"pipeline">["steps"][number]) => {
         const result = await this.executeSingleStep(pkg, step, input, steps, waveContext, inherited, marker, previewFor, [...jobSteps, step.id]);

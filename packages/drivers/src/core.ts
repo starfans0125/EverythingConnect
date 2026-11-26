@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { errorMessage, type ConnectPackage, type Evidence } from "@everything-connect/ir";
+import { errorMessage, type ConnectPackage, type Evidence, type SafetyLevel } from "@everything-connect/ir";
 
 export interface DriverJobReference {
   packageId: string;
@@ -19,6 +19,8 @@ export interface DriverExecutionContext {
   resolvePackage?: (packageId: string) => ConnectPackage | undefined;
   bypassCache?: boolean;
   onJobAccepted?: (job: DriverJobReference) => void;
+  /** Synchronous final check after queue admission and before entering a leaf driver. */
+  beforeDriverStart?: (entry: { packageId: string; capabilityId: string; safetyLevel: SafetyLevel }) => void;
 }
 
 export type DriverErrorKind =
@@ -29,6 +31,7 @@ export type DriverErrorKind =
   | "spawn_error"
   | "exit_nonzero"
   | "output_limit"
+  | "queue_full"
   | "malformed_output"
   | "http_error"
   | "job_failed"
@@ -69,6 +72,13 @@ export function deadline(ctx: DriverExecutionContext, fallback = DEFAULT_TIMEOUT
 
 export const abortKind = (signal: AbortSignal): "timeout" | "cancelled" =>
   signal.reason?.name === "TimeoutError" ? "timeout" : "cancelled";
+
+export function interruptWith(signal: AbortSignal, stop: AbortSignal): AbortSignal {
+  const combined = AbortSignal.any([signal, stop]);
+  const expires = deadlines.get(signal);
+  if (expires !== undefined) deadlines.set(combined, expires);
+  return combined;
+}
 
 export function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   return new Promise<T>((resolve, reject) => {

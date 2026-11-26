@@ -30,6 +30,13 @@ To edit a package concurrently, read `GET /api/packages/:id` and retain its
 in the query string of the subsequent `PUT`. A stale edit returns HTTP 412.
 The library equivalent is `client.updatePackage(id, draft, { expectedRevision: packageRevision(original) })`.
 
+Each package can run 16 leaf drivers and queue 256 more by default. Set
+`--max-concurrent-per-package` and `--max-queued-per-package` on the daemon
+or Studio launcher to tune these limits. `GET /api/health` reports current
+counts in `driverLoad`. A full queue returns `queue_full` before dispatch.
+Queue time counts toward the invocation timeout. Waiting calls keep an
+`accepted` receipt and check the current capability definition at admission.
+
 Destructive calls default to `prompt`. A connected caller waits for a decision,
 cancellation, or timeout. Studio can read the queue at `GET /api/audit` and
 resolve a call at `POST /api/approvals/:id`. Trusted CLI calls can use `--yes`

@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { WebSocket, WebSocketServer } from "ws";
 import { z } from "zod";
 import { synthesizeCapabilityInput } from "@everything-connect/deconstructor";
-import { DriverDispatcher, type DriverExecutionContext } from "@everything-connect/drivers";
+import { DriverDispatcher, type DriverDispatcherOptions, type DriverExecutionContext, type DriverLoad } from "@everything-connect/drivers";
 import { errorMessage } from "@everything-connect/ir";
 import {
   exportOpenApiSpec, exportSkillMarkdown, exportToolsManualMarkdown,
@@ -40,6 +40,7 @@ export interface DaemonOptions extends StateOptions, SafetyGuardOptions {
   studioDistDir?: string;
   cliLaunch?: ClientConfigOptions["cliLaunch"];
   driverContext?: Pick<DriverExecutionContext, "axProbeBinaryPath" | "visionOcrBinaryPath" | "cwd" | "timeoutMs">;
+  driverLimits?: Pick<DriverDispatcherOptions, "maxConcurrentPerPackage" | "maxQueuedPerPackage">;
 }
 export interface DaemonHealth {
   ok: true;
@@ -48,6 +49,7 @@ export interface DaemonHealth {
   packageCount: number;
   quarantinedCount: number;
   activeApprovals: number;
+  driverLoad?: DriverLoad;
   mcpEndpoint?: string;
   openapiEndpoint?: string;
 }
@@ -105,7 +107,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
   readonly registry: PackageRegistry;
   readonly safetyGuard: SafetyGuard;
   readonly receiptStore = new ReceiptStore();
-  readonly dispatcher = new DriverDispatcher();
+  readonly dispatcher: DriverDispatcher;
   private readonly stop = new AbortController();
   private readonly sockets = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024, perMessageDeflate: false });
   private readonly jobs = new Set<Promise<void>>();
@@ -139,6 +141,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
 
   constructor(private readonly options: DaemonOptions = {}) {
     super();
+    this.dispatcher = new DriverDispatcher(undefined, options.driverLimits);
     this.registry = new PackageRegistry({ ...options, validateSnapshot: validateExposures });
     this.safetyGuard = new SafetyGuard({ ...options, auditDbPath: undefined });
     this.registry.on("catalogChanged", this.onCatalogChanged);
@@ -172,7 +175,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
     return {
       ok: true, pid: process.pid, uptimeMs: Math.floor(performance.now() - this.startedAt),
       packageCount: this.registry.size, quarantinedCount: this.registry.quarantinedCount,
-      activeApprovals: this.safetyGuard.activeApprovals,
+      activeApprovals: this.safetyGuard.activeApprovals, driverLoad: this.dispatcher.getLoad(),
       ...(this.endpoint ? { mcpEndpoint: this.endpoint } : {}),
       ...(this.openapiEndpoint ? { openapiEndpoint: this.openapiEndpoint } : {}),
     };

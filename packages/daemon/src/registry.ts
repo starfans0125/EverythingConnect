@@ -114,7 +114,10 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
   private quarantined = new Map<string, QuarantinedPackage>();
   private queue = Promise.resolve();
   private loaded = false;
+  private version = 0;
   private lastStamp?: string;
+
+  get catalogVersion(): number { return this.version; }
 
   constructor(private readonly options: RegistryOptions = {}) {
     super();
@@ -166,6 +169,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
 
   private publishChanges(changes: RegistryChange[], invalidateApprovals?: boolean): void {
     if (!changes.length) return;
+    this.version++;
     this.emit("catalogChanged");
     for (const change of changes) {
       const event = change.package ? { ...change, package: structuredClone(change.package) } : change;

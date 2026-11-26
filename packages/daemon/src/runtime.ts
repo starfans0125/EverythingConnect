@@ -272,6 +272,7 @@ export function findCapabilityOrThrow(pkg: ConnectPackage, capabilityId: string)
 export async function callCapability(registry: PackageRegistry, dispatcher: DriverDispatcher, guard: SafetyGuard,
   request: CallRequest, context: DriverExecutionContext = {}, receiptStore?: ReceiptStore): Promise<CallResult> {
   request = parseRequest(callSchema, request);
+  if (request.forceRetryUnknown && !request.idempotencyKey) throw new DaemonRequestError(400, "forceRetryUnknown requires an idempotency key");
   const protocol = request.protocol ?? "http";
   const pkg = requirePackage(registry, request.packageId);
   const capability = findCapabilityOrThrow(pkg, request.capabilityId);
@@ -310,13 +311,19 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
     throw new DaemonRequestError(409, "A call with idempotencyKey '" + request.idempotencyKey + "' is already in flight (receipt " + prior.id + ")");
   }
 
+  let checkedVersion = registry.catalogVersion;
+  let checkedPackage: ConnectPackage | undefined = pkg;
   const currentPackage = () => {
+    if (checkedVersion === registry.catalogVersion) return checkedPackage;
     const current = registry.get(pkg.id);
     const target = current?.capabilities.find(cap => cap.id === capability.id);
-    return current && target && exposed(current) &&
+    checkedPackage = current && target && exposed(current) &&
       fingerprintCapability(target, current, resolvePackage) === fingerprint ? current : undefined;
+    checkedVersion = registry.catalogVersion;
+    return checkedPackage;
   };
   const receipt = claim?.receipt;
+  let dispatched = false;
   let dispatchedKeyedWrite = false;
   try {
     const result = await guard.execute({
@@ -325,9 +332,14 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
     }, async args => {
       const current = currentPackage();
       if (!current) throw new Error("Capability changed while the call was pending; retry against the current package");
-      if (receipt) receiptStore?.markDispatched(receipt.id);
-      dispatchedKeyedWrite = !!request.idempotencyKey && !request.dryRun && capability.safetyLevel !== "read-only";
       return dispatcher.executeCapability(current, capability.id, args, { ...context, resolvePackage, dryRun: request.dryRun,
+        beforeDriverStart(entry) {
+          if (!currentPackage()) throw new Error("Capability changed while the call was pending; refresh its definition");
+          context.beforeDriverStart?.(entry);
+          if (!dispatched && receipt) receiptStore?.markDispatched(receipt.id);
+          dispatched = true;
+          if (request.idempotencyKey && !request.dryRun && entry.safetyLevel !== "read-only") dispatchedKeyedWrite = true;
+        },
         onJobAccepted(job) {
           if (receipt) receiptStore?.recordJob(receipt.id, job);
           context.onJobAccepted?.(job);

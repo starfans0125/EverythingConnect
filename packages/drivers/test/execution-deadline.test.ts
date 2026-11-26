@@ -69,3 +69,33 @@ it("preserves step diagnostics and refuses a fallback after the whole pipeline e
     });
   } finally { await driver.close(); }
 });
+
+it("drains active and queued drivers on close and never admits a late write", async () => {
+  let started!: () => void;
+  const active = new Promise<void>(resolve => { started = resolve; });
+  let writes = 0;
+  const server = createServer((req, res) => { if (req.url === "/hold") started(); else { writes++; res.end("saved"); } });
+  const driver = new DriverDispatcher(undefined, { maxConcurrentPerPackage: 1, maxQueuedPerPackage: 2 });
+  try {
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing fixture address");
+    const pkg = reader("http://127.0.0.1:" + address.port);
+    const running = driver.executeCapability(pkg, "hold");
+    await active;
+    const stop = new AbortController();
+    const cancelled = driver.executeCapability(pkg, "write", {}, { signal: stop.signal });
+    const waiting = driver.executeCapability(pkg, "write");
+    expect(driver.getLoad()).toMatchObject({ active: 1, queued: 2 });
+    stop.abort();
+    expect((await cancelled).errorKind).toBe("cancelled");
+    expect(driver.getLoad().queued).toBe(1);
+    const replacement = driver.executeCapability(pkg, "write");
+    await driver.close();
+    for (const outcome of await Promise.all([running, waiting, replacement, driver.executeCapability(pkg, "write")])) {
+      expect(outcome).toMatchObject({ ok: false, errorKind: "cancelled" });
+    }
+    expect(driver.getLoad()).toMatchObject({ active: 0, queued: 0 });
+    expect(writes).toBe(0);
+  } finally { await driver.close(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
+});
