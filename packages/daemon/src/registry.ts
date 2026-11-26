@@ -64,6 +64,30 @@ async function checkStateDirectory(dir: string, optional = false) {
 
 const fileStamp = (info: BigIntStats) => `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
 
+interface CatalogFile { name: string; info: BigIntStats; stamp: string }
+interface CatalogInventory { stamp: string; files: CatalogFile[] }
+class CatalogChangedDuringRead extends Error {}
+
+async function readPackageText(path: string, entry: CatalogFile): Promise<string> {
+  try {
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      if (fileStamp(await file.stat({ bigint: true })) !== entry.stamp) throw new CatalogChangedDuringRead();
+      const bytes = Buffer.allocUnsafe(Number(entry.info.size));
+      for (let offset = 0; offset < bytes.length;) {
+        const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
+        if (!bytesRead) throw new CatalogChangedDuringRead();
+        offset += bytesRead;
+      }
+      if (fileStamp(await file.stat({ bigint: true })) !== entry.stamp) throw new CatalogChangedDuringRead();
+      return bytes.toString("utf8");
+    } finally { await file.close(); }
+  } catch (error) {
+    if (error instanceof CatalogChangedDuringRead || hasCode(error, "ENOENT", "ENOTDIR", "ELOOP", "ESTALE")) throw new CatalogChangedDuringRead();
+    throw new DaemonRequestError(503, "Cannot read registered file " + entry.name + ": " + errorMessage(error));
+  }
+}
+
 const packageIdPattern = /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$/;
 
 export const isPackageId = (id: string): boolean => packageIdPattern.test(id) && !id.endsWith(".");
@@ -228,47 +252,35 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     return accepted;
   }
 
-  private async read(): Promise<boolean> {
-    this.lastStamp = undefined;
-    let reusable = true;
-    await checkStateDirectory(this.stateDir, true);
-    await checkStateDirectory(this.packagesDir, true);
+  private async readCandidate(inventory: CatalogInventory) {
     const files = new Map<string, ConnectPackage>();
     const nextQuarantined = new Map<string, QuarantinedPackage>();
     const quarantine = (filename: string, error: unknown) => {
       nextQuarantined.set(filename, { filename, reason: errorMessage(error),
         quarantinedAt: this.quarantined.get(filename)?.quarantinedAt ?? new Date().toISOString() });
     };
-    const entries = (await readdir(this.packagesDir, { withFileTypes: true }).catch(error => {
-      if (hasCode(error, "ENOENT")) return [];
-      throw error;
-    })).slice().sort((a, b) => a.name.localeCompare(b.name));
-
-    for (const entry of entries) {
-      if (!entry.name.endsWith(".json") || entry.name.startsWith(".")) continue;
+    for (const entry of inventory.files) {
+      if (!entry.info.isFile() || entry.info.size > 8n * 1024n * 1024n) {
+        quarantine(entry.name, new Error("Expected a regular package file of at most 8 MiB"));
+        continue;
+      }
+      const data = await readPackageText(join(this.packagesDir, entry.name), entry);
       try {
-        if (!entry.isFile()) throw new Error("Expected a regular file");
-        const file = await open(join(this.packagesDir, entry.name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-        let data: string;
-        try {
-          const info = await file.stat();
-          if (!info.isFile() || info.size > 8 * 1024 * 1024) throw new Error("Expected a package file of at most 8 MiB");
-          data = await file.readFile("utf8");
-        } finally { await file.close(); }
         const pkg = checkPackage(JSON.parse(data));
         if (entry.name !== pkg.id + ".json") throw new Error("Filename does not match the package ID");
         files.set(pkg.id, pkg);
-      } catch (error) {
-        if (error instanceof Error && "code" in error) reusable = false;
-        quarantine(entry.name, error);
-      }
+      } catch (error) { quarantine(entry.name, error); }
     }
-
     const next = this.restoreCatalog(files, quarantine);
     for (const id of next.keys()) nextQuarantined.delete(id + ".json");
+    return { packages: next, quarantined: nextQuarantined };
+  }
+
+  private installSnapshot(next: Map<string, ConnectPackage>, quarantined: Map<string, QuarantinedPackage>, stamp: string): void {
     const previous = this.loaded ? this.packages : undefined;
     this.packages = next;
-    this.quarantined = nextQuarantined;
+    this.quarantined = quarantined;
+    this.lastStamp = stamp;
     this.loaded = true;
     if (previous) {
       const changes: RegistryChange[] = [];
@@ -280,40 +292,47 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
       for (const id of previous.keys()) if (!next.has(id)) changes.push({ action: "removed", packageId: id });
       this.publishChanges(changes);
     }
-    return reusable;
   }
 
-  private async directoryStamp(): Promise<string | undefined> {
+  private async inventory(): Promise<CatalogInventory> {
     await checkStateDirectory(this.stateDir, true);
     const dir = await checkStateDirectory(this.packagesDir, true);
-    if (!dir) return "missing";
-    const names = (await readdir(this.packagesDir).catch(error => {
-      if (hasCode(error, "ENOENT")) return [];
-      throw error;
-    })).filter(name => name.endsWith(".json") && !name.startsWith(".")).sort();
-    const parts = [fileStamp(dir)];
+    if (!dir) return { stamp: "missing", files: [] };
+    const names = (await readdir(this.packagesDir)).filter(name => name.endsWith(".json") && !name.startsWith("."))
+      .sort((a, b) => a.localeCompare(b));
+    const files: CatalogFile[] = [];
+    const parts = [`${dir.dev}:${dir.ino}:${dir.birthtimeNs}`];
     for (let i = 0; i < names.length; i += 32) {
-      const batch = names.slice(i, i + 32);
-      const stamps = await Promise.all(batch.map(name => lstat(join(this.packagesDir, name), { bigint: true })
-        .then(fileStamp, () => undefined)));
-      for (let j = 0; j < batch.length; j++) {
-        const stamp = stamps[j];
-        if (stamp === undefined) return undefined;
-        parts.push(batch[j], stamp);
-      }
+      const batch = await Promise.all(names.slice(i, i + 32).map(async name => {
+        const info = await lstat(join(this.packagesDir, name), { bigint: true });
+        return { name, info, stamp: fileStamp(info) };
+      }));
+      for (const entry of batch) { files.push(entry); parts.push(entry.name, entry.stamp); }
     }
-    return parts.join("\0");
+    return { stamp: parts.join("\0"), files };
   }
 
-  /** Refresh the in-memory catalog before a read. Explicit loadAll always revalidates the files. */
-  refresh(force = false): Promise<void> {
-    return this.serialize(async () => {
-      const before = await this.directoryStamp();
-      if (!force && this.loaded && before !== undefined && before === this.lastStamp) return;
-      // A change during the read belongs to a later snapshot and must be checked again.
-      if (await this.read()) this.lastStamp = before;
-    });
+  private async read(force = true): Promise<void> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const before = await this.inventory();
+        if (!force && this.loaded && before.stamp === this.lastStamp) return;
+        const next = await this.readCandidate(before);
+        if ((await this.inventory()).stamp !== before.stamp) throw new CatalogChangedDuringRead();
+        this.installSnapshot(next.packages, next.quarantined, before.stamp);
+        return;
+      } catch (error) {
+        this.lastStamp = undefined;
+        if (error instanceof CatalogChangedDuringRead || hasCode(error, "ENOENT", "ENOTDIR", "ESTALE")) continue;
+        if (error instanceof Error && "code" in error) throw new DaemonRequestError(503, "Cannot inspect package registry: " + errorMessage(error));
+        throw error;
+      }
+    }
+    throw new DaemonRequestError(503, "Package registry changed during refresh; retry the operation");
   }
+
+  /** Explicit loadAll revalidates every file. Only stable snapshots are made visible to subscribers. */
+  refresh(force = false): Promise<void> { return this.serialize(() => this.read(force)); }
 
   loadAll(): Promise<ConnectPackage[]> {
     return this.serialize(async () => {
