@@ -1,5 +1,6 @@
-import { randomUUID } from "node:crypto";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { randomBytes, randomUUID } from "node:crypto";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -185,4 +186,28 @@ it("reports damaged siblings separately in an explicitly partial receipt over lo
     await expect(client.observeJob({ receiptId: r.id, monitorId: damaged, recordedOnly: true })).rejects.toMatchObject({ status: 503 });
     expect(await client.observeJob({ receiptId: r.id, monitorId: good, recordedOnly: true })).toMatchObject({ state: "completed", output: false });
   }
+});
+
+it("matches an authenticated legacy receipt before falling back and propagates denied or mismatched reads", async ctx => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-old-live-history-")), path = join(dir, "receipts.sqlite"), store = new ReceiptStore();
+  const client = new DaemonClient({ stateDir: dir }), onlyRemote = new DaemonClient({ stateDir: dir, fallback: false });
+  store.open(path); const owner = receipt(store, "original"), id = add(store, owner, "one", "T1"); store.finish(owner.id, { state: "unknown" }); store.close();
+  let route = 404, authorize = true, sample: unknown = [owner], checks = 0;
+  const token = randomBytes(32).toString("hex");
+  const server = createServer((req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    if (req.headers.authorization !== "Bearer " + token) { res.writeHead(401).end('{"error":"denied"}'); return; }
+    if (req.url === "/api/receipts?limit=1") { checks++; res.writeHead(authorize ? 200 : 403).end(JSON.stringify(authorize ? sample : { error: "denied" })); }
+    else { req.resume(); res.writeHead(route).end(JSON.stringify({ error: route === 404 ? "Unknown API route or method" : "denied" })); }
+  });
+  ctx.onTestFinished(async () => { await client.close(); await onlyRemote.close(); store.close(); server.closeAllConnections();
+    await new Promise<void>(r => server.close(() => r())); await rm(dir, { recursive: true, force: true }); });
+  await new Promise<void>(r => server.listen(0, "127.0.0.1", r)); const addr = server.address(); if (!addr || typeof addr === "string") throw new Error("Missing daemon fixture");
+  await writeFile(join(dir, "daemon.json"), JSON.stringify({ pid: process.pid, token, port: addr.port }), { mode: 0o600 });
+  expect(await client.listJobs()).toMatchObject({ source: "local-receipts", items: [{ receiptId: owner.id, monitorId: id }] });
+  await expect(onlyRemote.listJobs()).rejects.toMatchObject({ status: 404 }); expect(checks).toBe(1);
+  route = 403; await expect(client.listJobs()).rejects.toMatchObject({ status: 403 }); expect(checks).toBe(1);
+  route = 404; authorize = false; await expect(client.listJobs()).rejects.toMatchObject({ status: 403 });
+  authorize = true; sample = [{ ...owner, packageId: "different" }]; await expect(client.listJobs()).rejects.toMatchObject({ status: 503 });
+  sample = []; await expect(client.listJobs()).rejects.toMatchObject({ status: 503 });
 });

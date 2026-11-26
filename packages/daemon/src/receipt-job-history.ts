@@ -17,6 +17,7 @@ export interface JobHistoryItem {
 }
 export interface JobHistoryPage {
   items: JobHistoryItem[]; unreadable?: { receiptId: string; monitorId: string }[]; nextCursor?: string;
+  source?: "local-receipts";
 }
 const position = z.tuple([z.iso.datetime(), z.string().min(1).max(128), z.string().regex(/^[a-f0-9]{64}$/)]);
 type Position = z.infer<typeof position>;

@@ -129,6 +129,8 @@ Studio 的「任务回执」会标出来自原执行进程的结果，并刷新�
 
 新建回执库会为这些查询建立索引。守护进程启动时发现已有任务历史缺少索引，会在独立线程中逐个补齐。旧格式、索引准备中以及服务离线时仍可查询原回执库。
 
+新版 CLI 遇到仍在运行的旧版守护进程时，会先通过旧回执接口核对访问权限，并在同一次本地读取中匹配回执来源，再从磁盘返回目录页。此时 `source` 为 `local-receipts`。SDK 的 `fallback: false` 保留仅远程查询行为。
+
 早期回执可能只留有服务返回的编号。用 `ec jobs --recorded-handles --handle T-17 --json`，或在 Studio 的「查找范围」选择「服务编号记录（含旧版）」，可找到编号、所属步骤和原回执。HTTP 提供 `POST /api/jobs/handles`，SDK 提供 `listJobHandles`，Control MCP 的 `ec_list_jobs` 接受 `recordedHandles: true`。编号视图包含各版本实际保存的编号，远端结果可凭原回执进一步核对。
 
 回执里有损坏的任务记录时，Studio 详情会标明受影响的监视器或编号位置，同时展示可单独核实的部分。`ec receipt <回执ID> --available-jobs --json` 和 `ec_get_receipt` 的 `availableJobs` 选项提供相同视图。CLI 在 `jobEvidenceIssues` 非空时返回退出码 1。普通回执详情继续严格检查任务记录。

@@ -14,6 +14,7 @@ import { ReceiptJobWatches, type ReceiptDataVersion } from "./receipt-job-watch.
 import { jobHistoryPage, parseJobHistory, type JobHistoryPage } from "./receipt-job-history.js";
 import { handleHistoryPage, parseHandleHistory, readRecordedHandle, type JobHandlePage } from "./receipt-handle-history.js";
 import { handleHistoryIndexes, historyIndexSql, monitorHistoryIndexes, receiptOrderIndex } from "./job-history-indexes.js";
+import type { JobHistoryWitness } from "./job-history-page.js";
 import { maxResultBytes, prepareOutcome, type DispatchPhase, type PreparedOutcome, type ReceiptOutcome } from "./receipt-outcome.js";
 import { hasJobMonitors, insertMonitor, MissingJobMonitor, monitorSummaries, summarizeMonitorRows, nextObservation, prepareMonitor, readMonitorRow, selectMonitor,
   unpackMonitor, updateObservation, type BoundJobMonitor, type JobMonitorSummary, type MonitorRow, type SavedJobObservation } from "./receipt-job-monitors.js";
@@ -980,25 +981,35 @@ export class ReceiptStore {
     } catch (error) { return Promise.reject(error); }
   }
 
-  pageJobs(query: unknown = {}, pathIfClosed?: string): JobHistoryPage {
+  pageJobs(query: unknown = {}, pathIfClosed?: string, witness?: JobHistoryWitness): JobHistoryPage {
     const page = parseJobHistory(query), local = { receipts: this.memory, monitors: this.memoryMonitors };
-    return this.readJobPage(pathIfClosed, db => jobHistoryPage(db, local, page));
+    return this.readJobPage(pathIfClosed, db => jobHistoryPage(db, local, page), witness);
   }
 
-  pageJobHandles(query: unknown = {}, pathIfClosed?: string): JobHandlePage {
+  pageJobHandles(query: unknown = {}, pathIfClosed?: string, witness?: JobHistoryWitness): JobHandlePage {
     const page = parseHandleHistory(query);
-    return this.readJobPage(pathIfClosed, db => handleHistoryPage(db, this.memory, page));
+    return this.readJobPage(pathIfClosed, db => handleHistoryPage(db, this.memory, page), witness);
   }
 
-  private readJobPage<T>(pathIfClosed: string | undefined, select: (db?: DatabaseSync) => T): T {
+  private readJobPage<T>(pathIfClosed: string | undefined, select: (db?: DatabaseSync) => T, witness?: JobHistoryWitness): T {
+    const mismatch = () => new DaemonRequestError(503, "The local receipt history could not be matched to the running daemon");
     const snapshot = (db: DatabaseSync) => readSnapshot(db, () => {
       if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_receipts'").get()) throw new DaemonRequestError(503, "Receipt database has no task_receipts table");
+      if (witness !== undefined) {
+        const confirmed = witness === null ? !db.prepare("SELECT 1 FROM task_receipts LIMIT 1").get() :
+          db.prepare("SELECT 1 FROM task_receipts WHERE id=? AND package_id=? AND capability_id=? AND protocol=? AND dry_run=? AND created_at=?")
+            .get(witness.id, witness.packageId, witness.capabilityId, witness.protocol, Number(witness.dryRun), witness.createdAt);
+        if (!confirmed) throw mismatch();
+      }
       return select(db);
     });
     try {
       const opened = this.db;
       if (opened) return withoutBusyWait(opened, () => snapshot(opened));
-      if (!pathIfClosed || !inspectReceiptFiles(pathIfClosed)) return select();
+      if (!pathIfClosed || !inspectReceiptFiles(pathIfClosed)) {
+        if (witness) throw mismatch();
+        return select();
+      }
       const { DatabaseSync: SqliteDatabase } = require("node:sqlite") as typeof import("node:sqlite");
       const reader = new SqliteDatabase(pathIfClosed, { readOnly: true, timeout: 0 });
       try { return snapshot(reader); } finally { reader.close(); }

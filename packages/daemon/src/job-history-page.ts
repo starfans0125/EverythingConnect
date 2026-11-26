@@ -4,6 +4,14 @@ import { DaemonRequestError } from "./request-error.js";
 export const jobPageFields = { limit: z.number().int().min(1).max(100).default(30), packageId: z.string().min(1).max(1024).optional(),
   capabilityId: z.string().min(1).max(1024).optional(), handle: z.string().min(1).max(512 * 1024).optional(), cursor: z.string().min(1).max(2048).optional() };
 export const maxJobPageBytes = 1024 * 1024;
+const sourceReceipt = z.object({ id: z.string().min(1).max(128), packageId: z.string(), capabilityId: z.string(), protocol: z.string(),
+  dryRun: z.boolean(), createdAt: z.iso.datetime() });
+export type JobHistoryWitness = z.infer<typeof sourceReceipt> | null;
+export function readHistoryWitness(value: unknown): JobHistoryWitness {
+  const check = z.array(sourceReceipt).max(1).safeParse(value);
+  if (!check.success) throw new DaemonRequestError(502, "Cannot verify the running daemon's receipt history");
+  return check.data[0] ?? null;
+}
 
 export function decodeJobCursor<T>(cursor: string | undefined, scope: string, key: z.ZodType<T>): T | undefined {
   if (cursor === undefined) return;

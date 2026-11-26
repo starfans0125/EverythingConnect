@@ -1134,6 +1134,7 @@ program.command("jobs").description("Find recorded jobs across receipts")
     const page = options.recordedHandles ? await client.listJobHandles(filters, signal) : await client.listJobs({ ...filters, state: options.state }, signal);
     if (options.json) json(page);
     else {
+      if (page.source === "local-receipts") output("Read from local receipt storage for the running daemon.");
       if (!page.items.length && !page.unreadable?.length) output("No matching recorded jobs.");
       for (const job of page.items) {
         output(("state" in job ? job.state : "recorded handle") + "  " + job.packageId + ":" + job.capabilityId + (job.handle !== undefined ? "  handle=" + JSON.stringify(job.handle) : ""));

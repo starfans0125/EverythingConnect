@@ -12,7 +12,7 @@ const reference = z.object({ packageId: z.string().min(1), capabilityId: z.strin
 const anchorSchema = z.tuple([z.iso.datetime(), z.string().min(1).max(128), z.number().int().positive(), z.union([z.literal("oversized"), z.string().regex(/^[a-f0-9]{64}$/)])]);
 export type JobHandleQuery = z.input<typeof schema>;
 export type JobHandleItem = z.infer<typeof reference> & { receiptId: string; receiptCreatedAt: string; rootPackageId: string; rootCapabilityId: string };
-export interface JobHandlePage { items: JobHandleItem[]; unreadable?: { receiptId: string; ordinal: number }[]; nextCursor?: string }
+export interface JobHandlePage { items: JobHandleItem[]; unreadable?: { receiptId: string; ordinal: number }[]; nextCursor?: string; source?: "local-receipts" }
 
 export function parseHandleHistory(input: unknown) {
   const valid = schema.safeParse(input);

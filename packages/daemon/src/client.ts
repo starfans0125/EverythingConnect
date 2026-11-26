@@ -16,6 +16,7 @@ import { waitForTerminalReceipt } from "./receipt-wait.js";
 import { waitForRecordedOutcome } from "./client-job-wait.js";
 import type { JobHistoryQuery, JobHistoryPage } from "./receipt-job-history.js";
 import type { JobHandleQuery, JobHandlePage } from "./receipt-handle-history.js";
+import { readHistoryWitness, type JobHistoryWitness } from "./job-history-page.js";
 import { TaskReceiptError } from "./request-error.js";
 import { observeJobSchema, observeRecordedJob, type ObservedJob, type ObserveJobRequest } from "./observe-job.js";
 import { readAuditHistory } from "./audit-store.js";
@@ -238,13 +239,29 @@ export class DaemonClient {
   }
 
   listJobs(query: JobHistoryQuery = {}, signal?: AbortSignal): Promise<JobHistoryPage> {
-    return this.apply("/api/jobs/search", { method: "POST", body: query, signal }, () =>
-      this.receiptStore.pageJobs(query, join(this.stateDir, "receipts.sqlite")), false);
+    return this.jobPage("/api/jobs/search", query, signal, (store, path, witness) => store.pageJobs(query, path, witness));
   }
 
   listJobHandles(query: JobHandleQuery = {}, signal?: AbortSignal): Promise<JobHandlePage> {
-    return this.apply("/api/jobs/handles", { method: "POST", body: query, signal }, () =>
-      this.receiptStore.pageJobHandles(query, join(this.stateDir, "receipts.sqlite")), false);
+    return this.jobPage("/api/jobs/handles", query, signal, (store, path, witness) => store.pageJobHandles(query, path, witness));
+  }
+
+  private async jobPage<T extends JobHistoryPage | JobHandlePage>(route: string, query: unknown, signal: AbortSignal | undefined,
+    read: (store: ReceiptStore, path: string, witness?: JobHistoryWitness) => T): Promise<T> {
+    const path = join(this.stateDir, "receipts.sqlite");
+    try { return await this.apply<T>(route, { method: "POST", body: query, signal }, () => read(this.receiptStore, path), false); }
+    catch (error) {
+      if (this.options.fallback === false || !(error instanceof DaemonRequestError) || error.status !== 404 || error.message !== "Unknown API route or method") throw error;
+    }
+    // Older authenticated daemons can still identify the receipt store using their existing history route.
+    let witness: JobHistoryWitness;
+    try { witness = readHistoryWitness(await this.request<unknown>("/api/receipts?limit=1", { signal })); }
+    catch (error) {
+      if (!(error instanceof DaemonUnavailableError)) throw error;
+      this.getSignal(signal).throwIfAborted(); return read(this.receiptStore, path);
+    }
+    this.getSignal(signal).throwIfAborted();
+    return { ...read(new ReceiptStore(), path, witness), source: "local-receipts" };
   }
 
   getReceipt(selector: string | ReceiptKey, options?: AbortSignal | { signal?: AbortSignal; availableJobs?: boolean }): Promise<TaskReceipt | undefined> {
