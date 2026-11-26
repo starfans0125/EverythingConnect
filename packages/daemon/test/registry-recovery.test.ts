@@ -3,6 +3,7 @@ import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { expect, it, type TestContext } from "vitest";
@@ -208,6 +209,89 @@ it("lets a waiting writer continue after the process holding the catalog reserva
     if (child.exitCode === null && child.signalCode === null) child.kill();
     await ended;
   }
+});
+
+it("cancels queued previews and writers while another connection still holds the catalog reservation", async ctx => {
+  const stateDir = await state(ctx), registry = new PackageRegistry({ stateDir });
+  const lock = new DatabaseSync(join(stateDir, "registry-lock.sqlite"));
+  const active = new AbortController(), queued = new AbortController();
+  lock.exec("BEGIN IMMEDIATE");
+  try {
+    const result = (operation: Promise<unknown>) => operation.then(() => "committed", error => error.message);
+    const first = result(registry.registerBatch([pkg("first")], { signal: active.signal }));
+    const later = Promise.all([false, true].map(preview => result(registry.registerBatch([pkg("later")], { preview, signal: queued.signal }))));
+    await delay(30);
+    queued.abort(new Error("left queue"));
+    const deadline = AbortSignal.timeout(2000);
+    const timeout = new Promise<void>((_, reject) => deadline.addEventListener("abort", () => reject(deadline.reason), { once: true }));
+    expect(await Promise.race([later, timeout])).toEqual(["left queue", "left queue"]);
+    active.abort(new Error("released writer"));
+    expect(await Promise.race([first, timeout])).toBe("released writer");
+    await expect(readdir(registry.packagesDir)).rejects.toMatchObject({ code: "ENOENT" });
+  } finally { lock.close(); }
+  expect(await registry.loadAll()).toEqual([]);
+  await registry.registerBatch([pkg("next")]);
+  expect(registry.list().map(item => item.id)).toEqual(["next"]);
+});
+
+it("lets a live reader and a committing import finish when another SQLite connection releases its lock", async ctx => {
+  const stateDir = await state(ctx), registry = new PackageRegistry({ stateDir });
+  await registry.registerBatch([pkg("prior")]);
+  await registry.loadAll();
+  const db = new DatabaseSync(join(registry.packagesDir, ".ec-imports.sqlite"));
+  const states: string[] = [];
+  registry.on("observation", observation => states.push(observation.state));
+  try {
+    db.exec("BEGIN EXCLUSIVE");
+    const reading = registry.loadAll();
+    const [packages] = await Promise.all([reading, delay(60).then(() => db.exec("ROLLBACK"))]);
+    expect(packages.map(item => item.id)).toEqual(["prior"]);
+    db.exec("BEGIN; SELECT id FROM packages");
+    const writing = registry.registerBatch([pkg("next")]);
+    const [committed] = await Promise.all([writing, delay(60).then(() => db.exec("ROLLBACK"))]);
+    expect(committed.added).toEqual(["next"]);
+    expect(states).toEqual([]);
+  } finally { db.close(); }
+});
+
+it("recovers spilled SQLite pages after an import writer dies before commit", async ctx => {
+  const stateDir = await state(ctx), registry = new PackageRegistry({ stateDir });
+  await registry.registerBatch([pkg("prior")]);
+  const child = spawn(process.execPath, ["--input-type=module", "-e", `
+    import { DatabaseSync, StatementSync } from 'node:sqlite';
+    import { readFileSync, statSync } from 'node:fs';
+    import { createHash } from 'node:crypto'; import { join } from 'node:path';
+    import { PackageRegistry } from ${JSON.stringify(new URL("../dist/index.js", import.meta.url).href)};
+    const stateDir=process.argv[1], path=join(stateDir,'packages','.ec-imports.sqlite');
+    const hash=()=>createHash('sha256').update(readFileSync(path)).digest('hex'), before=hash();
+    const exec=DatabaseSync.prototype.exec, run=StatementSync.prototype.run;
+    DatabaseSync.prototype.exec=function(sql) {
+      if(sql==='BEGIN IMMEDIATE') exec.call(this,'PRAGMA cache_size=3');
+      return exec.call(this,sql);
+    };
+    StatementSync.prototype.run=function(...args) {
+      const result=run.apply(this,args);
+      if(this.sourceSQL.startsWith('INSERT INTO packages') && args[2]==='stage12') {
+        process.send({mainFileChanged:hash()!==before,journalBytes:statSync(path+'-journal').size});
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,15000);
+      }
+      return result;
+    };
+    const base=JSON.parse(process.argv[2]);
+    await new PackageRegistry({stateDir}).registerBatch(Array.from({length:20},(_,i)=>({...base,id:'stage'+i,description:'x'.repeat(32768)})));
+  `, stateDir, JSON.stringify(pkg("base"))], { stdio: ["ignore", "ignore", "inherit", "ipc"] });
+  const ended = once(child, "exit");
+  try {
+    const [evidence] = await once(child, "message", { signal: AbortSignal.timeout(5000) });
+    expect(evidence.mainFileChanged).toBe(true);
+    expect(evidence.journalBytes).toBeGreaterThan(512);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await ended;
+  }
+  const cold = new PackageRegistry({ stateDir });
+  expect((await cold.loadAll()).map(item => item.id)).toEqual(["prior"]);
+  expect(await cold.registerBatch([pkg("recovered")])).toMatchObject({ added: ["recovered"] });
 });
 
 it("preserves another process's changes to metadata and dependencies during a stale writer's mutation", async ctx => {

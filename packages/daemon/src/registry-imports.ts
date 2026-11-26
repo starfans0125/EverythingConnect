@@ -1,13 +1,28 @@
 import { closeSync, constants, lstatSync, openSync } from "node:fs";
 import { createRequire } from "node:module";
 import type { DatabaseSync } from "node:sqlite";
-import { setImmediate as yieldToLoop } from "node:timers/promises";
+import { setImmediate as yieldToLoop, setTimeout as delay } from "node:timers/promises";
 import { sha256Hex } from "@everything-connect/ir";
+import { sqliteBusy } from "./receipt-store.js";
 
 const require = createRequire(import.meta.url);
 export const importStoreName = ".ec-imports.sqlite";
 const applicationId = 0x45434931;
 const suffixes = ["", "-journal", "-wal", "-shm"];
+
+/** A synchronous SQLite busy timeout would also stall the owner that needs to release the lock. */
+export async function retryRegistryBusy<T>(work: () => T | Promise<T>, signal?: AbortSignal): Promise<T> {
+  const deadline = performance.now() + 5000;
+  for (let backoff = 5; ; backoff = Math.min(50, backoff * 2)) {
+    signal?.throwIfAborted();
+    try { return await work(); }
+    catch (error) {
+      if (!sqliteBusy(error) || performance.now() >= deadline) throw error;
+      try { await delay(backoff, undefined, { signal }); }
+      catch (aborted) { signal?.throwIfAborted(); throw aborted; }
+    }
+  }
+}
 
 /** The database and rollback journal are part of the same catalog observation. */
 export function importStoreStamp(path: string): string | undefined {
@@ -41,7 +56,7 @@ export function visitImportedPackages(path: string, visit: (id: string, digest: 
   const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
   // A surviving rollback journal may require SQLite to recover a departed writer.
   const journal = lstatSync(path + "-journal", { throwIfNoEntry: false });
-  const db = new DatabaseSync(path, { readOnly: !journal, timeout: 500 });
+  const db = new DatabaseSync(path, { readOnly: !journal, timeout: 0 });
   try {
     db.exec("PRAGMA trusted_schema = OFF; BEGIN");
     if (!hasSchema(db)) return;
@@ -67,11 +82,11 @@ export async function writeImportedPackages(path: string, writes: ImportWrite[],
   }
   const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
   const opened = lstatSync(path, { bigint: true });
-  const db = new DatabaseSync(path, { timeout: 500 });
+  const db = new DatabaseSync(path, { timeout: 0 });
   try {
     db.exec("PRAGMA trusted_schema = OFF; PRAGMA synchronous = FULL");
     if (process.platform === "darwin") db.exec("PRAGMA fullfsync = ON");
-    db.exec("BEGIN IMMEDIATE");
+    await retryRegistryBusy(() => db.exec("BEGIN IMMEDIATE"), signal);
     if (!hasSchema(db)) {
       db.exec("CREATE TABLE packages (id TEXT PRIMARY KEY COLLATE NOCASE, digest TEXT NOT NULL, definition TEXT NOT NULL) WITHOUT ROWID");
       db.exec("PRAGMA application_id = " + applicationId + "; PRAGMA user_version = 1");
@@ -91,10 +106,12 @@ export async function writeImportedPackages(path: string, writes: ImportWrite[],
       if (result.changes !== 1) throw new Error("Imported package changed before commit: " + item.id);
     }
     if (signal) await yieldToLoop();
-    if (beforeCommit) await beforeCommit();
-    signal?.throwIfAborted();
-    const current = lstatSync(path, { bigint: true });
-    if (current.dev !== opened.dev || current.ino !== opened.ino || current.nlink !== 1n) throw new Error("Imported-package database was replaced during a change");
-    db.exec("COMMIT");
+    await retryRegistryBusy(async () => {
+      if (beforeCommit) await beforeCommit();
+      signal?.throwIfAborted();
+      const current = lstatSync(path, { bigint: true });
+      if (current.dev !== opened.dev || current.ino !== opened.ino || current.nlink !== 1n) throw new Error("Imported-package database was replaced during a change");
+      db.exec("COMMIT");
+    }, signal);
   } finally { db.close(); } // Closing an uncommitted transaction rolls back its entire batch.
 }

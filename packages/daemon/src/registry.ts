@@ -5,10 +5,11 @@ import { lstat, mkdir, open, readdir, rename, unlink, writeFile } from "node:fs/
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
+import { untilAborted } from "@everything-connect/drivers";
 import { errorMessage, parseConnectPackage, sha256Hex, validateConnectPackage, validatePackageCatalog, type ConnectPackage } from "@everything-connect/ir";
 import { ZodError } from "zod";
-import { importStoreName, importStoreStamp, visitImportedPackages, writeImportedPackages, type ImportWrite } from "./registry-imports.js";
+import { importStoreName, importStoreStamp, retryRegistryBusy, visitImportedPackages, writeImportedPackages, type ImportWrite } from "./registry-imports.js";
+import { sqliteBusy } from "./receipt-store.js";
 
 const require = createRequire(import.meta.url);
 
@@ -138,7 +139,7 @@ export function checkPackage(value: unknown): ConnectPackage {
   }
 }
 
-async function acquireCatalogWriter(stateDir: string) {
+async function acquireCatalogWriter(stateDir: string, signal?: AbortSignal) {
   const path = join(stateDir, "registry-lock.sqlite");
   const info = await lstat(path).catch(error => { if (!hasCode(error, "ENOENT")) throw error; });
   if (info && (!info.isFile() || info.nlink !== 1 || (process.getuid && (info.uid !== process.getuid() || (info.mode & 0o022))))) {
@@ -146,19 +147,16 @@ async function acquireCatalogWriter(stateDir: string) {
   }
   // SQLite releases the reservation on process exit. This file holds no package data.
   const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
+  signal?.throwIfAborted();
   const db = new DatabaseSync(path, { timeout: 0 });
-  const deadline = performance.now() + 5000;
   try {
-    for (let wait = 5; ; wait = Math.min(50, wait * 2)) {
-      try { db.exec("BEGIN IMMEDIATE"); return db; }
-      catch (error) {
-        if (!(error instanceof Error && "errcode" in error && error.errcode === 5)) throw error;
-        if (performance.now() >= deadline) throw new DaemonRequestError(503, "Registry writer is busy; retry the change");
-        // Yield so a writer in this same Node process can finish its asynchronous file I/O.
-        await delay(wait);
-      }
-    }
-  } catch (error) { db.close(); throw error; }
+    await retryRegistryBusy(() => db.exec("BEGIN IMMEDIATE"), signal);
+    return db;
+  } catch (error) {
+    db.close();
+    if (sqliteBusy(error)) throw new DaemonRequestError(503, "Registry writer is busy; retry the change");
+    throw error;
+  }
 }
 
 export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, invalidateApprovals?: boolean]; catalogChanged: []; observation: [RegistryObservation] }> {
@@ -237,13 +235,15 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     this.packagesDir = join(this.stateDir, "packages");
   }
 
-  private serialize<T>(work: () => Promise<T>): Promise<T> {
-    const operation = this.queue.then(work);
+  private serialize<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    const previous = this.queue;
+    const operation = previous.then(() => { signal?.throwIfAborted(); return work(); });
     this.queue = operation.then(() => undefined, () => undefined);
-    return operation;
+    // Cancellation can leave the queue immediately. Once admitted, the operation owns its commit boundary.
+    return signal ? untilAborted(previous, signal).then(() => operation) : operation;
   }
 
-  private mutate<T>(work: () => Promise<T>, target?: { filename: string; missing?: () => T }): Promise<T> {
+  private mutate<T>(work: () => Promise<T>, target?: { filename: string; missing?: () => T }, signal?: AbortSignal): Promise<T> {
     this.pendingRead = undefined; // A read requested after this writer must wait for its result.
     return this.serialize(async () => {
       if (target?.missing) {
@@ -257,12 +257,13 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
         }
       }
       await ensureStateDirectory(this.stateDir);
-      const writer = await acquireCatalogWriter(this.stateDir);
+      const writer = await acquireCatalogWriter(this.stateDir, signal);
       try {
-        await this.read(false, target?.filename);
+        signal?.throwIfAborted();
+        await this.read(false, target?.filename, signal);
         return await work();
       } finally { writer.close(); }
-    });
+    }, signal);
   }
 
   private validateSnapshot(packages: Map<string, ConnectPackage>): void {
@@ -379,7 +380,10 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
         if (pkg.id !== id) throw new Error("Imported package ID does not match its record: " + id);
         addImported(filename, { stamp, imported: true, pkg });
       });
-    } catch (error) { throw new DaemonRequestError(503, "Cannot read imported packages: " + errorMessage(error)); }
+    } catch (error) {
+      if (sqliteBusy(error)) throw error;
+      throw new DaemonRequestError(503, "Cannot read imported packages: " + errorMessage(error));
+    }
     return this.admitFiles(new Map([...parsed].sort(([a], [b]) => a.localeCompare(b))));
   }
 
@@ -457,16 +461,17 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     return { stamp: importStamp ? flatStamp + "\0imports\0" + importStamp : flatStamp, flatStamp, files, importStamp };
   }
 
-  private async read(force: boolean, verifyFile?: string): Promise<void> {
+  private async read(force: boolean, verifyFile?: string, signal?: AbortSignal): Promise<void> {
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         const before = await this.inventory();
         if (!force && this.loaded && before.stamp === this.lastStamp && !verifyFile) return;
-        const next = await this.readCandidate(before, force || this.failedObservation, verifyFile);
+        const next = await retryRegistryBusy(() => this.readCandidate(before, force || this.failedObservation, verifyFile), signal);
         if ((await this.inventory()).stamp !== before.stamp) throw new CatalogChangedDuringRead();
         this.installSnapshot(next, before);
         return;
       } catch (error) {
+        signal?.throwIfAborted();
         this.lastStamp = undefined;
         if (error instanceof CatalogChangedDuringRead || hasCode(error, "ENOENT", "ENOTDIR", "ESTALE")) continue;
         this.unavailable();
@@ -653,8 +658,8 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
       return { applied: !preview, beforeRevision, revision: next ? this.hashSnapshot(next.packages) : beforeRevision,
         added: additions.map(pkg => pkg.id).sort(), reused: reused.sort() };
     };
-    if (!preview) return this.mutate(apply);
-    return this.serialize(async () => { await this.read(false); return apply(); });
+    if (!preview) return this.mutate(apply, undefined, signal);
+    return this.serialize(async () => { await this.read(false, undefined, signal); return apply(); }, signal);
   }
 
   async update(id: string, value: unknown, { expectedRevision }: UpdateOptions = {}): Promise<ConnectPackage> {
