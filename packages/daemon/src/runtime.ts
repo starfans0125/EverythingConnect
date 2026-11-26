@@ -115,7 +115,7 @@ export interface CdpTrafficPreview {
   operations: { method: string; pathTemplate: string; count: number }[];
 }
 export type CallRequest = Omit<z.input<typeof callSchema>, "args"> & { args?: Inputs };
-export type CallResult = DriverExecutionResult & { receiptId?: string; deduplicated?: boolean };
+export type CallResult = DriverExecutionResult & { receiptId?: string; receiptState?: ReceiptOutcome["state"]; deduplicated?: boolean };
 export type ExportRequest = z.input<typeof exportSchema>;
 export type DeconstructProgress = {
   id: string; appPath: string;
@@ -330,22 +330,22 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
   if (claim && !claim.created) {
     const prior = claim.receipt;
     if (prior.requestFingerprint && prior.requestFingerprint !== requestFingerprint) {
-      throw new TaskReceiptError(409, "Idempotency key '" + request.idempotencyKey + "' was already used with different arguments or capability definition", prior.id);
+      throw new TaskReceiptError(409, "Idempotency key '" + request.idempotencyKey + "' was already used with different arguments or capability definition", prior.id, prior.state);
     }
     if (prior.state === "completed") {
       const cached = prior.cachedResult as DriverExecutionResult | undefined;
-      if (cached?.ok === true) return { ...cached, receiptId: prior.id, deduplicated: true };
-      throw new TaskReceiptError(409, "Call already completed (receipt " + prior.id + "); its result is unavailable for replay", prior.id);
+      if (cached?.ok === true) return { ...cached, receiptId: prior.id, receiptState: "completed", deduplicated: true };
+      throw new TaskReceiptError(409, "Call already completed (receipt " + prior.id + "); its result is unavailable for replay", prior.id, prior.state);
     }
     if (prior.state === "unknown") {
       throw new TaskReceiptError(409,
         "Previous call with idempotencyKey '" + request.idempotencyKey + "' ended in 'unknown' state (receipt " + prior.id +
-        "); verify external state and set retryOf to that receipt ID. Unscoped forceRetryUnknown is limited to the first retry", prior.id);
+        "); verify external state and set retryOf to that receipt ID. Unscoped forceRetryUnknown is limited to the first retry", prior.id, prior.state);
     }
     if (prior.state === "failed" || prior.state === "cancelled") {
-      throw new TaskReceiptError(409, "The reviewed retry already ended in '" + prior.state + "' state (receipt " + prior.id + ")", prior.id);
+      throw new TaskReceiptError(409, "The reviewed retry already ended in '" + prior.state + "' state (receipt " + prior.id + ")", prior.id, prior.state);
     }
-    throw new TaskReceiptError(409, "A call with idempotencyKey '" + request.idempotencyKey + "' is already in flight (receipt " + prior.id + ")", prior.id);
+    throw new TaskReceiptError(409, "A call with idempotencyKey '" + request.idempotencyKey + "' is already in flight (receipt " + prior.id + ")", prior.id, prior.state);
   }
 
   let checkedVersion = registry.catalogVersion;
@@ -416,7 +416,7 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
     state, errorKind: result.errorKind, error: result.error, durationMs: result.durationMs,
     ...(state === "completed" && request.idempotencyKey ? { cachedResult: result } : {}),
   });
-  return receipt ? { ...result, receiptId: receipt.id } : result;
+  return receipt ? { ...result, receiptId: receipt.id, receiptState: state } : result;
 }
 
 const specLimit = 8 * 1024 * 1024;

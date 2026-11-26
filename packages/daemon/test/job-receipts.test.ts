@@ -36,7 +36,7 @@ it.for([false, true])("keeps dispatched unkeyed writes uncertain after an error 
     capabilities: [cap("write", "POST"), cap("read", "GET"), cap("disconnect", "POST")] });
   for (const [capabilityId, state] of [["read", "failed"], ["write", "unknown"]]) {
     const failed = await client.call({ packageId, capabilityId });
-    expect(failed.ok).toBe(false);
+    expect(failed).toMatchObject({ ok: false, receiptState: state });
     expect(await client.getReceipt(failed.receiptId!)).toMatchObject({ state, capabilityId });
   }
   const stop = new AbortController(), call = client.call({ packageId, capabilityId: "disconnect" }, stop.signal).catch(() => undefined);
@@ -116,3 +116,61 @@ it.each(["memory", "SQLite"])("stores distinct job references in details and kee
     expect(store.list()[0]).not.toHaveProperty("jobs");
   } finally { store.close(); }
 });
+
+it("recovers one reviewed successor after two daemon processes die after delivering the write", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ec-killed-retry-")), local = new DaemonClient({ stateDir });
+  const remote = new DaemonClient({ stateDir, fallback: false }), restarted = new EverythingConnectDaemon({ stateDir, port: 0 });
+  let delivered = 0, sawWrite: (() => void) | undefined;
+  const notes = createServer((_req, res) => {
+    delivered++; sawWrite?.();
+    if (delivered >= 3) res.writeHead(200, { "Content-Type": "application/json" }).end('{"saved":true}');
+  });
+  try {
+    await new Promise<void>(resolve => notes.listen(0, "127.0.0.1", resolve));
+    const address = notes.address(); if (!address || typeof address === "string") throw new Error("Missing fixture address");
+    const key = { packageId: "notes", capabilityId: "save", idempotencyKey: "one-record" };
+    await local.register({ irVersion: "2.0", id: "notes", name: "Notes", version: "1", description: "",
+      sourceType: "custom", sessionStrategy: "stateless", exposedProtocols: { cli: true, acp: false, mcp: false }, capabilities: [{
+        id: "save", name: "Save", description: "", safetyLevel: "mutating", evidence: [], inputSchema: { type: "object" },
+        binding: { type: "http", method: "POST", urlTemplate: "http://127.0.0.1:" + address.port + "/save" },
+      }] });
+    const attempts: string[] = [];
+    for (let index = 0; index < 2; index++) {
+      const child = spawn(process.execPath, ["--input-type=module", "-e", `
+        const { EverythingConnectDaemon } = await import(process.argv[1]);
+        await new EverythingConnectDaemon({ stateDir: process.argv[2], port: 0 }).start();
+        process.send("ready");
+      `, new URL("../dist/index.js", import.meta.url).href, stateDir], { stdio: ["ignore", "ignore", "ignore", "ipc"] });
+      const exited = once(child, "exit");
+      try {
+        await Promise.race([once(child, "message"), exited.then(() => { throw new Error("Fixture daemon exited before readiness"); })]);
+        const arrived = new Promise<void>(resolve => { sawWrite = resolve; });
+        const pending = remote.call({ ...key, retryOf: index === 1 ? attempts[0] : undefined }).catch(error => error);
+        await Promise.race([arrived, pending.then(() => { throw new Error("Expected the fixture to receive the pending write"); })]);
+        const active = await remote.getReceipt(key);
+        expect(active).toMatchObject({ state: "dispatched", ...(index === 1 && { retryOf: attempts[0] }) });
+        attempts.push(active!.id);
+        child.kill("SIGKILL"); await exited; await pending;
+        expect(await local.getReceipt(active!.id)).toMatchObject({ state: "unknown" });
+        expect(delivered).toBe(index + 1);
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+        await exited;
+      }
+    }
+    sawWrite = undefined;
+    await restarted.start();
+    await expect(remote.call({ ...key, retryOf: attempts[0] })).rejects.toMatchObject({ status: 409, receiptId: attempts[1], receiptState: "unknown" });
+    await expect(remote.call({ ...key, forceRetryUnknown: true })).rejects.toMatchObject({ status: 409, receiptId: attempts[1] });
+    expect(delivered).toBe(2);
+    const approved = { ...key, retryOf: attempts[1] }, third = await remote.call(approved);
+    expect(third).toMatchObject({ ok: true, receiptState: "completed" });
+    await restarted.close();
+    expect(await local.call(approved)).toMatchObject({ ok: true, receiptId: third.receiptId, receiptState: "completed", deduplicated: true });
+    expect(await local.getReceipt(attempts[1])).toMatchObject({ retryOf: attempts[0], retriedBy: third.receiptId });
+    expect(delivered).toBe(3);
+  } finally {
+    notes.closeAllConnections(); await remote.close(); await local.close(); await restarted.close();
+    await new Promise<void>(resolve => notes.close(() => resolve())); await rm(stateDir, { recursive: true, force: true });
+  }
+}, 15_000);

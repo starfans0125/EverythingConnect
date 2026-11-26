@@ -218,7 +218,8 @@ it.each(["accepted", "dispatched", "completed"] as const)("checks that SQLite re
         const error = await client.call(request).catch(cause => cause);
         const [receipt] = observer.list(1);
         expect(receipt).toMatchObject({ state: "unknown", idempotencyKey: request.idempotencyKey });
-        expect(error).toMatchObject({ status: 503, message: expect.stringContaining(receipt.id) });
+        expect(error).toMatchObject({ status: 503, receiptId: receipt.id, message: expect.stringContaining(receipt.id) });
+        expect(error.receiptState).toBeUndefined();
         await expect(client.call(request)).rejects.toMatchObject({ status: 409 });
         expect(await readFile(join(dir, "writes"), "utf8")).toBe("written\n");
       } else {

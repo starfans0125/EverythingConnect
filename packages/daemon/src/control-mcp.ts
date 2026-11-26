@@ -1365,7 +1365,8 @@ export class EverythingConnectControlMcpServer {
           protocol: "http",
           expectedCapability: fingerprintCapability(cap, pkg, resolvePackage),
         }, ctx, this.receiptStore);
-        if (!result.ok) return { isError: true, content: [textBlock(JSON.stringify(result, null, 2))] };
+        if (!result.ok) return { isError: true, content: [textBlock(JSON.stringify(result, null, 2))],
+          ...(result.receiptId && { structuredContent: { receiptId: result.receiptId, receiptState: result.receiptState } }) };
         return jsonResult(result);
       }
       default:
@@ -1444,7 +1445,9 @@ export class EverythingConnectControlMcpServer {
         }
         return jsonResult(result);
       } catch (error) {
-        if (error instanceof TaskReceiptError) return { ...toolError(error.message), structuredContent: { receiptId: error.receiptId, status: error.status } };
+        if (error instanceof TaskReceiptError) return { ...toolError(error.message), structuredContent: {
+          receiptId: error.receiptId, status: error.status, ...(error.receiptState && { receiptState: error.receiptState }),
+        } };
         if (error instanceof DaemonRequestError && error.affectedInstallationId) return {
           ...toolError(error.message), structuredContent: { affectedInstallationId: error.affectedInstallationId },
         };

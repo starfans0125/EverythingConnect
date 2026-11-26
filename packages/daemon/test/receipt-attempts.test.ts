@@ -128,8 +128,9 @@ it("publishes conflict receipt IDs and honors read-only MCP when an agent suppli
       } else {
         const second = await client.getReceipt(key);
         expect(second).toMatchObject({ state: "unknown", retryOf: first.receiptId });
+        expect(result.structuredContent).toMatchObject({ receiptId: second!.id, receiptState: "unknown" });
         const repeat = await agent.callTool({ name: call, arguments: args });
-        expect(repeat).toMatchObject({ isError: true, structuredContent: { receiptId: second!.id, status: 409 } });
+        expect(repeat).toMatchObject({ isError: true, structuredContent: { receiptId: second!.id, receiptState: "unknown", status: 409 } });
         expect(await client.listReceipts()).toHaveLength(2);
       }
     } finally { await agent.close(); await server.close(); }

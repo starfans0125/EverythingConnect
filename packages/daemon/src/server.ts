@@ -256,7 +256,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
         if (response.headersSent) { response.destroy(); return; }
         const status = error instanceof DaemonRequestError ? error.status : error instanceof URIError ? 400 : 500;
         respond(response, status, { error: errorMessage(error),
-          ...(error instanceof TaskReceiptError && { receiptId: error.receiptId }),
+          ...(error instanceof TaskReceiptError && { receiptId: error.receiptId, receiptState: error.receiptState }),
           ...(error instanceof DaemonRequestError && error.affectedInstallationId && { affectedInstallationId: error.affectedInstallationId }) });
       });
       this.jobs.add(job);

@@ -128,7 +128,8 @@ function CapabilityForm({ pkg, cap, update }: { pkg: ConnectPackage; cap: Capabi
       {errorReceipt && <button type="button" className="button compact" onClick={() => inspect(errorReceipt)}>查看关联回执</button>}
     </form>
     <section className="outcome" aria-live="polite"><h3>调用输出</h3>{outcome ? <div className="form">
-      <div className="row wrap"><Badge tone={outcome.ok ? "mint" : "red"}>{outcome.ok ? "调用成功" : "调用未完成"}</Badge>{outcome.dryRun && <Badge tone="cyan">安全预演</Badge>}<Badge><Clock3 size={13} />{Math.round(outcome.durationMs)} ms</Badge>
+      <div className="row wrap"><Badge tone={outcome.ok ? "mint" : outcome.receiptState === "unknown" ? "amber" : "red"}>
+        {outcome.ok ? "调用成功" : outcome.receiptState === "unknown" ? "结果待核对" : "调用未完成"}</Badge>{outcome.dryRun && <Badge tone="cyan">安全预演</Badge>}<Badge><Clock3 size={13} />{Math.round(outcome.durationMs)} ms</Badge>
         {outcome.deduplicated && <Badge>已复用原结果</Badge>}{outcome.receiptId && <button className="button compact" onClick={() => inspect(outcome.receiptId!)}>查看本次回执</button>}</div>
       {outcome.error && <p className="error">{outcome.error}</p>}
       {cap.binding.type === "pipeline" && outcome.output !== null ? <PipelineOutput binding={cap.binding} output={outcome.output} /> :

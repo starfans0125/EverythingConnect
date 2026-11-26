@@ -147,13 +147,17 @@ export class DaemonClient {
               let message = "Daemon request failed (HTTP " + status + ")";
               let affected: string | undefined;
               let receipt: string | undefined;
+              let receiptState: TaskReceiptState | undefined;
               try {
                 const data = JSON.parse(text);
                 if (typeof data?.error === "string") message = data.error;
                 if (typeof data?.affectedInstallationId === "string" && installationIdPattern.test(data.affectedInstallationId)) affected = data.affectedInstallationId;
-                if (typeof data?.receiptId === "string" && data.receiptId.length > 0 && data.receiptId.length <= 128) receipt = data.receiptId;
+                if (typeof data?.receiptId === "string" && data.receiptId.length > 0 && data.receiptId.length <= 128) {
+                  receipt = data.receiptId;
+                  receiptState = receiptStateSchema.safeParse(data.receiptState).data;
+                }
               } catch { /* No API error body. */ }
-              reject(receipt ? new TaskReceiptError(status, message, receipt) : new DaemonRequestError(status, message, affected));
+              reject(receipt ? new TaskReceiptError(status, message, receipt, receiptState) : new DaemonRequestError(status, message, affected));
             } else done((options.text ? text : JSON.parse(text)) as T);
           } catch (error) { reject(error); }
         });

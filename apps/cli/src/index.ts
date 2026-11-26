@@ -601,11 +601,14 @@ const runCall = async (id: string, capabilityId: string, flags: string[], option
       expectedCapability: fingerprintCapability(cap, pkg, resolvePackage),
       idempotencyKey, forceRetryUnknown: options.forceRetryUnknown, retryOf: options.retryOf,
     }, signal).catch(error => {
-      if (options.json && error instanceof TaskReceiptError) json({ ok: false, status: error.status, error: error.message, receiptId: error.receiptId });
+      if (options.json && error instanceof TaskReceiptError) json({ ok: false, status: error.status, error: error.message, receiptId: error.receiptId, receiptState: error.receiptState });
       throw error;
     });
     if (options.json) json(result);
-    else if (!result.ok) process.stderr.write((result.error ?? "Capability call failed") + "\n");
+    else if (!result.ok) {
+      process.stderr.write((result.error ?? "Capability call failed") + "\n");
+      if (result.receiptId) process.stderr.write("Task receipt " + result.receiptId + (result.receiptState ? "  " + result.receiptState : "") + "\n");
+    }
     else if (result.rawText !== undefined) output(result.rawText);
     else if (typeof result.output === "string") output(result.output);
     else json(result.output);
@@ -1133,7 +1136,7 @@ program.command("completion").description("Print a shell completion script")
 // Electron's RunAsNode mode supplies Node-style argv, not packaged GUI argv.
 await program.parseAsync(process.argv, { from: "node" }).catch(error => {
   process.stderr.write("ec: " + errorMessage(error) + "\n");
-  if (error instanceof TaskReceiptError) process.stderr.write("Task receipt " + error.receiptId + "\n");
+  if (error instanceof TaskReceiptError) process.stderr.write("Task receipt " + error.receiptId + (error.receiptState ? "  " + error.receiptState : "") + "\n");
   if (error instanceof DaemonRequestError && error.affectedInstallationId) process.stderr.write("Check with ec verify-installation " + error.affectedInstallationId + "\n");
   process.exitCode = 1;
 });
