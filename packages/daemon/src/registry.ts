@@ -6,7 +6,6 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { isDeepStrictEqual } from "node:util";
 import { errorMessage, parseConnectPackage, sha256Hex, validateConnectPackage, validatePackageCatalog, type ConnectPackage } from "@everything-connect/ir";
 import { ZodError } from "zod";
 
@@ -17,6 +16,12 @@ export type ProtocolExposure = Partial<ConnectPackage["exposedProtocols"]>;
 export interface RegisterOptions { createOnly?: boolean; replace?: boolean }
 export interface UpdateOptions { expectedRevision?: string }
 export const packageRevision = (pkg: ConnectPackage): string => sha256Hex(JSON.stringify(pkg));
+export type CatalogSyncResult =
+  | { mode: "full"; revision: string; packages: ConnectPackage[] }
+  | { mode: "delta"; baseRevision: string; revision: string; packages: ConnectPackage[]; removed: string[] }
+  | { mode: "unchanged"; revision: string };
+const hashCatalog = (pairs: [string, string][]) => sha256Hex(JSON.stringify(pairs.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)));
+export const catalogRevision = (packages: readonly ConnectPackage[]) => hashCatalog(packages.map(pkg => [pkg.id, packageRevision(pkg)]));
 export type RegistryChange = { action: "registered" | "updated" | "removed"; packageId: string; package?: ConnectPackage };
 export interface QuarantinedPackage {
   filename: string;
@@ -154,6 +159,10 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
   private packages = new Map<string, ConnectPackage>();
   private quarantined = new Map<string, QuarantinedPackage>();
   private parsedFiles = new Map<string, ParsedFile>();
+  private readonly packageHashes = new WeakMap<ConnectPackage, string>();
+  private readonly catalogHashes = new WeakMap<Map<string, ConnectPackage>, string>();
+  private readonly history: { from: string; entries: { id: string; previous?: string }[] }[] = [];
+  private historyIds = 0;
   private queue = Promise.resolve();
   private pendingRead?: { request: { force: boolean }; result: Promise<Map<string, ConnectPackage>> };
   private loaded = false;
@@ -172,6 +181,37 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     if (this.failedObservation) return;
     this.failedObservation = true;
     this.emit("observation", this.observation);
+  }
+
+  private hashPackage(pkg: ConnectPackage): string {
+    let hash = this.packageHashes.get(pkg);
+    if (hash === undefined) { hash = packageRevision(pkg); this.packageHashes.set(pkg, hash); }
+    return hash;
+  }
+
+  private hashSnapshot(snapshot: Map<string, ConnectPackage>): string {
+    let hash = this.catalogHashes.get(snapshot);
+    if (hash === undefined) {
+      hash = hashCatalog([...snapshot].map(([id, pkg]) => [id, this.hashPackage(pkg)]));
+      this.catalogHashes.set(snapshot, hash);
+    }
+    return hash;
+  }
+
+  private rememberChanges(before: Map<string, ConnectPackage>, after: Map<string, ConnectPackage>, changes: RegistryChange[]): void {
+    if (!changes.length || this.hashSnapshot(before) === this.hashSnapshot(after)) return;
+    const limit = 4096;
+    while (this.history.length && (this.history.length >= 64 || this.historyIds + changes.length > limit)) {
+      this.historyIds -= this.history.shift()!.entries.length;
+    }
+    if (changes.length <= limit) {
+      const entries = changes.map(({ packageId: id }) => {
+        const prior = before.get(id);
+        return { id, previous: prior && this.hashPackage(prior) };
+      });
+      this.history.push({ from: this.hashSnapshot(before), entries });
+      this.historyIds += changes.length;
+    }
   }
 
   constructor(private readonly options: RegistryOptions = {}) {
@@ -338,11 +378,13 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     if (previous) {
       const changes: RegistryChange[] = [];
       for (const [id, pkg] of next) {
-        if (id === mutation?.id || !isDeepStrictEqual(previous.get(id), pkg)) changes.push({
+        const prior = previous.get(id);
+        if (id === mutation?.id || !prior || (prior !== pkg && this.hashPackage(prior) !== this.hashPackage(pkg))) changes.push({
           action: previous.has(id) ? "updated" : "registered", packageId: id, package: pkg,
         });
       }
       for (const id of previous.keys()) if (!next.has(id)) changes.push({ action: "removed", packageId: id });
+      this.rememberChanges(previous, next, changes);
       this.publishChanges(changes, mutation?.invalidateApprovals);
     }
     if (recovered) this.emit("observation", this.observation);
@@ -407,6 +449,30 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
 
   async loadAll(): Promise<ConnectPackage[]> {
     return this.copyPackages(await this.requestSnapshot(true));
+  }
+
+  async syncCatalog(since?: string): Promise<CatalogSyncResult> {
+    if (since !== undefined && (typeof since !== "string" || !/^[a-f0-9]{64}$/.test(since))) throw new DaemonRequestError(400, "Expected a SHA-256 catalog revision");
+    const snapshot = await this.requestSnapshot(false), revision = this.hashSnapshot(snapshot);
+    if (since === revision) return { mode: "unchanged", revision };
+    if (since !== undefined && snapshot === this.packages) {
+      for (let i = this.history.length - 1; i >= 0; i--) {
+        if (this.history[i].from !== since) continue;
+        const baseline = new Map<string, string | undefined>();
+        for (const change of this.history.slice(i)) {
+          for (const entry of change.entries) if (!baseline.has(entry.id)) baseline.set(entry.id, entry.previous);
+        }
+        const packages: ConnectPackage[] = [], removed: string[] = [];
+        for (const id of [...baseline.keys()].sort()) {
+          const pkg = snapshot.get(id);
+          if ((pkg && this.hashPackage(pkg)) === baseline.get(id)) continue;
+          if (pkg) packages.push(structuredClone(pkg));
+          else removed.push(id);
+        }
+        return { mode: "delta", baseRevision: since, revision, packages, removed };
+      }
+    }
+    return { mode: "full", revision, packages: this.copyPackages(snapshot) };
   }
 
   private copyPackages(snapshot: Map<string, ConnectPackage>): ConnectPackage[] {

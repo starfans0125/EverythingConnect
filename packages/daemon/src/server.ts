@@ -360,6 +360,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       }
     }
     if (method === "GET") {
+      if (path === "/api/catalog/sync") { respond(res, 200, await this.registry.syncCatalog(url.searchParams.get("since") ?? undefined)); return; }
       if (path === "/api/kernel") { respond(res, 200, await getKernelStatus(this.registry, context)); return; }
       if (path === "/api/quarantine") { respond(res, 200, this.registry.listQuarantined()); return; }
       if (path === "/api/receipt-lookup") {

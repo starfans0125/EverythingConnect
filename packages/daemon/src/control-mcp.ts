@@ -118,7 +118,7 @@ const guardedPackageInput = packageIdInput.extend({ expectedRevision });
 const getPackageInput = packageIdInput.extend({ includeRevision: z.boolean().optional() });
 const revisionProperty = { type: "string", pattern: "^[a-f0-9]{64}$", description: "Apply only to this exact package revision, returned by ec_get_package with includeRevision." };
 const optionalPackageIdInput = z.strictObject({ packageId: z.string().min(1).max(128).optional() });
-const listPackagesInput = z.strictObject({ refresh: z.boolean().optional() });
+const listPackagesInput = z.strictObject({ refresh: z.boolean().optional(), sync: z.boolean().optional(), since: z.string().regex(/^[a-f0-9]{64}$/).optional() });
 
 const registerPackageInput = z.strictObject({
   ir: z.union([z.string().min(1), z.record(z.string(), z.unknown())]),
@@ -382,6 +382,8 @@ const controlTools: Tool[] = [
     title: "List registered EverythingConnect packages",
     description: "List all converted and registered packages, their enabled protocols, capability summaries, and any quarantined package files.",
     inputSchema: { type: "object", properties: {
+      sync: { type: "boolean", description: "Return a versioned catalog snapshot with full package definitions." },
+      since: { type: "string", pattern: "^[a-f0-9]{64}$", description: "Catalog revision to synchronize. The reply is unchanged, delta, or full." },
       refresh: { type: "boolean", description: "Read and validate every package file again before listing." },
     }, additionalProperties: false },
     annotations: readOnlyAnn,
@@ -1134,6 +1136,8 @@ export class EverythingConnectControlMcpServer {
         return jsonResult(dump.output);
       }
       case "ec_list_packages": {
+        const request = parseRequest(listPackagesInput, args);
+        if (request.sync || request.since !== undefined) return jsonResult(await this.registry.syncCatalog(request.since));
         return jsonResult(this.registry.list().map(pkg => ({
           id: pkg.id, name: pkg.name, version: pkg.version, irVersion: pkg.irVersion, sourceType: pkg.sourceType,
           pinned: pkg.pinned === true,

@@ -499,7 +499,10 @@ program.command("link").description("Preview or install registered packages in a
     }));
 
 program.command("list").description("List registered packages").option("--json", "Print JSON")
-  .action((options: { json?: boolean }) => useClient(async client => {
+  .option("--sync", "Print a versioned catalog snapshot as JSON")
+  .option("--since <revision>", "Print changes since a previous catalog revision as JSON")
+  .action((options: { json?: boolean; sync?: boolean; since?: string }) => useClient(async client => {
+    if (options.sync || options.since !== undefined) { json(await client.syncCatalog(options.since)); return; }
     const packages = await client.listPackages();
     if (options.json) { json(packages); return; }
     if (!packages.length) output("No packages registered.");

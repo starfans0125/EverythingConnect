@@ -66,6 +66,7 @@ pnpm ec export macos-version --out ./exports/macos-version --target all
 | 预览本机 CDP 流量 | `pnpm --silent ec cdp-capture --port 9222 --duration 5000 --max-requests 100 --json` |
 | 注册与管理连接包 | `pnpm ec register <ir.json-or-yaml>`（更新同 ID 连接包时用 `--replace`）、`pnpm ec list`、`pnpm ec toggle <id> --mcp on --acp on --openapi on` |
 | 按所见版本修改或移除 | 用 `ec inspect <id> --revision` 读取版本摘要，再将 `--if-revision <摘要>` 传给 `register`、`toggle` 或 `unregister <id>`。版本已变化或包已移除时，操作会报告冲突。 |
+| 同步连接包目录 | `ec list --sync` 取得完整快照和目录摘要，`ec list --since <目录摘要>` 查询后续变化。HTTP 对应 `GET /api/catalog/sync?since=<摘要>`，Control MCP 的 `ec_list_packages` 支持 `sync` 和 `since`。 |
 | 检查证据漂移 | `pnpm ec doctor [id] [--json]`；报告为 `broken` 时退出码为 1 |
 | 验证能力契约 | `pnpm ec verify [id] [--live-read-only] [--json]`；省略 ID 则验证全部，只有 `failed` 退出码为 1 |
 | 装配宿主项目 | `pnpm ec link --dir <project> [--targets mcp-json cursor zed skills] [--pkg <ids...>] [--json]`；默认仅预览全部四个目标，加 `--apply` 才写入 |
@@ -156,6 +157,7 @@ Control MCP 的 `ec_recover_toolkit` 和本地守护进程的 `POST /api/toolkit
 - Control MCP 的 `ec_get_package` 可传 `includeRevision: true` 取得连接包和版本摘要。`ec_register_package`、`ec_toggle_protocols`、`ec_remove_package` 接受 `expectedRevision`，在同一个注册表写入锁内核对版本。版本冲突时请重新读取并核对修改。
 - 注册表刷新会核对读取前后的文件版本。如果目录持续变化或文件暂时无法读取，保留上一份完整快照并报告服务暂不可用。能够读取且确认格式错误的文件才进入内容隔离流程。
 - 补齐流水线依赖时，本次写入和因此恢复的连接包会一起对调用者可见。未变化的文件可以复用解析结果，依赖和协议暴露仍按完整的候选目录校验。
+- 目录同步返回 `unchanged`、`delta` 或 `full`。增量中的 `packages` 是要添加或替换的完整定义，`removed` 列出要移除的 ID。目录摘要由内容决定，重启后仍可识别相同内容。服务保留有限的近期变更记录，超出窗口时自动返回完整快照。
 - `GET /api/health` 的 `registryObservation` 显示注册表读取状态及最近一次完整快照的时间。守护进程会重试失败的读取，并周期性核对文件版本。出现读取故障时，新调用须先重新确认注册表。
 - 多个窗口同时编辑时，Studio 会核对草稿的基础版本。遇到冲突，点 **保留草稿并载入最新版本**，可在同一窗口查看原稿、合并修改再保存。若连接包已被移除，编辑器仍可复制草稿。
 - 向导和 **我的连接** 中的协议开关都按点击时显示的版本提交。另一位写入方先保存时，Studio 会重新读取设置并提示核对。注册表暂不可读时，状态菜单显示最近完整快照的信息，**恢复工具包** 仍可使用。

@@ -13,7 +13,7 @@ import { processExists, readDiscovery, socketPath, type DiscoveryRecord } from "
 import { maxRequestBytes } from "./http.js";
 import { boundedReceiptLimit, readReceiptHistory, ReceiptStore, sqliteBusy, type ReceiptHistoryQuery, type ReceiptKey, type TaskReceipt, type TaskReceiptState } from "./receipt-store.js";
 import { waitForTerminalReceipt } from "./receipt-wait.js";
-import { DaemonRequestError, hasCode, PackageRegistry, type ProtocolExposure, type QuarantinedPackage, type StateOptions, type UpdateOptions } from "./registry.js";
+import { catalogRevision, DaemonRequestError, hasCode, PackageRegistry, type CatalogSyncResult, type ProtocolExposure, type QuarantinedPackage, type StateOptions, type UpdateOptions } from "./registry.js";
 import {
   applyHostLinks, auditFilterSchema, callCapability, deconstructPackage, doctorPackage, doctorPackages, exportPackage,
   getKernelStatus, getRunningApps, ingestPackage, parseRequest, planHostLinks, receiptKeySchema, receiptStateSchema, recoverToolkit, requirePackage, validateExposures, verifyPackage, verifyPackages,
@@ -242,6 +242,17 @@ export class DaemonClient {
 
   listPackages(signal?: AbortSignal): Promise<ConnectPackage[]> {
     return this.apply("/api/packages", { signal }, () => this.registry.list());
+  }
+
+  async syncCatalog(since?: string, signal?: AbortSignal): Promise<CatalogSyncResult> {
+    if (since !== undefined && (typeof since !== "string" || !/^[a-f0-9]{64}$/.test(since))) throw new DaemonRequestError(400, "Expected a SHA-256 catalog revision");
+    const path = "/api/catalog/sync" + (since === undefined ? "" : "?since=" + since);
+    try { return await this.apply(path, { signal }, () => this.registry.syncCatalog(since), false); }
+    catch (error) {
+      if (!(error instanceof DaemonRequestError && error.status === 404)) throw error;
+      const packages = await this.listPackages(signal), revision = catalogRevision(packages);
+      return since === revision ? { mode: "unchanged", revision } : { mode: "full", revision, packages };
+    }
   }
 
   async getPackage(id: string, signal?: AbortSignal): Promise<ConnectPackage | undefined> {
