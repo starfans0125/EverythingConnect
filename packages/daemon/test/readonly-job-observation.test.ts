@@ -33,6 +33,9 @@ it("lets read-only MCP check the verified status and reserves archiving for a wr
       const page = content(await agent.callTool({ name: "ec_list_jobs", arguments: { state: "all", handle: "t1", limit: 1 } }));
       expect(page.items).toMatchObject([{ receiptId, handle: "t1", packageId: "reports", capabilityId: "new" }]);
       expect(JSON.stringify(page)).not.toMatch(/private job output|requestDigest|nonce/);
+      const handles = content(await agent.callTool({ name: "ec_list_jobs", arguments: { recordedHandles: true, handle: "t1" } }));
+      expect(handles.items).toMatchObject([{ receiptId, handle: "t1" }]); expect(handles.items[0]).not.toHaveProperty("state");
+      expect((await agent.callTool({ name: "ec_list_jobs", arguments: { recordedHandles: true, state: "pending" } })).isError).toBe(true);
       if(readOnly && reads===1) {
         expect((await invoke({save:true})).isError).toBe(true); expect(reads).toBe(1);
         expect(content(await invoke({ recordedOnly: true, waitMs: 50 }))).toMatchObject({ state: "pending", source: "recorded", waitExpired: true });

@@ -1120,23 +1120,26 @@ program.command("audit [auditId]").description("List audit metadata or retrieve 
 
 program.command("jobs").description("Find recorded jobs across receipts")
   .addOption(new Option("--state <state>", "Filter by the last recorded remote state (default open)").choices([...jobHistoryStates]))
+  .option("--recorded-handles", "List saved service identifiers, including receipts without a verified monitor")
   .option("--package <id>", "Filter by the package that started the remote job")
   .option("--capability <id>", "Filter by the capability that started the remote job")
   .option("--handle <id>", "Match the exact service job identifier")
   .option("--limit <count>", "Maximum records per page", integer("Limit", 1, 100))
   .option("--cursor <cursor>", "Continue with the same filters")
   .option("--json", "Print the page and continuation cursor as JSON")
-  .action((options: JobHistoryQuery & { package?: string; capability?: string; json?: boolean }) => withInterrupts(signal => useClient(async client => {
-    const page = await client.listJobs({ state: options.state, packageId: options.package, capabilityId: options.capability,
-      handle: options.handle, limit: options.limit, cursor: options.cursor }, signal);
+  .action((options: JobHistoryQuery & { package?: string; capability?: string; json?: boolean; recordedHandles?: boolean }) => withInterrupts(signal => useClient(async client => {
+    const filters = { packageId: options.package, capabilityId: options.capability, handle: options.handle, limit: options.limit, cursor: options.cursor };
+    if (options.recordedHandles && options.state && options.state !== "all") throw new Error("A remote state filter requires verified job monitors");
+    const page = options.recordedHandles ? await client.listJobHandles(filters, signal) : await client.listJobs({ ...filters, state: options.state }, signal);
     if (options.json) json(page);
     else {
       if (!page.items.length && !page.unreadable?.length) output("No matching recorded jobs.");
       for (const job of page.items) {
-        output(job.state + "  " + job.packageId + ":" + job.capabilityId + (job.handle !== undefined ? "  handle=" + JSON.stringify(job.handle) : ""));
-        output("  " + job.receiptCreatedAt + "  receipt=" + JSON.stringify(job.receiptId) + "  monitor=" + job.monitorId);
+        output(("state" in job ? job.state : "recorded handle") + "  " + job.packageId + ":" + job.capabilityId + (job.handle !== undefined ? "  handle=" + JSON.stringify(job.handle) : ""));
+        output("  " + job.receiptCreatedAt + "  receipt=" + JSON.stringify(job.receiptId) + ("monitorId" in job ? "  monitor=" + job.monitorId : ""));
       }
-      for (const issue of page.unreadable ?? []) process.stderr.write("Could not verify monitor " + issue.monitorId + " for receipt " + JSON.stringify(issue.receiptId) + "\n");
+      for (const issue of page.unreadable ?? []) process.stderr.write("Could not read " + ("monitorId" in issue ? "monitor " + issue.monitorId : "handle record " + issue.ordinal) +
+        " for receipt " + JSON.stringify(issue.receiptId) + "\n");
       if (page.nextCursor) output("Next cursor " + page.nextCursor);
     }
     if (page.unreadable?.length) process.exitCode = 1;

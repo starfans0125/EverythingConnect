@@ -307,6 +307,7 @@ const controlTools: Tool[] = [
     description: "Search locally retained job metadata across receipts, even when only a service handle is known. Open includes accepted, pending and unavailable. Use the returned receiptId and monitorId with ec_observe_job.",
     inputSchema: { type: "object", properties: {
       state: { type: "string", enum: [...jobHistoryStates] }, packageId: { type: "string", description: "Package owning the job step" },
+      recordedHandles: { type: "boolean", description: "List retained service identifiers, including older receipts. Use receiptId to inspect the original call." },
       capabilityId: { type: "string", description: "Capability owning the job step" }, handle: { type: "string", description: "Exact service job identifier as text" },
       limit: { type: "integer", minimum: 1, maximum: 100 }, cursor: { type: "string", description: "Continue with the same filters" },
     }, additionalProperties: false }, annotations: readOnlyAnn,
@@ -1169,7 +1170,11 @@ export class EverythingConnectControlMcpServer {
       }
       case "ec_list_jobs": {
         signal?.throwIfAborted();
-        return jsonResult(this.receiptStore.pageJobs(args, join(this.registry.stateDir, "receipts.sqlite")));
+        const { recordedHandles, ...query } = args as Record<string, unknown>, path = join(this.registry.stateDir, "receipts.sqlite");
+        if (recordedHandles !== undefined && typeof recordedHandles !== "boolean") throw new DaemonRequestError(400, "Expected a boolean recordedHandles flag");
+        if (!recordedHandles) return jsonResult(this.receiptStore.pageJobs(query, path));
+        if (query.state === "all") delete query.state;
+        return jsonResult(this.receiptStore.pageJobHandles(query, path));
       }
       case "ec_observe_job": {
         const request = parseRequest(observeJobSchema, args);
