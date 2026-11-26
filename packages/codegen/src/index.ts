@@ -13,7 +13,7 @@ import {
   exportAnthropicTools, exportGeminiTools, exportOpenAiTools, exportOpenApiSpec,
   exportSkillMarkdown, exportToolsManualMarkdown,
 } from "@everything-connect/transpilers";
-import { checkStandaloneIntegrity, getStandaloneClientConfig, type StandaloneIntegrityManifest, type StandaloneIntegrityResult } from "./standalone.js";
+import { checkStandaloneIntegrity, getStandaloneClientConfig, inspectStandaloneIntegrity, type StandaloneIntegrityManifest, type StandaloneIntegrityResult } from "./standalone.js";
 import { prepareOutputDirectory } from "./output-directory.js";
 import { protocolEntries, protocols, toolkitClientConfig, type Protocol, type ToolkitClientProtocol } from "./layout.js";
 
@@ -75,7 +75,7 @@ function usesOsAx(pkg: ConnectPackage): boolean {
   return pkg.capabilities.some(cap => cap.binding.type === "os-ax");
 }
 
-function bundledDependencies(pkg: ConnectPackage, available: readonly ConnectPackage[]): ConnectPackage[] {
+function reachableBundle(pkg: ConnectPackage, available: readonly ConnectPackage[], normalize: (candidate: ConnectPackage) => ConnectPackage): ConnectPackage[] {
   const byId = new Map<string, ConnectPackage>();
   for (const candidate of available) {
     if (candidate.id === pkg.id) continue;
@@ -93,12 +93,11 @@ function bundledDependencies(pkg: ConnectPackage, available: readonly ConnectPac
         const target = byId.get(id);
         if (!target) throw new Error("Missing pipeline package in bundlePackages: " + id + " (required by " + current.id + ":" + cap.id + ")");
         included.add(id);
-        catalog.push(validateConnectPackage(target));
+        catalog.push(normalize(target));
       }
     }
   }
-  validatePackageCatalog(catalog);
-  return catalog.slice(1);
+  return catalog;
 }
 
 function readme(pkg: ConnectPackage, selected: readonly Protocol[], sqlite: boolean, bundled: boolean): string {
@@ -406,6 +405,15 @@ export async function verifyStandaloneToolkit(outDir: string, signal?: AbortSign
   return checkStandaloneIntegrity(pathToFileURL(irFile), signal);
 }
 
+/** Read the root and its transitive package dependencies from one verified toolkit snapshot. */
+export async function readVerifiedToolkitCatalog(outDir: string, signal?: AbortSignal) {
+  const ir = pathToFileURL(join(resolve(outDir), "connect.ir.json"));
+  const { integrity, packages } = await inspectStandaloneIntegrity(ir, signal);
+  const reachable = reachableBundle(packages[0], packages, item => item);
+  if (reachable.length !== packages.length) throw new Error("Toolkit contains packages outside the root dependency graph");
+  return { integrity, packages: reachable };
+}
+
 export function generateToolkitClientConfig(outDir: string, protocol: ToolkitClientProtocol, signal?: AbortSignal) {
   return getStandaloneClientConfig(pathToFileURL(join(resolve(outDir), "connect.ir.json")), protocol, signal);
 }
@@ -420,7 +428,9 @@ export async function exportStandalonePackage(value: ConnectPackage, options: St
   if (!selected.length) throw new Error("Requested export protocols are disabled in this package");
   if (!options.outDir) throw new Error("Missing export directory");
   const { outDir, publish } = await prepareOutputDirectory(options.outDir, signal);
-  const bundled = bundledDependencies(pkg, options.bundlePackages ?? []);
+  const catalog = reachableBundle(pkg, options.bundlePackages ?? [], validateConnectPackage);
+  validatePackageCatalog(catalog);
+  const bundled = catalog.slice(1);
   const sqlite = [pkg, ...bundled].some(usesSqlite);
   const needsProbes = options.bundleNativeProbes ?? [pkg, ...bundled].some(usesOsAx);
 

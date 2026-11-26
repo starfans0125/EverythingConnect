@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { expect, it, type TestContext } from "vitest";
 import { validateConnectPackage } from "@everything-connect/ir";
-import { exportStandalonePackage, verifyStandaloneToolkit, type StandaloneIntegrityManifest } from "../dist/index.js";
+import { exportStandalonePackage, readVerifiedToolkitCatalog, verifyStandaloneToolkit, type StandaloneIntegrityManifest } from "../dist/index.js";
 
 const pkg = validateConnectPackage({ irVersion: "2.0", id: "check", name: "Check", version: "1.0.0", description: "Offline fixture",
   sourceType: "custom", sessionStrategy: "stateless", exposedProtocols: { cli: true, mcp: true, acp: false }, capabilities: [] });
@@ -87,11 +87,11 @@ it("reads small IR and catalog metadata once, and checks declared size before pa
       return file;
     };
     syncBuiltinESMExports();
-    const {verifyStandaloneToolkit} = await import(process.argv[1]), dir=process.argv[2];
-    await verifyStandaloneToolkit(dir);
+    const {readVerifiedToolkitCatalog} = await import(process.argv[1]), dir=process.argv[2];
+    await readVerifiedToolkitCatalog(dir);
     const good = {...bytes}; bytes['connect.ir.json'] = 0;
     await fs.truncate(join(dir,'connect.ir.json'), 120000);
-    const error = await verifyStandaloneToolkit(dir).then(() => 'unexpected success', e => e.message);
+    const error = await readVerifiedToolkitCatalog(dir).then(() => 'unexpected success', e => e.message);
     console.log(JSON.stringify({good,error,badRead:bytes['connect.ir.json']}));
   `, new URL("../dist/index.js", import.meta.url).href, outDir]);
   expect(JSON.parse(stdout)).toMatchObject({ good: { "connect.ir.json": manifest.files["connect.ir.json"].bytes, "bundled-packages.json": 3 },
@@ -121,6 +121,19 @@ it("checks that a byte-valid bundled catalog supplies every reachable pipeline d
   const { outDir } = await exportStandalonePackage(workflow, { outDir: join(root, "kit"), target: "cli", bundlePackages: [dependency] });
   const path = join(outDir, "package-integrity.json");
   const manifest: StandaloneIntegrityManifest = JSON.parse(await readFile(path, "utf8"));
+  const snapshot = await readVerifiedToolkitCatalog(outDir);
+  expect(snapshot.integrity.protocols).toEqual(["cli"]);
+  expect(snapshot.packages.map(item => item.id)).toEqual([workflow.id, dependency.id]);
+  expect(snapshot.packages[0].exposedProtocols.mcp).toBe(false);
+  expect(snapshot.packages[1]).toEqual(dependency);
+  await expect(readVerifiedToolkitCatalog(outDir, AbortSignal.abort())).rejects.toMatchObject({ name: "AbortError" });
+  const extra = JSON.stringify([dependency, { ...pkg, id: "unrelated" }]);
+  await writeFile(join(outDir, "bundled-packages.json"), extra);
+  await expect(readVerifiedToolkitCatalog(outDir)).rejects.toThrow(/mismatch/);
+  manifest.files["bundled-packages.json"] = { bytes: Buffer.byteLength(extra), sha256: createHash("sha256").update(extra).digest("hex"), executable: false };
+  await writeFile(path, JSON.stringify(manifest));
+  await expect(readVerifiedToolkitCatalog(outDir)).rejects.toThrow("outside the root dependency graph");
+  expect(snapshot.packages.map(item => item.id)).toEqual([workflow.id, dependency.id]);
   const empty = "[]\n";
   await writeFile(join(outDir, "bundled-packages.json"), empty);
   manifest.files["bundled-packages.json"] = { bytes: Buffer.byteLength(empty), sha256: createHash("sha256").update(empty).digest("hex"), executable: false };

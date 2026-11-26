@@ -157,7 +157,7 @@ export async function relocatedSnapshot(location: URL, source: StandaloneIntegri
   return { manifest, replacements };
 }
 
-async function inspectTree(location: URL, signal?: AbortSignal, stage?: string, replacements?: ReadonlyMap<string, string>): Promise<{ integrity: StandaloneIntegrityResult; manifest: StandaloneIntegrityManifest }> {
+async function inspectTree(location: URL, signal?: AbortSignal, stage?: string, replacements?: ReadonlyMap<string, string>): Promise<{ integrity: StandaloneIntegrityResult; manifest: StandaloneIntegrityManifest; packages: ConnectPackage[] }> {
   signal?.throwIfAborted();
   const rawDir = dirname(fileURLToPath(location));
   const dirStat = await lstat(rawDir, { bigint: true });
@@ -241,7 +241,7 @@ async function inspectTree(location: URL, signal?: AbortSignal, stage?: string, 
 
   const enabled = protocols.filter(protocol => pkg.exposedProtocols[protocol]);
   for (const protocol of enabled) requireEntry(protocolEntries[protocol], true);
-  parseCatalog(pkg, Object.hasOwn(manifest.files, "bundled-packages.json") ? await metadata("bundled-packages.json") : "[]");
+  const packages = parseCatalog(pkg, Object.hasOwn(manifest.files, "bundled-packages.json") ? await metadata("bundled-packages.json") : "[]");
   for (const [path, previous] of revisions) {
     signal?.throwIfAborted();
     if (!sameRevision(previous, await lstat(path, { bigint: true }))) throw new Error("Standalone package file changed during verification: " + path);
@@ -249,7 +249,7 @@ async function inspectTree(location: URL, signal?: AbortSignal, stage?: string, 
   if (stage) await writeFile(join(stage, "package-integrity.json"), replacements?.get("package-integrity.json") ?? manifestText, { flag: "wx", mode: 0o600, signal });
   signal?.throwIfAborted();
 
-  return { manifest, integrity: {
+  return { manifest, packages, integrity: {
     ok: true,
     packageId: pkg.id,
     irVersion: compiled.package.irVersion,
