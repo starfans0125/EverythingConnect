@@ -132,6 +132,16 @@ function rowToReceipt(row: ReceiptRow): TaskReceipt {
   };
 }
 
+function observeReceipt(row: ReceiptRow & { owner_pid: number | null }, alive: (pid: number) => boolean): TaskReceipt {
+  const receipt = rowToReceipt(row);
+  if ((receipt.state === "accepted" || receipt.state === "dispatched") && (row.owner_pid === null || !alive(row.owner_pid))) {
+    receipt.state = "unknown";
+    receipt.errorKind = "daemon_restarted";
+    receipt.error = interruptedMessage;
+  }
+  return receipt;
+}
+
 function receiptMetadata({ cachedResult: _, jobs: _jobs, ...metadata }: TaskReceipt): TaskReceipt {
   return metadata;
 }
@@ -231,16 +241,10 @@ export function readReceiptHistory(path: string, query: ReceiptHistoryQuery): Ta
     const limit = boundedReceiptLimit(query.limit);
     for (const raw of rows.iterate(...params)) {
       const row = raw as unknown as ReceiptRow & { owner_pid: number | null };
-      const receipt = rowToReceipt(row);
-      if (receipt.state === "accepted" || receipt.state === "dispatched") {
-        const pid = row.owner_pid;
-        if (pid !== null && !alive.has(pid)) alive.set(pid, processExists(pid));
-        if (pid === null || !alive.get(pid)) {
-          receipt.state = "unknown";
-          receipt.errorKind = "daemon_restarted";
-          receipt.error = interruptedMessage;
-        }
-      }
+      const receipt = observeReceipt(row, pid => {
+        if (!alive.has(pid)) alive.set(pid, processExists(pid));
+        return alive.get(pid)!;
+      });
       if (query.receiptId === undefined && query.state !== undefined && receipt.state !== query.state) continue;
       receipts.push(receipt);
       if (receipts.length === limit) break;
@@ -387,12 +391,11 @@ export class ReceiptStore {
 
   findByIdempotencyKey(packageId: string, capabilityId: string, idempotencyKey: string): TaskReceipt | undefined {
     if (this.db) {
-      recoverStoppedOwners(this.db);
       const row = this.db.prepare(`
-        SELECT ${receiptColumns}, result_json FROM task_receipts
+        SELECT ${receiptColumns}, result_json, owner_pid FROM task_receipts
         WHERE ${keyMatch}
-      `).get(packageId, capabilityId, idempotencyKey) as ReceiptRow | undefined;
-      return row ? rowToReceipt(row) : undefined;
+      `).get(packageId, capabilityId, idempotencyKey) as (ReceiptRow & { owner_pid: number | null }) | undefined;
+      return row ? observeReceipt(row, processExists) : undefined;
     }
     const entry = this.memoryByKey({ packageId, capabilityId, idempotencyKey });
     return entry && structuredClone(entry);
@@ -425,12 +428,17 @@ export class ReceiptStore {
   claim(input: ReceiptInput, forceRetryUnknown = false): { created: boolean; receipt: TaskReceipt } {
     const key = input.idempotencyKey;
     if (!key) return { created: true, receipt: this.create(input) };
-    const reserve = () => {
-      const prior = this.findByIdempotencyKey(input.packageId, input.capabilityId, key);
+    const lookup = () => this.findByIdempotencyKey(input.packageId, input.capabilityId, key);
+    const canReplace = (prior: TaskReceipt) =>
+      (!prior.requestFingerprint || prior.requestFingerprint === input.requestFingerprint) &&
+      (prior.state === "failed" || prior.state === "cancelled" || (prior.state === "unknown" && forceRetryUnknown));
+    const reserve = (prior: TaskReceipt | undefined) => {
       if (prior) {
-        const matches = !prior.requestFingerprint || prior.requestFingerprint === input.requestFingerprint;
-        const retryable = prior.state === "failed" || prior.state === "cancelled" || (prior.state === "unknown" && forceRetryUnknown);
-        if (!matches || !retryable) return { created: false, receipt: prior };
+        if (!canReplace(prior)) return { created: false, receipt: prior };
+        if (this.db && prior.state === "unknown") {
+          // The owner may have stopped since its last committed transition.
+          this.db.prepare(interruptReceipt + " AND id = ?").run(new Date().toISOString(), prior.id);
+        }
         this.releaseIdempotencyKey(prior.id);
         if (!this.db) {
           try { return { created: true, receipt: this.create(input) }; }
@@ -444,9 +452,12 @@ export class ReceiptStore {
       }
       return { created: true, receipt: this.create(input) };
     };
-    if (!this.db) return reserve();
+    const prior = lookup();
+    if (prior && !canReplace(prior)) return { created: false, receipt: prior };
+    if (!this.db) return reserve(prior);
     this.setWriteDurability(true);
-    return writeTransaction(this.db, reserve);
+    // Only reservations need the write lock. Re-read after acquiring it to arbitrate competing retries.
+    return writeTransaction(this.db, () => reserve(lookup()));
   }
 
   create(input: ReceiptInput): TaskReceipt {

@@ -160,6 +160,31 @@ it("blocks an implicit retry when a write reports an error after changing extern
   }
 });
 
+it("replays or refuses an existing key while another SQLite writer holds the reservation lock", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-receipt-busy-replay-"));
+  const client = new DaemonClient({ stateDir: dir }), observer = new ReceiptStore();
+  try {
+    const request = await registerWriter(client, dir, "return true;");
+    const first = await client.call(request);
+    const path = join(dir, "receipts.sqlite");
+    observer.open(path);
+    const active = observer.create({ ...request, idempotencyKey: "active", protocol: "cli" });
+    const orphan = observer.create({ ...request, idempotencyKey: "orphan", protocol: "cli" });
+    const db = new DatabaseSync(path);
+    try {
+      db.prepare("UPDATE task_receipts SET owner_pid = NULL, owner_id = NULL WHERE id = ?").run(orphan.id);
+      db.exec("BEGIN IMMEDIATE");
+      expect(await client.call(request)).toMatchObject({ ok: true, receiptId: first.receiptId, deduplicated: true });
+      await expect(client.call({ ...request, idempotencyKey: "active" })).rejects.toMatchObject({ status: 409, message: expect.stringContaining(active.id) });
+      await expect(client.call({ ...request, idempotencyKey: "orphan" })).rejects.toMatchObject({ status: 409, message: expect.stringContaining("'unknown'") });
+      expect(db.prepare("SELECT state FROM task_receipts WHERE id = ?").get(orphan.id)?.state).toBe("accepted");
+      db.exec("COMMIT");
+      expect(await client.call({ ...request, idempotencyKey: "orphan", forceRetryUnknown: true })).toMatchObject({ ok: true });
+      expect(await readFile(join(dir, "writes"), "utf8")).toBe("written\nwritten\n");
+    } finally { db.close(); }
+  } finally { await client.close(); observer.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
 it("does not dispatch a keyed call when its persistent store cannot open", async () => {
   const stateDir = await mkdtemp(join(tmpdir(), "ec-receipt-unavailable-"));
   const client = new DaemonClient({ stateDir });
