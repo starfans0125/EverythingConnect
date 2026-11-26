@@ -187,6 +187,31 @@ it("keeps a shared dependency when another active receipt loses its claim, and a
   } finally { db.close(); }
 });
 
+it.for(["missing", "ineffective"])("rechecks active peers when the membership delete trigger is %s", async (mode, ctx) => {
+  const r = await registry(ctx), owner = await install(r, [pkg("root", ["shared"]), pkg("shared")]), peer = await install(r, [pkg("shared")], "b");
+  await r.register(pkg("local"));
+  const flatOnly = await install(r, [pkg("local")], "c");
+  const db = new DatabaseSync(join(r.packagesDir, ".ec-imports.sqlite"));
+  try {
+    const ddl = () => db.prepare("SELECT sql FROM sqlite_schema WHERE name='toolkit_observe_member_delete'").get()?.sql;
+    const initial = ddl();
+    const row = db.prepare("SELECT * FROM toolkit_members WHERE installation_id=? AND package_id='shared'").get(peer)!;
+    db.exec("DROP TRIGGER toolkit_observe_member_delete");
+    if (mode === "ineffective") db.exec("CREATE TRIGGER toolkit_observe_member_delete AFTER DELETE ON toolkit_members BEGIN SELECT 1; END");
+    const partial = ddl();
+    db.prepare("DELETE FROM toolkit_members WHERE installation_id=?").run(peer);
+    const cold = new PackageRegistry({ stateDir: r.stateDir });
+    for (const apply of [false, true]) await expect(cold.uninstallToolkit(owner, { apply })).rejects.toMatchObject({ status: 503, affectedInstallationId: peer });
+    expect(ddl()).toBe(partial);
+    expect((await cold.loadAll()).map(p => p.id)).toEqual(["local", "root", "shared"]);
+    expect(await cold.uninstallToolkit(flatOnly, { apply: true })).toMatchObject({ removed: [], retained: [{ id: "local", reason: "preexisting" }] });
+    expect(ddl()).toBe(initial);
+    await expect(cold.uninstallToolkit(owner)).rejects.toMatchObject({ status: 503, affectedInstallationId: peer });
+    db.prepare("INSERT INTO toolkit_members VALUES (?,?,?,?,?)").run(peer, row.package_id, row.digest, row.added, row.origin_id);
+    expect((await cold.uninstallToolkit(owner, { apply: true })).retained).toEqual([{ id: "shared", reason: "shared", requiredBy: peer }]);
+  } finally { db.close(); }
+});
+
 it("tracks both names of a moved claim and clears its evidence after it is moved back", async ctx => {
   const r = await registry(ctx);
   const owner = await install(r, [pkg("root", ["shared"]), pkg("shared")]);

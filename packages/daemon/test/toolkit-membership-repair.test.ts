@@ -94,6 +94,19 @@ it("repairs scoped legacy evidence while refusing to infer ownership across an u
   expect(db.prepare("SELECT 1 FROM toolkit_members WHERE installation_id=? AND package_id='gamma'").get(id)).toBeUndefined();
 });
 
+it("refuses to infer legacy origins when the observation schema is incomplete", async ctx => {
+  const { registry, db, id } = await fixture(ctx);
+  db.exec("ALTER TABLE toolkit_installations DROP COLUMN ownership_digest");
+  db.prepare("DELETE FROM toolkit_members WHERE installation_id=? AND package_id='gamma'").run(id);
+  const reviewed = await registry.verifyToolkitInstallation(id);
+  expect(reviewed.status).toBe("repairable");
+  db.exec("DROP TRIGGER toolkit_capture_update_destination");
+  expect((await registry.verifyToolkitInstallation(id)).status).toBe("unrecoverable");
+  await expect(registry.verifyToolkitInstallation(id, { repair: true, expectedPlanRevision: reviewed.planRevision })).rejects.toMatchObject({ status: 412 });
+  await expect(registry.verifyToolkitInstallation(id, { repair: true })).rejects.toMatchObject({ status: 409 });
+  expect(db.prepare("SELECT 1 FROM toolkit_members WHERE installation_id=? AND package_id='gamma'").get(id)).toBeUndefined();
+});
+
 it("preserves all pending corrections if the repairing process dies after its first restored row", async ctx => {
   const { id, registry, stateDir, db } = await fixture(ctx);
   db.prepare("DELETE FROM toolkit_members WHERE installation_id=? AND package_id IN ('alpha','gamma')").run(id);

@@ -2,7 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { setImmediate as yieldToLoop } from "node:timers/promises";
 import { DaemonRequestError } from "./request-error.js";
 import { membershipCheck, membershipHeader, membershipRows, type RecordedMember, type ToolkitInstallation } from "./toolkit-installations.js";
-import { ensureReplacementObservation, observedMemberEdits, reconstructedMembers } from "./toolkit-membership-observation.js";
+import { ensureMembershipGuards, membershipObservationReady, observedMemberEdits, reconstructedMembers } from "./toolkit-membership-observation.js";
 import { MembershipRowsDigest } from "./toolkit-membership-digest.js";
 
 interface MemberCorrection { packageId: string; action: "restore" | "correct" | "remove" | "clear" }
@@ -69,6 +69,10 @@ export async function inspectMembership(db: DatabaseSync, id: string, signal?: A
     plan.nextList();
     for (const item of edits) plan.add([item.action, item.packageId]);
   }
+  const incompleteLegacyGuards = receipt.ownership === null && scoped && !unscoped && !membershipObservationReady(db);
+  if (incompleteLegacyGuards) {
+    plan.nextList(); plan.add(["incomplete-observation-schema"]);
+  }
   const report: InstallationVerification = {
     installationId: id, rootId: receipt.rootId, installationStatus: receipt.status,
     verification: receipt.ownership === null ? "legacy-membership" : "ownership-digest", status: "verified", repaired: false,
@@ -76,14 +80,15 @@ export async function inspectMembership(db: DatabaseSync, id: string, signal?: A
   };
   if (!currentProblem && !scoped) return { report, edits };
   if (sealedAndIntact && receipt.status === "active") { report.status = "repairable"; return { report, edits }; }
-  if (!invalidObservation && edits.length && receipt.status === "active" && (receipt.ownership !== null || !unscoped)) {
+  if (!invalidObservation && edits.length && receipt.status === "active" && (receipt.ownership !== null || (!unscoped && !incompleteLegacyGuards))) {
     const candidate = membershipCheck(id, receipt);
     await scan(reconstructedMembers(db, id), candidate.add, signal);
     if (!candidate.problem()) { report.status = "repairable"; return { report, edits }; }
   }
   report.status = "unrecoverable";
   report.detail = receipt.status !== "active" ? "Historical installation records cannot be rewritten" :
-    "Available observations cannot reconstruct the complete recorded membership" + (currentProblem ? ". " + currentProblem : "");
+    incompleteLegacyGuards ? "Original legacy ownership cannot be verified across an incomplete observation schema" :
+      "Available observations cannot reconstruct the complete recorded membership" + (currentProblem ? ". " + currentProblem : "");
   return { report, edits };
 }
 
@@ -92,7 +97,7 @@ export async function repairMembership(db: DatabaseSync, id: string, expected: s
   if (report.status === "verified") return report;
   if (report.planRevision !== expected) throw new DaemonRequestError(412, "Installation membership changed since preview");
   if (report.status !== "repairable") throw new DaemonRequestError(409, report.detail ?? "Insufficient evidence to repair installation membership");
-  ensureReplacementObservation(db);
+  ensureMembershipGuards(db);
   const clear = db.prepare("DELETE FROM toolkit_member_edits WHERE installation_id=? AND package_id=?");
   const remove = db.prepare("DELETE FROM toolkit_members WHERE installation_id=? AND package_id=?");
   const put = db.prepare("INSERT INTO toolkit_members (package_id,digest,added,origin_id,installation_id) VALUES (?,?,?,?,?)");
