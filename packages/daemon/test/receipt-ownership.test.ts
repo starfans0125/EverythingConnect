@@ -17,8 +17,11 @@ it("keeps another writer's in-flight receipt intact across opens, reads and clos
   try {
     writer.open(dbPath);
     const active = writer.create({ ...input, idempotencyKey: "running" });
-    writer.markDispatched(active.id);
     other.open(dbPath);
+    expect(() => other.markDispatched(active.id)).toThrow();
+    expect(() => other.finish(active.id, { state: "completed" })).toThrow();
+    expect(writer.get(active.id)?.state).toBe("accepted");
+    writer.markDispatched(active.id);
     expect(other.findByIdempotencyKey("p", "save", "running")?.state).toBe("dispatched");
     const abandoned = other.create(input);
     other.close();

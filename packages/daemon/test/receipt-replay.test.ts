@@ -99,6 +99,42 @@ it("does not dispatch a keyed call when its persistent store cannot open", async
   }
 });
 
+it.each(["accepted", "dispatched", "completed"] as const)("checks that SQLite recorded the %s transition", async state => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-receipt-transition-"));
+  const client = new DaemonClient({ stateDir: dir });
+  const observer = new ReceiptStore();
+  try {
+    const path = join(dir, "receipts.sqlite");
+    observer.open(path);
+    const request = await registerWriter(client, dir, "return true;");
+    const db = new DatabaseSync(path);
+    try {
+      const event = state === "accepted" ? "INSERT" : "UPDATE OF state";
+      db.exec(`CREATE TRIGGER skip_transition BEFORE ${event} ON task_receipts WHEN NEW.state = '${state}'
+        BEGIN SELECT RAISE(IGNORE); END`);
+      if (state === "completed") {
+        const error = await client.call(request).catch(cause => cause);
+        const [receipt] = observer.list(1);
+        expect(receipt).toMatchObject({ state: "unknown", idempotencyKey: request.idempotencyKey });
+        expect(error).toMatchObject({ status: 503, message: expect.stringContaining(receipt.id) });
+        await expect(client.call(request)).rejects.toMatchObject({ status: 409 });
+        expect(await readFile(join(dir, "writes"), "utf8")).toBe("written\n");
+      } else {
+        if (state === "accepted") await expect(client.call(request)).rejects.toThrow(/receipt/i);
+        else expect(await client.call(request)).toMatchObject({ ok: false, errorKind: "admission_rejected" });
+        await expect(readFile(join(dir, "writes"))).rejects.toMatchObject({ code: "ENOENT" });
+        db.exec("DROP TRIGGER skip_transition");
+        expect(await client.call(request)).toMatchObject({ ok: true });
+        expect(await readFile(join(dir, "writes"), "utf8")).toBe("written\n");
+      }
+    } finally { db.close(); }
+  } finally {
+    await client.close();
+    observer.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 it("keeps the original key when persisting an explicit retry fails", async () => {
   const stateDir = await mkdtemp(join(tmpdir(), "ec-receipt-retry-"));
   const client = new DaemonClient({ stateDir });

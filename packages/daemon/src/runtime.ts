@@ -17,7 +17,7 @@ import {
 import { applyHostProjectLinks, gatewayCommands, getHubTemplate, ingestAcp, ingestCli, ingestMcp, ingestOpenApi,
   materializeHubTemplate, planHostProjectLinks, type HostProjectLinkPlan } from "@everything-connect/transpilers";
 import type { ClientConfigOptions } from "./client-configs.js";
-import { taskReceiptStates, type ReceiptStore } from "./receipt-store.js";
+import { taskReceiptStates, type ReceiptOutcome, type ReceiptStore } from "./receipt-store.js";
 import { assertPackageId, checkPackage, DaemonRequestError, PackageRegistry, type QuarantinedPackage } from "./registry.js";
 import { SafetyGuard } from "./safety-guard.js";
 
@@ -325,8 +325,24 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
   const receipt = claim?.receipt;
   let dispatched = false;
   let dispatchedKeyedWrite = false;
+  const recordOutcome = (outcome: ReceiptOutcome) => {
+    if (!receipt || !receiptStore) return;
+    try {
+      if (receiptStore.finish(receipt.id, outcome)?.state !== outcome.state) {
+        throw new Error("Stored receipt does not match the execution outcome");
+      }
+    } catch (error) {
+      if (dispatched && outcome.state !== "unknown") {
+        try {
+          receiptStore.finish(receipt.id, { state: "unknown", errorKind: "receipt_unavailable", error: errorMessage(error) });
+        } catch { /* The dispatched reservation still blocks replay while storage is unavailable. */ }
+      }
+      throw new DaemonRequestError(503, "Could not record " + outcome.state + " for task receipt " + receipt.id + ": " + errorMessage(error));
+    }
+  };
+  let result: DriverExecutionResult;
   try {
-    const result = await guard.execute({
+    result = await guard.execute({
       packageId: pkg.id, capability, args: request.args ?? {}, protocol, dryRun: request.dryRun,
       approveOnce: request.approveDestructive, signal: context.signal, isCurrent: () => !!currentPackage(),
     }, async args => {
@@ -348,31 +364,24 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
         },
       });
     });
-    if (receipt) {
-      const state = result.ok ? "completed"
-        : dispatchedKeyedWrite || result.errorKind === "job_unknown" ? "unknown"
-        : result.errorKind === "cancelled" ? "cancelled"
-        : "failed";
-      receiptStore?.finish(receipt.id, {
-        state,
-        errorKind: result.errorKind,
-        error: result.error,
-        durationMs: result.durationMs,
-        ...(state === "completed" && request.idempotencyKey ? { cachedResult: result } : {}),
-      });
-    }
-    return receipt ? { ...result, receiptId: receipt.id } : result;
   } catch (error) {
-    if (receipt) {
-      const cancelled = Boolean(context.signal?.aborted);
-      receiptStore?.finish(receipt.id, {
-        state: dispatchedKeyedWrite ? "unknown" : cancelled ? "cancelled" : "failed",
-        errorKind: cancelled ? "cancelled" : "execution_failed",
-        error: errorMessage(error),
-      });
-    }
+    const cancelled = Boolean(context.signal?.aborted);
+    recordOutcome({
+      state: dispatchedKeyedWrite ? "unknown" : cancelled ? "cancelled" : "failed",
+      errorKind: cancelled ? "cancelled" : "execution_failed",
+      error: errorMessage(error),
+    });
     throw error;
   }
+  const state = result.ok ? "completed"
+    : dispatchedKeyedWrite || result.errorKind === "job_unknown" ? "unknown"
+    : result.errorKind === "cancelled" ? "cancelled"
+    : "failed";
+  recordOutcome({
+    state, errorKind: result.errorKind, error: result.error, durationMs: result.durationMs,
+    ...(state === "completed" && request.idempotencyKey ? { cachedResult: result } : {}),
+  });
+  return receipt ? { ...result, receiptId: receipt.id } : result;
 }
 
 const specLimit = 8 * 1024 * 1024;

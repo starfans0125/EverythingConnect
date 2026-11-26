@@ -32,6 +32,14 @@ export interface TaskReceipt {
 type ReceiptInput = Pick<TaskReceipt, "packageId" | "capabilityId" | "protocol">
   & Partial<Pick<TaskReceipt, "id" | "dryRun" | "idempotencyKey" | "requestFingerprint">>;
 
+export interface ReceiptOutcome {
+  state: "completed" | "failed" | "cancelled" | "unknown";
+  errorKind?: string;
+  error?: string;
+  durationMs?: number;
+  cachedResult?: unknown;
+}
+
 interface ReceiptRow {
   id: string;
   package_id: string;
@@ -327,7 +335,7 @@ export class ReceiptStore {
       updatedAt: now,
     };
     if (this.db) {
-      this.db.prepare(`
+      const inserted = this.db.prepare(`
         INSERT INTO task_receipts (
           id, package_id, capability_id, protocol, dry_run, state,
           idempotency_key, request_fingerprint, created_at, updated_at, owner_pid, owner_id
@@ -347,6 +355,7 @@ export class ReceiptStore {
         process.pid,
         this.ownerId,
       );
+      if (inserted.changes !== 1) throw new Error("Could not reserve task receipt " + receipt.id);
     } else {
       if (this.memory.size >= this.maxMemoryEntries) {
         const oldest = this.memory.keys().next().value;
@@ -360,17 +369,20 @@ export class ReceiptStore {
   markDispatched(id: string): void {
     const now = new Date().toISOString();
     if (this.db) {
-      this.db.prepare(`
+      const updated = this.db.prepare(`
         UPDATE task_receipts SET state = 'dispatched', updated_at = ?
-        WHERE id = ? AND state = 'accepted'
-      `).run(now, id);
-      return;
+        WHERE id = ? AND state = 'accepted' AND owner_id = ?
+      `).run(now, id, this.ownerId);
+      if (updated.changes === 1) return;
+    } else {
+      const existing = this.memory.get(id);
+      if (existing?.state === "accepted") {
+        existing.state = "dispatched";
+        existing.updatedAt = now;
+        return;
+      }
     }
-    const existing = this.memory.get(id);
-    if (existing && existing.state === "accepted") {
-      existing.state = "dispatched";
-      existing.updatedAt = now;
-    }
+    throw new Error("Could not mark task receipt " + id + " as dispatched by this writer");
   }
 
   recordJob(id: string, { packageId, capabilityId, steps, handle }: DriverJobReference): void {
@@ -392,16 +404,7 @@ export class ReceiptStore {
     if (!jobs.some(item => JSON.stringify(item) === reference)) jobs.push(structuredClone(job));
   }
 
-  finish(
-    id: string,
-    outcome: {
-      state: "completed" | "failed" | "cancelled" | "unknown";
-      errorKind?: string;
-      error?: string;
-      durationMs?: number;
-      cachedResult?: unknown;
-    },
-  ): TaskReceipt | undefined {
+  finish(id: string, outcome: ReceiptOutcome): TaskReceipt | undefined {
     const now = new Date().toISOString();
     let resultJson: string | null = null;
     if (outcome.cachedResult !== undefined) {
@@ -413,12 +416,13 @@ export class ReceiptStore {
       } catch { /* Omit non-serializable payloads safely. */ }
     }
     if (this.db) {
-      this.db.prepare(`
+      const row = this.db.prepare(`
         UPDATE task_receipts
         SET state = ?, result_json = COALESCE(?, result_json), error_kind = ?, error = ?, duration_ms = ?, updated_at = ?,
             owner_pid = NULL, owner_id = NULL
-        WHERE id = ? AND ${inFlight}
-      `).run(
+        WHERE id = ? AND ${inFlight} AND owner_id = ?
+        RETURNING ${receiptColumns}
+      `).get(
         outcome.state,
         resultJson,
         outcome.errorKind ?? null,
@@ -426,8 +430,14 @@ export class ReceiptStore {
         typeof outcome.durationMs === "number" ? Math.round(outcome.durationMs) : null,
         now,
         id,
-      );
-      return this.get(id);
+        this.ownerId,
+      ) as unknown as ReceiptRow | undefined;
+      if (row) return withJobDetails(this.db, rowToReceipt(row));
+      const existing = this.get(id);
+      if (existing?.state === "accepted" || existing?.state === "dispatched") {
+        throw new Error("Could not finish task receipt " + id + " as its writer");
+      }
+      return existing;
     }
     const existing = this.memory.get(id);
     if (!existing) return undefined;
