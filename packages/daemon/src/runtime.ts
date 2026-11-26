@@ -319,13 +319,28 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
   const requestFingerprint = request.idempotencyKey ? sha256Hex(canonicalJson({
     fingerprint, dryRun: Boolean(request.dryRun), args: request.args ?? {},
   })) : undefined;
+  let checkedVersion = registry.catalogVersion;
+  let checkedPackage: ConnectPackage | undefined = pkg;
+  const currentPackage = () => {
+    if (checkedVersion === registry.catalogVersion) return checkedPackage;
+    const current = registry.get(pkg.id);
+    const target = current?.capabilities.find(cap => cap.id === capability.id);
+    checkedPackage = current && target && exposed(current) && current.sessionStrategy === pkg.sessionStrategy &&
+      fingerprintCapability(target, current, resolvePackage) === fingerprint ? current : undefined;
+    checkedVersion = registry.catalogVersion;
+    return checkedPackage;
+  };
   let claim: ReturnType<ReceiptStore["claim"]> | undefined;
   try {
-    claim = receiptStore?.claim({
+    claim = await receiptStore?.reserveExecution({
       packageId: pkg.id, capabilityId: capability.id, protocol, dryRun: request.dryRun,
       idempotencyKey: request.idempotencyKey, requestFingerprint,
-    }, request.forceRetryUnknown, request.retryOf);
+    }, request.forceRetryUnknown, request.retryOf, context.signal, async () => {
+      await registry.refresh(); context.signal?.throwIfAborted();
+      if (!currentPackage()) throw new DaemonRequestError(409, "Capability changed while waiting to reserve a task receipt");
+    });
   } catch (error) {
+    context.signal?.throwIfAborted();
     if (error instanceof DaemonRequestError) throw error;
     throw new DaemonRequestError(503, "Could not reserve a task receipt: " + errorMessage(error));
   }
@@ -350,17 +365,6 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
     throw new TaskReceiptError(409, "A call with idempotencyKey '" + request.idempotencyKey + "' is already in flight (receipt " + prior.id + ")", prior.id, prior.state);
   }
 
-  let checkedVersion = registry.catalogVersion;
-  let checkedPackage: ConnectPackage | undefined = pkg;
-  const currentPackage = () => {
-    if (checkedVersion === registry.catalogVersion) return checkedPackage;
-    const current = registry.get(pkg.id);
-    const target = current?.capabilities.find(cap => cap.id === capability.id);
-    checkedPackage = current && target && exposed(current) && current.sessionStrategy === pkg.sessionStrategy &&
-      fingerprintCapability(target, current, resolvePackage) === fingerprint ? current : undefined;
-    checkedVersion = registry.catalogVersion;
-    return checkedPackage;
-  };
   const receipt = claim?.receipt;
   let dispatched = false;
   let dispatchedWrite = false;

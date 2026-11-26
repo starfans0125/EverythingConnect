@@ -836,27 +836,34 @@ export class ReceiptStore {
     if (!jobs.some(item => JSON.stringify(item) === reference)) jobs.push(structuredClone(job));
   }
 
-  private async waitForJobWrite<T>(write: () => T, signal?: AbortSignal): Promise<T> {
+  private async waitForReceiptWrite<T>(write: () => T, signal?: AbortSignal, recheck?: () => Promise<void>): Promise<T> {
     const db = this.db, end = performance.now() + 3000;
     let interval = 5;
     for (;;) {
       signal?.throwIfAborted();
       if (!db) return write();
-      if (this.db !== db) throw new Error("Receipt store changed while waiting to record a job");
+      if (this.db !== db) throw new Error("Receipt store changed while waiting for a write");
       try { return withoutBusyWait(db, write); } catch (error) {
         const remaining = end - performance.now();
         if (!sqliteBusy(error) || remaining <= 0) throw error;
-        await delay(Math.min(remaining, interval), undefined, { signal }); interval = Math.min(100, interval * 2);
+        await delay(Math.min(remaining, interval), undefined, { signal });
+        signal?.throwIfAborted();
+        if (recheck) await recheck();
+        interval = Math.min(100, interval * 2);
       }
     }
   }
 
+  reserveExecution(input: ReceiptInput, forceRetryUnknown: boolean | undefined, retryOf: string | undefined, signal?: AbortSignal, recheck?: () => Promise<void>) {
+    return this.waitForReceiptWrite(() => this.claim(input, forceRetryUnknown, retryOf), signal, recheck);
+  }
+
   recordAcceptedJob(receiptId: string, job: DriverJobReference): Promise<void> {
-    return this.waitForJobWrite(() => this.recordJob(receiptId, job));
+    return this.waitForReceiptWrite(() => this.recordJob(receiptId, job));
   }
 
   async captureJobMonitor(receipt: TaskReceipt, rootRevision: string, monitor: DriverJobMonitor) {
-    const id = await this.waitForJobWrite(() => this.recordJobMonitor(receipt, rootRevision, monitor));
+    const id = await this.waitForReceiptWrite(() => this.recordJobMonitor(receipt, rootRevision, monitor));
     return (observation: JobObservation) => this.retainJobObservation(receipt.id, id, observation);
   }
 
@@ -1029,7 +1036,7 @@ export class ReceiptStore {
   retainJobObservation(receiptId: string, monitorId: string, observation: JobObservation, cache = false,
     pathIfClosed?: string, signal?: AbortSignal): Promise<SavedJobObservation | undefined> {
     signal?.throwIfAborted(); this.openJobForSave(receiptId, monitorId, pathIfClosed);
-    return this.waitForJobWrite(() => this.saveJobObservation(receiptId, monitorId, observation, cache), signal);
+    return this.waitForReceiptWrite(() => this.saveJobObservation(receiptId, monitorId, observation, cache), signal);
   }
 
   saveJobObservation(receiptId: string, monitorId: string, observation: JobObservation, cache = false, pathIfClosed?: string): SavedJobObservation | undefined {
