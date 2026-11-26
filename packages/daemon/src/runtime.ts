@@ -327,7 +327,12 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
       if (!current) throw new Error("Capability changed while the call was pending; retry against the current package");
       if (receipt) receiptStore?.markDispatched(receipt.id);
       dispatchedKeyedWrite = !!request.idempotencyKey && !request.dryRun && capability.safetyLevel !== "read-only";
-      return dispatcher.executeCapability(current, capability.id, args, { ...context, resolvePackage, dryRun: request.dryRun });
+      return dispatcher.executeCapability(current, capability.id, args, { ...context, resolvePackage, dryRun: request.dryRun,
+        onJobAccepted(job) {
+          if (receipt) receiptStore?.recordJob(receipt.id, job);
+          context.onJobAccepted?.(job);
+        },
+      });
     });
     if (receipt) {
       const state = result.ok ? "completed"

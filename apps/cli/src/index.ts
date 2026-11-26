@@ -898,7 +898,12 @@ program.command("receipt [receiptId]").description("Inspect a Task Receipt by ID
       const receipt = await client.getReceipt(receiptId);
       if (!receipt) throw new Error("Unknown receipt ID: " + receiptId);
       if (options.json) json(receipt);
-      else output(`${receipt.id}  ${receipt.state}  ${receipt.packageId}:${receipt.capabilityId} [${receipt.protocol}]${receipt.error ? "  " + receipt.error : ""}`);
+      else {
+        output(`${receipt.id}  ${receipt.state}  ${receipt.packageId}:${receipt.capabilityId} [${receipt.protocol}]${receipt.error ? "  " + receipt.error : ""}`);
+        for (const job of receipt.jobs ?? []) {
+          output(`  ${job.packageId}:${job.capabilityId}  handle=${JSON.stringify(job.handle)}${job.steps.length ? "  steps=" + job.steps.join("/") : ""}`);
+        }
+      }
       return;
     }
     const list = await client.listReceipts(options.limit, options.state);

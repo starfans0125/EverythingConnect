@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import type { DriverJobReference } from "@everything-connect/drivers";
 import { processExists } from "./discovery.js";
 
 const require = createRequire(import.meta.url);
@@ -20,6 +21,7 @@ export interface TaskReceipt {
   idempotencyKey?: string;
   requestFingerprint?: string;
   cachedResult?: unknown;
+  jobs?: DriverJobReference[];
   errorKind?: string;
   error?: string;
   durationMs?: number;
@@ -108,8 +110,14 @@ function rowToReceipt(row: ReceiptRow): TaskReceipt {
   };
 }
 
-function receiptMetadata({ cachedResult: _, ...metadata }: TaskReceipt): TaskReceipt {
+function receiptMetadata({ cachedResult: _, jobs: _jobs, ...metadata }: TaskReceipt): TaskReceipt {
   return metadata;
+}
+
+function withJobDetails(db: DatabaseSync, receipt: TaskReceipt): TaskReceipt {
+  const rows = db.prepare("SELECT reference FROM receipt_jobs WHERE receipt_id = ? ORDER BY sequence").all(receipt.id);
+  if (rows.length) receipt.jobs = rows.map(row => JSON.parse(String(row.reference)) as DriverJobReference);
+  return receipt;
 }
 
 export function boundedReceiptLimit(limit: number): number {
@@ -164,6 +172,9 @@ export function readReceiptHistory(path: string, query: ReceiptHistoryQuery): Ta
       if (query.receiptId === undefined && query.state !== undefined && receipt.state !== query.state) continue;
       receipts.push(receipt);
       if (receipts.length === limit) break;
+    }
+    if (query.receiptId !== undefined && receipts.length && db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='receipt_jobs'").get()) {
+      withJobDetails(db, receipts[0]);
     }
     return receipts;
   } finally { db.close(); }
@@ -221,6 +232,12 @@ export class ReceiptStore {
         updated_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_task_receipts_updated ON task_receipts(updated_at DESC);
+      CREATE TABLE IF NOT EXISTS receipt_jobs (
+        sequence INTEGER PRIMARY KEY,
+        receipt_id TEXT NOT NULL REFERENCES task_receipts(id),
+        reference TEXT NOT NULL,
+        UNIQUE(receipt_id, reference)
+      );
     `);
     const existingColumns = new Set(
       (db.prepare("PRAGMA table_info(task_receipts)").all() as Array<{ name: string }>).map(col => col.name),
@@ -356,6 +373,25 @@ export class ReceiptStore {
     }
   }
 
+  recordJob(id: string, { packageId, capabilityId, steps, handle }: DriverJobReference): void {
+    const job = { packageId, capabilityId, steps, handle };
+    const reference = JSON.stringify(job);
+    if (this.db) {
+      const saved = this.db.prepare(`
+        INSERT INTO receipt_jobs (receipt_id, reference)
+        SELECT id, ? FROM task_receipts WHERE id = ? AND state = 'dispatched' AND owner_id = ?
+        ON CONFLICT(receipt_id, reference) DO UPDATE SET reference = excluded.reference
+        RETURNING sequence
+      `).get(reference, id, this.ownerId);
+      if (!saved) throw new Error("Task receipt is no longer dispatched by this writer");
+      return;
+    }
+    const receipt = this.memory.get(id);
+    if (receipt?.state !== "dispatched") throw new Error("Task receipt is no longer dispatched by this writer");
+    const jobs = receipt.jobs ??= [];
+    if (!jobs.some(item => JSON.stringify(item) === reference)) jobs.push(structuredClone(job));
+  }
+
   finish(
     id: string,
     outcome: {
@@ -404,17 +440,17 @@ export class ReceiptStore {
       existing.cachedResult = JSON.parse(resultJson);
     }
     existing.updatedAt = now;
-    return receiptMetadata(existing);
+    return this.get(id);
   }
 
   get(id: string): TaskReceipt | undefined {
     if (this.db) {
       recoverStoppedOwners(this.db);
       const row = this.db.prepare(`SELECT ${receiptColumns} FROM task_receipts WHERE id = ?`).get(id) as ReceiptRow | undefined;
-      return row ? rowToReceipt(row) : undefined;
+      return row ? withJobDetails(this.db, rowToReceipt(row)) : undefined;
     }
     const mem = this.memory.get(id);
-    return mem && receiptMetadata(mem);
+    return mem && { ...receiptMetadata(mem), ...(mem.jobs && { jobs: structuredClone(mem.jobs) }) };
   }
 
   list(limit = 50, state?: TaskReceiptState): TaskReceipt[] {

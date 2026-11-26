@@ -88,6 +88,8 @@ OpenAPI 监听地址和规范 URL 由启动命令输出；`GET /openapi.json` �
 
 若写操作发出后报错，或执行进程退出时尚未记录结果，回执状态为 `unknown`。先用 `ec receipt <receiptId> --json` 查询并核对目标软件里的实际结果。确认需要再次执行时，原命令可加 `--force-retry-unknown`。已完成的回执始终保留原来的幂等键。
 
+异步 HTTP 任务进入轮询时，驱动会把服务返回的字符串或数字任务编号写入回执详情的 `jobs`，同时记录包、能力和流水线步骤。调用进程退出后，可以用这个编号向原服务核对结果。并行步骤失败时，返回值给出触发失败的步骤和同批已经完成的步骤。
+
 `hub install` 和 `cdp-capture` 需要运行中的守护进程。模板安装不会覆盖同 ID 的连接包；可用 `--id` 安装另一个实例。新安装默认仅开放 CLI，其他协议可在 Studio 矩阵中分别启用。
 
 `ec link` 的目标必须是已存在的项目目录。它生成 `.mcp.json`、`.cursor/mcp.json`、`.zed/settings.json` 和 `skills/<id>/SKILL.md`；合并保留无关配置，替换已有托管内容需显式加 `--overwrite`。
