@@ -908,6 +908,7 @@ export class EverythingConnectControlMcpServer {
         "3. Use ec_search_capabilities to search across hundreds of capabilities without flooding context, then invoke via ec_call_capability (or directly by <packageId>.<capabilityId>).",
         "4. For GUI apps without Accessibility trees (Flutter/Qt/CEF/Canvas), use ocr-read-window, ocr-click-text, and ocr-fill-text visual fallback capabilities.",
         "5. Generate zero-install protocol tool scripts and TOOLS.md manuals via ec_generate_toolkit, and inspect mutating call states via ec_get_receipt.",
+        "Use ec_recover_toolkit to finish an interrupted publication or restore the verified toolkit into a separate directory.",
       ].join("\n"),
     };
   }
