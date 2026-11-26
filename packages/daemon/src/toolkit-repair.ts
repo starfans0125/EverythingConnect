@@ -23,7 +23,7 @@ export interface InstallationVerification {
 }
 interface Inspection { report: InstallationVerification; edits: MemberEdit[] }
 
-async function inspectLocalMembership(db: DatabaseSync, id: string, receipt: MembershipHeader & { status: ToolkitInstallation["status"] },
+async function inspectLocalMembership(db: DatabaseSync, id: string, receipt: MembershipHeader & { status: ToolkitInstallation["status"]; generation: string | null },
   signal?: AbortSignal): Promise<Inspection> {
   const plan = new MembershipRowsDigest(["membership-repair/1", id, receipt.rootId, receipt.status, receipt.toolkitRevision,
     receipt.definitions, receipt.ownership, receipt.addedCount, receipt.packageCount]);
@@ -62,6 +62,10 @@ async function inspectLocalMembership(db: DatabaseSync, id: string, receipt: Mem
   const incompleteLegacyGuards = receipt.ownership === null && scoped && !unscoped && !membershipObservationReady(db);
   if (incompleteLegacyGuards) {
     plan.nextList(); plan.add(["incomplete-observation-schema"]);
+  }
+  if (receipt.generation !== null) {
+    if (typeof receipt.generation !== "string" || !/^[0-9a-f]{32}$/.test(receipt.generation)) throw new DaemonRequestError(503, "Invalid installation membership generation: " + id);
+    plan.nextList(); plan.add(["generation", receipt.generation]);
   }
   const report: InstallationVerification = {
     installationId: id, rootId: receipt.rootId, installationStatus: receipt.status,

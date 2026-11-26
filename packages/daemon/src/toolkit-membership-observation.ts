@@ -43,6 +43,10 @@ const clearAbsent = `DELETE FROM toolkit_member_edits WHERE installation_id=OLD.
 const capture = `INSERT INTO toolkit_member_edits SELECT installation_id,package_id,digest,added,origin_id FROM toolkit_members
   WHERE installation_id=NEW.installation_id AND package_id=NEW.package_id AND ${unobserved("NEW")};`;
 
+// Keep a receipt-local generation even after all edit markers have been cleared. Equal-looking damage can occur twice.
+const advance = (...rows: ("OLD" | "NEW")[]) => `UPDATE toolkit_installations SET membership_generation=lower(hex(randomblob(16)))
+  WHERE id IN (${rows.map(row => row + ".installation_id").join(",")}) AND status='active';`;
+
 // Before-triggers capture a destination displaced by REPLACE even when SQLite's recursive triggers are disabled.
 const guardBodies: Record<string, string> = {
   toolkit_observe_install: `AFTER INSERT ON toolkit_installations WHEN NEW.status='active'
@@ -50,11 +54,12 @@ const guardBodies: Record<string, string> = {
     BEGIN INSERT OR IGNORE INTO toolkit_member_edits VALUES(NEW.id,'',NULL,NULL,NULL); END`,
   toolkit_forget_closed_edits: `AFTER UPDATE OF status ON toolkit_installations WHEN NEW.status<>'active'
     BEGIN DELETE FROM toolkit_member_edits WHERE installation_id=NEW.id; END`,
-  toolkit_edit_seen: "AFTER INSERT ON toolkit_member_edits BEGIN UPDATE catalog_revision SET generation=generation+1 WHERE id=1; END",
-  toolkit_edit_cleared: "AFTER DELETE ON toolkit_member_edits BEGIN UPDATE catalog_revision SET generation=generation+1 WHERE id=1; END",
-  toolkit_observe_member_insert: `AFTER INSERT ON toolkit_members WHEN ${active("NEW")} BEGIN ${rememberNew} ${clearRestored} END`,
-  toolkit_observe_member_update: `AFTER UPDATE ON toolkit_members BEGIN ${rememberOld} ${rememberNew} ${clearRestored} ${clearAbsent} END`,
-  toolkit_observe_member_delete: `AFTER DELETE ON toolkit_members BEGIN ${rememberOld} ${clearAbsent} END`,
+  toolkit_edit_seen: `AFTER INSERT ON toolkit_member_edits BEGIN UPDATE catalog_revision SET generation=generation+1 WHERE id=1; ${advance("NEW")} END`,
+  toolkit_edit_cleared: `AFTER DELETE ON toolkit_member_edits BEGIN UPDATE catalog_revision SET generation=generation+1 WHERE id=1; ${advance("OLD")} END`,
+  toolkit_edit_changed: `AFTER UPDATE ON toolkit_member_edits BEGIN UPDATE catalog_revision SET generation=generation+1 WHERE id=1; ${advance("OLD","NEW")} END`,
+  toolkit_observe_member_insert: `AFTER INSERT ON toolkit_members WHEN ${active("NEW")} BEGIN ${rememberNew} ${clearRestored} ${advance("NEW")} END`,
+  toolkit_observe_member_update: `AFTER UPDATE ON toolkit_members BEGIN ${rememberOld} ${rememberNew} ${clearRestored} ${clearAbsent} ${advance("OLD","NEW")} END`,
+  toolkit_observe_member_delete: `AFTER DELETE ON toolkit_members BEGIN ${rememberOld} ${clearAbsent} ${advance("OLD")} END`,
   toolkit_capture_update_destination: `BEFORE UPDATE OF installation_id,package_id ON toolkit_members WHEN ${active("NEW")} BEGIN ${capture} END`,
   toolkit_capture_insert_destination: `BEFORE INSERT ON toolkit_members WHEN ${active("NEW")} BEGIN ${capture} END`,
 };
@@ -71,6 +76,9 @@ export function membershipObservationReady(db: DatabaseSync): boolean {
 
 export function ensureMembershipGuards(db: DatabaseSync): void {
   if (membershipObservationReady(db)) return;
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('toolkit_installations') WHERE name='membership_generation'").get()) {
+    db.exec("ALTER TABLE toolkit_installations ADD COLUMN membership_generation TEXT");
+  }
   db.exec(`CREATE TABLE IF NOT EXISTS toolkit_member_edits (
     installation_id TEXT NOT NULL, package_id TEXT COLLATE NOCASE NOT NULL, digest TEXT, added INTEGER, origin_id TEXT,
     PRIMARY KEY(installation_id,package_id)

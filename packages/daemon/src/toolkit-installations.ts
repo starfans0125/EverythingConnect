@@ -61,9 +61,11 @@ function verifyMembership(id: string, header: MembershipHeader, members: Iterabl
 
 export function membershipHeader(db: DatabaseSync, id: string) {
   if (!tracked(db)) return;
+  const columns = new Set(db.prepare("SELECT name FROM pragma_table_info('toolkit_installations') WHERE name IN ('ownership_digest','membership_generation')").all().map(row => row.name));
   return db.prepare(`SELECT root_id AS rootId,revision AS toolkitRevision,definitions,status,package_count AS packageCount,added_count AS addedCount,
-    ${hasOwnershipColumn(db) ? "ownership_digest" : "NULL"} AS ownership
-    FROM toolkit_installations WHERE id=?`).get(id) as unknown as MembershipHeader & { status: ToolkitInstallation["status"] } | undefined;
+    ${columns.has("ownership_digest") ? "ownership_digest" : "NULL"} AS ownership,
+    ${columns.has("membership_generation") ? "membership_generation" : "NULL"} AS generation
+    FROM toolkit_installations WHERE id=?`).get(id) as unknown as MembershipHeader & { status: ToolkitInstallation["status"]; generation: string | null } | undefined;
 }
 
 export function membershipRows(db: DatabaseSync, id: string): Iterable<RecordedMember> {

@@ -130,7 +130,7 @@ it("preserves all pending corrections if the repairing process dies after its fi
   expect(await cold.verifyToolkitInstallation(id, { repair: true, expectedPlanRevision: preview.planRevision })).toMatchObject({ status: "verified", repaired: true });
 });
 
-it("keeps the original JSON plan revision and binary package ID order while merging repairs", async ctx => {
+it("keeps the JSON plan encoding and binary package ID order and binds the observed generation", async ctx => {
   const { id, db, registry } = await fixture(ctx);
   db.prepare("UPDATE toolkit_members SET package_id='BETA' WHERE installation_id=? AND package_id='beta'").run(id);
   db.prepare("DELETE FROM toolkit_members WHERE installation_id=? AND package_id='gamma'").run(id);
@@ -138,11 +138,30 @@ it("keeps the original JSON plan revision and binary package ID order while merg
   const tuples = (table: "toolkit_members" | "toolkit_member_edits") => db.prepare(`SELECT package_id,digest,added,origin_id FROM ${table} WHERE installation_id=? ORDER BY package_id COLLATE BINARY`)
     .all(id).map(row => [row.package_id, row.digest, row.added, row.origin_id]);
   const expected = createHash("sha256").update(JSON.stringify(["membership-repair/1", id, header.root_id, header.status, header.revision,
-    header.definitions, header.ownership_digest, header.added_count, header.package_count, tuples("toolkit_members"), tuples("toolkit_member_edits")])).digest("hex");
+    header.definitions, header.ownership_digest, header.added_count, header.package_count, tuples("toolkit_members"), tuples("toolkit_member_edits"),
+    [["generation", header.membership_generation]]])).digest("hex");
   const plan = await registry.verifyToolkitInstallation(id);
   expect(plan).toMatchObject({ status: "repairable", planRevision: expected, changes: [{ packageId: "beta", action: "correct" }, { packageId: "gamma", action: "restore" }] });
   expect((await registry.verifyToolkitInstallation(id, { repair: true, expectedPlanRevision: expected })).repaired).toBe(true);
   expect(tuples("toolkit_members").map(tuple => tuple[0])).toEqual(["alpha", "beta", "gamma"]);
+});
+
+it("expires a repair plan after an identical recurrence while keeping it valid across unrelated receipt changes", async ctx => {
+  const { registry, db, id, peer } = await fixture(ctx);
+  const lose = (installationId: string, name: string) => db.prepare("DELETE FROM toolkit_members WHERE installation_id=? AND package_id=?").run(installationId, name);
+  lose(id, "alpha");
+  const first = await registry.verifyToolkitInstallation(id), repair = { repair: true, expectedPlanRevision: first.planRevision };
+  lose(peer, "beta");
+  expect((await registry.verifyToolkitInstallation(id)).planRevision).toBe(first.planRevision);
+  expect((await registry.verifyToolkitInstallation(id, repair)).repaired).toBe(true);
+  lose(id, "alpha");
+  const again = await registry.verifyToolkitInstallation(id);
+  expect(again.changes).toEqual(first.changes);
+  expect(again.planRevision).not.toBe(first.planRevision);
+  await expect(registry.verifyToolkitInstallation(id, repair)).rejects.toMatchObject({ status: 412 });
+  const apply = { repair: true, expectedPlanRevision: again.planRevision };
+  expect((await registry.verifyToolkitInstallation(id, apply)).repaired).toBe(true);
+  expect((await registry.verifyToolkitInstallation(id, apply)).repaired).toBe(false);
 });
 
 it.for([false, true])("preserves the first actual row across ignored, replacing and upserting statements (recursive triggers %s)", async (recursive, ctx) => {
