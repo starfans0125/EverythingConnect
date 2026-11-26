@@ -366,12 +366,12 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
   }
 
   const receipt = claim?.receipt;
-  let dispatched = false;
+  const dispatch = receipt && receiptStore?.prepareDispatch(receipt.id);
   let dispatchedWrite = false;
   const recordOutcome = async (outcome: ReceiptOutcome) => {
     if (!receipt || !receiptStore) return;
     try {
-      await receiptStore.finishExecution(receipt, dispatched ? "dispatched" : "accepted", outcome, { waitForWriter: true });
+      await receiptStore.finishExecution(receipt, dispatch?.confirmed ? "dispatched" : "accepted", outcome, { waitForWriter: true });
     } catch (error) {
       throw new TaskReceiptError(503, "Could not record " + outcome.state + " for task receipt " + receipt.id + ": " + errorMessage(error), receipt.id);
     }
@@ -400,8 +400,14 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
           entry.signal.throwIfAborted();
           if (!currentPackage()) throw new Error("Capability changed while the call was pending; refresh its definition");
           if (entry.sessionStage === "connect") return;
-          if (!dispatched && receipt) receiptStore?.markDispatched(receipt.id);
-          dispatched = true;
+          if (dispatch && !dispatch.confirmed) {
+            await dispatch.confirm(entry.signal, async () => {
+              await registry.refresh(); entry.signal.throwIfAborted();
+              if (!currentPackage()) throw new Error("Capability changed while waiting to dispatch the receipt");
+            });
+            entry.signal.throwIfAborted();
+            if (!currentPackage()) throw new Error("Capability changed while the call was pending; refresh its definition");
+          }
           if (!request.dryRun && entry.safetyLevel !== "read-only") dispatchedWrite = true;
         },
         async onJobAccepted(job) {

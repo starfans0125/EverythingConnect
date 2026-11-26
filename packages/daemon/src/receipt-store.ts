@@ -858,6 +858,17 @@ export class ReceiptStore {
     return this.waitForReceiptWrite(() => this.claim(input, forceRetryUnknown, retryOf), signal, recheck);
   }
 
+  /** Parallel leaves of one call share the committed transition, with independent admission and cancellation. */
+  prepareDispatch(receiptId: string) {
+    let confirmed = false;
+    return {
+      get confirmed() { return confirmed; },
+      confirm: (signal: AbortSignal, recheck?: () => Promise<void>) => this.waitForReceiptWrite(() => {
+        if (!confirmed) { this.markDispatched(receiptId); confirmed = true; }
+      }, signal, recheck),
+    };
+  }
+
   recordAcceptedJob(receiptId: string, job: DriverJobReference): Promise<void> {
     return this.waitForReceiptWrite(() => this.recordJob(receiptId, job));
   }

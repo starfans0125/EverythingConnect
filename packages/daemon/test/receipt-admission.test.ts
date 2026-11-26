@@ -7,9 +7,9 @@ import { expect, it, vi, type TestContext } from "vitest";
 import { DaemonClient, EverythingConnectDaemon } from "../dist/index.js";
 
 const key = { packageId: "reports", capabilityId: "store", idempotencyKey: "one-report" };
-async function setup(ctx: TestContext, handler?: RequestListener) {
+async function setup(ctx: TestContext, handler?: RequestListener, concurrency = 1) {
   const stateDir = await mkdtemp(join(tmpdir(), "ec-receipt-admission-"));
-  const client = new DaemonClient({ stateDir, fallback: false }), daemon = new EverythingConnectDaemon({ stateDir, port: 0, driverLimits: { maxConcurrentPerPackage: 1 } });
+  const client = new DaemonClient({ stateDir, fallback: false }), daemon = new EverythingConnectDaemon({ stateDir, port: 0, driverLimits: { maxConcurrentPerPackage: concurrency } });
   const requests: string[] = [];
   const service = createServer((req, res) => { requests.push(req.method + " " + req.url); if (handler) handler(req, res); else res.end('{"saved":true}'); });
   await new Promise<void>(r => service.listen(0, "127.0.0.1", r)); const addr = service.address(); if (!addr || typeof addr === "string") throw new Error("Missing fixture port");
@@ -58,4 +58,45 @@ it("rechecks the registered capability before consuming a reviewed retry waiting
   blocker.exec("COMMIT");
   expect(await pending).toMatchObject({ status: 409 }); expect(await client.getReceipt(key)).toMatchObject({ id: previous.id, state: "unknown" });
   expect((await client.getReceipt(previous.id))?.retriedBy).toBeUndefined(); expect(requests).toEqual([]);
+});
+
+it.for(["complete", "change", "cancel"])("resolves a contended dispatch without delivering a stale or cancelled write (%s)", async (mode, ctx) => {
+  let begin!: () => void, release!: () => void;
+  const holding = new Promise<void>(r => { begin = r; });
+  const { daemon, client, blocker, requests, pkg } = await setup(ctx, (req, res) => {
+    if (req.url === "/hold") { release = () => res.end("first"); begin(); } else res.end("stored");
+  });
+  const held = client.call({ packageId: "reports", capabilityId: "hold" }); void held.catch(() => {}); await holding;
+  const stop = new AbortController(), call = daemon.call(key, stop.signal); void call.catch(() => {});
+  await expect.poll(() => daemon.health().driverLoad?.queued).toBe(1);
+  const entered = vi.spyOn(daemon.receiptStore, "markDispatched"); blocker.exec("BEGIN IMMEDIATE"); release();
+  await expect.poll(() => entered.mock.calls.length).toBeGreaterThan(0);
+  expect(await client.getReceipt(key)).toMatchObject({ state: "accepted" }); expect(requests).toEqual(["GET /hold"]);
+  if (mode === "change") await client.updatePackage(pkg.id, { ...pkg, capabilities: pkg.capabilities.map(c => c.id === "store" ? { ...c, name: "Revised" } : c) });
+  if (mode === "cancel") stop.abort();
+  blocker.exec("COMMIT"); await held;
+  const result = await call;
+  if (mode === "complete") {
+    expect(result).toMatchObject({ ok: true, receiptState: "completed" }); expect(requests).toEqual(["GET /hold", "POST /save"]);
+  } else {
+    expect(result).toMatchObject({ ok: false, receiptState: mode === "cancel" ? "cancelled" : "failed" });
+    expect(requests).toEqual(["GET /hold"]);
+  }
+});
+
+it("commits one dispatch transition for independent parallel read steps", async ctx => {
+  const { client, daemon, requests, pkg, blocker } = await setup(ctx, undefined, 2);
+  const read = (id: string) => ({ ...pkg.capabilities[1], id, binding: { type: "http" as const, method: "GET", urlTemplate: (pkg.capabilities[1].binding as { urlTemplate: string }).urlTemplate + "/" + id } });
+  await client.updatePackage(pkg.id, { ...pkg, capabilities: [read("a"), read("b"), { ...pkg.capabilities[1], id: "batch",
+    binding: { type: "pipeline", parallel: true, steps: [{ id: "one", capabilityId: "a" }, { id: "two", capabilityId: "b" }] } }] });
+  const mark = daemon.receiptStore.markDispatched.bind(daemon.receiptStore); let locked = false, committed = 0;
+  vi.spyOn(daemon.receiptStore, "markDispatched").mockImplementation(id => {
+    if (!locked) { blocker.exec("BEGIN IMMEDIATE"); locked = true; }
+    mark(id); committed++;
+  });
+  const pending = client.call({ packageId: "reports", capabilityId: "batch" }); void pending.catch(() => {});
+  await expect.poll(() => locked && daemon.health().driverLoad?.active).toBe(2);
+  expect(requests).toEqual([]); blocker.exec("COMMIT"); const result = await pending;
+  expect(result).toMatchObject({ ok: true, receiptState: "completed" }); expect(committed).toBe(1);
+  expect(requests.sort()).toEqual(["GET /hold/a", "GET /hold/b"]);
 });
