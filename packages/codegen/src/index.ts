@@ -18,6 +18,7 @@ import { prepareOutputDirectory } from "./output-directory.js";
 import { protocolEntries, protocols, toolkitClientConfig, type Protocol, type ToolkitClientProtocol } from "./layout.js";
 
 export type { StandaloneIntegrityManifest, StandaloneIntegrityResult, ToolkitClientProtocol };
+export { recoverStandaloneToolkit } from "./output-directory.js";
 export type ExportTarget = Protocol | "all";
 export interface StandaloneExportOptions {
   outDir: string;
@@ -30,6 +31,7 @@ export interface StandaloneExport {
   files: string[];
   configFingerprint: string;
   integrity: StandaloneIntegrityResult;
+  cleanupWarning?: string;
 }
 
 async function versionOf(from: string, name: string, specifier = name): Promise<string> {
@@ -492,7 +494,7 @@ export async function exportStandalonePackage(value: ConnectPackage, options: St
   add("package-integrity.json", JSON.stringify(integrityManifest, null, 2) + "\n");
 
   const subdirs = [...new Set([...files.keys()].map(f => dirname(f)).filter(d => d !== "."))].sort();
-  const integrity = await publish(async stage => {
+  return publish(async stage => {
     for (const dir of subdirs) {
       await mkdir(join(stage, dir), { recursive: true, mode: 0o700 });
     }
@@ -500,6 +502,5 @@ export async function exportStandalonePackage(value: ConnectPackage, options: St
       await writeFile(join(stage, file), data, { flag: "wx", mode });
     }
     return verifyStandaloneToolkit(stage);
-  });
-  return { outDir, files: [...files.keys()], configFingerprint: compiled.configFingerprint, integrity };
+  }, integrityManifest);
 }

@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { delimiter, isAbsolute, resolve } from "node:path";
 import { Argument, Command, InvalidArgumentError, Option } from "commander";
-import { generateToolkitClientConfig, verifyStandaloneToolkit, type ToolkitClientProtocol } from "@everything-connect/codegen";
+import { generateToolkitClientConfig, recoverStandaloneToolkit, verifyStandaloneToolkit, type ToolkitClientProtocol } from "@everything-connect/codegen";
 import {
   conversionProfiles, DaemonClient, EverythingConnectControlMcpServer, EverythingConnectDaemon, fingerprintCapability, isPackageId,
   hostLinkTargets, type ControlToolMode, type DestructivePolicy, type ExportRequest, type HostLinksRequest, type IngestRequest,
@@ -158,6 +158,7 @@ program.command("convert <target>").description("Auto-detect and convert any sof
     }
     if (result.exported) {
       output("Exported: " + result.exported.files.length + " files to " + result.exported.outDir);
+      if (result.exported.cleanupWarning) process.stderr.write(result.exported.cleanupWarning + "\n");
     }
     for (const rec of result.fusion.recommendations) output("  Tip: " + rec);
     output((options.save ? "Registered " : "Converted ") + result.package.id + "  " + formatProtocols(result.package));
@@ -796,7 +797,10 @@ program.command("export <pkgId>").description("Export a zero-install standalone 
   .action((packageId: string, options: { out: string; target: ExportRequest["target"]; json?: boolean }) => useClient(async client => {
     const result = await client.export({ packageId, outDir: resolve(options.out), target: options.target });
     if (options.json) json(result);
-    else output("Exported " + result.files.length + " files to " + result.outDir);
+    else {
+      output("Exported " + result.files.length + " files to " + result.outDir);
+      if (result.cleanupWarning) process.stderr.write(result.cleanupWarning + "\n");
+    }
   }));
 
 program.command("toolkit <targetOrPkgId>").description("Convert or select a package and generate a verified zero-install protocol script & AI documentation bundle")
@@ -822,6 +826,7 @@ program.command("toolkit <targetOrPkgId>").description("Convert or select a pack
       output("Generated zero-install toolkit for " + pkgId + " -> " + exported.outDir);
       output("Verified " + integrity.filesChecked + " files (fingerprint=" + integrity.configFingerprint.slice(0, 16) + "...)");
       output("Manual: " + resolve(exported.outDir, "TOOLS.md"));
+      if (exported.cleanupWarning) process.stderr.write(exported.cleanupWarning + "\n");
     }
   }));
 
@@ -849,6 +854,17 @@ program.command("compile <irFile>").description("Validate, migrate (1.0 -> 2.0),
 program.command("toolkit-config <dir>").description("Verify an exported toolkit and print a client configuration for its current location")
   .addOption(new Option("--protocol <name>", "Host protocol").choices(["mcp", "acp"]).default("mcp"))
   .action(async (dir: string, options: { protocol: ToolkitClientProtocol }) => json(await generateToolkitClientConfig(dir, options.protocol)));
+
+program.command("recover-toolkit <dir>").description("Finish an interrupted publication from the verified staged files")
+  .option("--json", "Print the recovered file inventory and integrity result")
+  .action(async (dir: string, options: { json?: boolean }) => {
+    const result = await recoverStandaloneToolkit(dir);
+    if (options.json) json(result);
+    else {
+      output("Recovered " + result.integrity.packageId + " at " + result.outDir);
+      if (result.cleanupWarning) process.stderr.write(result.cleanupWarning + "\n");
+    }
+  });
 
 program.command("check-package <dir>").description("Verify SHA-256 integrity, executable bits, and ConnectIR fingerprint of an exported standalone toolkit")
   .option("--json", "Print JSON")

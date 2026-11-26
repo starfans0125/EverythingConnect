@@ -986,6 +986,7 @@ export class EverythingConnectControlMcpServer {
           toolsManualPath: join(exported.outDir, "TOOLS.md"),
           skillPath: join(exported.outDir, "SKILL.md"),
           integrity: exported.integrity,
+          ...(exported.cleanupWarning && { cleanupWarning: exported.cleanupWarning }),
         });
       }
       case "ec_search_capabilities": {

@@ -1,17 +1,200 @@
-import { chmod, chown, lstat, mkdir, mkdtemp, readdir, realpath, rename, rm, rmdir } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { constants, type BigIntStats } from "node:fs";
+import { link, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, rmdir, unlink, writeFile, type FileHandle } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { basename, dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import type { StandaloneExport } from "./index.js";
+import { checkStandaloneIntegrity, inspectStandaloneIntegrity, type StandaloneIntegrityManifest, type StandaloneIntegrityResult } from "./standalone.js";
 
+const require = createRequire(import.meta.url);
 const emptyRequired = "Standalone output must be a new or empty directory";
+class DestinationOccupied extends Error { constructor() { super(emptyRequired); } }
+const pendingName = ".ec-toolkit-pending";
+const receiptName = ".ec-publication.json";
+const lockName = ".ec-publication.sqlite";
 const code = (error: unknown) => (error as NodeJS.ErrnoException)?.code;
+const identity = (info: BigIntStats) => [info.dev, info.ino].join("-");
+const buildPrefix = (info: BigIntStats) => ".ec-toolkit-build-" + identity(info) + "-";
+const signature = (m: StandaloneIntegrityManifest) => createHash("sha256").update(JSON.stringify([m.packageId, m.configFingerprint, m.files])).digest("hex");
+const verify = (dir: string) => checkStandaloneIntegrity(pathToFileURL(join(dir, "connect.ir.json")));
 
-async function inspectOutput(path: string) {
-  const info = await lstat(path).catch(error => {
-    if (code(error) !== "ENOENT") throw error;
-    return undefined;
-  });
-  if (info?.isSymbolicLink()) throw new Error("Symbolic standalone output paths are not allowed");
-  if (info && (!info.isDirectory() || (await readdir(path)).length)) throw new Error(emptyRequired);
-  return info;
+function directories(files: string[]): string[] {
+  const result = new Set<string>();
+  for (const file of files) {
+    const parts = file.split("/");
+    for (let i = 1; i < parts.length; i++) result.add(parts.slice(0, i).join("/"));
+  }
+  return [...result].sort();
+}
+
+async function infoAt(path: string) {
+  return lstat(path, { bigint: true }).catch(error => { if (code(error) !== "ENOENT") throw error; return undefined; });
+}
+
+async function pendingReceipt(dir: string, expectedRoot: BigIntStats): Promise<string> {
+  const pending = join(dir, pendingName);
+  const info = await infoAt(pending);
+  const marker = await infoAt(join(pending, receiptName));
+  if (!info?.isDirectory() || !marker?.isFile() || marker.nlink !== 1n || marker.size > 1024n ||
+      (process.getuid && (info.uid !== BigInt(process.getuid()) || (info.mode & 0o077n) !== 0n))) throw new Error(emptyRequired);
+  const receipt = JSON.parse(await readFile(join(pending, receiptName), "utf8"));
+  if (receipt?.format !== "ec-toolkit-publication/1" || receipt.root !== identity(expectedRoot) ||
+      typeof receipt.signature !== "string" || !/^[a-f0-9]{64}$/.test(receipt.signature)) throw new Error(emptyRequired);
+  return receipt.signature;
+}
+
+async function contents(dir: string, info: BigIntStats) {
+  // Staging on the destination volume also supports mount points and read-only parents.
+  const prefix = buildPrefix(info);
+  return (await readdir(dir, { withFileTypes: true }))
+    .filter(entry => !(entry.isDirectory() && entry.name.startsWith(prefix))).map(entry => entry.name);
+}
+
+async function stageFor(parent: string, outDir: string, original?: BigIntStats) {
+  if (!original || (await lstat(parent, { bigint: true })).dev === original.dev) {
+    try { return await mkdtemp(join(parent, ".ec-toolkit-")); }
+    catch (error) { if (!original || !["EACCES", "EPERM", "EROFS"].includes(code(error) ?? "")) throw error; }
+  }
+  return mkdtemp(join(outDir, buildPrefix(original)));
+}
+
+async function digestFile(path: string, limit?: number): Promise<string> {
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    if (!(await file.stat()).isFile()) throw new Error("Expected a regular toolkit file: " + path);
+    const hash = createHash("sha256");
+    if (limit !== 0) for await (const chunk of file.createReadStream({ autoClose: false, end: limit === undefined ? undefined : limit - 1 })) hash.update(chunk);
+    return hash.digest("hex");
+  } finally { await file.close(); }
+}
+
+const copyTicket = (file: string) => ".ec-copy-" + createHash("sha256").update(file).digest("hex");
+async function appendFrom(source: string, target: FileHandle, start: number) {
+  const input = await open(source, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try { for await (const chunk of input.createReadStream({ start, autoClose: false })) await target.writeFile(chunk); }
+  finally { await input.close(); }
+}
+
+async function installFile(pending: string, outDir: string, file: string, expectedHash: string, recovery: boolean): Promise<void> {
+  const source = join(pending, file), target = join(outDir, file);
+  const copyRecord = join(pending, copyTicket(file));
+  try {
+    try { await link(source, target); }
+    catch (error) {
+      if (!["ENOTSUP", "EOPNOTSUPP", "EPERM", "EXDEV", "ENOSYS", "EMLINK"].includes(code(error) ?? "")) throw error;
+      const info = await lstat(source);
+      const output = await open(target, constants.O_CREAT | constants.O_EXCL | constants.O_APPEND | constants.O_WRONLY, info.mode & 0o777);
+      try {
+        await writeFile(copyRecord, identity(await output.stat({ bigint: true })), { flag: "wx", mode: 0o600, flush: true });
+        await appendFrom(source, output, 0);
+      } finally { await output.close(); }
+    }
+  } catch (error) {
+    if (!recovery || code(error) !== "EEXIST") throw error;
+    const prior = await infoAt(target);
+    const prepared = await infoAt(source);
+    if (prior?.isFile() && prepared?.isFile()) {
+      if (prior.dev === prepared.dev && prior.ino === prepared.ino) return;
+      if (prior.size === prepared.size && await digestFile(target) === expectedHash) return;
+      const record = await infoAt(copyRecord);
+      const ticket = record?.isFile() && record.nlink === 1n && record.size <= 128n ? await readFile(copyRecord, "utf8") : undefined;
+      if (ticket === identity(prior) && prior.size < prepared.size &&
+          await digestFile(target) === await digestFile(source, Number(prior.size))) {
+        const output = await open(target, constants.O_APPEND | constants.O_WRONLY | constants.O_NOFOLLOW);
+        try {
+          const now = await output.stat({ bigint: true });
+          if (identity(now) === ticket && now.size === prior.size && now.ctimeNs === prior.ctimeNs) {
+            await appendFrom(source, output, Number(now.size));
+            return;
+          }
+        } finally { await output.close(); }
+      }
+    }
+    throw new Error("Output changed during the interrupted export; preserved file: " + target);
+  }
+}
+
+// Delete only transaction files we know. Extra files in a recovered staging area stay available.
+async function retire(pending: string, outDir: string, root: BigIntStats, files: string[], dirs: string[]) {
+  const retired = join(outDir, buildPrefix(root) + randomUUID());
+  try {
+    await rename(pending, retired);
+    for (const dir of dirs) if (!(await infoAt(join(retired, dir)))?.isDirectory()) throw new Error("Staging directory changed: " + dir);
+    for (const file of [...files, receiptName, lockName]) await unlink(join(retired, file));
+    for (const file of files) await unlink(join(retired, copyTicket(file))).catch(error => { if (code(error) !== "ENOENT") throw error; });
+    for (const dir of [...dirs].reverse()) await rmdir(join(retired, dir));
+    await rmdir(retired);
+  } catch (error) {
+    const moved = await infoAt(retired);
+    if (code(error) === "ENOENT" && !moved && !await infoAt(pending)) return;
+    return "Staging cleanup requires attention at " + (moved ? retired : pending) + ": " + String(error);
+  }
+}
+
+async function finishPending(outDir: string, original: BigIntStats, recovery: boolean, expected?: StandaloneIntegrityManifest): Promise<StandaloneExport> {
+  const pending = join(outDir, pendingName);
+  const lockPath = join(pending, lockName);
+  const lockInfo = await infoAt(lockPath);
+  if (!lockInfo?.isFile() || lockInfo.size !== 0n || lockInfo.nlink !== 1n) throw new Error("Invalid toolkit publication lock");
+  const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
+  const db = new DatabaseSync(lockPath, { timeout: 0 });
+  let committed: StandaloneIntegrityResult;
+  let manifest: StandaloneIntegrityManifest;
+  let files: string[], dirs: string[];
+  try {
+    try { db.exec("BEGIN IMMEDIATE"); }
+    catch (error) {
+      if (error instanceof Error && "errcode" in error && error.errcode === 5) throw new Error("Another writer is publishing this toolkit");
+      throw error;
+    }
+    const key = await pendingReceipt(outDir, original);
+    manifest = expected && !recovery ? expected : (await inspectStandaloneIntegrity(pathToFileURL(join(pending, "connect.ir.json")))).manifest;
+    if (signature(manifest) !== key || (expected && signature(expected) !== key)) throw new Error("Interrupted toolkit manifest changed");
+    if (Object.keys(manifest.files).some(path => path.startsWith(".ec-") || path === "package-integrity.json")) {
+      throw new Error("Interrupted toolkit includes a reserved publication path");
+    }
+    files = Object.keys(manifest.files).filter(path => path !== "connect.ir.json");
+    // All normal entry points need the main IR, so install it last.
+    files.push("package-integrity.json", "connect.ir.json");
+    dirs = directories(files);
+    if (recovery) {
+      const allowed = new Set([...files, ...dirs, pendingName]);
+      for (const dir of ["", ...dirs]) {
+        if (dir) {
+          const info = await infoAt(join(outDir, dir));
+          if (!info) continue;
+          if (!info.isDirectory()) throw new Error("Output directory changed during recovery: " + dir);
+        }
+        const names = dir ? await readdir(join(outDir, dir)) : await contents(outDir, original);
+        for (const name of names) {
+          const relative = dir ? dir + "/" + name : name;
+          if (!allowed.has(relative)) throw new Error("Unrelated output entry preserved during recovery: " + relative);
+        }
+      }
+    } else if ((await contents(outDir, original)).some(name => name !== pendingName)) {
+      throw new DestinationOccupied();
+    }
+    for (const dir of dirs) {
+      const path = join(outDir, dir);
+      try { await mkdir(path, { mode: 0o700 }); }
+      catch (error) { if (!recovery || code(error) !== "EEXIST" || !(await infoAt(path))?.isDirectory()) throw error; }
+    }
+    for (const file of files) await installFile(pending, outDir, file, manifest.files[file]?.sha256 ?? await digestFile(join(pending, file)), recovery);
+    committed = await verify(outDir);
+  } finally { db.close(); }
+
+  const cleanupWarning = await retire(pending, outDir, original, files, dirs);
+  return { outDir, files: [...Object.keys(manifest.files), "package-integrity.json"], configFingerprint: committed.configFingerprint, integrity: committed, ...(cleanupWarning && { cleanupWarning }) };
+}
+
+export async function recoverStandaloneToolkit(requested: string): Promise<StandaloneExport> {
+  const absolute = resolve(requested);
+  const outDir = join(await realpath(dirname(absolute)), basename(absolute));
+  const original = await infoAt(outDir);
+  if (!original?.isDirectory() || !(await infoAt(join(outDir, pendingName)))) throw new Error("No interrupted toolkit publication at " + outDir);
+  await pendingReceipt(outDir, original);
+  return finishPending(outDir, original, true);
 }
 
 export async function prepareOutputDirectory(requested: string) {
@@ -19,45 +202,51 @@ export async function prepareOutputDirectory(requested: string) {
   if (absolute === dirname(absolute)) throw new Error(emptyRequired);
   const parent = await realpath(dirname(absolute));
   const outDir = join(parent, basename(absolute));
-  const original = await inspectOutput(outDir);
+  const original = await infoAt(outDir);
+  if (original?.isSymbolicLink()) throw new Error("Symbolic standalone output paths are not allowed");
+  if (original && !original.isDirectory()) throw new Error(emptyRequired);
+  const wasPending = !!original && (await contents(outDir, original)).length > 0;
+  if (original && wasPending) await pendingReceipt(outDir, original);
 
-  async function checkDestination() {
-    const current = await inspectOutput(outDir);
-    if (current?.dev !== original?.dev || current?.ino !== original?.ino || current?.birthtimeMs !== original?.birthtimeMs) {
-      throw new Error("Standalone output directory changed during export");
-    }
-    return current;
-  }
-
-  async function publish<T>(write: (stage: string) => Promise<T>): Promise<T> {
-    const stage = await mkdtemp(join(parent, ".ec-toolkit-"));
-    let published = false;
+  async function publish(write: (stage: string) => Promise<StandaloneIntegrityResult>, manifest: StandaloneIntegrityManifest) {
+    const stage = await stageFor(parent, outDir, original);
+    const pending = join(outDir, pendingName);
+    let ownsStage = true;
     try {
-      const result = await write(stage);
-      const current = await checkDestination();
-      if (current && process.platform !== "win32") {
-        const info = await lstat(stage);
-        if (info.uid !== current.uid || info.gid !== current.gid) await chown(stage, current.uid, current.gid);
-        await chmod(stage, current.mode & 0o7777);
+      const prepared = await write(stage);
+      const current = await infoAt(outDir);
+      if (original ? !current || identity(current) !== identity(original) : !!current) throw new Error("Standalone output changed during export");
+      if (!original) {
+        await rename(stage, outDir);
+        ownsStage = false;
+        return { outDir, files: [...Object.keys(manifest.files), "package-integrity.json"], configFingerprint: prepared.configFingerprint, integrity: prepared };
       }
-      try { await rename(stage, outDir); }
+
+      const key = signature(manifest);
+      const names = await contents(outDir, original);
+      const recovery = names.includes(pendingName);
+      if (recovery) {
+        if (!wasPending) throw new Error("Another writer is publishing this toolkit");
+        if (await pendingReceipt(outDir, original) !== key) throw new Error("Output contains an interrupted export with different contents");
+      } else {
+        if (names.length) throw new Error(emptyRequired);
+        await writeFile(join(stage, receiptName), JSON.stringify({ format: "ec-toolkit-publication/1", root: identity(original), signature: key }), { flag: "wx", mode: 0o600 });
+        await writeFile(join(stage, lockName), "", { flag: "wx", mode: 0o600 });
+        await rename(stage, pending);
+        ownsStage = false;
+      }
+
+      try { return await finishPending(outDir, original, recovery, manifest); }
       catch (error) {
-        // Windows may require the empty destination to be removed before a directory rename.
-        if (!current || process.platform !== "win32" || !["EEXIST", "EPERM", "EACCES"].includes(code(error) ?? "")) throw error;
-        await checkDestination();
-        await rmdir(outDir);
-        try { await rename(stage, outDir); }
-        catch (publishError) {
-          await mkdir(outDir, { mode: current.mode & 0o777 }).catch(restoreError => {
-            if (code(restoreError) !== "EEXIST") throw new AggregateError([publishError, restoreError], "Could not restore empty output directory: " + outDir);
-          });
-          throw publishError;
+        if (!recovery && error instanceof DestinationOccupied) {
+          const paths = [...Object.keys(manifest.files), "package-integrity.json"];
+          const warning = await retire(pending, outDir, original, paths, directories(paths));
+          if (warning) throw new Error(emptyRequired + ". " + warning);
         }
+        throw error;
       }
-      published = true;
-      return result;
     } finally {
-      if (!published) await rm(stage, { recursive: true, force: true });
+      if (ownsStage) await rm(stage, { recursive: true, force: true });
     }
   }
   return { outDir, publish };

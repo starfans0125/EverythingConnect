@@ -53,7 +53,7 @@ export interface UnpackResult {
   conversion: ConvertResult;
   filesWritten: string[];
   unpackedAsars: UnpackAsarResult[];
-  standaloneExport?: { outDir: string; files: string[]; integrity?: StandaloneIntegrityResult };
+  standaloneExport?: { outDir: string; files: string[]; integrity?: StandaloneIntegrityResult; cleanupWarning?: string };
 }
 
 /**
@@ -139,7 +139,7 @@ export async function unpackSoftware(
     }
   }
 
-  let standaloneExport: { outDir: string; files: string[]; integrity?: StandaloneIntegrityResult } | undefined;
+  let standaloneExport: UnpackResult["standaloneExport"];
   if (req.exportStandalone !== false) {
     const standaloneDir = join(canonicalOut, "standalone");
     const exported = await exportStandalonePackage(conversion.package, {
@@ -147,7 +147,8 @@ export async function unpackSoftware(
       target: req.exportTarget ?? "all",
       bundlePackages: registry.list(),
     });
-    standaloneExport = { outDir: exported.outDir, files: exported.files, integrity: exported.integrity };
+    standaloneExport = { outDir: exported.outDir, files: exported.files, integrity: exported.integrity,
+      ...(exported.cleanupWarning && { cleanupWarning: exported.cleanupWarning }) };
   }
 
   await saveText("manifest.json", JSON.stringify({

@@ -119,7 +119,7 @@ function parseManifest(text: string): StandaloneIntegrityManifest {
   return manifest;
 }
 
-export async function checkStandaloneIntegrity(location: URL): Promise<StandaloneIntegrityResult> {
+export async function inspectStandaloneIntegrity(location: URL): Promise<{ integrity: StandaloneIntegrityResult; manifest: StandaloneIntegrityManifest }> {
   const rawDir = dirname(fileURLToPath(location));
   const dirStat = await lstat(rawDir, { bigint: true });
   if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
@@ -187,14 +187,18 @@ export async function checkStandaloneIntegrity(location: URL): Promise<Standalon
     if (!sameRevision(previous, await lstat(path, { bigint: true }))) throw new Error("Standalone package file changed during verification: " + path);
   }
 
-  return {
+  return { manifest, integrity: {
     ok: true,
     packageId: pkg.id,
     irVersion: compiled.package.irVersion,
     configFingerprint: compiled.configFingerprint,
     filesChecked: entries.length,
     protocols: enabled,
-  };
+  } };
+}
+
+export async function checkStandaloneIntegrity(location: URL): Promise<StandaloneIntegrityResult> {
+  return (await inspectStandaloneIntegrity(location)).integrity;
 }
 
 export async function getStandaloneClientConfig(location: URL, protocol: ToolkitClientProtocol) {

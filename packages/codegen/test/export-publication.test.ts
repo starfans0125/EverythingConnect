@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { expect, it, type TestContext } from "vitest";
 import { validateConnectPackage } from "@everything-connect/ir";
@@ -99,4 +100,89 @@ it("verifies staged bytes before making the toolkit visible", async ctx => {
     await exportStandalonePackage(JSON.parse(process.argv[2]), { outDir: process.argv[3], target: "cli" });
   `, codegen, JSON.stringify(pkg), outDir])).rejects.toMatchObject({ stderr: expect.stringContaining("TOOLS.md") });
   expect(await readdir(root)).toEqual([]);
+});
+
+it("keeps an existing working directory attached to the exported files", async ctx => {
+  const root = await scratch(ctx);
+  const outDir = join(root, "cwd");
+  await mkdir(outDir);
+  const { stdout } = await run(process.execPath, ["--input-type=module", "-e", `
+    import { stat, readdir } from 'node:fs/promises';
+    const { exportStandalonePackage } = await import(process.argv[1]);
+    const before = await stat('.');
+    await exportStandalonePackage(JSON.parse(process.argv[2]), { outDir: '.', target: 'cli' });
+    const after = await stat(process.cwd());
+    console.log(JSON.stringify({ same: before.dev === after.dev && before.ino === after.ino, names: await readdir('.') }));
+  `, codegen, JSON.stringify(pkg)], { cwd: outDir });
+  expect(JSON.parse(stdout)).toMatchObject({ same: true, names: expect.arrayContaining(["connect.ir.json", "package-integrity.json"]) });
+});
+
+it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("can use a writable destination inside a read-only parent", async ctx => {
+  const root = await scratch(ctx);
+  const parent = join(root, "protected"), outDir = join(parent, "writable");
+  await mkdir(outDir, { recursive: true, mode: 0o700 });
+  await chmod(parent, 0o555);
+  try {
+    const result = await exportStandalonePackage(pkg, { outDir, target: "mcp" });
+    expect(result.integrity.packageId).toBe(pkg.id);
+    expect(await readdir(parent)).toEqual(["writable"]);
+    expect((await readdir(outDir)).filter(name => name.startsWith(".ec-"))).toEqual([]);
+  } finally { await chmod(parent, 0o700); }
+});
+
+it.for(["link", "copy"])("resumes an interrupted in-place %s without replacing the destination", async (method, ctx) => {
+  const root = await scratch(ctx);
+  const outDir = join(root, "interrupted");
+  await mkdir(outDir);
+  const initial = await stat(outDir);
+  await expect(run(process.execPath, ["--input-type=module", "-e", `
+    import fs from 'node:fs/promises';
+    import { join } from 'node:path';
+    import { syncBuiltinESMExports } from 'node:module';
+    const outDir = process.argv[3], file = join(outDir, 'src/runtime.mjs');
+    const link = fs.link, open = fs.open;
+    fs.link = async (src, dst) => {
+      if (process.argv[4] === 'copy') throw Object.assign(new Error('copy-only fixture'), { code: 'ENOTSUP' });
+      await link(src, dst);
+      if (dst === file) {
+        if (process.platform !== 'win32') process.kill(process.pid, 'SIGKILL');
+        process.exit(75);
+      }
+    };
+    fs.open = async (path, ...args) => {
+      const handle = await open(path, ...args);
+      if (process.argv[4] === 'copy' && path === file) {
+        const write = handle.writeFile.bind(handle);
+        handle.writeFile = async data => { await write(data.subarray(0, 1024)); process.exit(75); };
+      }
+      return handle;
+    };
+    syncBuiltinESMExports();
+    const { exportStandalonePackage } = await import(process.argv[1]);
+    await exportStandalonePackage(JSON.parse(process.argv[2]), { outDir, target: 'cli' });
+  `, codegen, JSON.stringify(pkg), outDir, method])).rejects.toMatchObject(
+    method === "link" && process.platform !== "win32" ? { signal: "SIGKILL" } : { code: 75 });
+  await expect(stat(join(outDir, "connect.ir.json"))).rejects.toMatchObject({ code: "ENOENT" });
+  if (method === "copy") expect((await stat(join(outDir, "src/runtime.mjs"))).size).toBe(1024);
+  await expect(exportStandalonePackage({ ...pkg, name: "Changed" }, { outDir, target: "cli" })).rejects.toThrow(/different contents/);
+  if (method === "link") {
+    await exportStandalonePackage(pkg, { outDir, target: "cli" });
+  } else {
+    const recover = () => run(process.execPath, [fileURLToPath(new URL("../../../apps/cli/dist/index.js", import.meta.url)), "recover-toolkit", outDir, "--json"]);
+    const note = join(outDir, "src", "user-note");
+    await writeFile(note, "keep this");
+    await expect(recover()).rejects.toMatchObject({ stderr: expect.stringContaining("user-note") });
+    expect(await readFile(note, "utf8")).toBe("keep this");
+    await unlink(note);
+    const partial = join(outDir, "src/runtime.mjs");
+    const originalBytes = await readFile(partial);
+    await writeFile(partial, "edited externally");
+    await expect(recover()).rejects.toMatchObject({ stderr: expect.stringContaining("preserved file") });
+    expect(await readFile(partial, "utf8")).toBe("edited externally");
+    await writeFile(partial, originalBytes);
+    expect(JSON.parse((await recover()).stdout).integrity).toMatchObject({ packageId: pkg.id, ok: true });
+  }
+  expect((await verifyStandaloneToolkit(outDir)).packageId).toBe(pkg.id);
+  expect((await stat(outDir)).ino).toBe(initial.ino);
+  expect((await readdir(outDir)).filter(name => name.startsWith(".ec-"))).toEqual([]);
 });
