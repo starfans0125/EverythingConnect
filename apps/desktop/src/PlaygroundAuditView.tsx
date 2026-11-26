@@ -4,6 +4,7 @@ import type { AuditEntry, CallRequest } from "@everything-connect/daemon";
 import type { Capability, ConnectPackage, JsonSchema } from "@everything-connect/ir";
 import { api, json, message, type AuditFilter, type CallResult } from "./api.js";
 import { PipelineOutput } from "./Phase3PackageTools.js";
+import { ReceiptInspector, type ReceiptTarget } from "./ReceiptInspector.js";
 import { Badge, CopyButton, DriverBadge, Empty, EvidenceList, PageHead, safetyLabels, safetyTone, time } from "./ui.js";
 import type { Studio } from "./useStudio.js";
 
@@ -36,7 +37,8 @@ function fieldSchema(value: unknown, root: JsonSchema): FieldSchema {
 }
 const isScalar = (value: unknown): value is Scalar => value === null || ["string", "number", "boolean"].includes(typeof value);
 
-function CapabilityForm({ pkg, cap, update }: { pkg: ConnectPackage; cap: Capability; update: () => Promise<void> }) {
+function CapabilityForm({ pkg, cap, update, inspect }: { pkg: ConnectPackage; cap: Capability;
+  update: () => Promise<void>; inspect: (target: ReceiptTarget) => void }) {
   const fields = Object.entries(object(cap.inputSchema.properties) ? cap.inputSchema.properties : {}).map(([name, schema]) => [name, fieldSchema(schema, cap.inputSchema)] as const);
   const required = new Set(Array.isArray(cap.inputSchema.required) ? cap.inputSchema.required : []);
   const [args, setArgs] = useState<Fields>(() => Object.fromEntries(fields.flatMap(([name, schema]) => schema.default !== undefined ? [[name, schema.default]] : [])));
@@ -47,6 +49,9 @@ function CapabilityForm({ pkg, cap, update }: { pkg: ConnectPackage; cap: Capabi
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
   const [outcome, setOutcome] = useState<CallResult>();
+  const [keyDraft, setKeyDraft] = useState("");
+  const idempotencyKey = keyDraft.trim();
+  const validKey = /^[A-Za-z0-9_.:-]{1,256}$/.test(idempotencyKey);
 
   function assign(name: string, value: unknown) {
     setArgs(current => {
@@ -73,11 +78,12 @@ function CapabilityForm({ pkg, cap, update }: { pkg: ConnectPackage; cap: Capabi
   }
   async function submit(event: FormEvent) {
     event.preventDefault(); setProblem("");
+    if (idempotencyKey && !validKey) { setProblem("幂等键仅支持英文字母、数字、下划线、点、冒号和连字符，最多 256 个字符。"); return; }
     let data: Fields;
     try { data = mode === "json" ? parseObject(raw) : values(); }
     catch (error) { setProblem(message(error)); return; }
     setOutcome(undefined); setBusy(true);
-    const body: CallRequest = { packageId: pkg.id, capabilityId: cap.id, args: data, dryRun };
+    const body: CallRequest = { packageId: pkg.id, capabilityId: cap.id, args: data, dryRun, idempotencyKey: idempotencyKey || undefined };
     try { setOutcome(await api<CallResult>("call", { method: "POST", body })); }
     catch (error) { setProblem(message(error)); }
     finally { setBusy(false); void update(); }
@@ -104,12 +110,18 @@ function CapabilityForm({ pkg, cap, update }: { pkg: ConnectPackage; cap: Capabi
         </label>;
       })}</div> : <p className="inline-empty">没有声明的表单参数。</p>}
       <details className="details"><summary>查看输入 JSON Schema</summary><pre>{json(cap.inputSchema)}</pre></details>
+      <details className="details"><summary>幂等调用</summary><div className="receipt-lookup">
+        <label className="field">幂等键（可选）<input value={keyDraft} onChange={event => setKeyDraft(event.target.value)} maxLength={256} spellCheck={false} /></label>
+        <button type="button" className="button compact" disabled={!validKey}
+          onClick={() => inspect({ packageId: pkg.id, capabilityId: cap.id, idempotencyKey })}>按键查回执</button>
+      </div><small className="muted">重试同一次调用时复用原键。切换预演或更改参数时，请使用新键。</small></details>
       <div className="call-controls row spread wrap"><label className="protocol-toggle"><input type="checkbox" className="switch" role="switch" aria-label="Dry-Run 安全预演" checked={dryRun} disabled={busy} onChange={event => setDryRun(event.target.checked)} />Dry-Run 安全预演</label><button className={`button ${!dryRun && cap.safetyLevel === "destructive" ? "danger" : "primary"}`} disabled={busy}>{busy ? <LoaderCircle size={16} className="spin" /> : dryRun ? <FlaskConical size={16} /> : <Play size={16} />}{busy ? "调用进行中" : "执行调用"}</button></div>
       {!dryRun && cap.safetyLevel === "destructive" && <p className="warning"><ShieldAlert size={16} />此能力会产生高危变更。是否进入审批队列由守护进程策略决定。</p>}
       {problem && <p className="error" role="alert">{problem}</p>}
     </form>
     <section className="outcome" aria-live="polite"><h3>调用输出</h3>{outcome ? <div className="form">
-      <div className="row wrap"><Badge tone={outcome.ok ? "mint" : "red"}>{outcome.ok ? "调用成功" : "调用未完成"}</Badge>{outcome.dryRun && <Badge tone="cyan">安全预演</Badge>}<Badge><Clock3 size={13} />{Math.round(outcome.durationMs)} ms</Badge></div>
+      <div className="row wrap"><Badge tone={outcome.ok ? "mint" : "red"}>{outcome.ok ? "调用成功" : "调用未完成"}</Badge>{outcome.dryRun && <Badge tone="cyan">安全预演</Badge>}<Badge><Clock3 size={13} />{Math.round(outcome.durationMs)} ms</Badge>
+        {outcome.deduplicated && <Badge>已复用原结果</Badge>}{outcome.receiptId && <button className="button compact" onClick={() => inspect(outcome.receiptId!)}>查看本次回执</button>}</div>
       {outcome.error && <p className="error">{outcome.error}</p>}
       {cap.binding.type === "pipeline" && outcome.output !== null ? <PipelineOutput binding={cap.binding} output={outcome.output} /> :
         <><CopyButton value={json(outcome.output)} label="复制输出" /><pre>{json(outcome.output)}</pre></>}
@@ -143,18 +155,21 @@ function AuditRow({ item }: { item: AuditEntry }) {
 }
 
 export function PlaygroundAuditView({ studio, selection, select, goLab, goMatrix }: { studio: Studio; selection?: PlaySelection; select: (value: PlaySelection) => void; goLab: () => void; goMatrix: () => void }) {
+  const [inspector, setInspector] = useState<{ initial?: ReceiptTarget }>();
   const pkg = studio.packages.find(item => item.id === selection?.packageId) ?? studio.packages[0];
   const cap = pkg?.capabilities.find(item => item.id === selection?.capabilityId) ?? pkg?.capabilities[0];
   const { audit, auditFilter, auditError, auditLoading, changeAuditFilter } = studio;
   const live = auditFilter.status ? [] : studio.liveCalls.filter(event =>
     (!auditFilter.protocol || auditFilter.protocol === event.protocol) && !studio.pending.some(item => item.id === event.id));
   return <>
-    <PageHead index="03" eyebrow="安全验证" title="在线试调与审批" actions={<Badge dot tone={studio.ws === "online" ? "mint" : ""}>{studio.ws === "online" ? "审计流在线" : "审计流未连接"}</Badge>} />
+    <PageHead index="03" eyebrow="安全验证" title="在线试调与审批" actions={<div className="row wrap">
+      <button className="button" onClick={() => setInspector({})}>任务回执</button>
+      <Badge dot tone={studio.ws === "online" ? "mint" : ""}>{studio.ws === "online" ? "审计流在线" : "审计流未连接"}</Badge></div>} />
     <div className="play-grid">
       <section className="surface tool-panel"><header className="section-head"><div className="section-title"><FlaskConical size={18} /><h2>能力调试</h2></div></header>
         <div className="tool-body form">{pkg ? <><div className="form form-pair"><label className="field">连接包<select aria-label="连接包" value={pkg.id} onChange={event => select({ packageId: event.target.value })}>{studio.packages.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}</select></label>
           <label className="field">能力<select aria-label="能力" value={cap?.id ?? ""} disabled={!cap} onChange={event => select({ packageId: pkg.id, capabilityId: event.target.value })}>{!cap && <option value="">暂无能力</option>}{pkg.capabilities.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}</select></label></div>
-          {cap ? <CapabilityForm key={`${pkg.id}/${JSON.stringify(cap)}`} cap={cap} pkg={pkg} update={studio.reloadAudit} /> : <Empty title="此连接包没有可调用能力"><button className="button" onClick={goMatrix}>查看转换矩阵</button></Empty>}
+          {cap ? <CapabilityForm key={`${pkg.id}/${JSON.stringify(cap)}`} cap={cap} pkg={pkg} update={studio.reloadAudit} inspect={initial => setInspector({ initial })} /> : <Empty title="此连接包没有可调用能力"><button className="button" onClick={goMatrix}>查看转换矩阵</button></Empty>}
         </> : <Empty icon={FlaskConical} title="没有可调试的连接包"><button className="button" onClick={goLab}>接入来源</button></Empty>}</div>
       </section>
       <section className="surface tool-panel"><header className="section-head"><div className="section-title"><ShieldCheck size={18} /><h2>安全护栏</h2></div><Badge tone={studio.pending.length ? "red" : "mint"}>{studio.pending.length} 项待审批</Badge></header>
@@ -178,5 +193,6 @@ export function PlaygroundAuditView({ studio, selection, select, goLab, goMatrix
         </div>
       </section>
     </div>
+    {inspector && <ReceiptInspector initial={inspector.initial} close={() => setInspector(undefined)} />}
   </>;
 }

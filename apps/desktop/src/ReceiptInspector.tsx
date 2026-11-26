@@ -1,0 +1,109 @@
+import { useEffect, useRef, useState } from "react";
+import { ArrowLeft, ChevronRight, RefreshCw } from "lucide-react";
+import type { ReceiptKey, TaskReceipt, TaskReceiptState } from "@everything-connect/daemon";
+import { api, ApiError, message, route } from "./api.js";
+import { Badge, CopyButton, DialogSurface } from "./ui.js";
+
+export type ReceiptTarget = string | ReceiptKey;
+const states = {
+  accepted: ["已受理", "cyan"], dispatched: ["已派发", "cyan"], completed: ["已完成", "mint"],
+  failed: ["失败", "red"], cancelled: ["已取消", ""], unknown: ["结果待核对", "amber"],
+} satisfies Record<TaskReceiptState, [string, string]>;
+const date = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "medium" });
+const timestamp = (value: string) => Number.isFinite(Date.parse(value)) ? date.format(new Date(value)) : value;
+
+function StateBadge({ state }: { state: TaskReceiptState }) {
+  const [label, tone] = states[state];
+  return <Badge tone={tone}>{label}</Badge>;
+}
+
+function ReceiptDetail({ target }: { target: ReceiptTarget }) {
+  const pinned = useRef<string>(undefined);
+  const [receipt, setReceipt] = useState<TaskReceipt>();
+  const [problem, setProblem] = useState("");
+  const [reload, setReload] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    async function read() {
+      const current = pinned.current ?? target;
+      const path = typeof current === "string" ? route("receipts", current) : "receipt-lookup?" + new URLSearchParams(current);
+      try {
+        const next = await api<TaskReceipt>(path, { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        pinned.current = next.id;
+        setReceipt(next); setProblem("");
+        if (next.state === "accepted" || next.state === "dispatched") timer = setTimeout(() => void read(), 1000);
+      } catch (error) {
+        if (!controller.signal.aborted) setProblem(error instanceof ApiError && error.status === 404 ? "尚未找到对应的任务回执。" : message(error));
+      }
+    }
+    void read();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [target, reload]);
+  return <div className="form">
+    {problem && <div className="form"><p role="alert" className="error">{problem}</p>
+      <button className="button compact" onClick={() => setReload(n => n + 1)}><RefreshCw size={14} />重新查询</button></div>}
+    {!receipt && !problem && <p role="status" className="muted">正在读取回执…</p>}
+    {receipt && <>
+      <div className="row wrap"><strong className="receipt-name">{receipt.packageId} / {receipt.capabilityId}</strong>
+        <span aria-live="polite"><StateBadge state={receipt.state} /></span>{receipt.dryRun && <Badge>安全预演</Badge>}</div>
+      <dl className="receipt-facts"><dt>回执 ID</dt><dd className="mono">{receipt.id}</dd>
+        {receipt.idempotencyKey && <><dt>幂等键</dt><dd className="mono">{receipt.idempotencyKey}</dd></>}
+        <dt>调用协议</dt><dd>{receipt.protocol.toUpperCase()}</dd>
+        <dt>创建时间</dt><dd>{timestamp(receipt.createdAt)}</dd><dt>最后更新</dt><dd>{timestamp(receipt.updatedAt)}</dd>
+        {receipt.durationMs !== undefined && <><dt>耗时</dt><dd>{Math.round(receipt.durationMs)} ms</dd></>}</dl>
+      <CopyButton value={receipt.id} label="复制回执 ID" className="button compact" />
+      {receipt.state === "unknown" && <p className="warning">请先到目标软件核对这次操作的结果，再决定是否重试。</p>}
+      {receipt.error && <p className="receipt-message">{receipt.error}</p>}
+      {!!receipt.jobs?.length && <section className="form"><h3>异步任务</h3>{receipt.jobs.map(job =>
+        <div className="receipt-job" key={JSON.stringify(job)}>
+          <span className="muted">{job.packageId} / {job.capabilityId}{job.steps.length ? " · " + job.steps.join(" / ") : ""}</span>
+          <div className="row wrap"><code>{String(job.handle)}</code><CopyButton value={String(job.handle)} label="复制任务编号" className="button compact" /></div>
+        </div>)}</section>}
+    </>}
+  </div>;
+}
+
+function ReceiptList({ filter, select }: { filter: string; select: (id: string) => void }) {
+  const [rows, setRows] = useState<TaskReceipt[]>();
+  const [problem, setProblem] = useState("");
+  const [reload, setReload] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    setRows(undefined); setProblem("");
+    const params = new URLSearchParams({ limit: "30" });
+    if (filter) params.set("state", filter);
+    void api<TaskReceipt[]>("receipts?" + params, { signal: controller.signal }).then(result => {
+      if (!controller.signal.aborted) setRows(result);
+    }).catch(error => { if (!controller.signal.aborted) setProblem(message(error)); });
+    return () => controller.abort();
+  }, [filter, reload]);
+  return <section aria-label="最近回执" className="form">
+    <div className="row spread"><h3>最近回执</h3><button type="button" className="button compact" onClick={() => setReload(n => n + 1)}>
+      <RefreshCw size={14} />刷新</button></div>
+    {problem ? <p className="error" role="alert">{problem}</p> : !rows ? <p className="muted" role="status">正在读取回执…</p>
+      : rows.length ? <div>{rows.map(row => <button type="button" className="receipt-row" key={row.id} onClick={() => select(row.id)}>
+        <span className="audit-name">{row.packageId} / {row.capabilityId}<small>{timestamp(row.updatedAt)} · {row.protocol.toUpperCase()}{row.dryRun ? " · 安全预演" : ""}</small></span>
+        <StateBadge state={row.state} /><ChevronRight size={14} /></button>)}</div> : <p className="muted">没有符合条件的回执。</p>}
+  </section>;
+}
+
+export function ReceiptInspector({ initial, close }: { initial?: ReceiptTarget; close: () => void }) {
+  const [target, setTarget] = useState(initial);
+  const [filter, setFilter] = useState("");
+  const [id, setId] = useState("");
+  return <DialogSurface drawer title="任务回执" close={close}><div className="form">
+    {target ? <>
+      <button type="button" className="button compact receipt-back" onClick={() => setTarget(undefined)}><ArrowLeft size={14} />返回列表</button>
+      <ReceiptDetail target={target} /></> : <>
+      <form className="receipt-lookup" onSubmit={event => { event.preventDefault(); if (id.trim()) setTarget(id.trim()); }}>
+        <label className="field">回执 ID<input value={id} onChange={event => setId(event.target.value)} spellCheck={false} /></label>
+        <button className="button" disabled={!id.trim()}>查询</button>
+      </form>
+      <label className="field">回执状态<select value={filter} onChange={event => setFilter(event.target.value)}>
+        <option value="">全部状态</option>{Object.entries(states).map(([value, [label]]) => <option key={value} value={value}>{label}</option>)}</select></label>
+      <ReceiptList key={filter} filter={filter} select={setTarget} />
+    </>}
+  </div></DialogSurface>;
+}

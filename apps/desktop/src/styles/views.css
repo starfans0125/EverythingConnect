@@ -58,6 +58,19 @@
 .audit-details { padding: 0 var(--s-2) var(--s-2); }
 .audit-name { min-width: 0; overflow-wrap: anywhere; font-size: var(--fs-sm); }
 .audit-name small { display: block; color: var(--text-muted); }
+.receipt-lookup { display: flex; align-items: end; gap: var(--s-2); }
+.receipt-lookup .field { flex: 1; min-width: 0; }
+.receipt-lookup .button { flex: none; }
+.receipt-back { justify-self: start; }
+.receipt-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: var(--s-2);
+  padding: var(--s-2); width: 100%; background: transparent; color: inherit; text-align: left; border: 0; border-bottom: 1px solid var(--border); }
+.receipt-row:hover, .receipt-row:focus-visible { background: var(--bg-subtle); }
+.receipt-facts { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--s-2) var(--s-3); margin: 0; }
+.receipt-facts dt, .receipt-row svg { color: var(--text-muted); }
+.receipt-facts dd { margin: 0; }
+.receipt-facts dd, .receipt-name, .receipt-message, .receipt-job { overflow-wrap: anywhere; }
+.receipt-job { border-top: 1px solid var(--border); padding-top: var(--s-2); }
+.receipt-job .row { margin-top: var(--s-1); }
 .audit-row { border-bottom: 1px solid var(--border); min-width: 0; }
 .audit-row > summary, .live-row {
   display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: var(--s-2); padding-block: var(--s-2);
