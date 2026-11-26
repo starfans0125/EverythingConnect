@@ -4,11 +4,10 @@ import { z } from "zod";
 import { hasJobMonitors, monitorColumns, unpackMonitor, type MonitorReceipt, type MonitorRow } from "./receipt-job-monitors.js";
 import { DaemonRequestError } from "./request-error.js";
 import { jobFieldSql, jobStateSql, receiptOrderIndex } from "./job-history-indexes.js";
+import { addHandleFilter, decodeJobCursor, encodeJobCursor, jobPageFields, jobTextOrder, maxJobPageBytes, missingJobAnchor } from "./job-history-page.js";
 
 export const jobHistoryStates = ["open", "all", "accepted", "pending", "unavailable", "completed", "failed"] as const;
-const querySchema = z.strictObject({ state: z.enum(jobHistoryStates).default("open"), limit: z.number().int().min(1).max(100).default(30),
-  packageId: z.string().min(1).max(1024).optional(), capabilityId: z.string().min(1).max(1024).optional(),
-  handle: z.string().min(1).max(512 * 1024).optional(), cursor: z.string().min(1).max(2048).optional() });
+const querySchema = z.strictObject({ state: z.enum(jobHistoryStates).default("open"), ...jobPageFields });
 export type JobHistoryQuery = z.input<typeof querySchema>;
 export interface JobHistoryItem {
   receiptId: string; receiptCreatedAt: string; rootPackageId: string; rootCapabilityId: string;
@@ -23,27 +22,17 @@ const position = z.tuple([z.iso.datetime(), z.string().min(1).max(128), z.string
 type Position = z.infer<typeof position>;
 interface Entry { key: Position; item?: JobHistoryItem; bytes: number }
 export interface MemoryJobHistory { receipts: ReadonlyMap<string, MonitorReceipt>; monitors: ReadonlyMap<string, ReadonlyMap<string, MonitorRow>> }
-const maxPageBytes = 1024 * 1024;
 
 export function parseJobHistory(input: unknown) {
   const parsed = querySchema.safeParse(input);
   if (!parsed.success) throw new DaemonRequestError(400, "Invalid job history filters or page size");
   const query = parsed.data, { state, packageId, capabilityId, handle, cursor } = query;
   const scope = sha256Hex(JSON.stringify(["job-history/1", state, packageId ?? null, capabilityId ?? null, handle ?? null]));
-  let after: Position | undefined;
-  if (cursor !== undefined) {
-    try {
-      const bytes = Buffer.from(cursor, "base64url");
-      if (bytes.toString("base64url") !== cursor) throw new Error();
-      after = z.tuple([z.literal(scope), position]).parse(JSON.parse(bytes.toString("utf8")))[1];
-    } catch { throw new DaemonRequestError(400, "Invalid job cursor for these filters"); }
-  }
+  const after = decodeJobCursor(cursor, scope, position);
   return { ...query, after, scope };
 }
 type Page = ReturnType<typeof parseJobHistory>;
-const textOrder = (a: string, b: string) => Buffer.compare(Buffer.from(a), Buffer.from(b));
-const compare = (a: Position, b: Position) => textOrder(b[0], a[0]) || textOrder(b[1], a[1]) || textOrder(b[2], a[2]);
-const lostAnchor = () => new DaemonRequestError(409, "Job history cursor is unavailable. Refresh from the first page");
+const compare = (a: Position, b: Position) => jobTextOrder(b[0], a[0]) || jobTextOrder(b[1], a[1]) || jobTextOrder(b[2], a[2]);
 
 function entry(receipt: MonitorReceipt, row: MonitorRow, query: Page): Entry | undefined {
   const key: Position = [receipt.createdAt, receipt.id, row.id];
@@ -76,7 +65,7 @@ function memoryEntries(source: MemoryJobHistory, page: Page): Entry[] {
   for (const [, receipt, id] of keys) {
     const value = entry(source.receipts.get(receipt)!, source.monitors.get(receipt)!.get(id)!, page);
     if (value) { results.push(value); bytes += value.bytes; }
-    if (results.length > page.limit || (bytes > maxPageBytes && results.length > 1)) break;
+    if (results.length > page.limit || (bytes > maxJobPageBytes && results.length > 1)) break;
   }
   return results;
 }
@@ -97,10 +86,7 @@ function databaseEntries(db: DatabaseSync, page: Page, shadowed: ReadonlyMap<str
   if (page.state === "open") where.push(stateValue + " IN ('accepted','pending','unavailable')");
   else if (page.state !== "all") { where.push(stateValue + "=?"); bindings.push(page.state); }
   for (const key of ["packageId", "capabilityId"] as const) if (page[key] !== undefined) { where.push(field(key) + "=?"); bindings.push(page[key]); }
-  if (page.handle !== undefined) {
-    const number = Number(page.handle), numeric = Number.isFinite(number) && String(number) === page.handle;
-    where.push(field("handle") + (numeric ? " IN (?,?)" : "=?")); bindings.push(page.handle); if (numeric) bindings.push(number);
-  }
+  if (page.handle !== undefined) addHandleFilter(field("handle"), page.handle, where, bindings);
   if (page.after) {
     if (byTime) { where.push("(r.created_at,r.id)<=(?,?)"); bindings.push(page.after[0], page.after[1]); }
     where.push("(r.created_at,r.id,m.id)<(?,?,?)"); bindings.push(...page.after);
@@ -114,28 +100,27 @@ function databaseEntries(db: DatabaseSync, page: Page, shadowed: ReadonlyMap<str
       capabilityId: String(row.capability_id), protocol: String(row.protocol), dryRun: row.dry_run === 1, requestFingerprint: row.request_fingerprint as string | undefined };
     const value = entry(receipt, row as unknown as MonitorRow, page);
     if (value) { results.push(value); bytes += value.bytes; }
-    if (bytes > maxPageBytes && results.length > 1) break;
+    if (bytes > maxJobPageBytes && results.length > 1) break;
   }
   return results;
 }
 
 /** Page by immutable receipt creation order. A continuation remains usable when an anchor's observed state changes. */
 export function jobHistoryPage(db: DatabaseSync | undefined, source: MemoryJobHistory, page: Page): JobHistoryPage {
-  if (db && !db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_receipts'").get()) throw new DaemonRequestError(503, "Receipt database has no task_receipts table");
   const hasMonitors = db && hasJobMonitors(db);
   if (page.after) {
     const [created, receipt, id] = page.after, local = source.receipts.get(receipt);
     const present = local ? local.createdAt === created && source.monitors.get(receipt)?.has(id) :
       hasMonitors && db.prepare("SELECT 1" + joinOwner + " WHERE m.receipt_id=? AND m.id=? AND r.created_at=?").get(receipt, id, created);
-    if (!present) throw lostAnchor();
+    if (!present) throw missingJobAnchor();
   }
   const rows = memoryEntries(source, page);
   if (hasMonitors) rows.push(...databaseEntries(db, page, source.receipts));
   rows.sort((a, b) => compare(a.key, b.key));
   const result: JobHistoryPage = { items: [] }; let count = 0, bytes = 0, last: Position | undefined;
   for (const row of rows) {
-    if (last && (count === page.limit || bytes + row.bytes > maxPageBytes)) {
-      result.nextCursor = Buffer.from(JSON.stringify([page.scope, last])).toString("base64url"); break;
+    if (last && (count === page.limit || bytes + row.bytes > maxJobPageBytes)) {
+      result.nextCursor = encodeJobCursor(page.scope, last); break;
     }
     if (row.item) result.items.push(row.item);
     else (result.unreadable ??= []).push({ receiptId: row.key[1], monitorId: row.key[2] });

@@ -5,6 +5,7 @@ export type { InstallationPage, InstallationPageQuery, ToolkitInstallation } fro
 export type { JobMonitorSummary, JobObservationSummary, SavedJobObservation } from "./receipt-job-monitors.js";
 export type { JobWaitLoad } from "./receipt-job-watch.js";
 export { jobHistoryStates, type JobHistoryItem, type JobHistoryPage, type JobHistoryQuery } from "./receipt-job-history.js";
+export type { JobHandleItem, JobHandlePage, JobHandleQuery } from "./receipt-handle-history.js";
 export { parseJobObservationContext, type ObservedJob, type ObserveJobRequest } from "./observe-job.js";
 export type { ToolkitRemoval } from "./toolkit-removal.js";
 export type { InstallationVerification } from "./toolkit-repair.js";

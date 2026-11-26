@@ -12,6 +12,7 @@ import { acquireReceiptOwner, receiptOwnerObserver, RetiredReceiptOutcomes, type
 import { DaemonRequestError, TaskReceiptError } from "./request-error.js";
 import { ReceiptJobWatches, type ReceiptDataVersion } from "./receipt-job-watch.js";
 import { jobHistoryPage, parseJobHistory, type JobHistoryPage } from "./receipt-job-history.js";
+import { handleHistoryPage, parseHandleHistory, type JobHandlePage } from "./receipt-handle-history.js";
 import { historyIndexSql, receiptOrderIndex } from "./job-history-indexes.js";
 import { maxResultBytes, prepareOutcome, type DispatchPhase, type PreparedOutcome, type ReceiptOutcome } from "./receipt-outcome.js";
 import { hasJobMonitors, insertMonitor, MissingJobMonitor, monitorSummaries, monitorSummary, nextObservation, prepareMonitor, readMonitorRow, selectMonitor,
@@ -969,11 +970,23 @@ export class ReceiptStore {
 
   pageJobs(query: unknown = {}, pathIfClosed?: string): JobHistoryPage {
     const page = parseJobHistory(query), local = { receipts: this.memory, monitors: this.memoryMonitors };
-    const snapshot = (db: DatabaseSync) => readSnapshot(db, () => jobHistoryPage(db, local, page));
+    return this.readJobPage(pathIfClosed, db => jobHistoryPage(db, local, page));
+  }
+
+  pageJobHandles(query: unknown = {}, pathIfClosed?: string): JobHandlePage {
+    const page = parseHandleHistory(query);
+    return this.readJobPage(pathIfClosed, db => handleHistoryPage(db, this.memory, page));
+  }
+
+  private readJobPage<T>(pathIfClosed: string | undefined, select: (db?: DatabaseSync) => T): T {
+    const snapshot = (db: DatabaseSync) => readSnapshot(db, () => {
+      if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_receipts'").get()) throw new DaemonRequestError(503, "Receipt database has no task_receipts table");
+      return select(db);
+    });
     try {
       const opened = this.db;
       if (opened) return withoutBusyWait(opened, () => snapshot(opened));
-      if (!pathIfClosed || !inspectReceiptFiles(pathIfClosed)) return jobHistoryPage(undefined, local, page);
+      if (!pathIfClosed || !inspectReceiptFiles(pathIfClosed)) return select();
       const { DatabaseSync: SqliteDatabase } = require("node:sqlite") as typeof import("node:sqlite");
       const reader = new SqliteDatabase(pathIfClosed, { readOnly: true, timeout: 0 });
       try { return snapshot(reader); } finally { reader.close(); }

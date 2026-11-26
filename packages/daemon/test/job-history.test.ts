@@ -117,3 +117,41 @@ it("serves an old database during an independent writer lock and resumes stopped
     expect((await client.listJobs({ handle: "original" })).items).toMatchObject([{ receiptId: r.id, monitorId: id }]);
   } finally { db.close(); }
 });
+
+it.for(["memory", "SQLite"])("locates historical handles without assigning a monitor or remote outcome in %s", async (kind, ctx) => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-retained-handles-")), path = join(dir, "receipts.sqlite"), store = new ReceiptStore();
+  ctx.onTestFinished(async () => { store.close(); await rm(dir, { recursive: true, force: true }); });
+  if (kind === "SQLite") store.open(path);
+  const earlier = receipt(store, "other"), owner = receipt(store, "original"), ref = { packageId: "reports", capabilityId: "make", steps: ["first"], handle: 0 };
+  store.recordJob(earlier.id, { ...ref, handle: "different" });
+  store.recordJob(owner.id, ref); store.recordJob(owner.id, { ...ref, steps: ["second"], handle: "0" });
+  store.finish(owner.id, { state: "unknown" });
+  expect(store.pageJobs()).toEqual({ items: [] });
+  const page = store.pageJobHandles({ handle: "0", limit: 1 });
+  expect(page.items).toMatchObject([{ receiptId: owner.id, rootPackageId: "flow", packageId: "reports", handle: "0", steps: ["second"] }]);
+  expect(page.items[0]).not.toHaveProperty("state"); expect(page.items[0]).not.toHaveProperty("monitorId");
+  const before = store.pageJobHandles({ handle: "0", cursor: page.nextCursor });
+  expect(before.items).toMatchObject([{ handle: 0, steps: ["first"] }]); expect(before.nextCursor).toBeUndefined();
+  expect(() => store.pageJobHandles({ handle: "different", cursor: page.nextCursor })).toThrow(/cursor/);
+  expect(store.pageJobHandles({ capabilityId: "other" })).toEqual({ items: [] });
+  if (kind === "memory") store.open(path);
+  store.close(); expect(store.pageJobHandles({ handle: "0", cursor: page.nextCursor }, path)).toEqual(before);
+  const db = new DatabaseSync(path, { readOnly: true });
+  try { expect(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='receipt_job_monitors'").get()).toBeUndefined(); } finally { db.close(); }
+});
+
+it("pages past an unreadable handle with a large SQLite sequence and refuses an edited anchor", async ctx => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-handle-cursor-")), path = join(dir, "receipts.sqlite"), store = new ReceiptStore();
+  ctx.onTestFinished(async () => { store.close(); await rm(dir, { recursive: true, force: true }); });
+  store.open(path); const r = receipt(store, "handles");
+  store.recordJob(r.id, { packageId: "reports", capabilityId: "make", steps: [], handle: "legit" });
+  const db = new DatabaseSync(path);
+  try {
+    db.prepare("INSERT INTO receipt_jobs(sequence,receipt_id,reference) VALUES(?,?,?)").run(9007199254740995n, r.id, "broken");
+    const page = store.pageJobHandles({ limit: 1 });
+    expect(page).toMatchObject({ items: [], unreadable: [{ receiptId: r.id, ordinal: 2 }], nextCursor: expect.any(String) });
+    expect(store.pageJobHandles({ cursor: page.nextCursor }).items[0].handle).toBe("legit");
+    db.prepare("UPDATE receipt_jobs SET reference='replacement' WHERE sequence=?").run(9007199254740995n);
+    expect(() => store.pageJobHandles({ cursor: page.nextCursor })).toThrow(/unavailable/);
+  } finally { db.close(); }
+});
