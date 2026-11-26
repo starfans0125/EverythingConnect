@@ -5,6 +5,7 @@ import { api, ApiError, message, route } from "./api.js";
 import { Badge, CopyButton, DialogSurface } from "./ui.js";
 
 export type ReceiptTarget = string | ReceiptKey;
+interface RetrySelection { scope: ReceiptKey; choose: (receipt: TaskReceipt) => void }
 const states = {
   accepted: ["已受理", "cyan"], dispatched: ["已派发", "cyan"], completed: ["已完成", "mint"],
   failed: ["失败", "red"], cancelled: ["已取消", ""], unknown: ["结果待核对", "amber"],
@@ -17,7 +18,7 @@ function StateBadge({ state }: { state: TaskReceiptState }) {
   return <Badge tone={tone}>{label}</Badge>;
 }
 
-function ReceiptDetail({ target }: { target: ReceiptTarget }) {
+function ReceiptDetail({ target, select, review }: { target: ReceiptTarget; select: (id: string) => void; review?: RetrySelection }) {
   const pinned = useRef<string>(undefined);
   const [receipt, setReceipt] = useState<TaskReceipt>();
   const [problem, setProblem] = useState("");
@@ -41,6 +42,9 @@ function ReceiptDetail({ target }: { target: ReceiptTarget }) {
     void read();
     return () => { controller.abort(); clearTimeout(timer); };
   }, [target, reload]);
+  const retryable = receipt && ["unknown", "failed", "cancelled"].includes(receipt.state);
+  const canChoose = retryable && review && receipt.idempotencyKey === review.scope.idempotencyKey &&
+    receipt.packageId === review.scope.packageId && receipt.capabilityId === review.scope.capabilityId && !receipt.retriedBy;
   return <div className="form">
     {problem && <div className="form"><p role="alert" className="error">{problem}</p>
       <button className="button compact" onClick={() => setReload(n => n + 1)}><RefreshCw size={14} />重新查询</button></div>}
@@ -53,8 +57,14 @@ function ReceiptDetail({ target }: { target: ReceiptTarget }) {
         <dt>调用协议</dt><dd>{receipt.protocol.toUpperCase()}</dd>
         <dt>创建时间</dt><dd>{timestamp(receipt.createdAt)}</dd><dt>最后更新</dt><dd>{timestamp(receipt.updatedAt)}</dd>
         {receipt.durationMs !== undefined && <><dt>耗时</dt><dd>{Math.round(receipt.durationMs)} ms</dd></>}</dl>
-      <CopyButton value={receipt.id} label="复制回执 ID" className="button compact" />
+      <div className="row wrap">
+        <CopyButton value={receipt.id} label="复制回执 ID" className="button compact" />
+        {receipt.retryOf && <button type="button" className="button compact" onClick={() => select(receipt.retryOf!)}>上一次尝试</button>}
+        {receipt.retriedBy && <button type="button" className="button compact" onClick={() => select(receipt.retriedBy!)}>下一次尝试</button>}
+        {retryable && !receipt.retriedBy && <button type="button" className="button compact" onClick={() => setReload(n => n + 1)}>刷新回执</button>}
+      </div>
       {receipt.state === "unknown" && <p className="warning">请先到目标软件核对这次操作的结果，再决定是否重试。</p>}
+      {canChoose && <button type="button" className="button compact" onClick={() => review.choose(receipt)}>用此回执准备重试</button>}
       {receipt.error && <p className="receipt-message">{receipt.error}</p>}
       {!!receipt.jobs?.length && <section className="form"><h3>异步任务</h3>{receipt.jobs.map(job =>
         <div className="receipt-job" key={JSON.stringify(job)}>
@@ -89,14 +99,14 @@ function ReceiptList({ filter, select }: { filter: string; select: (id: string) 
   </section>;
 }
 
-export function ReceiptInspector({ initial, close }: { initial?: ReceiptTarget; close: () => void }) {
+export function ReceiptInspector({ initial, close, review }: { initial?: ReceiptTarget; close: () => void; review?: RetrySelection }) {
   const [target, setTarget] = useState(initial);
   const [filter, setFilter] = useState("");
   const [id, setId] = useState("");
   return <DialogSurface drawer title="任务回执" close={close}><div className="form">
     {target ? <>
       <button type="button" className="button compact receipt-back" onClick={() => setTarget(undefined)}><ArrowLeft size={14} />返回列表</button>
-      <ReceiptDetail target={target} /></> : <>
+      <ReceiptDetail key={JSON.stringify(target)} target={target} select={setTarget} review={review} /></> : <>
       <form className="receipt-lookup" onSubmit={event => { event.preventDefault(); if (id.trim()) setTarget(id.trim()); }}>
         <label className="field">回执 ID<input value={id} onChange={event => setId(event.target.value)} spellCheck={false} /></label>
         <button className="button" disabled={!id.trim()}>查询</button>

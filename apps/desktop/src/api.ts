@@ -13,7 +13,7 @@ export type CallResult = Awaited<ReturnType<DaemonClient["call"]>>;
 export type ExportResult = Awaited<ReturnType<DaemonClient["export"]>>;
 
 export class ApiError extends Error {
-  constructor(readonly status: number, message: string, readonly affectedInstallationId?: string) { super(message); }
+  constructor(readonly status: number, message: string, readonly affectedInstallationId?: string, readonly receiptId?: string) { super(message); }
 }
 
 export async function api<T>(path: string, options: { method?: string; body?: unknown; text?: boolean; signal?: AbortSignal;
@@ -29,7 +29,8 @@ export async function api<T>(path: string, options: { method?: string; body?: un
     const problem = await response.json().catch(() => null);
     throw new ApiError(response.status, response.status === 401 ? "Studio 会话未连接或已失效，请重新从终端或桌面应用打开。" :
       problem?.error ? `请求失败：${problem.error}` : `请求失败（HTTP ${response.status}）`,
-      typeof problem?.affectedInstallationId === "string" ? problem.affectedInstallationId : undefined);
+      typeof problem?.affectedInstallationId === "string" ? problem.affectedInstallationId : undefined,
+      typeof problem?.receiptId === "string" ? problem.receiptId : undefined);
   }
   return (options.text ? await response.text() : await response.json()) as T;
 }
