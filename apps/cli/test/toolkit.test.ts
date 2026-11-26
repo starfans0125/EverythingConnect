@@ -59,6 +59,40 @@ it.for([false, true])("imports and invokes a relocated toolkit with guarded CLI 
   expect(await invoke("toolkit-installations", "--history")).toMatchObject([{ id: applied.installationId, status: "removed" }]);
 });
 
+it.for([false, true])("upgrades a callable toolkit and retrieves its receipt without the source (daemon %s)", { timeout: 25_000 }, async (online, ctx) => {
+  const root = await mkdtemp(join(tmpdir(), "ec-upgrade-cli-")), stateDir = join(root, "state");
+  const daemon = online ? new EverythingConnectDaemon({ stateDir, port: 0 }) : undefined;
+  ctx.onTestFinished(async () => { await daemon?.close(); await rm(root, { recursive: true, force: true }); });
+  await daemon?.start();
+  for (const n of ["one", "two"]) {
+    const leaf = validateConnectPackage({ ...source, id: "provider", version: n, capabilities: [{ ...source.capabilities[0], binding: {
+      type: "exec", binary: process.execPath, argsTemplate: ["-p", JSON.stringify("release-" + n)],
+    } }] });
+    const flow = validateConnectPackage({ ...source, id: "report", version: n, capabilities: [{ ...source.capabilities[0], id: "run", binding: {
+      type: "pipeline", steps: [{ id: "value", packageId: leaf.id, capabilityId: leaf.capabilities[0].id }],
+    } }] });
+    await exportStandalonePackage(flow, { outDir: join(root, n), target: "cli", bundlePackages: [leaf] });
+  }
+  const invoke = async (...args: string[]) => JSON.parse((await run(process.execPath, [cli, ...args, "--json"], {
+    cwd: root, env: { ...process.env, ECONNECT_HOME: stateDir }, timeout: 10_000,
+  })).stdout);
+  const original = await invoke("import-toolkit", "one", "--apply");
+  const upgrade = (...args: string[]) => invoke("upgrade-toolkit", original.installationId, ...args);
+  const preview = await upgrade("two");
+  expect(preview.updated.map((item: { id: string }) => item.id)).toEqual(["provider", "report"]);
+  expect(JSON.stringify((await invoke("call", "report", "run")).output)).toContain("release-one");
+  await expect(upgrade("one", "--apply", "--if-toolkit", preview.toolkitRevision)).rejects.toMatchObject({ stderr: expect.stringContaining("changed since preview") });
+  const guards = ["--apply", "--if-toolkit", preview.toolkitRevision, "--if-plan", preview.planRevision];
+  const done = await upgrade("two", ...guards);
+  expect(done).toEqual({ ...preview, applied: true, installationId: expect.any(String) });
+  await rename(join(root, "two"), join(root, "moved"));
+  expect(JSON.stringify((await invoke("call", "report", "run")).output)).toContain("release-two");
+  expect(await upgrade("two", ...guards)).toEqual({ ...done, alreadyApplied: true });
+  expect(await upgrade()).toEqual({ ...done, alreadyApplied: true });
+  await expect(upgrade("--if-plan", "0".repeat(64))).rejects.toMatchObject({ stderr: expect.stringContaining("different plan revision") });
+  expect(await invoke("toolkit-installations")).toMatchObject([{ id: done.installationId, rootId: "report" }]);
+});
+
 it.skipIf(process.platform === "win32")("propagates a CLI termination to an active HTTP export and removes its unpublished stage", async () => {
   const root = await mkdtemp(join(tmpdir(), "ec-cancel-toolkit-")), stateDir = join(root, "state");
   const output = join(root, "output"), hook = join(root, "pause-write.mjs");

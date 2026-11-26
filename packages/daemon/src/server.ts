@@ -26,7 +26,7 @@ import {
   applyHostLinks, applyHostLinksSchema, auditFilterSchema, callCapability, callSchema, cdpPreviewSchema, deconstructPackage,
   deconstructSchema, doctorPackage, doctorPackages, exportPackage, exportSchema, exposureSchema, getKernelStatus, hostLinksSchema, planHostLinks,
   fingerprintCapability, getRunningApps, hubInstallSchema, ingestPackage, ingestSchema, installHubTemplate, parseRequest,
-  importToolkit, previewCdpTraffic, receiptKeySchema, receiptStateSchema, recoverToolkit, requirePackage, uninstallToolkit, validateExposures, verifyPackage, verifyPackages, verifyRequestSchema, type CallRequest, type CallResult, type DeconstructProgress,
+  importToolkit, previewCdpTraffic, receiptKeySchema, receiptStateSchema, recoverToolkit, requirePackage, uninstallToolkit, upgradeToolkit, validateExposures, verifyPackage, verifyPackages, verifyRequestSchema, type CallRequest, type CallResult, type DeconstructProgress,
 } from "./runtime.js";
 import { convertSchema, convertSoftware } from "./convert.js";
 import { executeNativeControl, nativeControlSchema, unpackSchema, unpackSoftware } from "./unpack.js";
@@ -456,7 +456,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
           event => this.broadcast({ type: "deconstruct:progress", timestamp: new Date().toISOString(), ...event }));
         respond(res, 200, result); return;
       }
-      if (path === "/api/export" || path === "/api/toolkits/recover" || path === "/api/toolkits/import" || path === "/api/toolkits/uninstall") {
+      if (path === "/api/export" || path === "/api/toolkits/recover" || path === "/api/toolkits/import" || path === "/api/toolkits/uninstall" || path === "/api/toolkits/upgrade") {
         const result = await this.toolkitOperations.run(req.headers["x-ec-toolkit-operation"], auth, context.signal, async signal => {
           const reading = requestJson(req);
           const body = signal ? await untilAborted(reading, signal) : await reading;
@@ -464,6 +464,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
           if (path === "/api/export") return exportPackage(this.registry, parseRequest(exportSchema, body), signal);
           if (path === "/api/toolkits/import") return importToolkit(this.registry, body, signal);
           if (path === "/api/toolkits/uninstall") return uninstallToolkit(this.registry, body, signal);
+          if (path === "/api/toolkits/upgrade") return upgradeToolkit(this.registry, body, signal);
           return recoverToolkit(body, signal);
         });
         respond(res, 200, result); return;

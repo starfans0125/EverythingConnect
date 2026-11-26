@@ -36,7 +36,7 @@ import { DaemonRequestError, PackageRegistry, packageRevision, type StateOptions
 import {
   callCapability, doctorPackage, doctorPackages, exportPackage, exposureSchema, findCapabilityOrThrow,
   fingerprintCapability, getRunningApps, hubInstallSchema, installHubTemplate, parseRequest, requirePackage,
-  importToolkit, receiptKeySchema, receiptStateSchema, recoverToolkit, toolkitImportSchema, toolkitRemovalSchema, uninstallToolkit, validateExposures, verifyPackage, verifyPackages,
+  importToolkit, receiptKeySchema, receiptStateSchema, recoverToolkit, toolkitImportSchema, toolkitRemovalSchema, toolkitUpgradeSchema, uninstallToolkit, upgradeToolkit, validateExposures, verifyPackage, verifyPackages,
 } from "./runtime.js";
 import { SafetyGuard } from "./safety-guard.js";
 import { unpackSchema, unpackSoftware } from "./unpack.js";
@@ -70,7 +70,7 @@ const toolError = (message: string): CallToolResult => ({ isError: true, content
 const readOnlyAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
 const mutatingAnn = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
 const destructiveAnn = { readOnlyHint: false, destructiveHint: true, openWorldHint: false };
-const independentCatalogReads = new Set(["ec_get_receipt", "ec_recover_toolkit", "ec_import_toolkit", "ec_list_toolkit_installations", "ec_uninstall_toolkit"]);
+const independentCatalogReads = new Set(["ec_get_receipt", "ec_recover_toolkit", "ec_import_toolkit", "ec_list_toolkit_installations", "ec_uninstall_toolkit", "ec_upgrade_toolkit"]);
 
 const nonEmptyPath = z.string().min(1).max(4096).refine(v => v.trim().length > 0 && !v.includes("\0"), "Invalid path");
 
@@ -541,6 +541,14 @@ const controlTools: Tool[] = [
       cursor: { type: "string", description: "nextCursor from a previous page with the same history setting." },
       installationId: { type: "string", description: "Retrieve one installation by its ID." } }, additionalProperties: false },
     annotations: readOnlyAnn,
+  },
+  {
+    name: "ec_upgrade_toolkit",
+    title: "Upgrade a toolkit installation",
+    description: "Preview changes from a verified toolkit directory. Apply the reviewed plan in one transaction or omit the directory to read a committed upgrade.",
+    inputSchema: { type: "object", properties: { installationId: { type: "string" }, sourceDir: { type: "string" }, apply: { type: "boolean" },
+      expectedPlanRevision: { type: "string" }, expectedToolkitRevision: { type: "string" } }, required: ["installationId"], additionalProperties: false },
+    annotations: destructiveAnn,
   },
   {
     name: "ec_uninstall_toolkit",
@@ -1251,6 +1259,11 @@ export class EverythingConnectControlMcpServer {
         const request = parseRequest(toolkitRemovalSchema, args);
         if (request.apply) this.assertWritable(name);
         return jsonResult(await uninstallToolkit(this.registry, request, signal));
+      }
+      case "ec_upgrade_toolkit": {
+        const request = parseRequest(toolkitUpgradeSchema, args);
+        if (request.apply && request.sourceDir) this.assertWritable(name);
+        return jsonResult(await upgradeToolkit(this.registry, request, signal, cwd));
       }
       case "ec_client_configs": {
         const { packageId } = parseRequest(optionalPackageIdInput, args);

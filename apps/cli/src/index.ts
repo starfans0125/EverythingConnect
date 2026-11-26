@@ -917,6 +917,34 @@ program.command("toolkit-installations [installationId]").description("List tool
     if ("nextCursor" in result && result.nextCursor) output("Next cursor " + result.nextCursor);
   })));
 
+program.command("upgrade-toolkit <installationId> [dir]").description("Preview a toolkit upgrade or retrieve its committed receipt")
+  .option("--apply", "Install the new revision and retire obsolete dependencies in one transaction")
+  .option("--if-plan <digest>", "Require the reviewed upgrade plan")
+  .option("--if-toolkit <digest>", "Require the reviewed toolkit manifest")
+  .option("--json", "Print the upgrade plan or receipt")
+  .action((installationId: string, dir: string | undefined, options: { apply?: boolean; ifPlan?: string; ifToolkit?: string; json?: boolean }) => withInterrupts(signal => useClient(async client => {
+    const result = await client.upgradeToolkit({ installationId, sourceDir: dir === undefined ? undefined : resolve(dir), apply: options.apply,
+      expectedPlanRevision: options.ifPlan, expectedToolkitRevision: options.ifToolkit }, signal);
+    if (options.json) { json(result); return; }
+    output((result.alreadyApplied ? "Recorded upgrade of " : result.installationId === installationId ? "Already installed " :
+      result.applied ? "Upgraded " : "Upgrade preview for ") + result.rootId);
+    if (result.added.length) output((result.applied ? "Added " : "Would add ") + result.added.join(", "));
+    for (const change of result.updated) {
+      output((result.applied ? "Updated " : "Would update ") + change.id + " (" + change.fromVersion + " -> " + change.toVersion + ")");
+      if (change.addedCapabilities.length) output("  Added capabilities " + change.addedCapabilities.join(", "));
+      if (change.changedCapabilities.length) output("  Changed capabilities " + change.changedCapabilities.join(", "));
+      if (change.removedCapabilities.length) output("  Removed capabilities " + change.removedCapabilities.join(", "));
+      if (change.enabledProtocols.length) output("  Enabled protocols " + change.enabledProtocols.join(", "));
+      if (change.disabledProtocols.length) output("  Disabled protocols " + change.disabledProtocols.join(", "));
+    }
+    if (result.removed.length) output((result.applied ? "Removed " : "Would remove ") + result.removed.join(", "));
+    if (result.reused.length) output("Reuse " + result.reused.join(", "));
+    for (const item of result.retained) output("Retain " + item.id + " (" + item.reason + (item.requiredBy ? ", " + item.requiredBy : "") + ")");
+    if (result.missing.length) output("Already absent " + result.missing.join(", "));
+    if (result.installationId) output("Installation " + result.installationId);
+    if (!result.applied && !result.installationId) output("Apply this preview with --apply --if-plan " + result.planRevision + " --if-toolkit " + result.toolkitRevision);
+  })));
+
 program.command("uninstall-toolkit <installationId>").description("Preview withdrawal of a local toolkit installation")
   .option("--apply", "Commit the withdrawal and retain shared or edited packages")
   .option("--if-plan <digest>", "Require the plan revision returned by the preview")

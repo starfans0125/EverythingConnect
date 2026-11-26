@@ -70,6 +70,45 @@ it("previews verified toolkit imports in read-only Control MCP and commits them 
   }
 });
 
+it("previews and replays upgrades through read-only Control MCP while reserving application for writable mode", async ctx => {
+  const root = await mkdtemp(join(tmpdir(), "ec-upgrade-mcp-")), stateDir = join(root, "state");
+  ctx.onTestFinished(() => rm(root, { recursive: true, force: true }));
+  for (const version of ["1", "2"]) {
+    const p = validateConnectPackage({ irVersion: "2.0", id: "portable", name: "Portable", version, description: "", sourceType: "custom",
+      sessionStrategy: "stateless", exposedProtocols: { cli: true, mcp: true, acp: false }, capabilities: [] });
+    await exportStandalonePackage(p, { outDir: join(root, version), target: "all" });
+  }
+  const local = new DaemonClient({ stateDir });
+  let id: string;
+  try {
+    const original = await local.importToolkit({ sourceDir: join(root, "1"), apply: true });
+    if (!original.installationId) throw new Error("No original receipt");
+    id = original.installationId;
+  } finally { await local.close(); }
+  for (const mode of ["preview", "apply", "history"]) {
+    const mcp = new EverythingConnectControlMcpServer({ stateDir, readOnly: mode !== "apply", driverContext: { cwd: root } });
+    const client = new Client({ name: "upgrade-test", version: "1" });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    try {
+      await mcp.connect(b); await client.connect(a);
+      const call = async (args: Record<string, unknown>) => {
+        const reply = await client.callTool({ name: "ec_upgrade_toolkit", arguments: { installationId: id, ...args } });
+        const value = Array.isArray(reply.content) && reply.content.find(item => item.type === "text")?.text;
+        if (reply.isError) throw new Error(value);
+        return JSON.parse(value);
+      };
+      if (mode === "history") expect(await call({})).toMatchObject({ alreadyApplied: true, updated: [{ id: "portable" }] });
+      else {
+        const preview = await call({ sourceDir: "2" });
+        expect(preview.applied).toBe(false);
+        const apply = { sourceDir: "2", apply: true, expectedPlanRevision: preview.planRevision, expectedToolkitRevision: preview.toolkitRevision };
+        if (mode === "preview") await expect(call(apply)).rejects.toThrow(/read.only/i);
+        else expect(await call(apply)).toMatchObject({ applied: true, fromInstallationId: id, updated: [{ fromVersion: "1", toVersion: "2" }] });
+      }
+    } finally { await client.close(); await mcp.close(); }
+  }
+});
+
 it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("keeps recovery and receipts available on cold start while catalog files cannot be read", async () => {
   const root = await mkdtemp(join(tmpdir(), "ec-degraded-recovery-")), stateDir = join(root, "state"), source = join(root, "source");
   const dir = join(stateDir, "packages"), file = join(dir, "portable.json");

@@ -17,10 +17,10 @@ import type { InstallationPageQuery } from "./toolkit-installations.js";
 import { catalogRevision, DaemonRequestError, hasCode, PackageRegistry, type CatalogSyncResult, type ProtocolExposure, type QuarantinedPackage, type StateOptions, type UpdateOptions } from "./registry.js";
 import {
   applyHostLinks, auditFilterSchema, callCapability, deconstructPackage, doctorPackage, doctorPackages, exportPackage,
-  getKernelStatus, getRunningApps, importToolkit, ingestPackage, parseRequest, planHostLinks, receiptKeySchema, receiptStateSchema, recoverToolkit, requirePackage, uninstallToolkit, validateExposures, verifyPackage, verifyPackages,
+  getKernelStatus, getRunningApps, importToolkit, ingestPackage, parseRequest, planHostLinks, receiptKeySchema, receiptStateSchema, recoverToolkit, requirePackage, uninstallToolkit, upgradeToolkit, validateExposures, verifyPackage, verifyPackages,
   type ApplyHostLinksRequest, type DoctorReport, type HostLinksRequest, type KernelStatus,
   type CallRequest, type CallResult, type CdpPreviewRequest, type CdpTrafficPreview, type DeconstructRequest, type ExportRequest,
-  type HubInstallRequest, type IngestRequest, type ToolkitImportRequest, type ToolkitRemovalRequest, type ToolkitRecoveryRequest, type VerifyReport, type VerifyRequest,
+  type HubInstallRequest, type IngestRequest, type ToolkitImportRequest, type ToolkitRemovalRequest, type ToolkitUpgradeRequest, type ToolkitRecoveryRequest, type VerifyReport, type VerifyRequest,
 } from "./runtime.js";
 import { convertSoftware, type ConvertRequest, type ConvertResult } from "./convert.js";
 import {
@@ -421,6 +421,10 @@ export class DaemonClient {
 
   uninstallToolkit(body: ToolkitRemovalRequest, signal?: AbortSignal) {
     return this.apply("/api/toolkits/uninstall", { method: "POST", body, signal }, () => uninstallToolkit(this.registry, body, this.getSignal(signal)), false);
+  }
+
+  upgradeToolkit(body: ToolkitUpgradeRequest, signal?: AbortSignal) {
+    return this.apply("/api/toolkits/upgrade", { method: "POST", body, signal }, () => upgradeToolkit(this.registry, body, this.getSignal(signal)), false);
   }
 
   skill(id: string): Promise<string> {

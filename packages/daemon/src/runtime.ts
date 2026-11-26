@@ -72,6 +72,8 @@ export type ToolkitImportRequest = z.input<typeof toolkitImportSchema>;
 export type ToolkitImportResult = Awaited<ReturnType<typeof importToolkit>>;
 export const toolkitRemovalSchema = z.strictObject({ installationId: z.uuid(), apply: z.boolean().optional(), expectedPlanRevision: sha256Digest.optional() });
 export type ToolkitRemovalRequest = z.input<typeof toolkitRemovalSchema>;
+export const toolkitUpgradeSchema = toolkitRemovalSchema.extend({ sourceDir: filePath.optional(), expectedToolkitRevision: sha256Digest.optional() });
+export type ToolkitUpgradeRequest = z.input<typeof toolkitUpgradeSchema>;
 export const auditFilterSchema = z.strictObject({
   packageId: text.max(128).optional(),
   protocol: callSchema.shape.protocol,
@@ -536,15 +538,18 @@ export function recoverToolkit(value: unknown, signal?: AbortSignal, cwd = proce
   return recoverStandaloneToolkit(resolve(cwd, sourceDir), { outDir: outDir && resolve(cwd, outDir), exact, signal });
 }
 
-export async function importToolkit(registry: PackageRegistry, value: unknown, signal?: AbortSignal, cwd = process.cwd()) {
-  const request = parseRequest(toolkitImportSchema, value);
-  const { integrity, packages, toolkitRevision } = await readVerifiedToolkitCatalog(resolve(cwd, request.sourceDir), signal).catch(error => {
+async function verifiedSource(path: string, expected: string | undefined, signal?: AbortSignal) {
+  const snapshot = await readVerifiedToolkitCatalog(path, signal).catch(error => {
     signal?.throwIfAborted();
     throw new DaemonRequestError(422, errorMessage(error));
   });
-  if (request.expectedToolkitRevision !== undefined && request.expectedToolkitRevision !== toolkitRevision) {
-    throw new DaemonRequestError(412, "Toolkit changed since preview");
-  }
+  if (expected !== undefined && expected !== snapshot.toolkitRevision) throw new DaemonRequestError(412, "Toolkit changed since preview");
+  return snapshot;
+}
+
+export async function importToolkit(registry: PackageRegistry, value: unknown, signal?: AbortSignal, cwd = process.cwd()) {
+  const request = parseRequest(toolkitImportSchema, value);
+  const { integrity, packages, toolkitRevision } = await verifiedSource(resolve(cwd, request.sourceDir), request.expectedToolkitRevision, signal);
   const registration = await registry.registerBatch(packages, { preview: !request.apply, expectedCatalogRevision: request.expectedCatalogRevision,
     source: { rootId: integrity.packageId, toolkitRevision }, signal });
   return { ...registration, integrity, toolkitRevision };
@@ -553,4 +558,19 @@ export async function importToolkit(registry: PackageRegistry, value: unknown, s
 export function uninstallToolkit(registry: PackageRegistry, value: unknown, signal?: AbortSignal) {
   const { installationId, apply, expectedPlanRevision } = parseRequest(toolkitRemovalSchema, value);
   return registry.uninstallToolkit(installationId, { apply, expectedPlanRevision, signal });
+}
+
+export async function upgradeToolkit(registry: PackageRegistry, value: unknown, signal?: AbortSignal, cwd = process.cwd()) {
+  const { installationId, sourceDir, apply, expectedPlanRevision, expectedToolkitRevision } = parseRequest(toolkitUpgradeSchema, value);
+  if (!sourceDir || expectedPlanRevision !== undefined || expectedToolkitRevision !== undefined) {
+    const previous = await registry.findToolkitUpgrade(installationId, signal);
+    if (previous) {
+      if (expectedPlanRevision !== undefined && expectedPlanRevision !== previous.planRevision) throw new DaemonRequestError(412, "Committed upgrade has a different plan revision");
+      if (expectedToolkitRevision !== undefined && expectedToolkitRevision !== previous.toolkitRevision) throw new DaemonRequestError(412, "Committed upgrade has a different toolkit revision");
+      return previous;
+    }
+    if (!sourceDir) throw new DaemonRequestError(404, "No committed upgrade receipt for installation " + installationId);
+  }
+  const { integrity, packages, toolkitRevision } = await verifiedSource(resolve(cwd, sourceDir), expectedToolkitRevision, signal);
+  return registry.upgradeBatch(installationId, packages, { rootId: integrity.packageId, toolkitRevision }, { apply, expectedPlanRevision, signal });
 }
