@@ -39,8 +39,8 @@ it.for([false, true])("imports and invokes a relocated toolkit with guarded CLI 
   await exportStandalonePackage(flow, { outDir: original, target: "cli", bundlePackages: [{ ...leaf, name: "Changed dependency" }] });
   await expect(invoke("import-toolkit", original, ...guards)).rejects.toMatchObject({ stderr: expect.stringContaining("Toolkit changed") });
   const applied = await invoke("import-toolkit", "moved toolkit", ...guards);
-  expect(applied).toEqual({ ...plan, applied: true });
-  expect(await invoke("import-toolkit", "moved toolkit", ...guards)).toMatchObject({ added: [], reused: ["node-version", "workflow"] });
+  expect(applied).toEqual({ ...plan, applied: true, installationId: expect.stringMatching(/^[a-f0-9-]{36}$/) });
+  expect(await invoke("import-toolkit", "moved toolkit", ...guards)).toMatchObject({ installationId: applied.installationId, added: [], reused: ["node-version", "workflow"] });
   await rename(kit, join(root, "disconnected"));
   const called = await invoke("call", "workflow", "run");
   expect(called.ok).toBe(true);

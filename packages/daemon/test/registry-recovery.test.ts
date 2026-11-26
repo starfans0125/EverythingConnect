@@ -80,6 +80,30 @@ it("reuses matching legacy definitions and preserves conflicting or quarantined 
   expect(await readFile(join(registry.packagesDir, "damaged.json"), "utf8")).toBe("original damaged bytes");
 });
 
+it("commits import membership with the package rows and rediscovers the original installation after a lost response", async ctx => {
+  const parent = await state(ctx), stateDir = join(parent, "state"), registry = new PackageRegistry({ stateDir });
+  const source = { rootId: "new", toolkitRevision: "a".repeat(64) };
+  const members = [pkg("new", "local"), pkg("local")];
+  expect(await registry.listToolkitInstallations()).toEqual([]);
+  expect(await readdir(parent)).toEqual([]);
+  await registry.register(pkg("local"));
+  const preview = await registry.registerBatch(members, { source, preview: true });
+  expect(preview.installationId).toBeUndefined();
+  expect(await registry.listToolkitInstallations()).toEqual([]);
+  const first = await registry.registerBatch(members, { source, expectedCatalogRevision: preview.beforeRevision });
+  const reopened = new PackageRegistry({ stateDir });
+  const replay = await reopened.registerBatch(members, { source, expectedCatalogRevision: preview.beforeRevision });
+  expect(replay).toMatchObject({ added: [], reused: ["local", "new"], installationId: first.installationId });
+  expect(await reopened.listToolkitInstallations()).toMatchObject([{ ...source, id: first.installationId, status: "active", addedCount: 1, packageCount: 2 }]);
+  const newSource = { rootId: "new", toolkitRevision: "b".repeat(64) };
+  await expect(registry.registerBatch(members, { source: newSource, expectedCatalogRevision: preview.beforeRevision })).rejects.toMatchObject({ status: 412 });
+  await reopened.remove("new");
+  const repaired = await reopened.registerBatch(members, { source });
+  expect(repaired.installationId).not.toBe(first.installationId);
+  expect(await registry.listToolkitInstallations()).toMatchObject([{ id: repaired.installationId }]);
+  expect((await registry.listToolkitInstallations(true)).map(i => [i.id, i.status])).toContainEqual([first.installationId, "superseded"]);
+});
+
 it("preserves the old snapshot for an independent reader during an import and rolls back a killed writer", async ctx => {
   const stateDir = await state(ctx), registry = new PackageRegistry({ stateDir });
   await registry.registerBatch([pkg("prior")]);

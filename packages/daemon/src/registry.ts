@@ -8,7 +8,8 @@ import { basename, dirname, join, resolve } from "node:path";
 import { untilAborted } from "@everything-connect/drivers";
 import { errorMessage, parseConnectPackage, sha256Hex, validateConnectPackage, validatePackageCatalog, type ConnectPackage } from "@everything-connect/ir";
 import { ZodError } from "zod";
-import { importedCatalogRevision, importStoreName, importStoreStamp, retryRegistryBusy, visitImportedPackages, writeImportedPackages, type ImportWrite } from "./registry-imports.js";
+import { importedCatalogRevision, importStoreName, importStoreStamp, readImportStore, retryRegistryBusy, visitImportedPackages, writeImportedPackages, writeImportTransaction, type ImportTransactionOptions, type ImportWrite } from "./registry-imports.js";
+import { installationSummaries, recordInstallation, type InstallationSource, type ToolkitInstallation } from "./toolkit-installations.js";
 import { sqliteBusy } from "./receipt-store.js";
 import { DaemonRequestError } from "./request-error.js";
 export { DaemonRequestError } from "./request-error.js";
@@ -19,8 +20,8 @@ export interface StateOptions { stateDir?: string; workspaceDir?: string }
 export type ProtocolExposure = Partial<ConnectPackage["exposedProtocols"]>;
 export interface RegisterOptions { createOnly?: boolean; replace?: boolean }
 export interface UpdateOptions { expectedRevision?: string }
-export interface BatchRegisterOptions { preview?: boolean; expectedCatalogRevision?: string; signal?: AbortSignal }
-export interface BatchRegistration { applied: boolean; beforeRevision: string; revision: string; added: string[]; reused: string[] }
+export interface BatchRegisterOptions { preview?: boolean; expectedCatalogRevision?: string; signal?: AbortSignal; source?: InstallationSource }
+export interface BatchRegistration { applied: boolean; beforeRevision: string; revision: string; added: string[]; reused: string[]; installationId?: string }
 export const packageRevision = (pkg: ConnectPackage): string => sha256Hex(JSON.stringify(pkg));
 function encodeRecord(pkg: ConnectPackage): string {
   const data = JSON.stringify(pkg);
@@ -618,16 +619,43 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     }, { filename: pkg.id + ".json" });
   }
 
-  async registerBatch(values: readonly unknown[], { preview, expectedCatalogRevision, signal }: BatchRegisterOptions = {}): Promise<BatchRegistration> {
+  private async guardedImportTransaction(signal?: AbortSignal): Promise<ImportTransactionOptions> {
+    await ensureStateDirectory(this.packagesDir);
+    const changed = () => new DaemonRequestError(412, "Package files changed during the operation; retry from the current catalog");
+    let expected = this.lastFlatStamp;
+    if (expected === "missing") {
+      const created = await this.inventory(false, signal);
+      if (created.files.length || created.importStamp) throw changed();
+      expected = created.flatStamp;
+    }
+    return { expectedRevision: this.observedImportRevision, signal, beforeCommit: async () => {
+      if ((await this.inventory(true, signal)).flatStamp !== expected) throw changed();
+    } };
+  }
+
+  async listToolkitInstallations(history = false, signal?: AbortSignal): Promise<ToolkitInstallation[]> {
+    await checkStateDirectory(this.stateDir, true);
+    if (!await checkStateDirectory(this.packagesDir, true)) return [];
+    const path = join(this.packagesDir, importStoreName);
+    if (!importStoreStamp(path)) return [];
+    return retryRegistryBusy(() => readImportStore(path, db => installationSummaries(db, history)), signal);
+  }
+
+  async registerBatch(values: readonly unknown[], { preview, expectedCatalogRevision, signal, source }: BatchRegisterOptions = {}): Promise<BatchRegistration> {
     signal?.throwIfAborted();
     validateRevision(expectedCatalogRevision);
     const incoming = values.map(checkPackage);
     const ids = new Set(incoming.map(pkg => pkg.id.toLowerCase()));
     if (!incoming.length || ids.size !== incoming.length) throw new DaemonRequestError(400, "Expected a nonempty batch with distinct package IDs");
+    const toolkit = source && { ...source };
+    if (toolkit && (!/^[a-f0-9]{64}$/.test(toolkit.toolkitRevision) || !incoming.some(pkg => pkg.id === toolkit.rootId))) {
+      throw new DaemonRequestError(400, "Invalid toolkit identity for this package group");
+    }
     const apply = async () => {
       signal?.throwIfAborted();
       const beforeRevision = this.hashSnapshot(this.packages);
-      if (expectedCatalogRevision !== undefined && expectedCatalogRevision !== beforeRevision) {
+      const staleCatalog = expectedCatalogRevision !== undefined && expectedCatalogRevision !== beforeRevision;
+      if (staleCatalog) {
         // A lost success response can be retried with the original preview if it now requires zero writes.
         const alreadyPresent = incoming.every(pkg => {
           const current = this.packages.get(pkg.id);
@@ -652,24 +680,19 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
         if (!preview) writes.push(record);
       }
       const next = additions.length ? this.planChanges(additions.map(pkg => ({ filename: pkg.id + ".json", replacement: pkg, imported: true }))) : undefined;
-      if (next && !preview) {
-        await ensureStateDirectory(this.packagesDir);
-        const changed = () => new DaemonRequestError(412, "Package files changed during import; retry from the current catalog");
-        let expected = this.lastFlatStamp;
-        if (expected === "missing") {
-          const created = await this.inventory(false, signal);
-          if (created.files.length || created.importStamp) throw changed();
-          expected = created.flatStamp;
-        }
-        await writeImportedPackages(join(this.packagesDir, importStoreName), writes, {
-          expectedRevision: this.observedImportRevision, signal, beforeCommit: async () => {
-            if ((await this.inventory(true, signal)).flatStamp !== expected) throw changed();
-          },
-        });
-        this.installSnapshot(next);
+      let installationId: string | undefined;
+      if (!preview && (next || toolkit)) {
+        const path = join(this.packagesDir, importStoreName), options = await this.guardedImportTransaction(signal);
+        if (toolkit) {
+          const addedIds = new Set(additions.map(pkg => pkg.id));
+          const members = incoming.map(pkg => ({ id: pkg.id, digest: this.hashPackage(pkg), added: addedIds.has(pkg.id) }));
+          const definitions = hashCatalog(members.map(item => [item.id, item.digest]));
+          installationId = await writeImportTransaction(path, options, db => recordInstallation(db, toolkit, definitions, members, writes, staleCatalog, signal));
+        } else await writeImportedPackages(path, writes, options);
+        if (next) this.installSnapshot(next);
       }
       return { applied: !preview, beforeRevision, revision: next ? this.hashSnapshot(next.packages) : beforeRevision,
-        added: additions.map(pkg => pkg.id).sort(), reused: reused.sort() };
+        added: additions.map(pkg => pkg.id).sort(), reused: reused.sort(), ...(installationId && { installationId }) };
     };
     if (!preview) return this.mutate(apply, undefined, signal);
     return this.serialize(async () => { await this.read(false, undefined, signal); return apply(); }, signal);

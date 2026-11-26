@@ -896,6 +896,7 @@ program.command("import-toolkit <dir>").description("Verify and preview registra
     output((result.applied ? "Imported " : "Preview for ") + result.integrity.packageId);
     if (result.added.length) output((result.applied ? "Added " : "Would add ") + result.added.join(", "));
     if (result.reused.length) output("Already registered " + result.reused.join(", "));
+    if (result.installationId) output("Installation " + result.installationId);
     if (!result.applied) output("Apply this preview with --apply --if-catalog " + result.beforeRevision + " --if-toolkit " + result.toolkitRevision);
   })));
 

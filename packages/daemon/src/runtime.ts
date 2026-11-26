@@ -543,6 +543,7 @@ export async function importToolkit(registry: PackageRegistry, value: unknown, s
   if (request.expectedToolkitRevision !== undefined && request.expectedToolkitRevision !== toolkitRevision) {
     throw new DaemonRequestError(412, "Toolkit changed since preview");
   }
-  const registration = await registry.registerBatch(packages, { preview: !request.apply, expectedCatalogRevision: request.expectedCatalogRevision, signal });
+  const registration = await registry.registerBatch(packages, { preview: !request.apply, expectedCatalogRevision: request.expectedCatalogRevision,
+    source: { rootId: integrity.packageId, toolkitRevision }, signal });
   return { ...registration, integrity, toolkitRevision };
 }

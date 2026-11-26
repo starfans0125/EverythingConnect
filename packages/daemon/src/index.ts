@@ -1,4 +1,5 @@
 export { DaemonClient, DaemonUnavailableError, type DaemonClientOptions } from "./client.js";
+export type { ToolkitInstallation } from "./toolkit-installations.js";
 export { generateClientConfigs, type ClientConfigs, type ClientConfigOptions } from "./client-configs.js";
 export { ReceiptStore, taskReceiptStates, type ReceiptKey, type TaskReceipt, type TaskReceiptState } from "./receipt-store.js";
 export {
