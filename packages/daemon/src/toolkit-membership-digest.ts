@@ -1,4 +1,17 @@
 import { createHash } from "node:crypto";
+import { setImmediate as yieldToLoop } from "node:timers/promises";
+
+export async function scanMembershipRows<T>(rows: Iterable<T>, visit: (row: T) => void, signal?: AbortSignal): Promise<number> {
+  let count = 0, lastYield = performance.now();
+  signal?.throwIfAborted();
+  for (const row of rows) {
+    visit(row); count++;
+    if (count % 128 === 0 || performance.now() - lastYield >= 12) {
+      await yieldToLoop(); signal?.throwIfAborted(); lastYield = performance.now();
+    }
+  }
+  return count;
+}
 
 /** Hash the existing JSON receipt encoding a bounded chunk at a time. */
 export class MembershipRowsDigest {

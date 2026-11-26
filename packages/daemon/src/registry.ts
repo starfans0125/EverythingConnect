@@ -17,6 +17,7 @@ import { classifyUpgrade, saveUpgrade, storedUpgrade, upgradeDigest, type Toolki
 import { matchesRollback, rollbackHistory, rollbackPointInfo, rollbackTarget, type RollbackTarget, type ToolkitRollback, type ToolkitRollbackPoint } from "./toolkit-rollback.js";
 import { checkpointBytes, retainPrevious, retainedDefinitions } from "./toolkit-checkpoint.js";
 import { inspectMembership, repairMembership, type InstallationVerification } from "./toolkit-repair.js";
+import type { MembershipSource } from "./toolkit-repair-source.js";
 import { sqliteBusy } from "./receipt-store.js";
 import { DaemonRequestError } from "./request-error.js";
 export { DaemonRequestError } from "./request-error.js";
@@ -29,7 +30,10 @@ export interface RegisterOptions { createOnly?: boolean; replace?: boolean }
 export interface UpdateOptions { expectedRevision?: string }
 export interface BatchRegisterOptions { preview?: boolean; expectedCatalogRevision?: string; signal?: AbortSignal; source?: InstallationSource }
 export interface InstallationChangeOptions { apply?: boolean; expectedPlanRevision?: string; signal?: AbortSignal }
-export interface InstallationVerificationOptions { repair?: boolean; expectedPlanRevision?: string; signal?: AbortSignal }
+export interface InstallationVerificationOptions {
+  repair?: boolean; expectedPlanRevision?: string; signal?: AbortSignal;
+  original?: { source: InstallationSource; packages: readonly unknown[] };
+}
 export interface UpgradeOptions extends InstallationChangeOptions { keepPrevious?: boolean }
 export interface RollbackOptions extends UpgradeOptions { expectedToolkitRevision?: string }
 export interface BatchRegistration { applied: boolean; beforeRevision: string; revision: string; added: string[]; reused: string[]; installationId?: string }
@@ -727,16 +731,22 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     }, signal);
   }
 
-  async verifyToolkitInstallation(id: string, { repair = false, expectedPlanRevision, signal }: InstallationVerificationOptions = {}): Promise<InstallationVerification> {
+  async verifyToolkitInstallation(id: string, { repair = false, expectedPlanRevision, signal, original }: InstallationVerificationOptions = {}): Promise<InstallationVerification> {
     if (!installationIdPattern.test(id)) throw new DaemonRequestError(400, "Invalid toolkit installation ID");
     signal?.throwIfAborted(); validateRevision(expectedPlanRevision);
-    const report = await this.readInstallations(undefined, async db => (await inspectMembership(db, id, signal)).report, signal);
+    let source: MembershipSource | undefined;
+    if (original) {
+      const identity = { ...original.source }, packages = checkBatch(original.packages, identity);
+      const members = packages.map(pkg => ({ id: pkg.id, digest: this.hashPackage(pkg) })).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+      source = { ...identity, members, definitionsRevision: hashCatalog(members.map(m => [m.id, m.digest])) };
+    }
+    const report = await this.readInstallations(undefined, async db => (await inspectMembership(db, id, signal, source)).report, signal);
     if (!report) throw new DaemonRequestError(404, "Unknown toolkit installation: " + id);
     if (repair && report.status === "verified") return report; // Repeating a successful repair writes nothing.
     if (expectedPlanRevision !== undefined && report.planRevision !== expectedPlanRevision) throw new DaemonRequestError(412, "Installation membership changed since preview");
     if (!repair) return report;
     if (report.status !== "repairable") throw new DaemonRequestError(409, report.detail ?? "Insufficient evidence to repair installation membership");
-    return this.writeInstallationData(id, signal, db => repairMembership(db, id, report.planRevision, signal));
+    return this.writeInstallationData(id, signal, db => repairMembership(db, id, report.planRevision, signal, source));
   }
 
   private async changeInstallation<T extends object>(id: string, apply: boolean, signal: AbortSignal | undefined,

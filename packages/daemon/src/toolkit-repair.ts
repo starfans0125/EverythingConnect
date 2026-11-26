@@ -1,9 +1,10 @@
 import type { DatabaseSync } from "node:sqlite";
 import { setImmediate as yieldToLoop } from "node:timers/promises";
 import { DaemonRequestError } from "./request-error.js";
-import { membershipCheck, membershipHeader, membershipRows, type RecordedMember, type ToolkitInstallation } from "./toolkit-installations.js";
+import { membershipCheck, membershipHeader, membershipRows, type MembershipHeader, type ToolkitInstallation } from "./toolkit-installations.js";
 import { ensureMembershipGuards, membershipObservationReady, observedMemberEdits, reconstructedMembers } from "./toolkit-membership-observation.js";
-import { MembershipRowsDigest } from "./toolkit-membership-digest.js";
+import { MembershipRowsDigest, scanMembershipRows as scan } from "./toolkit-membership-digest.js";
+import { sourceCorrections, type MembershipSource, type MemberEdit } from "./toolkit-repair-source.js";
 
 interface MemberCorrection { packageId: string; action: "restore" | "correct" | "remove" | "clear" }
 export interface InstallationVerification {
@@ -17,24 +18,13 @@ export interface InstallationVerification {
   changes: MemberCorrection[];
   planRevision: string;
   repaired: boolean;
+  originalToolkit?: { toolkitRevision: string; matchedDefinitions: number; usedForRepair: boolean };
   detail?: string;
 }
-type Edit = { packageId: string; action: "restore" | "correct"; before: RecordedMember } | { packageId: string; action: "remove" | "clear" };
-async function scan<T>(rows: Iterable<T>, visit: (row: T) => void, signal?: AbortSignal): Promise<number> {
-  let count = 0, lastYield = performance.now();
-  signal?.throwIfAborted();
-  for (const row of rows) {
-    visit(row); count++;
-    if (count % 128 === 0 || performance.now() - lastYield >= 12) {
-      await yieldToLoop(); signal?.throwIfAborted(); lastYield = performance.now();
-    }
-  }
-  return count;
-}
+interface Inspection { report: InstallationVerification; edits: MemberEdit[] }
 
-export async function inspectMembership(db: DatabaseSync, id: string, signal?: AbortSignal): Promise<{ report: InstallationVerification; edits: Edit[] }> {
-  const receipt = membershipHeader(db, id);
-  if (!receipt) throw new DaemonRequestError(404, "Unknown toolkit installation: " + id);
+async function inspectLocalMembership(db: DatabaseSync, id: string, receipt: MembershipHeader & { status: ToolkitInstallation["status"] },
+  signal?: AbortSignal): Promise<Inspection> {
   const plan = new MembershipRowsDigest(["membership-repair/1", id, receipt.rootId, receipt.status, receipt.toolkitRevision,
     receipt.definitions, receipt.ownership, receipt.addedCount, receipt.packageCount]);
   const current = membershipCheck(id, receipt);
@@ -43,7 +33,7 @@ export async function inspectMembership(db: DatabaseSync, id: string, signal?: A
   }, signal);
   plan.nextList();
   const currentProblem = current.problem(), sealedAndIntact = !currentProblem && receipt.ownership !== null;
-  const edits: Edit[] = [];
+  const edits: MemberEdit[] = [];
   let scoped = false, unscoped = false, invalidObservation = false;
   await scan(observedMemberEdits(db, id), observed => {
     plan.add([observed.id, observed.digest, observed.added, observed.origin]);
@@ -92,8 +82,32 @@ export async function inspectMembership(db: DatabaseSync, id: string, signal?: A
   return { report, edits };
 }
 
-export async function repairMembership(db: DatabaseSync, id: string, expected: string, signal?: AbortSignal): Promise<InstallationVerification> {
-  const { report, edits } = await inspectMembership(db, id, signal);
+export async function inspectMembership(db: DatabaseSync, id: string, signal?: AbortSignal, source?: MembershipSource): Promise<Inspection> {
+  const header = membershipHeader(db, id);
+  if (!header) throw new DaemonRequestError(404, "Unknown toolkit installation: " + id);
+  if (source && (source.rootId !== header.rootId || source.toolkitRevision !== header.toolkitRevision ||
+      source.members.length !== header.packageCount || source.definitionsRevision !== header.definitions)) {
+    throw new DaemonRequestError(409, "Original toolkit does not match the manifest and definitions recorded for " + id);
+  }
+  const result = await inspectLocalMembership(db, id, header, signal);
+  if (!source) return result;
+  const { report } = result;
+  report.originalToolkit = { toolkitRevision: source.toolkitRevision, matchedDefinitions: source.members.length, usedForRepair: false };
+  if (report.status === "unrecoverable" && header.status === "active") {
+    const recovered = await sourceCorrections(db, id, header, source, signal);
+    if (recovered?.length) {
+      result.edits = recovered; report.changes = recovered.map(({ action, packageId }) => ({ packageId, action }));
+      report.status = "repairable"; report.originalToolkit.usedForRepair = true; delete report.detail;
+    } else report.detail = "Original definitions match, but the recorded ownership cannot be reconstructed from available evidence";
+  }
+  const plan = new MembershipRowsDigest(["membership-source/1", report.planRevision, source.rootId, source.toolkitRevision, source.definitionsRevision, report.status]);
+  await scan(report.changes, edit => plan.add([edit.action, edit.packageId]), signal);
+  report.planRevision = plan.finish();
+  return result;
+}
+
+export async function repairMembership(db: DatabaseSync, id: string, expected: string, signal?: AbortSignal, source?: MembershipSource): Promise<InstallationVerification> {
+  const { report, edits } = await inspectMembership(db, id, signal, source);
   if (report.status === "verified") return report;
   if (report.planRevision !== expected) throw new DaemonRequestError(412, "Installation membership changed since preview");
   if (report.status !== "repairable") throw new DaemonRequestError(409, report.detail ?? "Insufficient evidence to repair installation membership");
@@ -118,8 +132,11 @@ export async function repairMembership(db: DatabaseSync, id: string, expected: s
     if (changes !== 1) throw new DaemonRequestError(412, "Installation member changed before repair: " + edit.packageId);
   }
   const { report: result } = await inspectMembership(db, id, signal);
-  if (result.status !== "verified") throw new DaemonRequestError(503, "Repaired membership did not match its original receipt");
-  // A verified repair can release an old writer's unscoped marker as part of the same commit.
-  db.prepare("DELETE FROM toolkit_member_edits WHERE installation_id=? AND package_id=''").run(id);
-  return { ...result, repaired: true, changes: report.changes, planRevision: report.planRevision };
+  const onlyMarkers = report.originalToolkit?.usedForRepair && result.verification === "ownership-digest" && result.status === "repairable" &&
+    result.changes.length > 0 && result.changes.every(edit => edit.action === "clear");
+  if (result.status !== "verified" && !onlyMarkers) throw new DaemonRequestError(503, "Repaired membership did not match its original receipt");
+  // Only after verifying all rows may the same transaction release this installation's superseded observations.
+  db.prepare("DELETE FROM toolkit_member_edits WHERE installation_id=?").run(id);
+  return { ...result, status: "verified", repaired: true, changes: report.changes, planRevision: report.planRevision,
+    ...(report.originalToolkit && { originalToolkit: report.originalToolkit }) };
 }
