@@ -90,7 +90,7 @@ function writeTransaction<T>(db: DatabaseSync, work: () => T): T {
     db.exec("COMMIT");
     return result;
   } catch (error) {
-    db.exec("ROLLBACK");
+    if (db.isTransaction) db.exec("ROLLBACK");
     throw error;
   }
 }
@@ -264,6 +264,8 @@ export class ReceiptStore {
   private readonly memoryKeys = new Map<string, string>();
   private readonly evictable = new Set<string>();
   private readonly maxMemoryEntries = 2048;
+  private readonly pendingRepairs = new Set<string>();
+  private repairTimer?: NodeJS.Timeout;
 
   open(dbPath: string): void {
     if (this.db) return;
@@ -448,6 +450,7 @@ export class ReceiptStore {
   }
 
   create(input: ReceiptInput): TaskReceipt {
+    if (this.pendingRepairs.size >= this.maxMemoryEntries) throw new Error("Receipt storage has too many unrecorded outcomes");
     const now = new Date().toISOString();
     const receipt: TaskReceipt = {
       id: input.id ?? randomUUID(),
@@ -572,6 +575,56 @@ export class ReceiptStore {
     return this.get(id);
   }
 
+  /** The call has ended. Record only what its last confirmed dispatch transition proves. */
+  reconcileUnrecorded(id: string): void {
+    if (!this.db) {
+      const receipt = this.memory.get(id);
+      if (receipt?.state === "accepted" || receipt?.state === "dispatched") {
+        this.finish(id, { state: receipt.state === "accepted" ? "failed" : "unknown", errorKind: "receipt_unavailable" });
+      }
+      return;
+    }
+    this.pendingRepairs.add(id);
+    if (!this.repairTimer) this.repairOutcomes(100);
+  }
+
+  private repairOutcomes(delay: number): void {
+    const db = this.db;
+    if (!db || !this.pendingRepairs.size) return;
+    const previousCount = this.pendingRepairs.size;
+    try {
+      // Background repair must yield to the writer holding the database lock.
+      db.exec("PRAGMA busy_timeout = 0");
+      try {
+        this.setWriteDurability(true);
+        const owned = `WHERE id = ? AND owner_id = ? AND ${inFlight}`;
+        const update = db.prepare(`UPDATE task_receipts SET
+          state = CASE state WHEN 'accepted' THEN 'failed' ELSE 'unknown' END,
+          error_kind = 'receipt_unavailable',
+          error = CASE state WHEN 'accepted' THEN 'Execution stopped before dispatch.'
+            ELSE 'Execution ended before its outcome could be recorded. Verify external state before retrying.' END,
+          updated_at = ?, owner_id = NULL, owner_pid = NULL ${owned}`);
+        const pending = db.prepare("SELECT 1 FROM task_receipts " + owned);
+        const count = Math.min(8, previousCount);
+        for (let i = 0; i < count; i++) {
+          const id = this.pendingRepairs.values().next().value!;
+          this.pendingRepairs.delete(id);
+          try {
+            if (update.run(new Date().toISOString(), id, this.ownerId).changes || !pending.get(id, this.ownerId)) continue;
+          } catch { /* Retry this receipt after giving other receipts a turn. */ }
+          this.pendingRepairs.add(id);
+        }
+      } finally { db.exec("PRAGMA busy_timeout = 3000"); }
+    } catch { /* Storage remains unavailable. The durable reservation still belongs to this writer. */ }
+    if (this.pendingRepairs.size) {
+      const next = this.pendingRepairs.size < previousCount ? 100 : Math.min(5000, delay * 2);
+      this.repairTimer = setTimeout(() => {
+        this.repairTimer = undefined;
+        this.repairOutcomes(next);
+      }, delay).unref();
+    }
+  }
+
   get(selector: string | ReceiptKey): TaskReceipt | undefined {
     if (this.db) {
       recoverStoppedOwners(this.db);
@@ -601,6 +654,8 @@ export class ReceiptStore {
   }
 
   close(): void {
+    clearTimeout(this.repairTimer);
+    this.repairTimer = undefined;
     for (const receipt of this.memory.values()) {
       if (receipt.state === "accepted" || receipt.state === "dispatched") {
         this.finish(receipt.id, { state: "unknown", errorKind: "daemon_restarted", error: interruptedMessage });
@@ -615,6 +670,7 @@ export class ReceiptStore {
         this.db.close();
         this.db = undefined;
         this.fullSync = undefined;
+        this.pendingRepairs.clear();
       }
     }
   }

@@ -210,7 +210,37 @@ it.each(["accepted", "dispatched", "completed"] as const)("checks that SQLite re
   }
 });
 
-it("keeps the original key when persisting an explicit retry fails", async () => {
+it.each(["before dispatch", "after dispatch"])("repairs a live writer's receipt when storage returns %s", async phase => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-receipt-live-recovery-"));
+  const client = new DaemonClient({ stateDir: dir }), observer = new ReceiptStore();
+  try {
+    const request = await registerWriter(client, dir, "return true;");
+    const path = join(dir, "receipts.sqlite");
+    observer.open(path);
+    const other = observer.create({ packageId: "other", capabilityId: "active", protocol: "cli" });
+    observer.markDispatched(other.id);
+    const db = new DatabaseSync(path);
+    try {
+      const unlessDispatch = phase === "after dispatch" ? " AND NEW.state <> 'dispatched'" : "";
+      db.exec(`CREATE TRIGGER skip_state BEFORE UPDATE OF state ON task_receipts WHEN NEW.package_id='writer'${unlessDispatch}
+        BEGIN SELECT RAISE(IGNORE); END`);
+      await expect(client.call(request)).rejects.toMatchObject({ status: 503 });
+      const pending = observer.get(request);
+      expect(pending?.state).toBe(phase === "after dispatch" ? "dispatched" : "accepted");
+      await expect(client.call({ ...request, forceRetryUnknown: true })).rejects.toMatchObject({ status: 409 });
+      db.exec("DROP TRIGGER skip_state");
+      await expect.poll(() => observer.get(request), { timeout: 3000 }).toMatchObject({
+        id: pending!.id, state: phase === "after dispatch" ? "unknown" : "failed", errorKind: "receipt_unavailable",
+      });
+      expect(observer.get(other.id)?.state).toBe("dispatched");
+      if (phase === "after dispatch") await expect(client.call(request)).rejects.toMatchObject({ status: 409 });
+      else expect(await client.call(request)).toMatchObject({ ok: true });
+      expect(await readFile(join(dir, "writes"), "utf8")).toBe("written\n");
+    } finally { db.close(); }
+  } finally { await client.close(); observer.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+it.each(["ABORT", "ROLLBACK"])("preserves the original key and SQLite error after %s on an explicit retry", async conflict => {
   const stateDir = await mkdtemp(join(tmpdir(), "ec-receipt-retry-"));
   const client = new DaemonClient({ stateDir });
   const store = new ReceiptStore();
@@ -230,7 +260,7 @@ it("keeps the original key when persisting an explicit retry fails", async () =>
     });
     const db = new DatabaseSync(dbPath);
     try {
-      db.exec("CREATE TRIGGER fail_retry BEFORE INSERT ON task_receipts BEGIN SELECT RAISE(ABORT, 'retry insert failed'); END");
+      db.exec(`CREATE TRIGGER fail_retry BEFORE INSERT ON task_receipts BEGIN SELECT RAISE(${conflict}, 'retry insert failed'); END`);
       await expect(client.call({ ...request, forceRetryUnknown: true })).rejects.toThrow("retry insert failed");
       db.exec("DROP TRIGGER fail_retry");
     } finally { db.close(); }

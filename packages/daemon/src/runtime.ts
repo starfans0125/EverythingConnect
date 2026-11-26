@@ -336,11 +336,7 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
         throw new Error("Stored receipt does not match the execution outcome");
       }
     } catch (error) {
-      if (dispatched && outcome.state !== "unknown") {
-        try {
-          receiptStore.finish(receipt.id, { state: "unknown", errorKind: "receipt_unavailable", error: errorMessage(error) });
-        } catch { /* The dispatched reservation still blocks replay while storage is unavailable. */ }
-      }
+      receiptStore.reconcileUnrecorded(receipt.id);
       throw new DaemonRequestError(503, "Could not record " + outcome.state + " for task receipt " + receipt.id + ": " + errorMessage(error));
     }
   };
