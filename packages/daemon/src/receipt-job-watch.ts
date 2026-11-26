@@ -8,7 +8,8 @@ interface Subscriber {
   reject: (error: unknown) => void;
 }
 interface Watch {
-  read: () => BoundJobMonitor;
+  read: () => BoundJobMonitor | undefined;
+  registration: boolean;
   listeners: Set<Subscriber>;
   interval: number;
   timer?: NodeJS.Timeout;
@@ -18,7 +19,8 @@ interface Watch {
   verifiedAt: number;
 }
 
-const watchKey = (path: string | undefined, receipt: string, monitor: string) => JSON.stringify([path, receipt, monitor]);
+const watchKey = (path: string | undefined, receipt: string, monitor: string | undefined, registration: boolean) =>
+  JSON.stringify([path, receipt, monitor, registration]);
 
 /** Share metadata probes while preserving each subscriber's deadline and lifetime. No read transaction spans a wait. */
 export class ReceiptJobWatches {
@@ -38,12 +40,13 @@ export class ReceiptJobWatches {
     return clock;
   }
 
-  next(path: string | undefined, current: BoundJobMonitor, read: () => BoundJobMonitor, signal: AbortSignal): Promise<BoundJobMonitor> {
+  next(path: string | undefined, receiptId: string, monitorId: string | undefined, current: BoundJobMonitor | undefined,
+    read: () => BoundJobMonitor | undefined, signal: AbortSignal): Promise<BoundJobMonitor> {
     signal.throwIfAborted();
-    const key = watchKey(path, current.receiptId, current.id);
+    const key = watchKey(path, receiptId, monitorId, !current);
     let group = this.active.get(key);
     if (!group) {
-      group = { read, listeners: new Set(), interval: 40, verifiedAt: -Infinity, clock: this.acquireClock(path) };
+      group = { read, registration: !current, listeners: new Set(), interval: 40, verifiedAt: -Infinity, clock: this.acquireClock(path) };
       this.active.set(key, group); this.schedule(key, group, group.interval);
     }
     const watch = group;
@@ -59,7 +62,7 @@ export class ReceiptJobWatches {
         }
       };
       const abort = () => { detach(); reject(signal.reason); };
-      const listener: Subscriber = { revision: current.observationRevision,
+      const listener: Subscriber = { revision: current?.observationRevision,
         resolve: value => { detach(); resolve(structuredClone(value)); }, reject: error => { detach(); reject(error); } };
       watch.listeners.add(listener);
       signal.addEventListener("abort", abort, { once: true });
@@ -86,7 +89,7 @@ export class ReceiptJobWatches {
           const snapshot = watch.read();
           watch.verifiedAt = now; watch.version = version;
           for (const listener of watch.listeners) {
-            if (listener.revision !== snapshot.observationRevision) listener.resolve(snapshot);
+            if (snapshot && (watch.registration || listener.revision !== snapshot.observationRevision)) listener.resolve(snapshot);
           }
           watch.interval = Math.min(500, watch.interval * 2);
         }
@@ -98,7 +101,16 @@ export class ReceiptJobWatches {
   }
 
   committed(path: string | undefined, receipt: string, monitor: string): void {
-    const key = watchKey(path, receipt, monitor), watch = this.active.get(key);
+    this.wake(watchKey(path, receipt, monitor, false));
+  }
+
+  registered(path: string | undefined, receipt: string, monitor: string): void {
+    this.wake(watchKey(path, receipt, monitor, true));
+    this.wake(watchKey(path, receipt, undefined, true));
+  }
+
+  private wake(key: string): void {
+    const watch = this.active.get(key);
     if (watch && !watch.notified) {
       watch.notified = true; watch.interval = 40; this.schedule(key, watch, 0);
     }

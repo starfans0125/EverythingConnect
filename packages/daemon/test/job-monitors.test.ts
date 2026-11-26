@@ -136,3 +136,23 @@ it("detects other SQLite writers through a short version probe and leaves the WA
     expect(current.observation).not.toHaveProperty("output"); expect(probe).toHaveBeenCalledTimes(2);
   } finally { abort.abort(); vi.useRealTimers(); }
 });
+
+it("pins a selected monitor, rejects ambiguous registration and stops when a writer finishes without a monitor", async ctx => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-job-selection-")), path = join(dir, "receipts.sqlite"), store = new ReceiptStore(), cold = new DaemonClient({ stateDir: dir });
+  ctx.onTestFinished(async () => { await cold.close(); store.close(); await rm(dir, { recursive: true, force: true }); });
+  store.open(path); const r = store.create(request); store.markDispatched(r.id);
+  const signal = AbortSignal.timeout(2000), choose = store.waitForJobRegistration(r.id, undefined, path, signal);
+  const first = store.recordJobMonitor(r, root, monitor());
+  const selected = await choose; expect(selected.id).toBe(first);
+  const completion = store.waitForJobChange(selected, path, signal);
+  const other = store.recordJobMonitor(r, root, monitor()); store.saveJobObservation(r.id, other, { state: "completed", observedAt: time, output: "other" });
+  store.saveJobObservation(r.id, first, { state: "completed", observedAt: time, output: "first" });
+  expect((await completion).id).toBe(first);
+  await expect(cold.observeJob({ receiptId: r.id, recordedOnly: true, waitMs: 1000 })).rejects.toMatchObject({ status: 409, message: expect.stringContaining("Multiple") });
+  const ordinary = store.create({ ...request, idempotencyKey: "ordinary" });
+  const waiting = store.waitForJobRegistration(ordinary.id, undefined, path, signal);
+  store.finish(ordinary.id, { state: "completed" });
+  await expect(waiting).rejects.toMatchObject({ status: 409, message: expect.stringContaining("No verified") });
+  await expect(cold.observeJob({ receiptId: ordinary.id, recordedOnly: true, waitMs: 1000 })).rejects.toMatchObject({ status: 409 });
+  await expect(cold.observeJob({ receiptId: "absent", recordedOnly: true, waitMs: 1000 })).rejects.toMatchObject({ status: 404 });
+});

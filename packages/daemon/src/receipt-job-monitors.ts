@@ -28,6 +28,13 @@ export interface BoundJobMonitor extends z.infer<typeof definition> {
 }
 export interface MonitorRow { id: string; descriptor: string; observation: string | null; seal: string | null; result: string | null }
 
+export class MissingJobMonitor extends TaskReceiptError {
+  activePhase?: "accepted" | "dispatched";
+  constructor(receiptId: string, specific = false) {
+    super(specific ? 404 : 409, specific ? "Unknown job monitor for this receipt" : "No verified job monitor was recorded for this receipt", receiptId);
+  }
+}
+
 const monitorId = (r: TaskReceipt, descriptor: string) => sha256Hex(JSON.stringify(["receipt-job-monitor/1", r.id, r.packageId, r.capabilityId,
   r.protocol, r.dryRun, r.createdAt, r.requestFingerprint ?? null, descriptor]));
 const statusSeal = (id: string, text: string) => sha256Hex(JSON.stringify(["job-observation/1", id, text]));
@@ -111,14 +118,14 @@ export function selectMonitor(receiptId: string, ids: Iterable<string>, requeste
     if (selected !== undefined) throw new TaskReceiptError(409, "Multiple job monitors were recorded. Select a monitor ID from this receipt", receiptId);
     selected = id;
   }
-  if (!selected) throw new TaskReceiptError(409, "No verified job monitor was recorded for this receipt", receiptId);
+  if (!selected) throw new MissingJobMonitor(receiptId);
   return selected;
 }
 
 export function readMonitorRow(db: DatabaseSync, receipt: TaskReceipt, requested?: string, includeResult = true): MonitorRow {
   const ids = requested === undefined && hasJobMonitors(db) ? db.prepare("SELECT id FROM receipt_job_monitors WHERE receipt_id=? LIMIT 2").all(receipt.id).map(row => String(row.id)) : [];
   const selected = selectMonitor(receipt.id, ids, requested), row = rows(db, receipt.id, includeResult, selected)[0];
-  if (!row) throw new TaskReceiptError(404, "Unknown job monitor for this receipt", receipt.id);
+  if (!row) throw new MissingJobMonitor(receipt.id, true);
   return row;
 }
 

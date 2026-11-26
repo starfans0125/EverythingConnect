@@ -5,7 +5,7 @@ import type { ConnectPackage } from "@everything-connect/ir";
 import { z } from "zod";
 import { PackageRegistry } from "./registry.js";
 import { ReceiptStore, sqliteBusy } from "./receipt-store.js";
-import { jobRootRevision, type BoundJobMonitor } from "./receipt-job-monitors.js";
+import { jobRootRevision, MissingJobMonitor, type BoundJobMonitor } from "./receipt-job-monitors.js";
 import { DaemonRequestError, TaskReceiptError } from "./request-error.js";
 import { fingerprintCapability, parseRequest } from "./runtime.js";
 
@@ -70,7 +70,23 @@ export async function observeRecordedJob(registry: PackageRegistry, dispatcher: 
   };
   context.signal?.throwIfAborted();
   const include = request.includeOutput !== false;
-  const bound = read(!request.refresh && (include || request.save === true)), { monitor } = bound;
+  const timer = request.waitMs ? AbortSignal.timeout(request.waitMs) : undefined;
+  const parentSignal = context.signal && timer ? AbortSignal.any([context.signal, timer]) : timer ?? context.signal;
+  const initial = () => read(!request.refresh && (include || request.save === true));
+  let bound: BoundJobMonitor;
+  try { bound = initial(); }
+  catch (error) {
+    if (!timer || !parentSignal || !(error instanceof MissingJobMonitor) || !error.activePhase) throw error;
+    try { bound = await store.waitForJobRegistration(request.receiptId, request.monitorId, path, parentSignal); }
+    catch (err) {
+      context.signal?.throwIfAborted(); if (!timer.aborted) throw err;
+      try { bound = initial(); } catch (final) {
+        if (!(final instanceof MissingJobMonitor) || !final.activePhase) throw final;
+        throw new TaskReceiptError(408, "Timed out waiting for an accepted job monitor", request.receiptId, final.activePhase);
+      }
+    }
+  }
+  const { monitor } = bound;
   const metadata = (prior: BoundJobMonitor) => read(false, bound.id, prior);
   const ready = (snapshot: BoundJobMonitor) => isTerminal(snapshot.observation?.state) &&
     !(request.save && monitor.proof.method === "GET" && snapshot.observation?.state === "completed" && !snapshot.observation.outputAvailable);
@@ -87,9 +103,8 @@ export async function observeRecordedJob(registry: PackageRegistry, dispatcher: 
     throw new TaskReceiptError(409, "Live observation requires the accepted job to have a GET monitor", bound.receiptId);
   }
 
-  const timer = request.waitMs ? AbortSignal.timeout(request.waitMs) : undefined;
   const stop = new AbortController();
-  const signal = AbortSignal.any([stop.signal, ...(context.signal ? [context.signal] : []), ...(timer ? [timer] : [])]);
+  const signal = parentSignal ? AbortSignal.any([stop.signal, parentSignal]) : stop.signal;
   const base = { receiptId: bound.receiptId, monitorId: bound.id, packageId: monitor.packageId, capabilityId: monitor.capabilityId,
     steps: monitor.steps, ...(monitor.handle !== undefined && { handle: monitor.handle }) };
   let last: ObservedJob = { ...base, source: "observer", state: "unavailable", error: "No job status response was received" };

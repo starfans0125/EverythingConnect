@@ -9,7 +9,7 @@ import { acquireReceiptOwner, receiptOwnerObserver, RetiredReceiptOutcomes, type
 import { DaemonRequestError, TaskReceiptError } from "./request-error.js";
 import { ReceiptJobWatches, type ReceiptDataVersion } from "./receipt-job-watch.js";
 import { maxResultBytes, prepareOutcome, type DispatchPhase, type PreparedOutcome, type ReceiptOutcome } from "./receipt-outcome.js";
-import { hasJobMonitors, insertMonitor, monitorSummaries, monitorSummary, nextObservation, prepareMonitor, readMonitorRow, selectMonitor,
+import { hasJobMonitors, insertMonitor, MissingJobMonitor, monitorSummaries, monitorSummary, nextObservation, prepareMonitor, readMonitorRow, selectMonitor,
   unpackMonitor, updateObservation, type BoundJobMonitor, type JobMonitorSummary, type MonitorRow, type SavedJobObservation } from "./receipt-job-monitors.js";
 export type { ReceiptOutcome } from "./receipt-outcome.js";
 
@@ -880,6 +880,7 @@ export class ReceiptStore {
       if (!rows.has(row.id)) rows.set(row.id, row);
       this.memoryMonitors.set(receipt.id, rows);
     }
+    this.jobWatches.registered(this.filePath, receipt.id, row.id);
     return row.id;
   }
 
@@ -887,7 +888,7 @@ export class ReceiptStore {
     // Original stores may lack fingerprint columns and cannot contain a verified monitor.
     if (!hasJobMonitors(db)) {
       if (!db.prepare("SELECT 1 FROM task_receipts WHERE id=?").get(id)) throw new DaemonRequestError(404, "Unknown receipt: " + id);
-      throw new TaskReceiptError(409, "No verified job monitor was recorded for this receipt", id);
+      throw new MissingJobMonitor(id);
     }
     const row = receiptStatement(db, `SELECT ${receiptColumns} FROM task_receipts WHERE id=?`).get(id) as unknown as ReceiptRow | undefined;
     if (!row) throw new DaemonRequestError(404, "Unknown receipt: " + id);
@@ -896,16 +897,33 @@ export class ReceiptStore {
 
   getJobMonitor(receiptId: string, monitorId?: string, pathIfClosed?: string, includeResult = true, immediate = false): BoundJobMonitor {
     const read = (db: DatabaseSync) => readSnapshot(db, () => {
-      const receipt = this.monitorReceipt(db, receiptId);
-      return unpackMonitor(receipt, readMonitorRow(db, receipt, monitorId, includeResult), includeResult);
+      try {
+        const receipt = this.monitorReceipt(db, receiptId);
+        return unpackMonitor(receipt, readMonitorRow(db, receipt, monitorId, includeResult), includeResult);
+      } catch (error) {
+        if (immediate && error instanceof MissingJobMonitor &&
+            (liveStatements.has(db) || db.prepare("SELECT 1 FROM pragma_table_info('task_receipts') WHERE name='owner_id'").get())) {
+          const row = receiptStatement(db, "SELECT state,owner_pid,owner_id FROM task_receipts WHERE id=? AND " + inFlight).get(receiptId);
+          const path = db === this.db ? this.filePath : pathIfClosed;
+          if (row?.owner_pid && receiptOwnerObserver(path)(Number(row.owner_pid), row.owner_id as string | null)) {
+            error.activePhase = row.state as DispatchPhase;
+          }
+        }
+        throw error;
+      }
     });
     const opened = this.db;
     if (opened) return immediate ? withoutBusyWait(opened, () => read(opened)) : read(opened);
     const receipt = this.memory.get(receiptId);
     if (receipt) {
-      const monitors = this.memoryMonitors.get(receiptId), id = selectMonitor(receiptId, monitors?.keys() ?? [], monitorId), row = monitors?.get(id);
-      if (!row) throw new TaskReceiptError(404, "Unknown job monitor for this receipt", receiptId);
-      return unpackMonitor(receipt, row, includeResult);
+      try {
+        const monitors = this.memoryMonitors.get(receiptId), id = selectMonitor(receiptId, monitors?.keys() ?? [], monitorId), row = monitors?.get(id);
+        if (!row) throw new MissingJobMonitor(receiptId, true);
+        return unpackMonitor(receipt, row, includeResult);
+      } catch (error) {
+        if (error instanceof MissingJobMonitor && (receipt.state === "accepted" || receipt.state === "dispatched")) error.activePhase = receipt.state;
+        throw error;
+      }
     }
     if (!pathIfClosed || !inspectReceiptFiles(pathIfClosed)) throw new DaemonRequestError(404, "Unknown receipt: " + receiptId);
     const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
@@ -913,15 +931,25 @@ export class ReceiptStore {
     try { return read(db); } finally { db.close(); }
   }
 
-  waitForJobChange(current: BoundJobMonitor, pathIfClosed: string, signal: AbortSignal): Promise<BoundJobMonitor> {
-    const { id, receiptId } = current, path = this.db || this.memory.has(receiptId) ? this.filePath : resolve(pathIfClosed);
-    return this.jobWatches.next(path, current, () => {
-      try { return this.getJobMonitor(receiptId, id, pathIfClosed, false, true); }
+  private watchJob(receiptId: string, monitorId: string | undefined, current: BoundJobMonitor | undefined,
+    pathIfClosed: string, signal: AbortSignal): Promise<BoundJobMonitor> {
+    const path = this.db || this.memory.has(receiptId) ? this.filePath : resolve(pathIfClosed);
+    return this.jobWatches.next(path, receiptId, monitorId, current, () => {
+      try { return this.getJobMonitor(receiptId, monitorId, pathIfClosed, false, true); }
       catch (error) {
+        if (!current && error instanceof MissingJobMonitor && error.activePhase) return;
         if (error instanceof DaemonRequestError || sqliteBusy(error)) throw error;
         throw new TaskReceiptError(503, "Cannot verify the recorded job monitor", receiptId);
       }
     }, signal);
+  }
+
+  waitForJobChange(current: BoundJobMonitor, pathIfClosed: string, signal: AbortSignal): Promise<BoundJobMonitor> {
+    return this.watchJob(current.receiptId, current.id, current, pathIfClosed, signal);
+  }
+
+  waitForJobRegistration(receiptId: string, monitorId: string | undefined, pathIfClosed: string, signal: AbortSignal): Promise<BoundJobMonitor> {
+    return this.watchJob(receiptId, monitorId, undefined, pathIfClosed, signal);
   }
 
   private openJobForSave(receiptId: string, monitorId: string, pathIfClosed?: string): void {
