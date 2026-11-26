@@ -4,11 +4,13 @@ import { performance } from "node:perf_hooks";
 import type { DriverExecutionResult } from "@everything-connect/drivers";
 import { errorMessage, validateCapabilityInput, type Capability, type Evidence, type Inputs, type SafetyLevel } from "@everything-connect/ir";
 import { AuditStore } from "./audit-store.js";
+import { DaemonRequestError } from "./request-error.js";
 
 export type CallProtocol = "cli" | "mcp" | "acp" | "openapi" | "http" | "studio";
 export type DestructivePolicy = "prompt" | "allow" | "deny";
 export interface AuditEntry {
   id: string;
+  receiptId?: string;
   timestamp: string;
   packageId: string;
   capabilityId: string;
@@ -40,7 +42,11 @@ export interface PendingApproval {
 
 export type ApprovalSummary = Omit<PendingApproval, "resolve">;
 export interface AuditSnapshot { entries: AuditEntry[]; pendingApprovals: ApprovalSummary[] }
-type CallSummary = Pick<AuditEntry, "id" | "timestamp" | "packageId" | "capabilityId" | "protocol" | "safetyLevel" | "dryRun">;
+type CallSummary = Pick<AuditEntry, "id" | "receiptId" | "timestamp" | "packageId" | "capabilityId" | "protocol" | "safetyLevel" | "dryRun">;
+export type AuditedResult = DriverExecutionResult & { auditId: string };
+export class AuditPersistenceError extends DaemonRequestError {
+  constructor(readonly auditId: string, reason: unknown) { super(503, "Could not persist audit " + auditId + ": " + errorMessage(reason)); }
+}
 export interface SafetyEvents {
   "call:started": [CallSummary];
   "call:finished": [CallSummary & Pick<AuditEntry, "status" | "durationMs">];
@@ -64,6 +70,8 @@ interface GuardCall {
   approveOnce?: boolean;
   signal?: AbortSignal;
   isCurrent?: () => boolean;
+  receiptId?: string;
+  onOutcome?: (outcome: AuditedResult) => Promise<void> | void;
 }
 
 function limit(value: number, max: number, name: string): number {
@@ -174,16 +182,17 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
     });
   }
 
-  async execute(call: GuardCall, run: (args: Inputs) => Promise<DriverExecutionResult>): Promise<DriverExecutionResult> {
+  async execute(call: GuardCall, run: (args: Inputs) => Promise<DriverExecutionResult>): Promise<AuditedResult> {
     this.active++;
     try { return await this.executeCall(call, run); }
     finally { if (--this.active === 0) this.onIdle?.(); }
   }
 
-  private async executeCall(call: GuardCall, run: (args: Inputs) => Promise<DriverExecutionResult>): Promise<DriverExecutionResult> {
+  private async executeCall(call: GuardCall, run: (args: Inputs) => Promise<DriverExecutionResult>): Promise<AuditedResult> {
     const start = performance.now();
     const meta: CallSummary = {
       id: randomUUID(), timestamp: new Date().toISOString(), packageId: call.packageId, capabilityId: call.capability.id,
+      ...(call.receiptId && { receiptId: call.receiptId }),
       protocol: call.protocol, safetyLevel: call.capability.safetyLevel, dryRun: call.dryRun === true,
     };
     const audit: AuditEntry = { ...meta, args: structuredClone(call.args), status: "failed", durationMs: 0, resultSummary: "", evidenceUsed: [] };
@@ -217,11 +226,19 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
     if (audit.status !== "blocked") audit.status = result.ok ? "completed" : "failed";
     audit.durationMs = performance.now() - start;
     audit.resultSummary = result.ok ? (call.dryRun ? "Dry run completed" : "Capability completed") : (result.error ?? "Capability failed").slice(0, 512);
-    audit.evidenceUsed = structuredClone(result.evidenceUsed ?? []);
-    this.record(audit);
-    try { this.store?.append(audit); }
-    finally { this.emit("call:finished", { ...meta, status: audit.status, durationMs: audit.durationMs }); }
-    return result;
+    const observed: AuditedResult = { ...result, auditId: audit.id };
+    const [outcomeWrite, auditWrite] = await Promise.allSettled([
+      (async () => call.onOutcome?.(observed))(),
+      (async () => {
+        audit.evidenceUsed = structuredClone(result.evidenceUsed ?? []);
+        this.record(audit);
+        this.store?.append(audit);
+      })(),
+    ]);
+    this.emit("call:finished", { ...meta, status: audit.status, durationMs: audit.durationMs });
+    if (outcomeWrite.status === "rejected") throw outcomeWrite.reason;
+    if (auditWrite.status === "rejected") throw new AuditPersistenceError(audit.id, auditWrite.reason);
+    return observed;
   }
 
   close(): Promise<void> {

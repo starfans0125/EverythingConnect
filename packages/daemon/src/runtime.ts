@@ -20,7 +20,7 @@ import type { ClientConfigOptions } from "./client-configs.js";
 import { taskReceiptStates, type ReceiptOutcome, type ReceiptStore } from "./receipt-store.js";
 import { TaskReceiptError } from "./request-error.js";
 import { assertPackageId, checkPackage, DaemonRequestError, PackageRegistry, type QuarantinedPackage } from "./registry.js";
-import { SafetyGuard } from "./safety-guard.js";
+import { AuditPersistenceError, SafetyGuard } from "./safety-guard.js";
 
 const text = z.string().min(1);
 const filePath = z.string().min(1).max(4096).refine(value => value.trim().length > 0 && !value.includes("\0"), "Expected a local path");
@@ -115,7 +115,7 @@ export interface CdpTrafficPreview {
   operations: { method: string; pathTemplate: string; count: number }[];
 }
 export type CallRequest = Omit<z.input<typeof callSchema>, "args"> & { args?: Inputs };
-export type CallResult = DriverExecutionResult & { receiptId?: string; receiptState?: ReceiptOutcome["state"]; deduplicated?: boolean };
+export type CallResult = DriverExecutionResult & { auditId?: string; receiptId?: string; receiptState?: ReceiptOutcome["state"]; deduplicated?: boolean };
 export type ExportRequest = z.input<typeof exportSchema>;
 export type DeconstructProgress = {
   id: string; appPath: string;
@@ -370,11 +370,17 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
       throw new TaskReceiptError(503, "Could not record " + outcome.state + " for task receipt " + receipt.id + ": " + errorMessage(error), receipt.id);
     }
   };
-  let result: DriverExecutionResult;
+  let state: ReceiptOutcome["state"] | undefined;
   try {
-    result = await guard.execute({
+    const result = await guard.execute({
       packageId: pkg.id, capability, args: request.args ?? {}, protocol, dryRun: request.dryRun,
-      approveOnce: request.approveDestructive, signal: context.signal, isCurrent: () => !!currentPackage(),
+      approveOnce: request.approveDestructive, signal: context.signal, isCurrent: () => !!currentPackage(), receiptId: receipt?.id,
+      async onOutcome(result) {
+        state = result.ok ? "completed" : dispatchedWrite || result.errorKind === "job_unknown" ? "unknown" :
+          result.errorKind === "cancelled" ? "cancelled" : "failed";
+        await recordOutcome({ state, errorKind: result.errorKind, error: result.error, durationMs: result.durationMs,
+          ...(state === "completed" && request.idempotencyKey ? { cachedResult: result } : {}) });
+      },
     }, async args => {
       const current = currentPackage();
       if (!current) throw new Error("Capability changed while the call was pending; retry against the current package");
@@ -396,7 +402,12 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
         },
       });
     });
+    return receipt ? { ...result, receiptId: receipt.id, receiptState: state } : result;
   } catch (error) {
+    if (state !== undefined) {
+      if (receipt && error instanceof AuditPersistenceError) throw new TaskReceiptError(error.status, error.message, receipt.id, state);
+      throw error;
+    }
     const cancelled = Boolean(context.signal?.aborted);
     await recordOutcome({
       state: dispatchedWrite ? "unknown" : cancelled ? "cancelled" : "failed",
@@ -405,15 +416,6 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
     });
     throw error;
   }
-  const state = result.ok ? "completed"
-    : dispatchedWrite || result.errorKind === "job_unknown" ? "unknown"
-    : result.errorKind === "cancelled" ? "cancelled"
-    : "failed";
-  await recordOutcome({
-    state, errorKind: result.errorKind, error: result.error, durationMs: result.durationMs,
-    ...(state === "completed" && request.idempotencyKey ? { cachedResult: result } : {}),
-  });
-  return receipt ? { ...result, receiptId: receipt.id, receiptState: state } : result;
 }
 
 const specLimit = 8 * 1024 * 1024;

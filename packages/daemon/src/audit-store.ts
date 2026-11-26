@@ -63,11 +63,16 @@ export class AuditStore {
   append(entry: AuditEntry): void {
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      this.db.prepare("INSERT INTO audit_entries (entry) VALUES (?)").run(JSON.stringify(entry));
+      const encoded = JSON.stringify(entry);
+      const saved = this.db.prepare("INSERT INTO audit_entries (entry) VALUES (?)").run(encoded);
+      if (saved.changes !== 1) throw new Error("Audit insert was not confirmed");
       this.prune();
+      if (this.db.prepare("SELECT 1 FROM audit_entries WHERE sequence=? AND entry=?").get(saved.lastInsertRowid, encoded) === undefined) {
+        throw new Error("Stored audit entry does not match the observed call");
+      }
       this.db.exec("COMMIT");
     } catch (error) {
-      this.db.exec("ROLLBACK");
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
       throw error;
     }
   }
