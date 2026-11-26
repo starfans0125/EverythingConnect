@@ -1,5 +1,5 @@
 import { createServer, type RequestListener } from "node:http";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -23,7 +23,7 @@ async function setup(ctx: TestContext, handler?: RequestListener, concurrency = 
       { ...cap, id: "store", safetyLevel: "mutating", binding: { type: "http", method: "POST", urlTemplate: url + "/save" } },
       { ...cap, id: "hold", safetyLevel: "read-only", binding: { type: "http", method: "GET", urlTemplate: url + "/hold" } },
     ] });
-  return { client, daemon, blocker, requests, pkg };
+  return { client, daemon, blocker, requests, pkg, stateDir };
 }
 
 it("services HTTP while a fresh reservation waits for SQLite, and replays its completed result under another writer", async ctx => {
@@ -111,7 +111,7 @@ it("shares SQLite probes across a burst and removes only the cancelled requests"
   for (const stop of stops.slice(0, 4)) stop.abort(new Error("withdrawn"));
   await delay(180);
   expect(attempts).toHaveBeenCalledTimes(24);
-  expect((await client.health())?.receiptWriteLoad).toEqual({ reservations: 20, dispatches: 0, jobRecords: 0 });
+  expect((await client.health())?.receiptWriteLoad).toEqual({ opens: 0, reservations: 20, dispatches: 0, jobRecords: 0 });
   expect(requests).toEqual([]); blocker.exec("COMMIT");
   const responses = await Promise.all(calls);
   expect(responses.slice(0, 4).map(r => r.message)).toEqual(Array(4).fill("withdrawn"));
@@ -139,4 +139,43 @@ it("retains independent write deadlines and rejects outstanding waiters when the
     blocker.exec("COMMIT"); store.open(path);
     expect(store.get({ ...key, idempotencyKey: "closed" })).toBeUndefined();
   } finally { vi.useRealTimers(); }
+});
+
+it("keeps cold unkeyed calls durable through an exclusive lock and serves other event-loop work", async ctx => {
+  const { daemon, blocker, stateDir, requests } = await setup(ctx);
+  await daemon.close(); blocker.exec("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE");
+  const local = new DaemonClient({ stateDir }), after = new DaemonClient({ stateDir });
+  try {
+    const original = local.call({ packageId: "reports", capabilityId: "store" }); void original.catch(() => {});
+    await delay(75); expect(requests).toEqual([]);
+    blocker.exec("COMMIT"); const result = await original;
+    expect(result).toMatchObject({ ok: true, receiptState: "completed" }); await local.close();
+    expect(await after.getReceipt(result.receiptId!)).toMatchObject({ state: "completed" });
+    expect(requests).toEqual(["POST /save"]);
+  } finally { await local.close(); await after.close(); }
+});
+
+it("returns a storage error for an expired cold unkeyed call instead of delivering without a durable receipt", async ctx => {
+  const { daemon, blocker, stateDir, requests } = await setup(ctx);
+  await daemon.close(); blocker.exec("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE");
+  const local = new DaemonClient({ stateDir });
+  try {
+    await expect(local.call({ packageId: "reports", capabilityId: "store" })).rejects.toMatchObject({ status: 503 });
+    expect(requests).toEqual([]); blocker.exec("COMMIT"); expect(await local.listReceipts()).toEqual([]);
+  } finally { await local.close(); }
+}, 8000);
+
+it("shares cold opens, honors individual withdrawal and refuses a replaced database", async ctx => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-original-receipt-open-")), path = join(dir, "receipts.sqlite"), store = new ReceiptStore();
+  store.open(path); store.close(); const blocker = new DatabaseSync(path);
+  ctx.onTestFinished(async () => { if (blocker.isTransaction) blocker.exec("ROLLBACK"); blocker.close(); store.close(); await rm(dir, { recursive: true, force: true }); });
+  blocker.exec("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE");
+  const stop = new AbortController(), cancelled = store.openWhenAvailable(path, { signal: stop.signal }).catch(error => error);
+  const original = store.openWhenAvailable(path).catch(error => error);
+  expect(store.getReceiptWriteLoad().opens).toBe(2); stop.abort(new Error("reader left")); expect((await cancelled).message).toBe("reader left");
+  expect(store.getReceiptWriteLoad().opens).toBe(1); await rename(path, join(dir, "original.sqlite"));
+  const replacement = new DatabaseSync(path); replacement.exec("CREATE TABLE other(id INTEGER)"); replacement.close();
+  expect(await original).toMatchObject({ status: 503 }); expect(store.getReceiptWriteLoad().opens).toBe(0);
+  const read = new DatabaseSync(path, { readOnly: true });
+  try { expect(read.prepare("SELECT name FROM sqlite_schema").all().map(row => row.name)).toEqual(["other"]); } finally { read.close(); }
 });

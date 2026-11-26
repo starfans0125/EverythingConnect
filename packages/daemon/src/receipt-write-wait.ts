@@ -1,13 +1,13 @@
 import { sqliteBusy } from "./receipt-files.js";
 
-export type ReceiptWriteKind = "reservations" | "dispatches" | "jobRecords";
+export type ReceiptWriteKind = "opens" | "reservations" | "dispatches" | "jobRecords";
 export type ReceiptWriteLoad = Record<ReceiptWriteKind, number>;
 interface Waiter { ready: () => void; fail: (reason: unknown) => void }
 
 /** One SQLite writer probe per store. Each waiter keeps its own deadline and repeats its original transaction after admission. */
 export class ReceiptWriteWaits {
   private readonly waiting = new Set<Waiter>();
-  private readonly counts: ReceiptWriteLoad = { reservations: 0, dispatches: 0, jobRecords: 0 };
+  private readonly counts: ReceiptWriteLoad = { opens: 0, reservations: 0, dispatches: 0, jobRecords: 0 };
   private timer?: NodeJS.Timeout;
   private interval = 5;
   constructor(private readonly probe: () => void) {}

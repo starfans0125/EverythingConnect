@@ -92,11 +92,16 @@ export class DaemonClient {
     return AbortSignal.any([this.stop.signal, ...(signal ? [signal] : [])]);
   }
 
-  private ensureLocalReceiptStore(requirePersistent = false): ReceiptStore {
-    try { this.receiptStore.open(join(this.stateDir, "receipts.sqlite")); }
+  private async ensureLocalReceiptStore(requirePersistent: boolean, signal: AbortSignal): Promise<ReceiptStore> {
+    let waited = false;
+    try { waited = await this.receiptStore.openWhenAvailable(join(this.stateDir, "receipts.sqlite"), { signal }); }
     catch (error) {
-      if (requirePersistent) throw new DaemonRequestError(503, "Persistent task receipts unavailable: " + errorMessage(error));
+      signal.throwIfAborted();
+      if (error instanceof DaemonRequestError) throw error;
+      if (requirePersistent || sqliteBusy(error)) throw new DaemonRequestError(503, "Persistent task receipts unavailable: " + errorMessage(error));
     }
+    if (waited) await this.registry.refresh();
+    signal.throwIfAborted();
     return this.receiptStore;
   }
 
@@ -390,12 +395,10 @@ export class DaemonClient {
   }
 
   call(body: CallRequest, signal?: AbortSignal): Promise<CallResult> {
-    return this.apply("/api/call", { method: "POST", body, signal }, () =>
-      callCapability(
-        this.registry, this.dispatcher, this.guard, body,
-        { ...this.options.driverContext, signal: this.getSignal(signal) },
-        this.ensureLocalReceiptStore(body.idempotencyKey !== undefined),
-      ));
+    return this.apply("/api/call", { method: "POST", body, signal }, async () => {
+      const stop = this.getSignal(signal), store = await this.ensureLocalReceiptStore(body.idempotencyKey !== undefined, stop);
+      return callCapability(this.registry, this.dispatcher, this.guard, body, { ...this.options.driverContext, signal: stop }, store);
+    });
   }
 
   ingest(body: IngestRequest, signal?: AbortSignal) {
@@ -419,12 +422,10 @@ export class DaemonClient {
   }
 
   nativeControl(body: NativeControlRequest, signal?: AbortSignal): Promise<NativeControlResponse> {
-    return this.apply("/api/native-control", { method: "POST", body, signal }, () =>
-      executeNativeControl(
-        this.registry, this.dispatcher, this.guard, body,
-        { ...this.options.driverContext, signal: this.getSignal(signal) },
-        this.ensureLocalReceiptStore(),
-      ));
+    return this.apply("/api/native-control", { method: "POST", body, signal }, async () => {
+      const stop = this.getSignal(signal), store = await this.ensureLocalReceiptStore(false, stop);
+      return executeNativeControl(this.registry, this.dispatcher, this.guard, body, { ...this.options.driverContext, signal: stop }, store);
+    });
   }
 
   toolkitCatalog(signal?: AbortSignal) {

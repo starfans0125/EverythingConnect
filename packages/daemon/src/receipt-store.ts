@@ -310,7 +310,7 @@ function prepareReceiptFile(path: string): void {
 }
 
 
-function enableReceiptWal(db: DatabaseSync): void {
+function enableReceiptWal(db: DatabaseSync, immediate: boolean): void {
   const until = performance.now() + 3000;
   let backoff = 4;
   for (;;) {
@@ -320,7 +320,7 @@ function enableReceiptWal(db: DatabaseSync): void {
     } catch (error) {
       // A simultaneous first open may return SQLITE_BUSY immediately when upgrading a shared lock.
       const remaining = until - performance.now();
-      if (!sqliteBusy(error) || remaining <= 0) throw error;
+      if (immediate || !sqliteBusy(error) || remaining <= 0) throw error;
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(backoff, remaining));
       backoff = Math.min(backoff * 2, 40);
     }
@@ -431,6 +431,7 @@ export class ReceiptStore {
     withoutBusyWait(db, () => { db.exec("BEGIN IMMEDIATE"); db.exec("ROLLBACK"); });
   });
   private indexUpgrade?: { stop: () => void; done: Promise<boolean> };
+  private opening?: { path: string; recoverRetired: boolean; busy: unknown; waits: ReceiptWriteWaits };
   private readonly memoryKeys = new Map<string, string>();
   private readonly memoryRetries = new Map<string, RetryLink>();
   private readonly memoryParents = new Map<string, string>();
@@ -443,13 +444,13 @@ export class ReceiptStore {
   private retiredTimer?: NodeJS.Timeout;
   private readonly retiredScan: RecoveryScan = { cursors: new Map() };
 
-  open(dbPath: string, { recoverRetired = true }: { recoverRetired?: boolean } = {}): void {
+  open(dbPath: string, { recoverRetired = true, immediate = false }: { recoverRetired?: boolean; immediate?: boolean } = {}): void {
     if (this.db) return;
     const path = dbPath === ":memory:" ? undefined : resolve(dbPath);
     this.ownerId = randomUUID();
     if (dbPath !== ":memory:") prepareReceiptFile(dbPath);
     const { DatabaseSync: SqliteDatabase } = require("node:sqlite") as typeof import("node:sqlite");
-    const db = new SqliteDatabase(dbPath, { timeout: 3000 });
+    const db = new SqliteDatabase(dbPath, { timeout: immediate ? 0 : 3000 });
     try {
       if (dbPath !== ":memory:") {
         const schema = db.prepare(`SELECT
@@ -466,7 +467,7 @@ export class ReceiptStore {
             }
           }
         }
-        if (db.prepare("PRAGMA journal_mode").get()?.journal_mode !== "wal") enableReceiptWal(db);
+        if (db.prepare("PRAGMA journal_mode").get()?.journal_mode !== "wal") enableReceiptWal(db, immediate);
         db.exec("PRAGMA synchronous = FULL");
         if (process.platform === "darwin") db.exec("PRAGMA fullfsync = ON");
         if (db.prepare("PRAGMA synchronous").get()?.synchronous !== 2 ||
@@ -495,6 +496,7 @@ export class ReceiptStore {
           for (const [previousId, link] of this.memoryRetries) saveRetry(db, previousId, link);
         });
       } else if (recoverRetired) pendingRecovery = recoverStoppedOwners(db, path, this.retiredScan, true).pending;
+      if (immediate) db.exec("PRAGMA busy_timeout=3000");
       this.db = db;
       this.filePath = path;
       liveStatements.set(db, new Map());
@@ -512,6 +514,46 @@ export class ReceiptStore {
       this.lease = undefined;
       throw error;
     }
+  }
+
+  /** A temporary lock on an existing database must not turn a durable call into a session-only call. */
+  async openWhenAvailable(dbPath: string, { recoverRetired = true, signal }: { recoverRetired?: boolean; signal?: AbortSignal } = {}): Promise<boolean> {
+    signal?.throwIfAborted();
+    const path = dbPath === ":memory:" ? dbPath : resolve(dbPath), end = performance.now() + 3000;
+    const open = (recover: boolean) => {
+      if (this.db && (this.filePath ?? ":memory:") !== path) throw new Error("Receipt store is open for a different database");
+      this.open(path, { recoverRetired: recover, immediate: true });
+    };
+    let pending = this.opening;
+    if (pending) {
+      if (pending.path !== path) throw new Error("A different receipt database is being opened");
+      pending.recoverRetired ||= recoverRetired;
+    } else {
+      const original = !this.db && path !== ":memory:" ? receiptFile(path) : undefined;
+      try { open(recoverRetired); return false; }
+      catch (busy) {
+        if (!sqliteBusy(busy)) throw busy;
+        const file = original ?? receiptFile(path);
+        const retry = () => {
+          try {
+            const current = receiptFile(path);
+            if (!current || current.dev !== file?.dev || current.ino !== file.ino) throw new DaemonRequestError(503, "The receipt database changed while opening");
+            open(pending!.recoverRetired);
+          } catch (error) {
+            if (sqliteBusy(error) || error instanceof DaemonRequestError) throw error;
+            throw new DaemonRequestError(503, "Cannot reopen the original receipt database");
+          }
+        };
+        pending = { path, busy, recoverRetired, waits: new ReceiptWriteWaits(retry) };
+        this.opening = pending;
+      }
+    }
+    try {
+      await pending.waits.wait("opens", end, pending.busy, signal);
+      signal?.throwIfAborted();
+      if (!this.db || (this.filePath ?? ":memory:") !== path) throw new Error("Receipt store closed while opening");
+      return true;
+    } finally { if (this.opening === pending && !pending.waits.load().opens) this.opening = undefined; }
   }
 
   private scheduleRetiredRecovery(delay: number): void {
@@ -978,7 +1020,7 @@ export class ReceiptStore {
   }
 
   getJobWaitLoad() { return this.jobWatches.load(); }
-  getReceiptWriteLoad() { return this.writeWaits.load(); }
+  getReceiptWriteLoad() { return { ...this.writeWaits.load(), opens: this.opening?.waits.load().opens ?? 0 }; }
 
   /** Add optional query indexes to an existing writable store, outside the daemon's request thread. */
   prepareJobHistoryIndexes(): Promise<boolean> {
@@ -1317,6 +1359,7 @@ export class ReceiptStore {
   }
 
   close(): void {
+    this.opening?.waits.close(); this.opening = undefined;
     this.writeWaits.close();
     this.indexUpgrade?.stop(); this.indexUpgrade = undefined;
     this.jobWatches.close();
