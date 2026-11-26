@@ -13,8 +13,9 @@ import { processExists, readDiscovery, socketPath, type DiscoveryRecord } from "
 import { maxRequestBytes } from "./http.js";
 import { boundedReceiptLimit, readReceiptHistory, ReceiptStore, sqliteBusy, type ReceiptHistoryQuery, type ReceiptKey, type TaskReceipt, type TaskReceiptState } from "./receipt-store.js";
 import { waitForTerminalReceipt } from "./receipt-wait.js";
+import { waitForRecordedOutcome } from "./client-job-wait.js";
 import { TaskReceiptError } from "./request-error.js";
-import { observeRecordedJob, type ObservedJob, type ObserveJobRequest } from "./observe-job.js";
+import { observeJobSchema, observeRecordedJob, type ObservedJob, type ObserveJobRequest } from "./observe-job.js";
 import { readAuditHistory } from "./audit-store.js";
 import { mergeAuditSnapshot } from "./audit-history.js";
 import { installationIdPattern, type InstallationPageQuery } from "./toolkit-installations.js";
@@ -243,7 +244,17 @@ export class DaemonClient {
       () => this.receiptStore.recoverReceipt(id, join(this.stateDir, "receipts.sqlite")), false);
   }
 
-  observeJob(body: ObserveJobRequest, signal?: AbortSignal): Promise<ObservedJob> {
+  async observeJob(body: ObserveJobRequest, signal?: AbortSignal): Promise<ObservedJob> {
+    if (body?.waitMs !== undefined && (body.recordedOnly || body.until === "accepted")) {
+      const request = parseRequest(observeJobSchema, body);
+      return waitForRecordedOutcome(request, request.waitMs!, this.timeout, this.getSignal(signal), (query, stop) => this.observeJobOnce(query, stop),
+        error => error instanceof DaemonUnavailableError || error instanceof DaemonStartingError || hasCode(error, "ECONNRESET", "EPIPE", "ERR_STREAM_PREMATURE_CLOSE") ||
+          (error instanceof Error && (error.name === "TimeoutError" || (hasCode(error, "ABORT_ERR") && error.cause instanceof Error && error.cause.name === "TimeoutError"))));
+    }
+    return this.observeJobOnce(body, signal);
+  }
+
+  private observeJobOnce(body: ObserveJobRequest, signal?: AbortSignal): Promise<ObservedJob> {
     return this.apply("/api/jobs/observe", { method: "POST", body, signal }, () =>
       observeRecordedJob(this.registry, this.dispatcher, this.receiptStore, body, { ...this.options.driverContext, signal: this.getSignal(signal) }), false);
   }

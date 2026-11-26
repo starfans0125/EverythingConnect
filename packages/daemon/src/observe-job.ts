@@ -21,7 +21,7 @@ export interface ObservedJob {
   receiptId: string; monitorId: string; packageId: string; capabilityId: string; steps: string[]; handle?: string | number;
   state: "accepted" | JobObservation["state"]; source: "recorded" | "service" | "schedule" | "observer"; observedAt?: string;
   output?: unknown; outputAvailable?: boolean; error?: string; httpStatus?: number; nextCheckAt?: number; waitExpired?: true; pollLimitReached?: true; saved?: boolean;
-  saveStatus?: number; saveError?: string;
+  saveStatus?: number; saveError?: string; waitError?: string;
 }
 
 function currentLeaf(registry: PackageRegistry, bound: BoundJobMonitor): ConnectPackage {
