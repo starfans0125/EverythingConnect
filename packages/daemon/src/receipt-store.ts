@@ -814,7 +814,7 @@ export class ReceiptStore {
         INSERT INTO receipt_jobs (receipt_id, reference)
         SELECT id, ? FROM task_receipts WHERE id = ? AND state = 'dispatched' AND owner_id = ?
         ON CONFLICT(receipt_id, reference) DO UPDATE SET reference = excluded.reference
-        RETURNING sequence
+        RETURNING 1 AS recorded
       `).get(reference, id, this.ownerId);
       if (!saved) throw new Error("Task receipt is no longer dispatched by this writer");
       return;

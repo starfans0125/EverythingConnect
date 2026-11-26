@@ -153,5 +153,9 @@ it("pages past an unreadable handle with a large SQLite sequence and refuses an 
     expect(store.pageJobHandles({ cursor: page.nextCursor }).items[0].handle).toBe("legit");
     db.prepare("UPDATE receipt_jobs SET reference='replacement' WHERE sequence=?").run(9007199254740995n);
     expect(() => store.pageJobHandles({ cursor: page.nextCursor })).toThrow(/unavailable/);
+    const received = { packageId: "reports", capabilityId: "make", steps: [], handle: "next" };
+    await store.recordAcceptedJob(r.id, received); await store.recordAcceptedJob(r.id, received);
+    expect(store.pageJobHandles({ handle: "next" }).items).toMatchObject([{ receiptId: r.id, handle: "next" }]);
+    expect(db.prepare("SELECT count(*) AS n FROM receipt_jobs WHERE receipt_id=?").get(r.id)?.n).toBe(3);
   } finally { db.close(); }
 });
