@@ -1,11 +1,13 @@
 import { createServer, type RequestListener } from "node:http";
-import { mkdtemp, rename, rm } from "node:fs/promises";
+import { access, mkdtemp, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { expect, it, vi, type TestContext } from "vitest";
-import { DaemonClient, EverythingConnectDaemon, ReceiptStore } from "../dist/index.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { DaemonClient, EverythingConnectControlMcpServer, EverythingConnectDaemon, ReceiptStore } from "../dist/index.js";
 
 const key = { packageId: "reports", capabilityId: "store", idempotencyKey: "one-report" };
 async function setup(ctx: TestContext, handler?: RequestListener, concurrency = 1) {
@@ -178,4 +180,37 @@ it("shares cold opens, honors individual withdrawal and refuses a replaced datab
   expect(await original).toMatchObject({ status: 503 }); expect(store.getReceiptWriteLoad().opens).toBe(0);
   const read = new DatabaseSync(path, { readOnly: true });
   try { expect(read.prepare("SELECT name FROM sqlite_schema").all().map(row => row.name)).toEqual(["other"]); } finally { read.close(); }
+});
+
+it("can shut down a daemon while its initial receipt database is locked and release its discovery reservation", async ctx => {
+  const { daemon, stateDir, blocker } = await setup(ctx); await daemon.close();
+  blocker.exec("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE");
+  const waiting = new EverythingConnectDaemon({ stateDir, port: 0 }), next = new EverythingConnectDaemon({ stateDir, port: 0 });
+  try {
+    const started = waiting.start().catch(error => error);
+    await expect.poll(() => waiting.receiptStore.getReceiptWriteLoad().opens).toBe(1);
+    await waiting.close(); expect((await started).message).toMatch(/shutting down/);
+    await expect(access(join(stateDir, "daemon.json"))).rejects.toMatchObject({ code: "ENOENT" });
+    blocker.exec("COMMIT"); await next.start(); expect(next.health().ok).toBe(true);
+  } finally { await waiting.close(); await next.close(); }
+});
+
+it("keeps writable MCP tool discovery responsive while its first call waits for durable storage", async ctx => {
+  const { daemon, stateDir, blocker, requests } = await setup(ctx); await daemon.close();
+  blocker.exec("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE");
+  const server = new EverythingConnectControlMcpServer({ stateDir }), agent = new Client({ name: "receipt-admission", version: "1" });
+  const [a,b] = InMemoryTransport.createLinkedPair(), cold = new DaemonClient({ stateDir });
+  try {
+    await server.connect(b); await agent.connect(a);
+    expect((await agent.listTools()).tools.some(t => t.name === "ec_call_capability")).toBe(true);
+    const call = agent.callTool({ name: "ec_call_capability", arguments: { ...key } });
+    await expect.poll(() => server.receiptStore.getReceiptWriteLoad().opens).toBe(2);
+    expect((await agent.listTools()).tools.length).toBeGreaterThan(0); expect(requests).toEqual([]);
+    blocker.exec("COMMIT"); const reply = await call;
+    expect(reply.isError).not.toBe(true);
+    const block = Array.isArray(reply.content) && reply.content.find(c => c.type === "text");
+    const result = JSON.parse(block.text); expect(result).toMatchObject({ ok: true, receiptState: "completed" });
+    await server.close(); expect(await cold.getReceipt(result.receiptId)).toMatchObject({ state: "completed" });
+    expect(requests).toEqual(["POST /save"]);
+  } finally { await agent.close(); await server.close(); await cold.close(); }
 });

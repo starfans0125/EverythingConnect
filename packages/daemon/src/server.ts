@@ -528,16 +528,19 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
   }
 
   private async open(): Promise<this> {
+    this.stop.signal.throwIfAborted();
     this.discovery = await claimDiscovery(this.stateDir);
     this.stopRegistryWatcher = await watchPackageRegistry(this.registry);
     try { await this.registry.loadAll(); }
     catch (error) {
       if (!(error instanceof DaemonRequestError && error.status === 503 && this.registry.needsRefresh)) throw error;
     }
+    this.stop.signal.throwIfAborted();
     this.safetyGuard.openAudit(this.options.auditDbPath ?? join(this.stateDir, "audit.sqlite"));
-    this.receiptStore.open(join(this.stateDir, "receipts.sqlite"));
+    await this.receiptStore.openWhenAvailable(join(this.stateDir, "receipts.sqlite"), { signal: this.stop.signal });
     void this.receiptStore.prepareJobHistoryIndexes().catch(() => { this.jobHistoryIndexIssue = "Could not prepare job history indexes"; });
     this.studioRoot = await findStudio(this.options);
+    this.stop.signal.throwIfAborted();
     this.tcp = this.controlServer(false);
     await listen(this.tcp, { host: "127.0.0.1", port: this.options.port ?? 43900 });
     const address = this.tcp.address();
@@ -632,6 +635,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
 
   close(): Promise<void> {
     return this.closing ??= (async () => {
+      this.stop.abort(new Error("Daemon is shutting down"));
       await this.starting?.catch(() => undefined);
       await this.shutdown();
     })();

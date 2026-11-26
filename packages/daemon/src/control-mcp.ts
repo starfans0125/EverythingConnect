@@ -30,7 +30,7 @@ import {
 } from "@everything-connect/transpilers";
 import { generateClientConfigs, type ClientConfigOptions } from "./client-configs.js";
 import { convertSchema, convertSoftware } from "./convert.js";
-import { readReceiptHistory, ReceiptStore, taskReceiptStates, type ReceiptKey } from "./receipt-store.js";
+import { readReceiptHistory, ReceiptStore, sqliteBusy, taskReceiptStates, type ReceiptKey } from "./receipt-store.js";
 import { waitForTerminalReceipt } from "./receipt-wait.js";
 import { TaskReceiptError } from "./request-error.js";
 import { observeJobSchema, observeRecordedJob } from "./observe-job.js";
@@ -940,6 +940,7 @@ export class EverythingConnectControlMcpServer {
   private converted: ReturnType<typeof convertedCatalog>;
   private stopped = false;
   private initialized = false;
+  private readonly storeLifetime = new AbortController();
   private readonly onCatalogChanged = () => this.refreshConvertedCatalog(true);
   private convertedVersion?: string;
 
@@ -972,15 +973,26 @@ export class EverythingConnectControlMcpServer {
     if (this.stopped) throw new Error("Control MCP server is closed");
     if (!this.initialized) {
       if (this.ownsReceiptStore && !this.readOnly) {
-        try {
-          this.receiptStore.open(join(this.registry.stateDir, "receipts.sqlite"));
-        } catch {
-          // Keep in-memory ReceiptStore if stateDir has not been initialized yet.
-        }
+        // Catalog reads do not need a writer. Execution joins this same opening operation.
+        void this.receiptStore.openWhenAvailable(join(this.registry.stateDir, "receipts.sqlite"), { signal: this.storeLifetime.signal }).catch(() => {});
       }
       this.initialized = true;
       this.refreshConvertedCatalog(false);
     }
+  }
+
+  private async openExecutionReceipts(signal: AbortSignal, requirePersistent = false): Promise<void> {
+    if (!this.ownsReceiptStore || this.readOnly) return;
+    const stop = AbortSignal.any([signal, this.storeLifetime.signal]);
+    let waited = false;
+    try { waited = await this.receiptStore.openWhenAvailable(join(this.registry.stateDir, "receipts.sqlite"), { signal: stop }); }
+    catch (error) {
+      stop.throwIfAborted();
+      if (error instanceof DaemonRequestError) throw error;
+      if (requirePersistent || sqliteBusy(error)) throw new DaemonRequestError(503, "Persistent task receipts unavailable: " + errorMessage(error));
+    }
+    if (waited) await this.registry.refresh();
+    stop.throwIfAborted();
   }
 
   private refreshConvertedCatalog(notify: boolean): void {
@@ -1203,7 +1215,9 @@ export class EverythingConnectControlMcpServer {
         const req = parseRequest(receiptQueryInput, args);
         const dbPath = join(this.registry.stateDir, "receipts.sqlite");
         const inspectDisk = this.ownsReceiptStore && this.readOnly;
-        if (this.ownsReceiptStore && !this.readOnly) this.receiptStore.open(dbPath);
+        if (this.ownsReceiptStore && !this.readOnly) {
+          await this.receiptStore.openWhenAvailable(dbPath, { signal: AbortSignal.any([signal, this.storeLifetime.signal]) });
+        }
         const selector = req.receiptId ?? req.byKey;
         if (selector) {
           const read = (target: string | ReceiptKey) => (req.availableJobs ? this.receiptStore.get(target, true) : this.receiptStore.get(target)) ?? (inspectDisk
@@ -1420,11 +1434,10 @@ export class EverythingConnectControlMcpServer {
         if (!req.dryRun && this.readOnly && cap.safetyLevel !== "read-only") {
           throw new Error("Control MCP server is in read-only mode; cannot execute " + cap.safetyLevel + " capability '" + cap.id + "'");
         }
-        if (req.idempotencyKey && this.ownsReceiptStore) {
-          if (this.readOnly) throw new Error("Cannot persist an idempotency key in read-only mode");
-          this.receiptStore.open(join(this.registry.stateDir, "receipts.sqlite"));
-        }
+        if (req.idempotencyKey && this.ownsReceiptStore && this.readOnly) throw new Error("Cannot persist an idempotency key in read-only mode");
         const resolvePackage = (id: string) => this.registry.get(id);
+        const expectedCapability = fingerprintCapability(cap, pkg, resolvePackage);
+        await this.openExecutionReceipts(signal, req.idempotencyKey !== undefined);
         const result = await callCapability(this.registry, this.dispatcher, this.guard, {
           packageId: req.packageId,
           capabilityId: req.capabilityId,
@@ -1435,7 +1448,7 @@ export class EverythingConnectControlMcpServer {
           forceRetryUnknown: req.forceRetryUnknown,
           retryOf: req.retryOf,
           protocol: "http",
-          expectedCapability: fingerprintCapability(cap, pkg, resolvePackage),
+          expectedCapability,
         }, ctx, this.receiptStore);
         if (!result.ok) return { isError: true, content: [textBlock(JSON.stringify(result, null, 2))],
           ...(result.receiptId && { structuredContent: { receiptId: result.receiptId, receiptState: result.receiptState, auditId: result.auditId,
@@ -1502,12 +1515,14 @@ export class EverythingConnectControlMcpServer {
         const input = validateCapabilityInput(capability, params.arguments ?? {});
         signal.throwIfAborted();
         const resolvePackage = (id: string) => this.registry.get(id);
+        const expectedCapability = fingerprintCapability(capability, pkg, resolvePackage);
+        await this.openExecutionReceipts(signal);
         const result = await callCapability(this.registry, this.dispatcher, this.guard, {
           packageId: pkg.id,
           capabilityId: capability.id,
           args: input,
           protocol: "mcp",
-          expectedCapability: fingerprintCapability(capability, pkg, resolvePackage),
+          expectedCapability,
         }, this.context(signal, pkg.sessionStrategy === "daemon-pooled" ? pool : undefined), this.receiptStore);
         if (!result.ok) return { isError: true, content: [textBlock(JSON.stringify(result, null, 2))] };
         if (capability.outputSchema?.type === "object") {
@@ -1646,6 +1661,7 @@ export class EverythingConnectControlMcpServer {
 
   async close(): Promise<void> {
     this.stopped = true;
+    this.storeLifetime.abort(new Error("Control MCP server is closed"));
     this.registry.off("catalogChanged", this.onCatalogChanged);
     this.registry.off("observation", this.onCatalogChanged);
     await Promise.allSettled([...this.listeners].map(listener => listener.close()));
