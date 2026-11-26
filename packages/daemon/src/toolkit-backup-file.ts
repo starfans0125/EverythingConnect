@@ -13,6 +13,9 @@ const sameFile = (a: BigIntStats, b: BigIntStats) => a.dev === b.dev && a.ino ==
 const sameRevision = (a: BigIntStats, b: BigIntStats) => sameFile(a, b) && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 const linkUnavailable = (error: unknown) => ["EPERM", "EACCES", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EXDEV", "EMLINK"].includes(code(error) ?? "");
 const invalidFile = () => new DaemonRequestError(422, "Invalid or incomplete installation membership backup file");
+class FileChangedDuringRead extends DaemonRequestError {
+  constructor() { super(422, "Membership backup file changed during verification"); }
+}
 interface FileDigest { bytes: number; sha256: string }
 
 export interface MembershipBackupFileResult {
@@ -25,9 +28,9 @@ async function withRegularFile<T>(path: string, read: (file: FileHandle, size: b
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const start = await file.stat({ bigint: true });
-    if (!start.isFile() || !sameRevision(start, outside)) throw invalidFile();
+    if (!start.isFile() || !sameRevision(start, outside)) throw new FileChangedDuringRead();
     const result = await read(file, start.size);
-    if (!sameRevision(start, await file.stat({ bigint: true })) || !sameRevision(start, await lstat(path, { bigint: true }))) throw invalidFile();
+    if (!sameRevision(start, await file.stat({ bigint: true })) || !sameRevision(start, await lstat(path, { bigint: true }))) throw new FileChangedDuringRead();
     return result;
   } finally { await file.close(); }
 }
@@ -103,7 +106,7 @@ async function encodeBackup(backup: InstallationMembershipBackup, file?: FileHan
   return { bytes, sha256: hash.digest("hex") };
 }
 
-async function targetState(path: string, digest: () => Promise<FileDigest>, signal?: AbortSignal): Promise<"identical" | "occupied" | "absent"> {
+async function targetState(path: string, digest: () => Promise<FileDigest>, signal?: AbortSignal, retryChanged = true): Promise<"identical" | "occupied" | "absent"> {
   try {
     const equal = await withRegularFile(path, async (file, size) => {
       const { bytes, sha256 } = await digest();
@@ -115,6 +118,8 @@ async function targetState(path: string, digest: () => Promise<FileDigest>, sign
     return equal ? "identical" : "occupied";
   } catch (error) {
     signal?.throwIfAborted();
+    // Another exporter may unlink its staging name while we hash the identical hard-linked file.
+    if (retryChanged && error instanceof FileChangedDuringRead) return targetState(path, digest, signal, false);
     if (code(error) === "ENOENT") return "absent";
     if (error instanceof DaemonRequestError || ["ELOOP", "EACCES", "EPERM"].includes(code(error) ?? "")) return "occupied";
     throw error;

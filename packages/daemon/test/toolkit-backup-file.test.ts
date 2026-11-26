@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -61,6 +61,61 @@ it("preserves occupied names, never reads through file symlinks and reuses the c
   expect(await readFile(neighbor, "utf8")).toBe("user data");
   expect(await readFile(other)).toEqual(await readFile(written.filePath));
   expect((await registry.backupToolkitInstallation(id, dir)).alreadyPresent).toBe(true);
+});
+
+it.for([false, true])("rechecks a concurrent hard-link publication during staging cleanup (content edited: %s)", async (edited, ctx) => {
+  const { root, id, stateDir, dir } = await fixture(ctx);
+  const source = join(root, "check-links");
+  await writeFile(source, "fixture");
+  try { await link(source, join(root, "check-peer")); }
+  catch (error) {
+    if (["ENOTSUP", "EOPNOTSUPP", "EPERM", "EACCES", "ENOSYS"].includes((error as NodeJS.ErrnoException).code ?? "")) return ctx.skip();
+    throw error;
+  }
+  const { stdout } = await run(process.execPath, ["--input-type=module", "-e", `
+    import fs from "node:fs/promises"; import cp from "node:child_process";
+    import { basename, join } from "node:path"; import { syncBuiltinESMExports } from "node:module";
+    const [lib, stateDir, id, dir, mode] = process.argv.slice(1), open = fs.open, unlink = fs.unlink, execFile = cp.execFile;
+    const cleaning = Promise.withResolvers(), reading = Promise.withResolvers(), removed = Promise.withResolvers();
+    let paused = false, secondStarted = false;
+    cp.execFile = (bin, ...args) => bin.includes("ec-publish-directory")
+      ? args.at(-1)(Object.assign(new Error("portable fixture"), { code: 3 })) : execFile(bin, ...args);
+    fs.unlink = async path => {
+      if (!paused && basename(path).startsWith(".ec-membership-")) {
+        paused = true; cleaning.resolve(); await reading.promise; await unlink(path);
+        if (mode === "edit") {
+          const destination = join(dir, (await fs.readdir(dir)).find(name => name.endsWith(".jsonl")));
+          await fs.writeFile(destination, Buffer.alloc((await fs.stat(destination)).size, 65));
+        }
+        removed.resolve(); return;
+      }
+      return unlink(path);
+    };
+    fs.open = async (path, ...args) => {
+      const file = await open(path, ...args);
+      if (secondStarted && String(path).endsWith(".jsonl") && typeof args[0] === "number") {
+        const read = file.read.bind(file);
+        file.read = async (...args) => { reading.resolve(); await removed.promise; return read(...args); };
+      }
+      return file;
+    };
+    syncBuiltinESMExports();
+    const { PackageRegistry } = await import(lib), r = new PackageRegistry({ stateDir });
+    const first = r.backupToolkitInstallation(id, dir);
+    await cleaning.promise; secondStarted = true;
+    const [a, b] = await Promise.all([first, r.backupToolkitInstallation(id, dir)]);
+    console.log(JSON.stringify([a, b]));
+  `, lib, stateDir, id, dir, edited ? "edit" : "same"], { timeout: 6000 });
+  const [first, second] = JSON.parse(stdout);
+  expect(first.alreadyPresent).toBe(false);
+  if (edited) {
+    expect(second).toEqual({ ...first, filePath: first.filePath.replace(/\.jsonl$/, "-1.jsonl") });
+    expect(await readFile(first.filePath, "utf8")).toBe("A".repeat(first.bytes));
+    expect(createHash("sha256").update(await readFile(second.filePath)).digest("hex")).toBe(first.sha256);
+  } else {
+    expect(second).toEqual({ ...first, alreadyPresent: true });
+    expect(await readdir(dir)).toEqual([basename(first.filePath)]);
+  }
 });
 
 it("checks the complete moved file against this installation before repair and replays after it is removed", async ctx => {
