@@ -164,6 +164,71 @@ it("expires a repair plan after an identical recurrence while keeping it valid a
   expect((await registry.verifyToolkitInstallation(id, apply)).repaired).toBe(false);
 });
 
+it("returns a committed repair after a lost response while keeping subsequent damage and historical outcomes distinct", async ctx => {
+  const { registry, db, id, stateDir } = await fixture(ctx);
+  await expect(registry.getInstallationRepair(id)).rejects.toMatchObject({ status: 404 });
+  expect(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='toolkit_membership_repairs'").get()).toBeUndefined();
+  const lose = () => db.prepare("DELETE FROM toolkit_members WHERE installation_id=? AND package_id='alpha'").run(id);
+  lose();
+  const first = await registry.verifyToolkitInstallation(id), options = { repair: true, expectedPlanRevision: first.planRevision };
+  const saved = await registry.verifyToolkitInstallation(id, options);
+  expect(saved).toMatchObject({ repaired: true, repairReceipt: { sequence: 1, planRevision: first.planRevision } });
+  const cold = new PackageRegistry({ stateDir });
+  const receipt = await cold.getInstallationRepair(id);
+  expect(receipt).toMatchObject({ ...saved.repairReceipt, installationId: id, rootId: "alpha", beforeCount: 2, afterCount: 3, changes: first.changes });
+  expect(await cold.verifyToolkitInstallation(id, options)).toMatchObject({ status: "verified", repaired: false, alreadyRepaired: true, repairReceipt: saved.repairReceipt });
+  lose();
+  await expect(cold.verifyToolkitInstallation(id, options)).rejects.toMatchObject({ status: 412, affectedInstallationId: id });
+  expect(await cold.getInstallationRepair(id, first.planRevision)).toEqual(receipt);
+  const next = await cold.verifyToolkitInstallation(id, { repair: true });
+  expect(next.repairReceipt).toMatchObject({ sequence: 2 });
+  expect(await cold.getInstallationRepair(id)).toMatchObject({ sequence: 2, previousPlanRevision: first.planRevision });
+  expect(db.prepare("SELECT count(*) AS n FROM toolkit_membership_repairs WHERE installation_id=?").get(id)?.n).toBe(2);
+  await cold.uninstallToolkit(id, { apply: true });
+  expect(await cold.getInstallationRepair(id, first.planRevision)).toEqual(receipt);
+});
+
+it("reads only the requested repair body and rejects a broken header link or missing anchor", async ctx => {
+  const { registry: r, db, id } = await fixture(ctx);
+  const plans: string[] = [];
+  for (const name of ["alpha", "beta", "gamma"]) {
+    db.prepare("DELETE FROM toolkit_members WHERE installation_id=? AND package_id=?").run(id, name);
+    plans.push((await r.verifyToolkitInstallation(id, { repair: true })).planRevision);
+  }
+  const first = await r.getInstallationRepair(id, plans[0]);
+  db.prepare("UPDATE toolkit_membership_repairs SET body='invalid' WHERE installation_id=? AND sequence=2").run(id);
+  await expect(r.getInstallationRepair(id, plans[1])).rejects.toMatchObject({ status: 503 });
+  expect(await r.getInstallationRepair(id, plans[0])).toEqual(first);
+  expect((await r.getInstallationRepair(id)).sequence).toBe(3);
+  db.prepare("DELETE FROM toolkit_membership_repairs WHERE installation_id=? AND sequence=2").run(id);
+  await expect(r.getInstallationRepair(id, plans[0])).rejects.toMatchObject({ status: 503 });
+  db.prepare("UPDATE toolkit_installations SET last_membership_repair=NULL WHERE id=?").run(id);
+  await expect(r.getInstallationRepair(id)).rejects.toMatchObject({ status: 503 });
+  db.prepare("DELETE FROM toolkit_members WHERE installation_id=? AND package_id='gamma'").run(id);
+  await expect(r.verifyToolkitInstallation(id, { repair: true })).rejects.toMatchObject({ status: 503 });
+  expect(db.prepare("SELECT count(*) AS n FROM toolkit_members WHERE installation_id=?").get(id)?.n).toBe(2);
+});
+
+it("recovers the original repair result if the writer dies just after commit", async ctx => {
+  const { stateDir, id, db, registry: r } = await fixture(ctx);
+  db.prepare("DELETE FROM toolkit_members WHERE installation_id=? AND package_id='beta'").run(id);
+  const plan = await r.verifyToolkitInstallation(id);
+  const child = spawn(process.execPath, ["--input-type=module", "-e", `
+    import { DatabaseSync } from 'node:sqlite';import { PackageRegistry } from ${JSON.stringify(new URL("../dist/index.js", import.meta.url).href)};
+    const [stateDir,id,expectedPlanRevision]=process.argv.slice(1),exec=DatabaseSync.prototype.exec;
+    DatabaseSync.prototype.exec=function(sql){const result=exec.call(this,sql);if(sql==='COMMIT'){process.send('committed');Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,15000);}return result;};
+    await new PackageRegistry({stateDir}).verifyToolkitInstallation(id,{repair:true,expectedPlanRevision});
+  `, stateDir, id, plan.planRevision], { stdio: ["ignore","ignore","inherit","ipc"] });
+  const ended = once(child, "exit");
+  try {
+    expect((await once(child, "message", { signal: AbortSignal.timeout(5000) }))[0]).toBe("committed");
+    expect(await r.getInstallationRepair(id, plan.planRevision)).toMatchObject({ sequence: 1, changes: plan.changes });
+  } finally { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); await ended; }
+  const fresh = new PackageRegistry({ stateDir });
+  expect(await fresh.verifyToolkitInstallation(id, { repair: true, expectedPlanRevision: plan.planRevision })).toMatchObject({ alreadyRepaired: true, repaired: false });
+  expect((await fresh.getInstallationRepair(id)).sequence).toBe(1);
+});
+
 it.for([false, true])("preserves the first actual row across ignored, replacing and upserting statements (recursive triggers %s)", async (recursive, ctx) => {
   const { registry, db, id } = await fixture(ctx);
   db.exec("PRAGMA recursive_triggers=" + (recursive ? "ON" : "OFF"));

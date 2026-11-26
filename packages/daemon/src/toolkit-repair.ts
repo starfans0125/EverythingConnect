@@ -5,6 +5,7 @@ import { membershipCheck, membershipHeader, membershipRows, type MembershipHeade
 import { ensureMembershipGuards, membershipObservationReady, observedMemberEdits, reconstructedMembers } from "./toolkit-membership-observation.js";
 import { MembershipRowsDigest, scanMembershipRows as scan } from "./toolkit-membership-digest.js";
 import { sourceCorrections, type MembershipSource, type MemberEdit } from "./toolkit-repair-source.js";
+import { readRepairReceipt, recordSuccessfulRepair, repairReference, type RepairReference } from "./toolkit-repair-log.js";
 
 interface MemberCorrection { packageId: string; action: "restore" | "correct" | "remove" | "clear" }
 export interface InstallationVerification {
@@ -18,6 +19,8 @@ export interface InstallationVerification {
   changes: MemberCorrection[];
   planRevision: string;
   repaired: boolean;
+  repairReceipt?: RepairReference;
+  alreadyRepaired?: true;
   originalToolkit?: { toolkitRevision: string; matchedDefinitions: number; usedForRepair: boolean };
   detail?: string;
 }
@@ -111,6 +114,8 @@ export async function inspectMembership(db: DatabaseSync, id: string, signal?: A
 }
 
 export async function repairMembership(db: DatabaseSync, id: string, expected: string, signal?: AbortSignal, source?: MembershipSource): Promise<InstallationVerification> {
+  const replay = await replayMembershipRepair(db, id, expected, signal);
+  if (replay) return replay;
   const { report, edits } = await inspectMembership(db, id, signal, source);
   if (report.status === "verified") return report;
   if (report.planRevision !== expected) throw new DaemonRequestError(412, "Installation membership changed since preview");
@@ -141,6 +146,15 @@ export async function repairMembership(db: DatabaseSync, id: string, expected: s
   if (result.status !== "verified" && !onlyMarkers) throw new DaemonRequestError(503, "Repaired membership did not match its original receipt");
   // Only after verifying all rows may the same transaction release this installation's superseded observations.
   db.prepare("DELETE FROM toolkit_member_edits WHERE installation_id=?").run(id);
-  return { ...result, status: "verified", repaired: true, changes: report.changes, planRevision: report.planRevision,
+  const repairReceipt = recordSuccessfulRepair(db, report, result);
+  return { ...result, status: "verified", repaired: true, changes: report.changes, planRevision: report.planRevision, repairReceipt,
     ...(report.originalToolkit && { originalToolkit: report.originalToolkit }) };
+}
+
+export async function replayMembershipRepair(db: DatabaseSync, id: string, plan: string, signal?: AbortSignal): Promise<InstallationVerification | undefined> {
+  const committed = await readRepairReceipt(db, id, plan, signal);
+  if (!committed) return;
+  const { report } = await inspectMembership(db, id, signal);
+  if (report.status !== "verified") throw new DaemonRequestError(412, "Earlier repair committed; the current membership requires a new preview", id);
+  return { ...report, alreadyRepaired: true, repairReceipt: repairReference(committed) };
 }
