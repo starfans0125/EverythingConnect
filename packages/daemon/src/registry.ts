@@ -152,10 +152,16 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
   private quarantined = new Map<string, QuarantinedPackage>();
   private queue = Promise.resolve();
   private loaded = false;
+  private failedObservation = false;
+  private snapshotAt?: string;
   private version = 0;
   private lastStamp?: string;
 
   get catalogVersion(): number { return this.version; }
+  get needsRefresh(): boolean { return this.failedObservation; }
+  get observation(): { state: "ready" | "unavailable" | "unloaded"; snapshotAt?: string } {
+    return { state: this.failedObservation ? "unavailable" : this.loaded ? "ready" : "unloaded", snapshotAt: this.snapshotAt };
+  }
 
   constructor(private readonly options: RegistryOptions = {}) {
     super();
@@ -282,6 +288,8 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     this.quarantined = quarantined;
     this.lastStamp = stamp;
     this.loaded = true;
+    this.failedObservation = false;
+    this.snapshotAt = new Date().toISOString();
     if (previous) {
       const changes: RegistryChange[] = [];
       for (const [id, pkg] of next) {
@@ -324,10 +332,12 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
       } catch (error) {
         this.lastStamp = undefined;
         if (error instanceof CatalogChangedDuringRead || hasCode(error, "ENOENT", "ENOTDIR", "ESTALE")) continue;
+        this.failedObservation = true;
         if (error instanceof Error && "code" in error) throw new DaemonRequestError(503, "Cannot inspect package registry: " + errorMessage(error));
         throw error;
       }
     }
+    this.failedObservation = true;
     throw new DaemonRequestError(503, "Package registry changed during refresh; retry the operation");
   }
 

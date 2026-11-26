@@ -181,6 +181,7 @@ export function parseRequest<T>(schema: z.ZodType<T>, data: unknown): T {
 
 export function requirePackage(registry: PackageRegistry, id: string): ConnectPackage {
   assertPackageId(id);
+  if (registry.needsRefresh) throw new DaemonRequestError(503, "The package registry could not be refreshed");
   const pkg = registry.get(id);
   if (!pkg) throw new DaemonRequestError(404, "Unknown package: " + id);
   return pkg;
@@ -276,6 +277,7 @@ export function findCapabilityOrThrow(pkg: ConnectPackage, capabilityId: string)
 export async function callCapability(registry: PackageRegistry, dispatcher: DriverDispatcher, guard: SafetyGuard,
   request: CallRequest, context: DriverExecutionContext = {}, receiptStore?: ReceiptStore): Promise<CallResult> {
   request = parseRequest(callSchema, request);
+  if (registry.needsRefresh) await registry.refresh();
   if (request.forceRetryUnknown && !request.idempotencyKey) throw new DaemonRequestError(400, "forceRetryUnknown requires an idempotency key");
   const protocol = request.protocol ?? "http";
   const pkg = requirePackage(registry, request.packageId);
@@ -355,7 +357,7 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
         async beforeDriverStart(entry) {
           await context.beforeDriverStart?.(entry);
           entry.signal.throwIfAborted();
-          if (entry.sessionStage || entry.queued || (!request.dryRun && entry.safetyLevel !== "read-only")) await registry.refresh();
+          if (registry.needsRefresh || entry.sessionStage || entry.queued || (!request.dryRun && entry.safetyLevel !== "read-only")) await registry.refresh();
           entry.signal.throwIfAborted();
           if (!currentPackage()) throw new Error("Capability changed while the call was pending; refresh its definition");
           if (entry.sessionStage === "connect") return;

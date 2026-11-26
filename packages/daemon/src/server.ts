@@ -49,6 +49,7 @@ export interface DaemonHealth {
   uptimeMs: number;
   packageCount: number;
   quarantinedCount: number;
+  registryObservation?: PackageRegistry["observation"];
   activeApprovals: number;
   driverLoad?: DriverLoad;
   mcpEndpoint?: string;
@@ -177,6 +178,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
     return {
       ok: true, pid: process.pid, uptimeMs: Math.floor(performance.now() - this.startedAt),
       packageCount: this.registry.size, quarantinedCount: this.registry.quarantinedCount,
+      registryObservation: this.registry.observation,
       activeApprovals: this.safetyGuard.activeApprovals, driverLoad: this.dispatcher.getLoad(),
       ...(this.endpoint ? { mcpEndpoint: this.endpoint } : {}),
       ...(this.openapiEndpoint ? { openapiEndpoint: this.openapiEndpoint } : {}),
@@ -266,6 +268,10 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
     const auth = this.authority(req, unix);
     if (!auth) throw new DaemonRequestError(401, "Daemon credentials are required");
     if (auth === "studio" && method !== "GET" && req.headers.origin !== this.url) throw new DaemonRequestError(403, "Studio requests require a matching Origin");
+    if (this.registry.needsRefresh && method === "GET" &&
+        /^\/api\/(?:packages|quarantine|doctor|skills|tools-manual|openapi|client-configs)(?:\/|$)/.test(path)) {
+      await this.registry.refresh();
+    }
     if (method === "POST" && path === "/api/toolkits/operations") {
       parseRequest(z.strictObject({}), await requestJson(req, true));
       respond(res, 201, this.toolkitOperations.reserve(auth)); return;

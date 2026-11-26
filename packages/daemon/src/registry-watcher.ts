@@ -9,6 +9,8 @@ export async function watchPackageRegistry(registry: PackageRegistry): Promise<(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let loading: Promise<unknown> | undefined;
   let pending = false;
+  let retryMs = 120;
+  let nextReconcile = performance.now() + 5000;
   let closed = false;
   let identity: string | undefined;
   let modified: bigint | undefined;
@@ -21,11 +23,14 @@ export async function watchPackageRegistry(registry: PackageRegistry): Promise<(
     timer = setTimeout(() => {
       timer = undefined;
       pending = false;
-      loading = registry.loadAll().catch(() => undefined).finally(() => {
+      loading = registry.refresh().then(() => { retryMs = 120; }, () => {
+        pending = true;
+        retryMs = Math.min(5000, retryMs * 2);
+      }).finally(() => {
         loading = undefined;
         if (pending) schedule();
       });
-    }, 120);
+    }, retryMs);
     timer.unref();
   }
 
@@ -59,7 +64,10 @@ export async function watchPackageRegistry(registry: PackageRegistry): Promise<(
     if (reconnect) attach();
     identity = current;
     modified = info?.mtimeNs;
-    if (!initial && (changed || reconnect)) schedule();
+    if (!initial && (changed || reconnect || performance.now() >= nextReconcile)) {
+      nextReconcile = performance.now() + 5000;
+      schedule();
+    }
   }
   await checkDirectory(true);
   const poll = setInterval(() => {
