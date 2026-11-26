@@ -78,6 +78,7 @@ pnpm ec export macos-version --out ./exports/macos-version --target all
 | 从标准输入传入 JSON | `pnpm --silent ec call <id> <capability> --input-json - --json < input.json`，也适用于 `call-once`。独立工具包使用 `node scripts/invoke.mjs <capability> - < input.json` |
 | 查看任务回执 | `pnpm ec receipt <receiptId> --json`，或用 `pnpm ec receipt --state unknown --json` 列出需要核对结果的调用 |
 | 用原调用的幂等键找回回执 | `pnpm ec receipt-key <key> <id> <capability> --json`，适用于调用方在收到回执 ID 前断开连接的情况 |
+| 等待回执结束 | `pnpm ec receipt <receiptId> --wait 30000 --json`。也可以在 `receipt-key` 上使用 `--wait`，或向 Control MCP 的 `ec_get_receipt` 传入 `waitMs`。 |
 | 导出独立连接包 | `pnpm ec export <id> --out <empty-dir> --target cli\|mcp\|acp\|openapi\|all`（`all` 导出该包已启用的协议） |
 | 从文件直接生成工具包 | `pnpm ec toolkit ./source.json --out ./toolkit --no-save --json` 会导出并校验本次转换结果。省略 `--no-save` 时，成功导出后还会注册该包 |
 | Shell 补全 | 直接执行 `ec completion zsh`、`ec completion bash` 或 `ec completion fish`，并用对应的 shell 加载输出；例如 `source <(ec completion zsh)`，Fish 用 `ec completion fish \| source` |
@@ -97,6 +98,8 @@ OpenAPI 监听地址和规范 URL 由启动命令输出；`GET /openapi.json` �
 若写操作发出后报错，或执行进程退出时尚未记录结果，回执状态为 `unknown`。先用 `ec receipt <receiptId> --json` 查询并核对目标软件里的实际结果。确认需要再次执行时，原命令可加 `--force-retry-unknown`。已完成的回执始终保留原来的幂等键。
 
 调用结束时若回执库暂时无法写入，调用方会收到带回执 ID 的 503 错误。仍在运行的写入进程会在后台补记状态。存储恢复后，派发前中止的调用记为 `failed`，已经派发且结果无法确认的调用记为 `unknown`。
+
+等待可以早于回执创建。按键等待时，首次查到的回执 ID 会固定下来，即使随后发生显式重试，等待者仍会收到原调用的状态。成功读到终态时 CLI 退出码为 0，调用的实际结果见 `state`。等待超时或按 Ctrl+C 只结束观察。
 
 异步 HTTP 任务进入轮询时，驱动会把服务返回的字符串或数字任务编号写入回执详情的 `jobs`，同时记录包、能力和流水线步骤。调用进程退出后，可以用这个编号向原服务核对结果。并行步骤失败时，返回值给出触发失败的步骤和同批已经完成的步骤。
 

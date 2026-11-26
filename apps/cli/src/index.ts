@@ -7,7 +7,7 @@ import { generateToolkitClientConfig, recoverStandaloneToolkit, verifyStandalone
 import {
   conversionProfiles, DaemonClient, EverythingConnectControlMcpServer, EverythingConnectDaemon, fingerprintCapability, isPackageId,
   hostLinkTargets, type ControlToolMode, type DestructivePolicy, type ExportRequest, type HostLinksRequest, type IngestRequest,
-  taskReceiptStates, type NativeControlRequest, type ProtocolExposure, type TaskReceipt, type TaskReceiptState,
+  taskReceiptStates, type NativeControlRequest, type ProtocolExposure, type ReceiptKey, type TaskReceipt, type TaskReceiptState,
 } from "@everything-connect/daemon";
 import { startSelfHostMcpServer } from "@everything-connect/deconstructor/self-host-mcp";
 import { compileConnectPackage, errorMessage, parseConnectPackage, serializeConnectPackage, type ConnectPackage } from "@everything-connect/ir";
@@ -903,25 +903,31 @@ function printReceipt(receipt: TaskReceipt, asJson?: boolean): void {
   }
 }
 
-program.command("receipt-key <key> <packageId> <capabilityId>").description("Find the current receipt for a call-once key")
-  .option("--json", "Print JSON")
-  .action((idempotencyKey: string, packageId: string, capabilityId: string, options: { json?: boolean }) => useClient(async client => {
-    const receipt = await client.getReceipt({ packageId, capabilityId, idempotencyKey });
-    if (!receipt) throw new Error("Unknown receipt for this idempotency key");
+async function inspectReceipt(client: DaemonClient, selector: string | ReceiptKey, options: { wait?: number; json?: boolean }): Promise<void> {
+  const code = await withCliSignals(async signal => {
+    const receipt = options.wait === undefined ? await client.getReceipt(selector, signal)
+      : await client.waitForReceipt(selector, { timeoutMs: options.wait, signal });
+    if (!receipt) throw new Error(typeof selector === "string" ? "Unknown receipt ID: " + selector : "Unknown receipt for this idempotency key");
     printReceipt(receipt, options.json);
-  }));
+    return 0;
+  });
+  if (code) process.exitCode = code;
+}
+
+program.command("receipt-key <key> <packageId> <capabilityId>").description("Find the current receipt for a call-once key")
+  .option("--wait <ms>", "Wait for a terminal receipt state", integer("Wait", 1, 2_147_483_647))
+  .option("--json", "Print JSON")
+  .action((idempotencyKey: string, packageId: string, capabilityId: string, options: { json?: boolean; wait?: number }) =>
+    useClient(client => inspectReceipt(client, { packageId, capabilityId, idempotencyKey }, options)));
 
 program.command("receipt [receiptId]").description("Inspect a Task Receipt by ID or list recent Task Receipts")
   .option("--limit <count>", "Max receipts to list", integer("Limit", 1, 200), 20)
   .addOption(new Option("--state <state>", "Filter the receipt list by execution state").choices([...taskReceiptStates]))
+  .addOption(new Option("--wait <ms>", "Wait for a terminal receipt state").argParser(integer("Wait", 1, 2_147_483_647)).conflicts(["limit", "state"]))
   .option("--json", "Print JSON")
-  .action((receiptId: string | undefined, options: { limit: number; state?: TaskReceiptState; json?: boolean }) => useClient(async client => {
-    if (receiptId) {
-      const receipt = await client.getReceipt(receiptId);
-      if (!receipt) throw new Error("Unknown receipt ID: " + receiptId);
-      printReceipt(receipt, options.json);
-      return;
-    }
+  .action((receiptId: string | undefined, options: { limit: number; state?: TaskReceiptState; wait?: number; json?: boolean }) => useClient(async client => {
+    if (receiptId) return inspectReceipt(client, receiptId, options);
+    if (options.wait !== undefined) throw new Error("Pass a receipt ID to use --wait");
     const list = await client.listReceipts(options.limit, options.state);
     if (options.json) { json(list); return; }
     if (!list.length) { output("No task receipts recorded."); return; }

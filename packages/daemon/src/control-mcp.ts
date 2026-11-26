@@ -30,7 +30,8 @@ import {
 } from "@everything-connect/transpilers";
 import { generateClientConfigs, type ClientConfigOptions } from "./client-configs.js";
 import { convertSchema, convertSoftware } from "./convert.js";
-import { readReceiptHistory, ReceiptStore, taskReceiptStates } from "./receipt-store.js";
+import { readReceiptHistory, ReceiptStore, taskReceiptStates, type ReceiptKey } from "./receipt-store.js";
+import { waitForTerminalReceipt } from "./receipt-wait.js";
 import { PackageRegistry, type StateOptions } from "./registry.js";
 import {
   callCapability, doctorPackage, doctorPackages, exportPackage, exposureSchema, findCapabilityOrThrow,
@@ -158,9 +159,11 @@ const searchCapabilitiesInput = z.strictObject({
 const receiptQueryInput = z.strictObject({
   receiptId: z.string().min(1).max(128).optional(),
   byKey: receiptKeySchema.optional(),
+  waitMs: z.number().int().min(1).max(2_147_483_647).optional(),
   state: receiptStateSchema.optional(),
   limit: z.number().int().min(1).max(200).optional(),
-}).refine(q => !q.byKey || !(q.receiptId || q.state || q.limit !== undefined), "Use byKey on its own");
+}).refine(q => !q.byKey || !(q.receiptId || q.state || q.limit !== undefined), "Use byKey as the only selector")
+  .refine(q => q.waitMs === undefined || (!!(q.receiptId || q.byKey) && !q.state && q.limit === undefined), "Waiting requires one receipt selector");
 
 const callCapInput = z.strictObject({
   packageId: z.string().min(1).max(128),
@@ -292,9 +295,10 @@ const controlTools: Tool[] = [
       type: "object",
       properties: {
         receiptId: { type: "string", description: "Specific receipt ID returned by ec_call_capability. Omit to list recent receipts." },
-        byKey: { type: "object", description: "Look up the current receipt for a call-once key. Use this selector on its own.",
+        byKey: { type: "object", description: "Look up the current receipt for a call-once key.",
           properties: { packageId: { type: "string" }, capabilityId: { type: "string" }, idempotencyKey: { type: "string" } },
           required: ["packageId", "capabilityId", "idempotencyKey"], additionalProperties: false },
+        waitMs: { type: "integer", minimum: 1, maximum: 2147483647, description: "Wait up to this many milliseconds for the selected receipt to reach a terminal state." },
         state: { type: "string", enum: [...taskReceiptStates], description: "When listing, return only receipts in this state." },
         limit: { type: "integer", minimum: 1, maximum: 200, description: "Max recent receipts when receiptId is omitted (default 20)." },
       },
@@ -1011,8 +1015,9 @@ export class EverythingConnectControlMcpServer {
         if (this.ownsReceiptStore && !this.readOnly) this.receiptStore.open(dbPath);
         const selector = req.receiptId ?? req.byKey;
         if (selector) {
-          const receipt = this.receiptStore.get(selector)
-            ?? (inspectDisk ? readReceiptHistory(dbPath, { receiptId: req.receiptId, byKey: req.byKey, limit: 1 })[0] : undefined);
+          const read = (target: string | ReceiptKey) => this.receiptStore.get(target) ?? (inspectDisk
+            ? readReceiptHistory(dbPath, typeof target === "string" ? { receiptId: target, limit: 1 } : { byKey: target, limit: 1 })[0] : undefined);
+          const receipt = req.waitMs === undefined ? read(selector) : await waitForTerminalReceipt(selector, req.waitMs, signal, read);
           if (!receipt) throw new Error(req.receiptId ? "Unknown receipt ID: " + req.receiptId : "Unknown receipt for this idempotency key");
           return jsonResult(receipt);
         }

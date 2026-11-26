@@ -12,6 +12,7 @@ import { generateClientConfigs, type ClientConfigOptions } from "./client-config
 import { processExists, readDiscovery, socketPath, type DiscoveryRecord } from "./discovery.js";
 import { maxRequestBytes } from "./http.js";
 import { boundedReceiptLimit, readReceiptHistory, ReceiptStore, type ReceiptHistoryQuery, type ReceiptKey, type TaskReceipt, type TaskReceiptState } from "./receipt-store.js";
+import { waitForTerminalReceipt } from "./receipt-wait.js";
 import { DaemonRequestError, hasCode, PackageRegistry, type ProtocolExposure, type QuarantinedPackage, type StateOptions, type UpdateOptions } from "./registry.js";
 import {
   applyHostLinks, auditFilterSchema, callCapability, deconstructPackage, doctorPackage, doctorPackages, exportPackage,
@@ -44,6 +45,7 @@ export interface DaemonClientOptions extends StateOptions {
 export class DaemonUnavailableError extends Error {
   constructor(cause?: unknown) { super("EverythingConnect daemon is not running", { cause }); }
 }
+class DaemonStartingError extends DaemonRequestError {}
 
 interface RemoteRequest {
   method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
@@ -92,7 +94,7 @@ export class DaemonClient {
     const record = await readDiscovery(this.stateDir);
     if (!record || !processExists(record.pid)) throw new DaemonUnavailableError();
     if (!record.port) {
-      throw new DaemonRequestError(503, "Daemon is starting; try again shortly");
+      throw new DaemonStartingError(503, "Daemon is starting; try again shortly");
     }
     return { ...record, port: record.port };
   }
@@ -153,12 +155,12 @@ export class DaemonClient {
     });
   }
 
-  private async apply<T>(path: string, options: RemoteRequest, local: () => T | Promise<T>): Promise<T> {
+  private async apply<T>(path: string, options: RemoteRequest, local: () => T | Promise<T>, refreshRegistry = true): Promise<T> {
     try { return await this.request<T>(path, options); }
     catch (error) {
       if (!(error instanceof DaemonUnavailableError) || this.options.fallback === false) throw error;
       this.getSignal(options.signal).throwIfAborted();
-      await this.registry.refresh();
+      if (refreshRegistry) await this.registry.refresh();
       this.getSignal(options.signal).throwIfAborted();
       return local();
     }
@@ -201,19 +203,29 @@ export class DaemonClient {
   async listReceipts(limit = 50, state?: TaskReceiptState): Promise<TaskReceipt[]> {
     const query = new URLSearchParams({ limit: String(boundedReceiptLimit(limit)) });
     if (state !== undefined) query.set("state", parseRequest(receiptStateSchema, state));
-    return this.apply("/api/receipts?" + query, {}, () => this.readLocalReceipts({ limit, state }));
+    return this.apply("/api/receipts?" + query, {}, () => this.readLocalReceipts({ limit, state }), false);
   }
 
-  async getReceipt(selector: string | ReceiptKey): Promise<TaskReceipt | undefined> {
+  async getReceipt(selector: string | ReceiptKey, signal?: AbortSignal): Promise<TaskReceipt | undefined> {
     const byKey = typeof selector !== "string" ? parseRequest(receiptKeySchema, selector) : undefined;
     const path = typeof selector === "string" ? idPath("receipts", selector) : "/api/receipt-lookup?" + new URLSearchParams(byKey);
     try {
-      return await this.apply<TaskReceipt | undefined>(path, {}, () =>
-        this.readLocalReceipts({ receiptId: typeof selector === "string" ? selector : undefined, byKey, limit: 1 })[0]);
+      return await this.apply<TaskReceipt | undefined>(path, { signal }, () =>
+        this.readLocalReceipts({ receiptId: typeof selector === "string" ? selector : undefined, byKey, limit: 1 })[0], false);
     } catch (error) {
       if (error instanceof DaemonRequestError && error.status === 404) return undefined;
       throw error;
     }
+  }
+
+  waitForReceipt(selector: string | ReceiptKey, options: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<TaskReceipt> {
+    return waitForTerminalReceipt(selector, options.timeoutMs ?? 30_000, this.getSignal(options.signal), async (target, signal) => {
+      try { return await this.getReceipt(target, signal); }
+      catch (error) {
+        if (error instanceof DaemonStartingError || error instanceof DaemonUnavailableError || hasCode(error, "ECONNRESET", "EPIPE")) return undefined;
+        throw error;
+      }
+    });
   }
 
   listPackages(signal?: AbortSignal): Promise<ConnectPackage[]> {

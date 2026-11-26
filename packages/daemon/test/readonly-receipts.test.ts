@@ -38,11 +38,15 @@ it("reads a writer's WAL alongside its own session receipts, including a store c
     observer.store.finish(session.id, { state: "completed" });
     writer.open(join(stateDir, "receipts.sqlite"));
     const key = { packageId: input.packageId, capabilityId: input.capabilityId, idempotencyKey: "batch.4" };
+    const wait = observer.query({ byKey: key, waitMs: 2000 });
+    void wait.catch(() => {});
     const live = writer.create({ ...input, ...key });
     writer.markDispatched(live.id);
     writer.recordJob(live.id, { packageId: input.packageId, capabilityId: input.capabilityId, steps: [], handle: "job-4" });
     expect(await observer.query({ receiptId: live.id })).toMatchObject({ id: live.id, state: "dispatched" });
     writer.finish(live.id, { state: "completed", cachedResult: { ok: true, output: "private result" } });
+    expect(await wait).toMatchObject({ id: live.id, state: "completed", jobs: [{ handle: "job-4" }] });
+    await expect(observer.query({ waitMs: 10 })).rejects.toThrow();
     const found = await observer.query({ byKey: key });
     expect(found).toMatchObject({ id: live.id, state: "completed", jobs: [{ handle: "job-4" }] });
     expect(found).not.toHaveProperty("cachedResult");

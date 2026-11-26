@@ -50,12 +50,18 @@ it("deduplicates calls across CLI processes and a subsequently started daemon", 
     expect(active.state).toBe("dispatched");
     const lookup = (key: string, capability = "append") => run("receipt-key", key, "sink", capability, "--json");
     expect(JSON.parse((await lookup("import.7")).stdout)).toMatchObject({ id: active.id, state: "dispatched" });
+    await expect(run("receipt", active.id, "--wait", "100", "--json")).rejects.toMatchObject({
+      stderr: expect.stringContaining("last observed state dispatched"),
+    });
+    const watcher = run("receipt-key", "import.7", "sink", "append", "--wait", "5000", "--json");
+    void watcher.catch(() => {});
     expect(await client.listReceipts(1, "completed")).toEqual([]);
     await Promise.all([1, 2, 3].map(() => expect(invoke("--value", "first", "--force-retry-unknown"))
       .rejects.toMatchObject({ stderr: expect.stringContaining("already in flight (receipt " + active.id + ")") })));
 
     await writeFile(join(stateDir, "release"), "");
     expect(JSON.parse((await first).stdout)).toMatchObject({ ok: true, output: "first", receiptId: active.id });
+    expect(JSON.parse((await watcher).stdout)).toMatchObject({ id: active.id, state: "completed" });
     const locked = new DatabaseSync(join(stateDir, "receipts.sqlite"));
     try {
       locked.exec("BEGIN IMMEDIATE");
