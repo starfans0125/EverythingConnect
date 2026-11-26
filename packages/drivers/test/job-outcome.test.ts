@@ -27,6 +27,42 @@ function job(origin: string, status = origin, pollMethod: "GET" | "POST" = "GET"
           terminalStates: ["done"], resultPointer: "/result", pollIntervalMs: 20, maxPolls: 8 } } }] });
 }
 
+it("honors Retry-After on submission and recovers from throttled status GETs", async ctx => {
+  let submitted = 0, firstPoll = 0, submissions = 0, polls = 0;
+  const origin = await listener(ctx, (req, res) => {
+    if (req.url === "/submit") {
+      submitted = performance.now(); submissions++;
+      res.writeHead(202, { "Retry-After": "1" }).end('{"id":"slow"}');
+    } else {
+      firstPoll ||= performance.now();
+      if (++polls === 1) res.writeHead(429, { "Retry-After": "0" }).end();
+      else if (polls === 2) res.writeHead(503, { "Retry-After": "invalid date" }).end();
+      else res.end('{"state":"done","result":"saved"}');
+    }
+  });
+  const driver = new DriverDispatcher();
+  try {
+    expect(await driver.executeCapability(job(origin), "start", {}, { timeoutMs: 4000 })).toMatchObject({ ok: true, output: "saved" });
+    expect(firstPoll - submitted).toBeGreaterThanOrEqual(970);
+    expect([submissions, polls]).toEqual([1, 3]);
+  } finally { await driver.close(); }
+});
+
+it("keeps the handle and the original deadline while waiting for a status retry date", async ctx => {
+  let submissions = 0, polls = 0;
+  const origin = await listener(ctx, (req, res) => {
+    if (req.url === "/submit") { submissions++; res.writeHead(202).end('{"id":0}'); }
+    else { polls++; res.writeHead(202, { "Retry-After": new Date(Date.now() + 60_000).toUTCString() }).end('{"state":"pending"}'); }
+  });
+  const driver = new DriverDispatcher();
+  try {
+    expect(await driver.executeCapability(job(origin), "start", {}, { timeoutMs: 500 })).toMatchObject({
+      ok: false, errorKind: "job_unknown", jobHandle: 0, output: { state: "pending" },
+    });
+    expect([submissions, polls]).toEqual([1, 1]);
+  } finally { await driver.close(); }
+});
+
 it("reports a submitted job as unknown with its original handle if the caller stops polling", async ctx => {
   let submissions = 0, polls = 0;
   let pending!: () => void;

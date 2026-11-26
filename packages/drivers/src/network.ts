@@ -178,11 +178,24 @@ function classifyJobStatus(payload: unknown, job: HttpJobPolling):
   return { state: "pending" };
 }
 
+function jobPollDelay(headers: Headers, intervalMs: number): number {
+  const value = headers.get("retry-after");
+  if (!value) return intervalMs;
+  let ms: number;
+  if (/^\d+$/.test(value)) ms = Number(value) * 1000;
+  else if (/^(Mon|Tue|Wed|Thu|Fri|Sat|Sun)/.test(value)) {
+    // The obsolete asctime HTTP-date form has no explicit zone and also denotes UTC.
+    ms = Date.parse(value.endsWith("GMT") ? value : value + " GMT") - Date.now();
+  } else return intervalMs;
+  return Number.isNaN(ms) ? intervalMs : Math.max(intervalMs, Math.min(2_147_483_647, ms));
+}
+
 async function pollHttpJob(
   initialJson: unknown,
   input: Inputs,
   submissionOrigin: string,
   baseHeaders: Headers,
+  response: Response,
   followMode: Binding<"http">["followRedirects"],
   job: HttpJobPolling,
   signal: AbortSignal,
@@ -226,22 +239,30 @@ async function pollHttpJob(
 
   const maxPolls = job.maxPolls ?? 60;
   const intervalMs = job.pollIntervalMs ?? 250;
+  let waitMs = jobPollDelay(response.headers, intervalMs);
   let transientFailures = 0;
+  const retryStatusGet = () => {
+    if (pollMethod !== "GET" || ++transientFailures > 2) return false;
+    waitMs = Math.max(waitMs, intervalMs * 2 ** (transientFailures - 1));
+    return true;
+  };
 
   for (let attempt = 0; attempt < maxPolls; attempt++) {
     let res: Response;
     let rawText: string;
     try {
-      await delay(intervalMs, undefined, { signal });
+      await delay(waitMs, undefined, { signal });
+      waitMs = intervalMs;
       res = await fetchControlled(pollUrl, { method: pollMethod, headers: pollHeaders }, followMode, signal);
+      waitMs = jobPollDelay(res.headers, intervalMs);
       rawText = await responseText(res);
     } catch (err) {
       if (signal.aborted) return unknown("Observation of accepted job stopped: " + errorMessage(signal.reason));
-      if (pollMethod === "GET" && ++transientFailures <= 2) continue;
+      if (retryStatusGet()) continue;
       return unknown("Async job status became unreachable: " + errorMessage(err));
     }
     if (!res.ok) {
-      if (pollMethod === "GET" && res.status >= 500 && ++transientFailures <= 2) continue;
+      if ((res.status === 429 || res.status >= 500) && retryStatusGet()) continue;
       return unknown("Async job status polling returned HTTP " + res.status, rawText);
     }
     transientFailures = 0;
@@ -332,7 +353,7 @@ export class HttpWsDriver {
         return { ok: false, output: parsed, rawText, errorKind: "http_error", error: "HTTP " + response.status };
       }
       if (binding.job) {
-        return pollHttpJob(parsed, input, request.url.origin, request.headers, binding.followRedirects, binding.job, sig, onAccepted);
+        return pollHttpJob(parsed, input, request.url.origin, request.headers, response, binding.followRedirects, binding.job, sig, onAccepted);
       }
       return { ok: true, output: parsed, rawText };
     }
