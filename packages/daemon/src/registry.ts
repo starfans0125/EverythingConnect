@@ -8,7 +8,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { untilAborted } from "@everything-connect/drivers";
 import { errorMessage, parseConnectPackage, sha256Hex, validateConnectPackage, validatePackageCatalog, type ConnectPackage } from "@everything-connect/ir";
 import { ZodError } from "zod";
-import { importStoreName, importStoreStamp, retryRegistryBusy, visitImportedPackages, writeImportedPackages, type ImportWrite } from "./registry-imports.js";
+import { importedCatalogRevision, importStoreName, importStoreStamp, retryRegistryBusy, visitImportedPackages, writeImportedPackages, type ImportWrite } from "./registry-imports.js";
 import { sqliteBusy } from "./receipt-store.js";
 
 const require = createRequire(import.meta.url);
@@ -436,15 +436,21 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     if (recovered) this.emit("observation", this.observation);
   }
 
-  private async inventory(): Promise<CatalogInventory> {
+  private async inventory(flatOnly = false, signal?: AbortSignal): Promise<CatalogInventory> {
     await checkStateDirectory(this.stateDir, true);
     const dir = await checkStateDirectory(this.packagesDir, true);
     if (!dir) return { stamp: "missing", flatStamp: "missing", files: [] };
     const entries = await readdir(this.packagesDir);
     let importStamp: string | undefined;
-    if (entries.some(name => name === importStoreName || name.startsWith(importStoreName + "-"))) {
-      try { importStamp = importStoreStamp(join(this.packagesDir, importStoreName)); }
-      catch (error) { throw new DaemonRequestError(503, "Cannot inspect imported packages: " + errorMessage(error)); }
+    if (!flatOnly && entries.some(name => name === importStoreName || name.startsWith(importStoreName + "-"))) {
+      const path = join(this.packagesDir, importStoreName);
+      try {
+        const physical = importStoreStamp(path);
+        if (physical) importStamp = physical + ":" + await retryRegistryBusy(() => importedCatalogRevision(path), signal);
+      } catch (error) {
+        signal?.throwIfAborted();
+        throw new DaemonRequestError(503, "Cannot inspect imported packages: " + errorMessage(error));
+      }
     }
     const names = entries.filter(name => name.endsWith(".json") && !name.startsWith("."))
       .sort((a, b) => a.localeCompare(b));
@@ -464,10 +470,10 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
   private async read(force: boolean, verifyFile?: string, signal?: AbortSignal): Promise<void> {
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        const before = await this.inventory();
+        const before = await this.inventory(false, signal);
         if (!force && this.loaded && before.stamp === this.lastStamp && !verifyFile) return;
         const next = await retryRegistryBusy(() => this.readCandidate(before, force || this.failedObservation, verifyFile), signal);
-        if ((await this.inventory()).stamp !== before.stamp) throw new CatalogChangedDuringRead();
+        if ((await this.inventory(false, signal)).stamp !== before.stamp) throw new CatalogChangedDuringRead();
         this.installSnapshot(next, before);
         return;
       } catch (error) {
@@ -646,12 +652,12 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
         const changed = () => new DaemonRequestError(412, "Package files changed during import; retry from the current catalog");
         let expected = this.lastFlatStamp;
         if (expected === "missing") {
-          const created = await this.inventory();
+          const created = await this.inventory(false, signal);
           if (created.files.length || created.importStamp) throw changed();
           expected = created.flatStamp;
         }
         await writeImportedPackages(join(this.packagesDir, importStoreName), writes, signal, async () => {
-          if ((await this.inventory()).flatStamp !== expected) throw changed();
+          if ((await this.inventory(true, signal)).flatStamp !== expected) throw changed();
         });
         this.installSnapshot(next);
       }

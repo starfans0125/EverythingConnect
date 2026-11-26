@@ -8,6 +8,46 @@ import { expect, it } from "vitest";
 const run = promisify(execFile);
 const lib = new URL("../dist/index.js", import.meta.url).href;
 
+it.for([false, true])("detects same-size database commits at indistinguishable file times (legacy %s)", async (legacy, ctx) => {
+  const root = await mkdtemp(join(tmpdir(), "ec-store-generation-"));
+  ctx.onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const code = `
+    import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';
+    import { join } from 'node:path'; import { DatabaseSync } from 'node:sqlite'; import { createHash } from 'node:crypto';
+    const root=process.argv[1], path=join(root,'packages','.ec-imports.sqlite'), legacy=process.argv[2]==='true';
+    const stat=fs.lstatSync;
+    fs.lstatSync=function(p,...args) {
+      const info=stat(p,...args);
+      if(p===path && typeof info?.mtimeNs==='bigint') {info.mtimeNs=1000000000n;info.ctimeNs=1000000000n;}
+      return info;
+    };
+    syncBuiltinESMExports();
+    const {PackageRegistry}=await import(${JSON.stringify(lib)});
+    const reader=new PackageRegistry({stateDir:root}), writer=new PackageRegistry({stateDir:root});
+    const one={irVersion:'2.0',id:'one',name:'versionA',description:'',version:'1',sourceType:'custom',sessionStrategy:'stateless',
+      exposedProtocols:{cli:true,mcp:false,acp:false},capabilities:[]};
+    await writer.registerBatch([one]);
+    if(legacy) {
+      const db=new DatabaseSync(path);
+      db.exec("BEGIN; DROP TRIGGER catalog_INSERT; DROP TRIGGER catalog_UPDATE; DROP TRIGGER catalog_DELETE; DROP TABLE catalog_revision; COMMIT");
+      db.close();
+    }
+    const tracked=()=>{const db=new DatabaseSync(path,{readOnly:true});try{return !!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='catalog_revision'").get();}finally{db.close();}};
+    const olderUpdate=name=>{
+      const data=JSON.stringify({...reader.get('one'),name}), digest=createHash('sha256').update(data).digest('hex');
+      const db=new DatabaseSync(path);try{db.prepare("UPDATE packages SET definition=?,digest=? WHERE id='one'").run(data,digest);}finally{db.close();}
+    };
+    await reader.refresh();const before=tracked(),size=stat(path).size;
+    olderUpdate('versionB');await reader.refresh();const second=reader.get('one').name;
+    const sameSize=stat(path).size===size,afterRead=tracked();
+    await writer.update('one',{...one,name:'versionC'});await reader.refresh();
+    olderUpdate('versionD');await reader.refresh();
+    console.log(JSON.stringify({before,afterRead,sameSize,second,afterWrite:tracked(),final:reader.get('one').name}));
+  `;
+  const { stdout } = await run(process.execPath, ["--input-type=module", "-e", code, root, String(legacy)]);
+  expect(JSON.parse(stdout)).toEqual({ before: !legacy, afterRead: !legacy, sameSize: true, second: "versionB", afterWrite: true, final: "versionD" });
+});
+
 it("reuses committed import definitions and scans only the storage that changed", async ctx => {
   const root = await mkdtemp(join(tmpdir(), "ec-import-snapshot-"));
   ctx.onTestFinished(() => rm(root, { recursive: true, force: true }));

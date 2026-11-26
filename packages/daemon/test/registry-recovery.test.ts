@@ -259,11 +259,10 @@ it("recovers spilled SQLite pages after an import writer dies before commit", as
   await registry.registerBatch([pkg("prior")]);
   const child = spawn(process.execPath, ["--input-type=module", "-e", `
     import { DatabaseSync, StatementSync } from 'node:sqlite';
-    import { readFileSync, statSync } from 'node:fs';
-    import { createHash } from 'node:crypto'; import { join } from 'node:path';
+    import { statSync } from 'node:fs'; import { join } from 'node:path';
     import { PackageRegistry } from ${JSON.stringify(new URL("../dist/index.js", import.meta.url).href)};
     const stateDir=process.argv[1], path=join(stateDir,'packages','.ec-imports.sqlite');
-    const hash=()=>createHash('sha256').update(readFileSync(path)).digest('hex'), before=hash();
+    const before=statSync(path).size;
     const exec=DatabaseSync.prototype.exec, run=StatementSync.prototype.run;
     DatabaseSync.prototype.exec=function(sql) {
       if(sql==='BEGIN IMMEDIATE') exec.call(this,'PRAGMA cache_size=3');
@@ -272,7 +271,7 @@ it("recovers spilled SQLite pages after an import writer dies before commit", as
     StatementSync.prototype.run=function(...args) {
       const result=run.apply(this,args);
       if(this.sourceSQL.startsWith('INSERT INTO packages') && args[2]==='stage12') {
-        process.send({mainFileChanged:hash()!==before,journalBytes:statSync(path+'-journal').size});
+        process.send({mainFileGrew:statSync(path).size>before,journalBytes:statSync(path+'-journal').size});
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,15000);
       }
       return result;
@@ -283,7 +282,7 @@ it("recovers spilled SQLite pages after an import writer dies before commit", as
   const ended = once(child, "exit");
   try {
     const [evidence] = await once(child, "message", { signal: AbortSignal.timeout(5000) });
-    expect(evidence.mainFileChanged).toBe(true);
+    expect(evidence.mainFileGrew).toBe(true);
     expect(evidence.journalBytes).toBeGreaterThan(512);
   } finally {
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");

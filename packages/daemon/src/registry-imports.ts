@@ -51,14 +51,46 @@ function hasSchema(db: DatabaseSync): boolean {
   throw new Error("Unrecognized imported-package database format");
 }
 
-/** Read revisions and fetch definitions on demand from a single SQLite snapshot. */
-export function visitImportedPackages(path: string, visit: (id: string, digest: string, load: () => string) => void): void {
+function readStore<T>(path: string, work: (db: DatabaseSync) => T): T {
   const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
   // A surviving rollback journal may require SQLite to recover a departed writer.
   const journal = lstatSync(path + "-journal", { throwIfNoEntry: false });
   const db = new DatabaseSync(path, { readOnly: !journal, timeout: 0 });
   try {
     db.exec("PRAGMA trusted_schema = OFF; BEGIN");
+    return work(db);
+  } finally { db.close(); }
+}
+
+const hasRevision = (db: DatabaseSync) => Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'catalog_revision'").get());
+
+function addRevisionTracking(db: DatabaseSync): void {
+  if (hasRevision(db)) return;
+  db.exec("CREATE TABLE catalog_revision (id INTEGER PRIMARY KEY CHECK(id = 1), epoch TEXT NOT NULL, generation INTEGER NOT NULL)");
+  db.exec("INSERT INTO catalog_revision VALUES (1, lower(hex(randomblob(16))), 0)");
+  // Old register/update/remove clients also execute these triggers inside their own transaction.
+  for (const event of ["INSERT", "UPDATE", "DELETE"]) {
+    db.exec("CREATE TRIGGER catalog_" + event + " AFTER " + event + " ON packages BEGIN UPDATE catalog_revision SET generation = generation + 1 WHERE id = 1; END");
+  }
+}
+
+export function importedCatalogRevision(path: string): string {
+  return readStore(path, db => {
+    if (!hasSchema(db)) return "empty";
+    if (!hasRevision(db)) {
+      // Original stores remain readable without a migration until the next successful write.
+      const entries = db.prepare("SELECT id, digest FROM packages ORDER BY id").all();
+      return sha256Hex(JSON.stringify(entries));
+    }
+    const revision = db.prepare("SELECT epoch || ':' || generation AS revision FROM catalog_revision WHERE id = 1").get()?.revision;
+    if (typeof revision !== "string" || !/^[a-f0-9]{32}:[0-9]+$/.test(revision)) throw new Error("Invalid imported catalog revision");
+    return revision;
+  });
+}
+
+/** Read revisions and fetch definitions on demand from a single SQLite snapshot. */
+export function visitImportedPackages(path: string, visit: (id: string, digest: string, load: () => string) => void): void {
+  readStore(path, db => {
     if (!hasSchema(db)) return;
     const lookup = db.prepare("SELECT CASE WHEN length(CAST(definition AS BLOB)) <= 8388608 THEN definition END AS definition FROM packages WHERE id = ?");
     for (const { id, digest } of db.prepare("SELECT id, digest FROM packages ORDER BY id").iterate()) {
@@ -69,7 +101,7 @@ export function visitImportedPackages(path: string, visit: (id: string, digest: 
         return data;
       });
     }
-  } finally { db.close(); }
+  });
 }
 
 export type ImportWrite = { action: "insert" | "update"; id: string; data: string; digest: string } | { action: "delete"; id: string };
@@ -91,6 +123,7 @@ export async function writeImportedPackages(path: string, writes: ImportWrite[],
       db.exec("CREATE TABLE packages (id TEXT PRIMARY KEY COLLATE NOCASE, digest TEXT NOT NULL, definition TEXT NOT NULL) WITHOUT ROWID");
       db.exec("PRAGMA application_id = " + applicationId + "; PRAGMA user_version = 1");
     }
+    addRevisionTracking(db);
     const insert = db.prepare("INSERT INTO packages (digest, definition, id) VALUES (?, ?, ?)");
     const update = db.prepare("UPDATE packages SET digest = ?, definition = ? WHERE id = ?");
     const remove = db.prepare("DELETE FROM packages WHERE id = ?");
