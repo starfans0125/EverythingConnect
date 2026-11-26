@@ -4,8 +4,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, type TestContext } from "vitest";
+import { DriverDispatcher } from "@everything-connect/drivers";
 import { validateConnectPackage, type ConnectPackage } from "@everything-connect/ir";
-import { PackageRegistry } from "../dist/index.js";
+import { callCapability, DaemonClient, EverythingConnectDaemon, PackageRegistry, SafetyGuard } from "../dist/index.js";
 
 const source = (rootId: string, version: string) => ({ rootId, toolkitRevision: version.repeat(64) });
 function pkg(id: string, version = "1", deps: [string, string][] = []): ConnectPackage {
@@ -90,6 +91,51 @@ it("guards shared, manually edited and newly conflicting IDs and checks receipt-
   await expect(r.upgradeBatch(id, [pkg("another")], source("another", "d"), { apply: true })).rejects.toMatchObject({ status: 409 });
   expect((await r.getToolkitInstallation(id)).status).toBe("active");
   expect(r.get("root")?.version).toBe("1");
+});
+
+it("keeps pending approval for a label change and withdraws it before a different session strategy can run", async ctx => {
+  const { stateDir } = await registry(ctx);
+  const daemon = new EverythingConnectDaemon({ stateDir, port: 0, interactive: true }), client = new DaemonClient({ stateDir, fallback: false });
+  try {
+    await daemon.start();
+    const initial = pkg("gated");
+    initial.capabilities[0].safetyLevel = "destructive";
+    const first = await install(daemon.registry, [initial]);
+    const pending = once(daemon.safetyGuard, "approval:pending", { signal: AbortSignal.timeout(4000) });
+    const call = client.call({ packageId: initial.id, capabilityId: "read" });
+    void call.catch(() => undefined);
+    const [request] = await pending;
+    const renamed = { ...initial, name: "New display name" };
+    const second = await daemon.registry.upgradeBatch(first, [renamed], source(initial.id, "b"), { apply: true });
+    expect(daemon.safetyGuard.listPendingApprovals().map(p => p.id)).toEqual([request.id]);
+    await daemon.registry.upgradeBatch(second.installationId!, [{ ...renamed, sessionStrategy: "daemon-pooled" }], source(initial.id, "c"), { apply: true });
+    expect(daemon.safetyGuard.activeApprovals).toBe(0);
+    expect(daemon.safetyGuard.resolveApproval(request.id, true)).toBe(false);
+    expect(await call).toMatchObject({ ok: false, error: expect.stringContaining("changed while the call was pending") });
+  } finally { await client.close(); await daemon.close(); }
+});
+
+it("stops an in-flight pipeline at the dispatch boundary if its next capability changed during upgrade", async ctx => {
+  const r = await registry(ctx), dispatcher = new DriverDispatcher(), guard = new SafetyGuard();
+  const flow = pkg("root", "1", [["leaf", "stable"], ["leaf", "read"]]);
+  const binding = flow.capabilities.find(cap => cap.id === "flow")!.binding;
+  if (binding.type !== "pipeline") throw new Error("Expected a pipeline fixture");
+  binding.steps[1].dependsOn = [binding.steps[0].id];
+  const id = await install(r, [flow, pkg("leaf")]);
+  let arrived!: () => void, resume!: () => void;
+  const atSecond = new Promise<void>(done => { arrived = done; }), released = new Promise<void>(done => { resume = done; });
+  const request = { packageId: "root", capabilityId: "flow", protocol: "cli" as const };
+  const running = callCapability(r, dispatcher, guard, request, { beforeDriverStart: async entry => {
+    if (entry.packageId === "leaf" && entry.capabilityId === "read") { arrived(); await released; }
+  } });
+  try {
+    await Promise.race([atSecond, running.then(() => { throw new Error("Call completed before the second step"); })]);
+    await r.upgradeBatch(id, [flow, pkg("leaf", "2")], source("root", "b"), { apply: true });
+    resume();
+    expect(await running).toMatchObject({ ok: false, errorKind: "admission_rejected", output: { completedSteps: ["step0"], failedStep: "step1" } });
+    const fresh = await callCapability(r, dispatcher, guard, request);
+    expect(fresh).toMatchObject({ ok: true, output: { lastOutput: 2, steps: { step1: 2 } } });
+  } finally { resume(); await running.catch(() => undefined); await dispatcher.close(); await guard.close(); }
 });
 
 it.for(["before", "after"])("recovers the correct generation if the upgrading process exits %s commit", async (when, ctx) => {

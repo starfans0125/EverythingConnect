@@ -338,7 +338,7 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
     if (checkedVersion === registry.catalogVersion) return checkedPackage;
     const current = registry.get(pkg.id);
     const target = current?.capabilities.find(cap => cap.id === capability.id);
-    checkedPackage = current && target && exposed(current) &&
+    checkedPackage = current && target && exposed(current) && current.sessionStrategy === pkg.sessionStrategy &&
       fingerprintCapability(target, current, resolvePackage) === fingerprint ? current : undefined;
     checkedVersion = registry.catalogVersion;
     return checkedPackage;
