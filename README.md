@@ -126,6 +126,8 @@ Studio 的「任务回执」会标出来自原执行进程的结果，并刷新�
 
 向 `POST /api/jobs/observe` 提交 `receiptId` 可查询单个任务，有多个监视器时还需提供 `monitorId`。已记录的终态优先返回。实际访问原服务仅使用核对通过的 GET，允许重定向的绑定在恢复查询时限于监视器的原始同源地址。`recordedOnly` 只读本地证据，`refresh` 主动查询服务，`waitMs` 按原轮询配置及服务的 Retry-After 等待，`save` 保存本次观测。动态地址或授权依赖的输入可通过 `context.args` 和 `context.statusUrl` 提供。观测单个远端步骤不会执行后续步骤，也不会改变原调用回执。升级前只有任务编号的回执仍可用来人工核对。
 
+用 `ec observe-job <回执ID> [监视器ID] --json` 查远端任务，`--recorded-only` 可离线查证。`--wait 30000 --save` 等待并保留原任务的观测，`--refresh` 重新核对服务。需要补充原上下文时，`--context-json -` 从标准输入读取含 `args` 或 `statusUrl` 的 JSON 对象。未完成且等待期限或轮询次数已耗尽、远端失败或服务不可达时，CLI 退出码为 1。Control MCP 的 `ec_observe_job` 默认返回状态元数据，`includeOutput: true` 可读取结果，保存需要可写模式。
+
 `hub install` 和 `cdp-capture` 需要运行中的守护进程。模板安装不会覆盖同 ID 的连接包；可用 `--id` 安装另一个实例。新安装默认仅开放 CLI，其他协议可在 Studio 矩阵中分别启用。
 
 `ec link` 的目标必须是已存在的项目目录。它生成 `.mcp.json`、`.cursor/mcp.json`、`.zed/settings.json` 和 `skills/<id>/SKILL.md`；合并保留无关配置，替换已有托管内容需显式加 `--overwrite`。

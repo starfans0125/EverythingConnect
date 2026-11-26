@@ -7,7 +7,7 @@ import { generateToolkitClientConfig, recoverStandaloneToolkit, verifyStandalone
 import {
   conversionProfiles, DaemonClient, DaemonRequestError, TaskReceiptError, EverythingConnectControlMcpServer, EverythingConnectDaemon, fingerprintCapability, isPackageId, packageRevision,
   hostLinkTargets, type ControlToolMode, type DestructivePolicy, type ExportRequest, type HostLinksRequest, type IngestRequest,
-  summarizeAudit, taskReceiptStates, type AuditFilter, type NativeControlRequest, type ProtocolExposure, type ReceiptKey, type TaskReceipt, type TaskReceiptState,
+  parseJobObservationContext, summarizeAudit, taskReceiptStates, type AuditFilter, type NativeControlRequest, type ProtocolExposure, type ReceiptKey, type TaskReceipt, type TaskReceiptState,
 } from "@everything-connect/daemon";
 import { startSelfHostMcpServer } from "@everything-connect/deconstructor/self-host-mcp";
 import { compileConnectPackage, errorMessage, parseConnectPackage, serializeConnectPackage, type ConnectPackage } from "@everything-connect/ir";
@@ -1083,6 +1083,7 @@ function printReceipt(receipt: TaskReceipt, asJson?: boolean): void {
   for (const job of receipt.jobs ?? []) {
     output(`  ${job.packageId}:${job.capabilityId}  handle=${JSON.stringify(job.handle)}${job.steps.length ? "  steps=" + job.steps.join("/") : ""}`);
   }
+  for (const job of receipt.jobMonitors ?? []) output("  Monitor " + job.id + "  " + job.method + "  " + (job.observation?.state ?? "accepted"));
 }
 
 async function inspectReceipt(client: DaemonClient, selector: string | ReceiptKey, options: { wait?: number; json?: boolean }): Promise<void> {
@@ -1114,6 +1115,32 @@ program.command("audit [auditId]").description("List audit metadata or retrieve 
         (item.auditSource ? "  " + item.auditSource : "") + (item.receiptId ? "  receipt=" + item.receiptId : ""));
       if (id) { output(item.resultSummary); json({ args: item.args, evidenceUsed: item.evidenceUsed }); }
     }
+  })));
+
+program.command("observe-job <receiptId> [monitorId]").description("Observe one accepted job through its verified status monitor")
+  .option("--recorded-only", "Read only the saved receipt evidence")
+  .option("--refresh", "Check the service even if a terminal observation is already recorded")
+  .option("--save", "Retain this observation and its eligible result")
+  .option("--wait <ms>", "Wait for a terminal remote job state", integer("Wait", 1, 2_147_483_647))
+  .option("--context-json <json>", "Original observation context with args or statusUrl. Use - for standard input")
+  .option("--metadata-only", "Omit the remote output")
+  .option("--json", "Print the observation and its source as JSON")
+  .action((receiptId: string, monitorId: string | undefined, options: { recordedOnly?: boolean; refresh?: boolean; save?: boolean; wait?: number;
+    contextJson?: string; metadataOnly?: boolean; json?: boolean }) => withInterrupts(signal => useClient(async client => {
+    const context = options.contextJson === undefined ? undefined : parseJobObservationContext(await readCliJsonObject(options.contextJson, signal));
+    const seen = await client.observeJob({ receiptId, monitorId, context, recordedOnly: options.recordedOnly, refresh: options.refresh, save: options.save,
+      waitMs: options.wait, includeOutput: !options.metadataOnly }, signal);
+    if (options.json) json(seen);
+    else {
+      output(seen.state + "  " + seen.packageId + ":" + seen.capabilityId + "  " + seen.source + "  " + seen.monitorId);
+      if (seen.steps.length) output("  Steps " + seen.steps.join("/"));
+      if (seen.observedAt) output("  Observed " + seen.observedAt);
+      if (seen.nextCheckAt !== undefined) output("  Next check " + new Date(seen.nextCheckAt).toISOString());
+      if (seen.error) process.stderr.write(seen.error + "\n");
+      if (Object.hasOwn(seen, "output")) json(seen.output);
+      else if (seen.outputAvailable === false) output("  The result body was not retained");
+    }
+    if (seen.state === "failed" || seen.state === "unavailable" || seen.waitExpired || seen.pollLimitReached) process.exitCode = 1;
   })));
 
 program.command("recover-receipt <receiptId>").description("Settle one task receipt in the primary database")

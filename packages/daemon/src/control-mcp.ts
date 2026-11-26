@@ -33,6 +33,7 @@ import { convertSchema, convertSoftware } from "./convert.js";
 import { readReceiptHistory, ReceiptStore, taskReceiptStates, type ReceiptKey } from "./receipt-store.js";
 import { waitForTerminalReceipt } from "./receipt-wait.js";
 import { TaskReceiptError } from "./request-error.js";
+import { observeJobSchema, observeRecordedJob } from "./observe-job.js";
 import { readAuditHistory } from "./audit-store.js";
 import { mergeAuditSnapshot, summarizeAudit } from "./audit-history.js";
 import { DaemonRequestError, PackageRegistry, packageRevision, type StateOptions } from "./registry.js";
@@ -74,7 +75,7 @@ const toolError = (message: string): CallToolResult => ({ isError: true, content
 const readOnlyAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
 const mutatingAnn = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
 const destructiveAnn = { readOnlyHint: false, destructiveHint: true, openWorldHint: false };
-const independentCatalogReads = new Set(["ec_get_receipt", "ec_get_call_audit", "ec_recover_task_receipt", "ec_recover_toolkit", "ec_import_toolkit", "ec_list_toolkit_installations", "ec_uninstall_toolkit", "ec_upgrade_toolkit", "ec_rollback_toolkit", "ec_toolkit_rollback_point", "ec_verify_toolkit_installation", "ec_backup_toolkit_installation", "ec_get_installation_repair"]);
+const independentCatalogReads = new Set(["ec_get_receipt", "ec_observe_job", "ec_get_call_audit", "ec_recover_task_receipt", "ec_recover_toolkit", "ec_import_toolkit", "ec_list_toolkit_installations", "ec_uninstall_toolkit", "ec_upgrade_toolkit", "ec_rollback_toolkit", "ec_toolkit_rollback_point", "ec_verify_toolkit_installation", "ec_backup_toolkit_installation", "ec_get_installation_repair"]);
 
 const nonEmptyPath = z.string().min(1).max(4096).refine(v => v.trim().length > 0 && !v.includes("\0"), "Invalid path");
 
@@ -298,6 +299,15 @@ const controlTools: Tool[] = [
       additionalProperties: false,
     },
     annotations: readOnlyAnn,
+  },
+  {
+    name: "ec_observe_job",
+    title: "Observe a previously accepted job",
+    description: "Read job evidence or check the same verified GET monitor for one receipt. Set includeOutput to request its result, and save to retain a live observation.",
+    inputSchema: { type: "object", properties: { receiptId: { type: "string" }, monitorId: { type: "string" }, recordedOnly: { type: "boolean" },
+      refresh: { type: "boolean" }, save: { type: "boolean" }, includeOutput: { type: "boolean" }, waitMs: { type: "integer", minimum: 1, maximum: 2147483647 },
+      context: { type: "object", properties: { args: { type: "object" }, statusUrl: { type: "string" } }, additionalProperties: false } },
+      required: ["receiptId"], additionalProperties: false }, annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
   },
   {
     name: "ec_get_call_audit",
@@ -1144,6 +1154,13 @@ export class EverythingConnectControlMcpServer {
           matchCount: matches.length,
           matches,
         });
+      }
+      case "ec_observe_job": {
+        const request = parseRequest(observeJobSchema, args);
+        if (request.save) this.assertWritable(name);
+        const observation = await observeRecordedJob(this.registry, this.dispatcher, this.receiptStore,
+          { ...request, includeOutput: request.includeOutput ?? false }, this.context(signal, pool));
+        return jsonResult(observation);
       }
       case "ec_get_call_audit": {
         const selector = parseRequest(z.strictObject({ auditId: z.string().min(1).max(128).optional(), receiptId: z.string().min(1).max(128).optional() })

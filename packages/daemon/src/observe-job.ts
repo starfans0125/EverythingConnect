@@ -10,6 +10,7 @@ import { DaemonRequestError, TaskReceiptError } from "./request-error.js";
 import { fingerprintCapability, parseRequest } from "./runtime.js";
 
 const contextSchema = z.strictObject({ args: z.record(z.string(), z.json()).optional(), statusUrl: z.string().min(1).max(16384).optional() });
+export const parseJobObservationContext = (value: unknown) => parseRequest(contextSchema, value);
 export const observeJobSchema = z.strictObject({ receiptId: z.string().min(1).max(128), monitorId: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   context: contextSchema.optional(), waitMs: z.number().int().min(1).max(2_147_483_647).optional(),
   recordedOnly: z.boolean().optional(), refresh: z.boolean().optional(), save: z.boolean().optional(), includeOutput: z.boolean().optional(),
