@@ -18,7 +18,7 @@ import { prepareOutputDirectory } from "./output-directory.js";
 import { protocolEntries, protocols, toolkitClientConfig, type Protocol, type ToolkitClientProtocol } from "./layout.js";
 
 export type { StandaloneIntegrityManifest, StandaloneIntegrityResult, ToolkitClientProtocol };
-export { recoverStandaloneToolkit } from "./output-directory.js";
+export { recoverStandaloneToolkit, renameWithoutReplacement } from "./output-directory.js";
 export type ExportTarget = Protocol | "all";
 export interface StandaloneExportOptions {
   outDir: string;

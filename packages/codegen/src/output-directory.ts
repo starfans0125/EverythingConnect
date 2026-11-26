@@ -13,13 +13,13 @@ const require = createRequire(import.meta.url);
 const run = promisify(execFile);
 const publisher = fileURLToPath(new URL(`./native/ec-publish-directory-${process.platform}-${process.arch}${process.platform === "win32" ? ".exe" : ""}`, import.meta.url));
 
-async function tryExclusiveRename(stage: string, destination: string, signal?: AbortSignal): Promise<boolean> {
+export async function renameWithoutReplacement(stage: string, destination: string, signal?: AbortSignal): Promise<"published" | "occupied" | "unsupported"> {
   signal?.throwIfAborted();
-  try { await run(publisher, [stage, destination], { windowsHide: true }); return true; }
+  try { await run(publisher, [stage, destination], { windowsHide: true }); return "published"; }
   catch (error) {
     const status = (error as { code?: number | string }).code;
-    if (status === 2) throw new Error("Standalone output changed during export: " + destination);
-    if (status === 3 || status === "ENOENT" || status === "ENOEXEC" || status === "EACCES" || status === "EPERM") return false;
+    if (status === 2) return "occupied";
+    if (status === 3 || status === "ENOENT" || status === "ENOEXEC" || status === "EACCES" || status === "EPERM") return "unsupported";
     throw error;
   }
 }
@@ -434,7 +434,9 @@ export async function prepareOutputDirectory(requested: string, signal?: AbortSi
       if (original ? !current || identity(current) !== identity(original) : !!current) throw new Error("Standalone output changed during export");
       let root = original;
       if (!root) {
-        if (await tryExclusiveRename(stage, outDir, signal)) {
+        const published = await renameWithoutReplacement(stage, outDir, signal);
+        if (published === "occupied") throw new Error("Standalone output changed during export: " + outDir);
+        if (published === "published") {
           ownsStage = false;
           return exportResult(outDir, manifest, prepared);
         }

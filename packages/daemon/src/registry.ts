@@ -10,7 +10,7 @@ import { untilAborted } from "@everything-connect/drivers";
 import { errorMessage, parseConnectPackage, sha256Hex, validateConnectPackage, validatePackageCatalog, type ConnectPackage } from "@everything-connect/ir";
 import { ZodError } from "zod";
 import { applyImportWrites, hasImportSchema, importedCatalogRevision, importStoreName, importStoreStamp, readImportSnapshot, retryRegistryBusy, transactionRevision, visitImportedPackages, writeImportedPackages, writeImportTransaction, type ImportTransactionOptions, type ImportWrite } from "./registry-imports.js";
-import { activeInstallation, installationIdPattern, installationPage, installationSummaries, installationSummary, parseInstallationPage,
+import { activeInstallation, installationIdPattern, installationPage, installationSummaries, installationSummary, membershipHeader, parseInstallationPage,
   recordInstallation, recordRemoval, removalState, withdrawalHeader, type InstallationPage, type InstallationPageQuery, type InstallationSource, type ToolkitInstallation } from "./toolkit-installations.js";
 import { classifyRemoval, removalDigest, type ToolkitRemoval } from "./toolkit-removal.js";
 import { classifyUpgrade, saveUpgrade, storedUpgrade, upgradeDigest, type ToolkitUpgrade } from "./toolkit-upgrade.js";
@@ -19,7 +19,8 @@ import { checkpointBytes, retainPrevious, retainedDefinitions } from "./toolkit-
 import { inspectMembership, repairMembership, replayMembershipRepair, type InstallationVerification } from "./toolkit-repair.js";
 import { readRepairReceipt, type InstallationRepairReceipt } from "./toolkit-repair-log.js";
 import type { MembershipSource } from "./toolkit-repair-source.js";
-import { captureMembershipBackup, prepareMembershipBackup, type InstallationMembershipBackup } from "./toolkit-membership-backup.js";
+import { backupHeader, captureMembershipBackup, prepareMembershipBackup, type InstallationMembershipBackup } from "./toolkit-membership-backup.js";
+import { publishMembershipBackup, readMembershipBackupFile, type MembershipBackupFileResult } from "./toolkit-backup-file.js";
 import { isPackageId } from "./package-id.js";
 export { isPackageId } from "./package-id.js";
 import { MembershipRowsDigest, scanMembershipRows } from "./toolkit-membership-digest.js";
@@ -38,7 +39,7 @@ export interface InstallationChangeOptions { apply?: boolean; expectedPlanRevisi
 export interface InstallationVerificationOptions {
   repair?: boolean; expectedPlanRevision?: string; signal?: AbortSignal;
   original?: { source: InstallationSource; packages: readonly unknown[] };
-  backup?: unknown;
+  backup?: unknown; backupFile?: string;
 }
 export interface UpgradeOptions extends InstallationChangeOptions { keepPrevious?: boolean }
 export interface RollbackOptions extends UpgradeOptions { expectedToolkitRevision?: string }
@@ -744,9 +745,39 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     return result;
   }
 
-  async verifyToolkitInstallation(id: string, { repair = false, expectedPlanRevision, signal, original, backup }: InstallationVerificationOptions = {}): Promise<InstallationVerification> {
+  async backupToolkitInstallation(id: string, outDir: string, signal?: AbortSignal): Promise<MembershipBackupFileResult> {
+    if (typeof outDir !== "string" || !outDir.trim() || outDir.includes("\0")) throw new DaemonRequestError(400, "Expected a local backup directory");
+    const snapshot = await this.exportInstallationMembership(id, signal);
+    return publishMembershipBackup(snapshot, outDir, signal);
+  }
+
+  async verifyToolkitInstallation(id: string, { repair = false, expectedPlanRevision, signal, original, backup, backupFile }: InstallationVerificationOptions = {}): Promise<InstallationVerification> {
     if (!installationIdPattern.test(id)) throw new DaemonRequestError(400, "Invalid toolkit installation ID");
     signal?.throwIfAborted(); validateRevision(expectedPlanRevision);
+    if (backupFile !== undefined && (backup !== undefined || typeof backupFile !== "string" || !backupFile.trim() || backupFile.includes("\0"))) {
+      throw new DaemonRequestError(400, "Provide one membership backup or a local backup file");
+    }
+    let saved: InstallationMembershipBackup | undefined;
+    if (backupFile !== undefined) {
+      if (repair && expectedPlanRevision) {
+        const prior = await this.replayInstallationRepair(id, expectedPlanRevision, signal);
+        if (prior) return prior;
+      }
+      const expected = await this.readInstallations(undefined, db => {
+        const header = membershipHeader(db, id);
+        return header && backupHeader(id, header);
+      }, signal);
+      if (!expected) throw new DaemonRequestError(404, "Unknown toolkit installation: " + id);
+      try { saved = await readMembershipBackupFile(backupFile, expected, signal); }
+      catch (error) {
+        signal?.throwIfAborted();
+        if (repair && expectedPlanRevision) {
+          const prior = await this.replayInstallationRepair(id, expectedPlanRevision, signal, true);
+          if (prior) return prior;
+        }
+        throw error;
+      }
+    } else if (backup !== undefined) saved = await prepareMembershipBackup(backup, id, signal);
     let source: MembershipSource | undefined;
     if (original) {
       const identity = { ...original.source }, members: { id: string; digest: string }[] = [];
@@ -760,7 +791,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
       await scanMembershipRows(members, m => definitions.add([m.id, m.digest]), signal);
       source = { ...identity, members, definitionsRevision: definitions.finish() };
     }
-    const evidence = { source, backup: backup === undefined ? undefined : await prepareMembershipBackup(backup, id, signal) };
+    const evidence = { source, backup: saved };
     const report = await this.readInstallations(undefined, async db => {
       if (repair && expectedPlanRevision) {
         const replay = await replayMembershipRepair(db, id, expectedPlanRevision, signal);

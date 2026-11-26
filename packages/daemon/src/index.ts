@@ -3,6 +3,7 @@ export type { InstallationPage, InstallationPageQuery, ToolkitInstallation } fro
 export type { ToolkitRemoval } from "./toolkit-removal.js";
 export type { InstallationVerification } from "./toolkit-repair.js";
 export type { InstallationMembershipBackup, MembershipBackupHeader, MembershipBackupEvidence } from "./toolkit-membership-backup.js";
+export type { MembershipBackupFileResult } from "./toolkit-backup-file.js";
 export type { InstallationRepairReceipt, RepairReference } from "./toolkit-repair-log.js";
 export type { ToolkitUpgrade } from "./toolkit-upgrade.js";
 export type { ToolkitRollback, ToolkitRollbackPoint } from "./toolkit-rollback.js";
