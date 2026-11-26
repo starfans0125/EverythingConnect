@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { LoaderCircle } from "lucide-react";
-import type { ToolkitInstallation, ToolkitRemoval, ToolkitRemovalRequest } from "@everything-connect/daemon";
+import type { InstallationPage, ToolkitInstallation, ToolkitRemoval, ToolkitRemovalRequest } from "@everything-connect/daemon";
 import { api, ApiError, message } from "./api.js";
 import { useToolkitOperation } from "./ToolkitTransfer.js";
 
@@ -19,10 +19,14 @@ function reason(item: ToolkitRemoval["retained"][number], installations: Readonl
 export function ToolkitInstallations({ initialId, updated }: { initialId?: string; updated: () => Promise<void> }) {
   const [history, setHistory] = useState(false), [reload, setReload] = useState(0);
   const [items, setItems] = useState<ToolkitInstallation[]>([]), [id, setId] = useState(initialId ?? "");
+  const [pages, setPages] = useState<string[]>([]), [nextCursor, setNextCursor] = useState<string>();
+  const cursor = pages.at(-1), focusId = useRef(initialId);
   const [loading, setLoading] = useState(true), [loadError, setLoadError] = useState("");
   const [result, setResult] = useState<ToolkitRemoval>();
   const operation = useToolkitOperation("可重新预览以核对安装记录。", error => {
     if (error instanceof ApiError && error.status === 412) {
+      focusId.current = id;
+      setLoading(true);
       setReload(value => value + 1);
       return "安装记录或工作流依赖已变化，请重新预览。";
     }
@@ -31,14 +35,26 @@ export function ToolkitInstallations({ initialId, updated }: { initialId?: strin
   useEffect(() => {
     const controller = new AbortController(), signal = controller.signal;
     setLoading(true); setLoadError("");
-    void api<ToolkitInstallation[]>("toolkits/installations" + (history ? "?history=true" : ""), { signal }).then(entries => {
+    const params = new URLSearchParams({ limit: "30", history: String(history) });
+    if (cursor) params.set("cursor", cursor);
+    const preferred = focusId.current;
+    void api<InstallationPage>("toolkits/installations?" + params, { signal }).then(async page => {
+      let entries = page.items;
+      if (preferred && !entries.some(item => item.id === preferred)) {
+        const focused = await api<ToolkitInstallation>("toolkits/installations/" + encodeURIComponent(preferred), { signal });
+        if (signal.aborted) return;
+        if (!history && focused.status !== "active") { setHistory(true); return; }
+        entries = [focused, ...entries];
+      }
       if (signal.aborted) return;
+      focusId.current = undefined;
+      setNextCursor(page.nextCursor);
       setItems(entries);
-      setId(current => entries.some(item => item.id === current) ? current : entries[0]?.id ?? "");
+      setId(current => preferred ?? (entries.some(item => item.id === current) ? current : entries[0]?.id ?? ""));
     }).catch(error => { if (!signal.aborted) setLoadError(message(error)); })
       .finally(() => { if (!signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [history, reload]);
+  }, [history, cursor, reload]);
 
   const selected = items.find(item => item.id === id), preview = result?.installationId === id ? result : undefined;
   const applying = !!preview && !preview.applied && !preview.alreadyRemoved && selected?.status === "active";
@@ -53,23 +69,35 @@ export function ToolkitInstallations({ initialId, updated }: { initialId?: strin
     void operation.run<ToolkitRemoval>("toolkits/uninstall", request, next => {
       setResult(next);
       if (next.applied || next.alreadyRemoved) {
-        setHistory(true); setReload(value => value + 1);
+        focusId.current = next.installationId;
+        setLoading(true);
+        setPages([]); setHistory(true); setReload(value => value + 1);
         void updated();
       }
     });
   }
   return <form className="form" onSubmit={submit}>
     <div className="row wrap"><label className="row"><input type="checkbox" checked={history} disabled={busy} onChange={event => {
-      setHistory(event.target.checked); setResult(undefined); operation.clear();
+      focusId.current = undefined; setLoading(true); setPages([]); setHistory(event.target.checked); setResult(undefined); operation.clear();
     }} />包含历史记录</label>
       <button type="button" className="button compact" disabled={busy} onClick={() => {
-        setReload(value => value + 1); setResult(undefined); operation.clear();
+        focusId.current = id || undefined; setLoading(true); setPages([]); setReload(value => value + 1); setResult(undefined); operation.clear();
       }}>刷新记录</button></div>
     {loadError ? <p className="error" role="alert">{loadError}</p> : loading ? <p className="muted" role="status">正在读取安装记录…</p> : !items.length ?
       <p className="muted" role="status">暂无{history ? "" : "当前"}工具包安装记录。</p> :
       <label className="field">选择安装记录<select value={id} disabled={operation.busy} onChange={event => {
         setId(event.target.value); setResult(undefined); operation.clear();
       }}>{items.map(item => <option value={item.id} key={item.id}>{item.rootId} · {statuses[item.status]} · {new Date(item.installedAt).toLocaleString()} · {item.id.slice(0, 8)}</option>)}</select></label>}
+    {!loading && !loadError && (pages.length > 0 || nextCursor) && <nav className="row wrap" aria-label="安装记录分页">
+      <button type="button" className="button compact" disabled={busy || !pages.length} onClick={() => {
+        setLoading(true); setPages(current => current.slice(0, -1)); setResult(undefined); operation.clear();
+      }}>上一页</button>
+      <button type="button" className="button compact" disabled={busy || !nextCursor} onClick={() => {
+        if (!nextCursor) return;
+        setLoading(true); setPages(current => [...current, nextCursor]);
+        setResult(undefined); operation.clear();
+      }}>下一页</button>
+    </nav>}
     {selected && !loading && !loadError && <div className="form">
       <span className="muted">安装时新增 {selected.addedCount} 个，复用 {selected.packageCount - selected.addedCount} 个</span>
       <code className="break-text">{selected.id}</code>

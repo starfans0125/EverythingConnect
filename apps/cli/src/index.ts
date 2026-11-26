@@ -900,14 +900,21 @@ program.command("import-toolkit <dir>").description("Verify and preview registra
     if (!result.applied) output("Apply this preview with --apply --if-catalog " + result.beforeRevision + " --if-toolkit " + result.toolkitRevision);
   })));
 
-program.command("toolkit-installations").description("List installed toolkits and their local installation IDs")
+program.command("toolkit-installations [installationId]").description("List toolkit installations or look up a specific receipt")
   .option("--history", "Include removed and superseded installations")
+  .option("--limit <count>", "Return one page with an optional continuation cursor", integer("Limit", 1, 100))
+  .option("--cursor <cursor>", "Continue with the same history filter")
   .option("--json", "Print JSON")
-  .action((options: { history?: boolean; json?: boolean }) => withInterrupts(signal => useClient(async client => {
-    const items = await client.listToolkitInstallations(options.history, signal);
-    if (options.json) { json(items); return; }
+  .action((id: string | undefined, options: { history?: boolean; limit?: number; cursor?: string; json?: boolean }) => withInterrupts(signal => useClient(async client => {
+    if (id && (options.history || options.limit !== undefined || options.cursor !== undefined)) throw new Error("An installation ID selects a single receipt");
+    const paged = options.limit !== undefined || options.cursor !== undefined;
+    const result = id ? await client.getToolkitInstallation(id, signal) : paged ? await client.pageToolkitInstallations(options, signal)
+      : await client.listToolkitInstallations(options.history, signal);
+    if (options.json) { json(result); return; }
+    const items = Array.isArray(result) ? result : "items" in result ? result.items : [result];
     if (!items.length) output("No matching toolkit installations");
     for (const item of items) output([item.id, item.rootId, item.status, item.installedAt].join("  "));
+    if ("nextCursor" in result && result.nextCursor) output("Next cursor " + result.nextCursor);
   })));
 
 program.command("uninstall-toolkit <installationId>").description("Preview withdrawal of a local toolkit installation")

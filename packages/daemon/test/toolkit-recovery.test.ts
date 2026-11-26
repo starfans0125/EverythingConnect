@@ -54,6 +54,8 @@ it("previews verified toolkit imports in read-only Control MCP and commits them 
       };
       const [item] = await call("ec_list_toolkit_installations", {});
       expect(item.rootId).toBe("portable");
+      expect(await call("ec_list_toolkit_installations", { limit: 1 })).toMatchObject({ items: [{ id: item.id }] });
+      expect(await call("ec_list_toolkit_installations", { installationId: item.id })).toEqual(item);
       const preview = await call("ec_uninstall_toolkit", { installationId: item.id });
       expect(preview.removed).toEqual(["portable"]);
       const request = { installationId: item.id, apply: true, expectedPlanRevision: preview.planRevision };

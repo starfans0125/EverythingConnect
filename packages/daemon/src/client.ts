@@ -13,6 +13,7 @@ import { processExists, readDiscovery, socketPath, type DiscoveryRecord } from "
 import { maxRequestBytes } from "./http.js";
 import { boundedReceiptLimit, readReceiptHistory, ReceiptStore, sqliteBusy, type ReceiptHistoryQuery, type ReceiptKey, type TaskReceipt, type TaskReceiptState } from "./receipt-store.js";
 import { waitForTerminalReceipt } from "./receipt-wait.js";
+import type { InstallationPageQuery } from "./toolkit-installations.js";
 import { catalogRevision, DaemonRequestError, hasCode, PackageRegistry, type CatalogSyncResult, type ProtocolExposure, type QuarantinedPackage, type StateOptions, type UpdateOptions } from "./registry.js";
 import {
   applyHostLinks, auditFilterSchema, callCapability, deconstructPackage, doctorPackage, doctorPackages, exportPackage,
@@ -405,6 +406,17 @@ export class DaemonClient {
   listToolkitInstallations(history = false, signal?: AbortSignal) {
     return this.apply("/api/toolkits/installations" + (history ? "?history=true" : ""), { signal },
       () => this.registry.listToolkitInstallations(history, this.getSignal(signal)), false);
+  }
+
+  pageToolkitInstallations(query: InstallationPageQuery = {}, signal?: AbortSignal) {
+    const params = new URLSearchParams({ limit: String(query.limit ?? 30) });
+    if (query.history !== undefined) params.set("history", String(query.history));
+    if (query.cursor !== undefined) params.set("cursor", query.cursor);
+    return this.apply("/api/toolkits/installations?" + params, { signal }, () => this.registry.pageToolkitInstallations(query, this.getSignal(signal)), false);
+  }
+
+  getToolkitInstallation(id: string, signal?: AbortSignal) {
+    return this.apply("/api/toolkits/installations/" + encodeURIComponent(id), { signal }, () => this.registry.getToolkitInstallation(id, this.getSignal(signal)), false);
   }
 
   uninstallToolkit(body: ToolkitRemovalRequest, signal?: AbortSignal) {

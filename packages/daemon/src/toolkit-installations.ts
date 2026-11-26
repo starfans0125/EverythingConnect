@@ -15,13 +15,20 @@ export interface ToolkitInstallation extends InstallationSource {
   addedCount: number;
 }
 export interface InstallationMember { id: string; digest: string; added: boolean }
+export interface InstallationPageQuery { history?: boolean; limit?: number; cursor?: string }
+export interface InstallationPage { items: ToolkitInstallation[]; nextCursor?: string }
+export const installationIdPattern = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
 const projection = "id, root_id AS rootId, revision AS toolkitRevision, installed_at AS installedAt, status, package_count AS packageCount, added_count AS addedCount";
 const tracked = (db: DatabaseSync) => Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='toolkit_installations'").get());
 
+function ensurePageIndexes(db: DatabaseSync): void {
+  db.exec(`CREATE INDEX IF NOT EXISTS toolkit_history_page ON toolkit_installations(installed_at DESC,id DESC);
+    CREATE INDEX IF NOT EXISTS toolkit_active_page ON toolkit_installations(installed_at DESC,id DESC) WHERE status='active'`);
+}
+
 function ensureInstallations(db: DatabaseSync): void {
-  if (tracked(db)) return;
-  db.exec(`
+  if (!tracked(db)) db.exec(`
     CREATE TABLE toolkit_installations (
       id TEXT PRIMARY KEY, root_id TEXT NOT NULL, revision TEXT NOT NULL, definitions TEXT NOT NULL,
       installed_at TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('active','removed','superseded')),
@@ -40,12 +47,44 @@ function ensureInstallations(db: DatabaseSync): void {
     CREATE TRIGGER toolkit_created AFTER INSERT ON toolkit_installations BEGIN UPDATE catalog_revision SET generation=generation+1 WHERE id=1; END;
     CREATE TRIGGER toolkit_closed AFTER UPDATE ON toolkit_installations BEGIN UPDATE catalog_revision SET generation=generation+1 WHERE id=1; END;
   `);
+  ensurePageIndexes(db);
 }
 
 export function installationSummaries(db: DatabaseSync, history: boolean): ToolkitInstallation[] {
   if (!tracked(db)) return [];
   return db.prepare("SELECT " + projection + " FROM toolkit_installations" +
     (history ? "" : " WHERE status='active'") + " ORDER BY installed_at DESC, id").all() as unknown as ToolkitInstallation[];
+}
+
+export function installationSummary(db: DatabaseSync, id: string): ToolkitInstallation | undefined {
+  if (!tracked(db)) return undefined;
+  return db.prepare("SELECT " + projection + " FROM toolkit_installations WHERE id=?").get(id) as unknown as ToolkitInstallation | undefined;
+}
+
+export function parseInstallationPage({ history = false, limit = 30, cursor }: InstallationPageQuery) {
+  if (typeof history !== "boolean" || !Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new DaemonRequestError(400, "Expected a page size between 1 and 100 and a boolean history flag");
+  const prefix = history ? "history." : "active.";
+  if (cursor !== undefined && (typeof cursor !== "string" || !cursor.startsWith(prefix) || !installationIdPattern.test(cursor.slice(prefix.length)))) {
+    throw new DaemonRequestError(400, "Invalid installation cursor for this history filter");
+  }
+  return { history, limit, prefix, afterId: cursor?.slice(prefix.length) };
+}
+
+export function installationPage(db: DatabaseSync, page: ReturnType<typeof parseInstallationPage>): InstallationPage {
+  const where: string[] = [], params: (string | number)[] = [];
+  if (!page.history) where.push("status='active'");
+  if (page.afterId) {
+    const anchor = installationSummary(db, page.afterId);
+    if (!anchor) throw new DaemonRequestError(409, "Installation cursor is unavailable; refresh from the first page");
+    where.push("(installed_at,id)<(?,?)");
+    params.push(anchor.installedAt, anchor.id);
+  } else if (!tracked(db)) return { items: [] };
+  const sql = "SELECT " + projection + " FROM toolkit_installations" + (where.length ? " WHERE " + where.join(" AND ") : "") +
+    " ORDER BY installed_at DESC,id DESC LIMIT ?";
+  const items = db.prepare(sql).all(...params, page.limit + 1) as unknown as ToolkitInstallation[];
+  if (items.length <= page.limit) return { items };
+  items.pop();
+  return { items, nextCursor: page.prefix + items[items.length - 1].id };
 }
 
 export function hasInstallation(db: DatabaseSync, id: string): boolean {
@@ -79,6 +118,7 @@ export function removalState(db: DatabaseSync, id: string): { previous: ToolkitR
 }
 
 export function recordRemoval(db: DatabaseSync, result: ToolkitRemoval): void {
+  ensurePageIndexes(db);
   const changes = db.prepare("UPDATE toolkit_installations SET status='removed',removal=? WHERE id=? AND status='active'")
     .run(JSON.stringify(result), result.installationId).changes;
   if (changes !== 1) throw new DaemonRequestError(412, "Installation changed before removal");

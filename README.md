@@ -142,6 +142,8 @@ HTTP 提供 `GET /api/toolkits/installations` 和 `POST /api/toolkits/uninstall`
 
 在 Studio 的「我的连接」打开「工具包安装记录」，选中安装后可预览移除项和保留原因，再确认撤回。勾选「包含历史记录」可查询已提交的撤回结果。
 
+安装记录较多时，可用 `ec toolkit-installations --history --limit 30 --json` 分页读取。响应包含 `items`，有下一页时会提供 `nextCursor`。使用相同的历史筛选和 `--cursor <nextCursor>` 继续。已知安装编号时直接运行 `ec toolkit-installations <安装编号> --json`。HTTP 和 Control MCP 同样支持按编号查询与分页。
+
 用相同内容重试中断的原地导出时，会直接校验并复用先前的暂存文件。若工具包已完整发布，再次执行 `recover-toolkit` 会重新校验并返回 `alreadyPublished: true`。
 
 要保留冲突现场，可以运行 `ec recover-toolkit <原目录> --to <另一个目录> --json`。该命令从通过校验的暂存文件或已发布工具包生成独立副本，仅复制清单列出的内容。新位置也会经过完整性校验。

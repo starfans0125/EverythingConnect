@@ -10,14 +10,14 @@ import { untilAborted } from "@everything-connect/drivers";
 import { errorMessage, parseConnectPackage, sha256Hex, validateConnectPackage, validatePackageCatalog, type ConnectPackage } from "@everything-connect/ir";
 import { ZodError } from "zod";
 import { applyImportWrites, hasImportSchema, importedCatalogRevision, importStoreName, importStoreStamp, readImportStore, retryRegistryBusy, transactionRevision, visitImportedPackages, writeImportedPackages, writeImportTransaction, type ImportTransactionOptions, type ImportWrite } from "./registry-imports.js";
-import { activeInstallation, hasInstallation, installationSummaries, recordInstallation, recordRemoval, removalState, type InstallationSource, type ToolkitInstallation } from "./toolkit-installations.js";
+import { activeInstallation, hasInstallation, installationIdPattern, installationPage, installationSummaries, installationSummary, parseInstallationPage,
+  recordInstallation, recordRemoval, removalState, type InstallationPage, type InstallationPageQuery, type InstallationSource, type ToolkitInstallation } from "./toolkit-installations.js";
 import { classifyRemoval, removalDigest, type ToolkitRemoval } from "./toolkit-removal.js";
 import { sqliteBusy } from "./receipt-store.js";
 import { DaemonRequestError } from "./request-error.js";
 export { DaemonRequestError } from "./request-error.js";
 
 const require = createRequire(import.meta.url);
-const installationIdPattern = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
 export interface StateOptions { stateDir?: string; workspaceDir?: string }
 export type ProtocolExposure = Partial<ConnectPackage["exposedProtocols"]>;
@@ -670,6 +670,20 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
 
   listToolkitInstallations(history = false, signal?: AbortSignal): Promise<ToolkitInstallation[]> {
     return this.readInstallations([], db => installationSummaries(db, history), signal);
+  }
+
+  async pageToolkitInstallations(query: InstallationPageQuery = {}, signal?: AbortSignal): Promise<InstallationPage> {
+    const page = parseInstallationPage(query);
+    const result = await this.readInstallations(undefined, db => installationPage(db, page), signal);
+    if (!result && page.afterId) throw new DaemonRequestError(409, "Installation cursor is unavailable; refresh from the first page");
+    return result ?? { items: [] };
+  }
+
+  async getToolkitInstallation(id: string, signal?: AbortSignal): Promise<ToolkitInstallation> {
+    if (!installationIdPattern.test(id)) throw new DaemonRequestError(400, "Invalid toolkit installation ID");
+    const item = await this.readInstallations(undefined, db => installationSummary(db, id), signal);
+    if (!item) throw new DaemonRequestError(404, "Unknown toolkit installation: " + id);
+    return item;
   }
 
   async uninstallToolkit(id: string, { apply = false, expectedPlanRevision, signal }: { apply?: boolean; expectedPlanRevision?: string; signal?: AbortSignal } = {}): Promise<ToolkitRemoval> {

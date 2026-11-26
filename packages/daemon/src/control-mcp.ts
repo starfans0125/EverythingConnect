@@ -537,7 +537,9 @@ const controlTools: Tool[] = [
     name: "ec_list_toolkit_installations",
     title: "List toolkit installations",
     description: "List local installation IDs and root packages. Set history to include removed and superseded installations.",
-    inputSchema: { type: "object", properties: { history: { type: "boolean" } }, additionalProperties: false },
+    inputSchema: { type: "object", properties: { history: { type: "boolean" }, limit: { type: "integer", minimum: 1, maximum: 100 },
+      cursor: { type: "string", description: "nextCursor from a previous page with the same history setting." },
+      installationId: { type: "string", description: "Retrieve one installation by its ID." } }, additionalProperties: false },
     annotations: readOnlyAnn,
   },
   {
@@ -1238,7 +1240,11 @@ export class EverythingConnectControlMcpServer {
         return jsonResult(await importToolkit(this.registry, request, signal, cwd));
       }
       case "ec_list_toolkit_installations": {
-        const { history } = parseRequest(z.strictObject({ history: z.boolean().optional() }), args);
+        const { installationId, limit, cursor, history } = parseRequest(z.strictObject({
+          installationId: z.uuid().optional(), history: z.boolean().optional(), limit: z.number().int().min(1).max(100).optional(), cursor: z.string().optional(),
+        }).refine(q => !q.installationId || (q.history === undefined && q.limit === undefined && q.cursor === undefined), "An installation ID selects a single receipt"), args);
+        if (installationId) return jsonResult(await this.registry.getToolkitInstallation(installationId, signal));
+        if (limit !== undefined || cursor !== undefined) return jsonResult(await this.registry.pageToolkitInstallations({ history, limit, cursor }, signal));
         return jsonResult(await this.registry.listToolkitInstallations(history, signal));
       }
       case "ec_uninstall_toolkit": {

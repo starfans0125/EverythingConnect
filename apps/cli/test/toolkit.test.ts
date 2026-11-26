@@ -46,6 +46,8 @@ it.for([false, true])("imports and invokes a relocated toolkit with guarded CLI 
   expect(called.ok).toBe(true);
   expect(JSON.stringify(called.output.steps.version)).toContain(process.version);
   expect(await invoke("toolkit-installations")).toMatchObject([{ id: applied.installationId, rootId: "workflow" }]);
+  expect(await invoke("toolkit-installations", "--limit", "1")).toMatchObject({ items: [{ id: applied.installationId }] });
+  expect(await invoke("toolkit-installations", applied.installationId)).toMatchObject({ rootId: "workflow", status: "active" });
   const withdrawal = await invoke("uninstall-toolkit", applied.installationId);
   expect(withdrawal).toMatchObject({ applied: false, removed: ["node-version", "workflow"], retained: [] });
   await expect(invoke("uninstall-toolkit", applied.installationId, "--apply", "--if-plan", "0".repeat(64)))

@@ -364,7 +364,15 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       if (path === "/api/toolkits/installations") {
         const history = url.searchParams.get("history");
         if (history !== null && history !== "true" && history !== "false") throw new DaemonRequestError(400, "history must be true or false");
-        respond(res, 200, await this.registry.listToolkitInstallations(history === "true", context.signal)); return;
+        const limit = url.searchParams.get("limit"), cursor = url.searchParams.get("cursor") ?? undefined;
+        if (limit !== null || cursor !== undefined) {
+          if (limit !== null && !/^[1-9][0-9]{0,2}$/.test(limit)) throw new DaemonRequestError(400, "Invalid installation page size");
+          respond(res, 200, await this.registry.pageToolkitInstallations({ history: history === "true", limit: limit === null ? undefined : Number(limit), cursor }, context.signal));
+        } else respond(res, 200, await this.registry.listToolkitInstallations(history === "true", context.signal));
+        return;
+      }
+      if (path.startsWith("/api/toolkits/installations/")) {
+        respond(res, 200, await this.registry.getToolkitInstallation(path.slice("/api/toolkits/installations/".length), context.signal)); return;
       }
       if (path === "/api/kernel") { respond(res, 200, await getKernelStatus(this.registry, context)); return; }
       if (path === "/api/quarantine") { respond(res, 200, this.registry.listQuarantined()); return; }

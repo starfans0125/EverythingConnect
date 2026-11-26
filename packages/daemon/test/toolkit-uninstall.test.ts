@@ -100,6 +100,30 @@ it("refuses incomplete membership and leaves a nonexistent registry untouched", 
   expect(await r.listToolkitInstallations()).toMatchObject([{ id, status: "active" }]);
 });
 
+it("pages tied timestamps without skipping older receipts when the boundary installation is withdrawn", async ctx => {
+  const r = await registry(ctx);
+  expect(await r.pageToolkitInstallations({ limit: 2 })).toEqual({ items: [] });
+  const ids: string[] = [];
+  for (const version of ["a", "b", "c", "d", "e", "f"]) ids.push(await install(r, [pkg("shared")], version));
+  const db = new DatabaseSync(join(r.packagesDir, ".ec-imports.sqlite"));
+  try { db.exec("UPDATE toolkit_installations SET installed_at='2026-01-01T00:00:00.000Z'"); } finally { db.close(); }
+  const order = [...ids].sort().reverse();
+  const first = await r.pageToolkitInstallations({ limit: 2 });
+  expect(first.items.map(item => item.id)).toEqual(order.slice(0, 2));
+  await r.uninstallToolkit(order[1], { apply: true });
+  const newest = await install(r, [pkg("shared")], "1");
+  expect((await r.getToolkitInstallation(order[1])).status).toBe("removed");
+  const second = await r.pageToolkitInstallations({ limit: 2, cursor: first.nextCursor });
+  expect(second.items.map(item => item.id)).toEqual(order.slice(2, 4));
+  const last = await r.pageToolkitInstallations({ limit: 2, cursor: second.nextCursor });
+  expect(last.items.map(item => item.id)).toEqual(order.slice(4));
+  expect(last.nextCursor).toBeUndefined();
+  expect((await r.pageToolkitInstallations({ history: true, limit: 1 })).items[0].id).toBe(newest);
+  await expect(r.pageToolkitInstallations({ history: true, cursor: first.nextCursor })).rejects.toMatchObject({ status: 400 });
+  await expect(r.pageToolkitInstallations({ limit: 101 })).rejects.toMatchObject({ status: 400 });
+  await expect(r.pageToolkitInstallations({ cursor: "active." + randomUUID() })).rejects.toMatchObject({ status: 409 });
+});
+
 it.for(["before", "during"])("retains a newly referenced package after a same-size flat edit %s withdrawal with coarse timestamps", async (when, ctx) => {
   const r = await registry(ctx);
   await r.register(pkg("peer"));
