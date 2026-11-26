@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -82,4 +84,80 @@ it("rejects retired branches, corrupt historical membership and ambiguous lineag
   } finally { db.close(); }
   expect((await r.getToolkitInstallation(latest.installationId!)).status).toBe("active");
   expect((await r.loadAll()).map(p => [p.id, p.version])).toEqual([["report", "3"]]);
+});
+
+it("binds retention to the reviewed plan and can reverse the rollback when requested", async ctx => {
+  const r = await registry(ctx), first = (await r.registerBatch(oldKit.packages, { source: oldKit.source })).installationId!;
+  const plan = await r.upgradeBatch(first, newKit.packages, newKit.source, { keepPrevious: true });
+  expect(plan.rollbackPoint).toMatchObject({ previousInstallationId: first, packageCount: 2 });
+  const plain = await r.upgradeBatch(first, newKit.packages, newKit.source);
+  expect(plain.planRevision).not.toBe(plan.planRevision);
+  await expect(r.upgradeBatch(first, newKit.packages, newKit.source, { apply: true, expectedPlanRevision: plan.planRevision })).rejects.toMatchObject({ status: 412 });
+  const db = new DatabaseSync(join(r.packagesDir, ".ec-imports.sqlite"), { readOnly: true });
+  try {
+    expect(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='toolkit_rollback_points'").get()).toBeUndefined();
+    const next = await r.upgradeBatch(first, newKit.packages, newKit.source, { apply: true, keepPrevious: true, expectedPlanRevision: plan.planRevision });
+    const cold = new PackageRegistry({ stateDir: r.stateDir });
+    const back = await cold.rollbackToolkit(next.installationId!, undefined, { keepPrevious: true, apply: true });
+    expect((await cold.loadAll()).map(p => [p.id, p.version])).toEqual([["old", "1"], ["report", "1"]]);
+    expect(db.prepare("SELECT installation_id FROM toolkit_rollback_points").all().map(row => row.installation_id)).toEqual([back.installationId]);
+    const redo = await cold.rollbackToolkit(back.installationId!, undefined, { apply: true });
+    expect(redo.restoresInstallationId).toBe(next.installationId);
+    expect((await r.loadAll()).map(p => [p.id, p.version])).toEqual([["new", "2"], ["report", "2"]]);
+    expect(db.prepare("SELECT count(*) AS n FROM toolkit_rollback_blobs").get()?.n).toBe(0);
+  } finally { db.close(); }
+});
+
+it("deduplicates shared definition bytes and releases them only after the last point closes", async ctx => {
+  const r = await registry(ctx), common = pkg("common", "1"), ids = [];
+  for (const [name, before, after] of [["alpha", "1", "2"], ["beta", "3", "4"]]) {
+    const id = (await r.registerBatch([pkg(name, "1", "common"), common], { source: { rootId: name, toolkitRevision: before.repeat(64) } })).installationId!;
+    const next = await r.upgradeBatch(id, [pkg(name, "2", "common"), common], { rootId: name, toolkitRevision: after.repeat(64) }, { apply: true, keepPrevious: true });
+    ids.push(next.installationId!);
+  }
+  const db = new DatabaseSync(join(r.packagesDir, ".ec-imports.sqlite"), { readOnly: true });
+  const counts = () => db.prepare("SELECT (SELECT count(*) FROM toolkit_rollback_points) AS points,(SELECT count(*) FROM toolkit_rollback_refs) AS refs,(SELECT count(*) FROM toolkit_rollback_blobs) AS blobs").get();
+  try {
+    expect(counts()).toMatchObject({ points: 2, refs: 4, blobs: 3 });
+    await r.uninstallToolkit(ids[0], { apply: true });
+    expect(counts()).toMatchObject({ points: 1, refs: 2, blobs: 2 });
+    expect((await r.rollbackToolkit(ids[1])).updated).toMatchObject([{ id: "beta" }]);
+    await r.uninstallToolkit(ids[1], { apply: true });
+    expect(counts()).toMatchObject({ points: 0, refs: 0, blobs: 0 });
+  } finally { db.close(); }
+});
+
+it("refuses an incomplete capture or damaged saved bytes without modifying the live installation", async ctx => {
+  const r = await registry(ctx), first = (await r.registerBatch(oldKit.packages, { source: oldKit.source })).installationId!;
+  await r.update("old", pkg("old", "edited"));
+  await expect(r.upgradeBatch(first, newKit.packages, newKit.source, { keepPrevious: true, apply: true })).rejects.toMatchObject({ status: 409 });
+  expect((await r.getToolkitInstallation(first)).status).toBe("active");
+  await r.update("old", oldKit.packages[1]);
+  const next = (await r.upgradeBatch(first, newKit.packages, newKit.source, { keepPrevious: true, apply: true })).installationId!;
+  const db = new DatabaseSync(join(r.packagesDir, ".ec-imports.sqlite"));
+  try { db.prepare("UPDATE toolkit_rollback_blobs SET definition='damaged' WHERE digest=(SELECT digest FROM toolkit_members WHERE installation_id=? AND package_id='report')").run(first); }
+  finally { db.close(); }
+  await expect(r.rollbackToolkit(next, undefined, { apply: true })).rejects.toMatchObject({ status: 503, message: expect.stringContaining("report") });
+  expect((await r.getToolkitInstallation(next)).status).toBe("active");
+  expect((await r.rollbackToolkit(next, oldKit, { apply: true })).restoresInstallationId).toBe(first);
+});
+
+it("rolls back the entire upgrade if the writer exits while attaching checkpoint data", async ctx => {
+  const r = await registry(ctx), first = (await r.registerBatch(oldKit.packages, { source: oldKit.source })).installationId!;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", `
+    import { StatementSync } from 'node:sqlite'; import { PackageRegistry } from ${JSON.stringify(new URL("../dist/index.js", import.meta.url).href)};
+    const run=StatementSync.prototype.run;StatementSync.prototype.run=function(...args){const value=run.apply(this,args);
+      if(this.sourceSQL.includes('INSERT INTO toolkit_rollback_refs')){process.send('attached');Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,15000);}return value;};
+    const [stateDir,id,data]=process.argv.slice(1),kit=JSON.parse(data);await new PackageRegistry({stateDir}).upgradeBatch(id,kit.packages,kit.source,{apply:true,keepPrevious:true});
+  `, r.stateDir, first, JSON.stringify(newKit)], { stdio: ["ignore", "ignore", "inherit", "ipc"] });
+  const ended = once(child, "exit");
+  try {
+    expect((await once(child, "message", { signal: AbortSignal.timeout(5000) }))[0]).toBe("attached");
+    expect((await r.getToolkitInstallation(first)).status).toBe("active");
+    expect((await r.loadAll()).map(p => p.id)).toEqual(["old", "report"]);
+  } finally { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); await ended; }
+  const cold = new PackageRegistry({ stateDir: r.stateDir });
+  expect(await cold.findToolkitUpgrade(first)).toBeUndefined();
+  const next = await cold.upgradeBatch(first, newKit.packages, newKit.source, { keepPrevious: true, apply: true });
+  expect((await cold.rollbackToolkit(next.installationId!)).restoresInstallationId).toBe(first);
 });

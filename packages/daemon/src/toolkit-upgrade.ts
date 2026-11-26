@@ -3,13 +3,14 @@ import { canonicalJson, sha256Hex, type ConnectPackage } from "@everything-conne
 import { z } from "zod";
 import { DaemonRequestError } from "./request-error.js";
 import { classifyRemoval, removalSchema, type RemovalMember } from "./toolkit-removal.js";
+import { retainedPreviousSchema } from "./toolkit-checkpoint.js";
 
 const delta = z.object({ id: z.string(), fromVersion: z.string(), toVersion: z.string(), addedCapabilities: z.array(z.string()),
   changedCapabilities: z.array(z.string()), removedCapabilities: z.array(z.string()), enabledProtocols: z.array(z.string()), disabledProtocols: z.array(z.string()) });
 const upgradeSchema = z.object({
   fromInstallationId: z.uuid(), installationId: z.uuid().optional(), rootId: z.string(), fromToolkitRevision: z.string(), toolkitRevision: z.string(),
   definitionsRevision: z.string(), beforeRevision: z.string(), revision: z.string(), planRevision: z.string(), applied: z.boolean(), alreadyApplied: z.literal(true).optional(),
-  added: z.array(z.string()), updated: z.array(delta), reused: z.array(z.string()),
+  rollbackPoint: retainedPreviousSchema.optional(), added: z.array(z.string()), updated: z.array(delta), reused: z.array(z.string()),
   removed: removalSchema.shape.removed, retained: removalSchema.shape.retained, missing: removalSchema.shape.missing,
 });
 export type ToolkitUpgrade = z.infer<typeof upgradeSchema>;
@@ -18,6 +19,7 @@ export const upgradeDigest = (plan: UpgradePlan): string => sha256Hex(JSON.strin
   plan.fromInstallationId, plan.rootId, plan.fromToolkitRevision, plan.toolkitRevision, plan.definitionsRevision, plan.beforeRevision, plan.revision, plan.added,
   plan.updated.map(c => [c.id, c.fromVersion, c.toVersion, c.addedCapabilities, c.changedCapabilities, c.removedCapabilities, c.enabledProtocols, c.disabledProtocols]),
   plan.reused, plan.removed, plan.retained.map(item => [item.id, item.reason, item.requiredBy]), plan.missing,
+  ...(plan.rollbackPoint ? [[plan.rollbackPoint.previousInstallationId, plan.rollbackPoint.definitionsRevision, plan.rollbackPoint.packageCount]] : []),
 ]));
 
 interface CatalogEntry { imported?: true; pkg?: ConnectPackage }
@@ -95,12 +97,15 @@ export function classifyUpgrade(members: RemovalMember[], incoming: readonly Con
 
 export function storedUpgrade(db: DatabaseSync, id: string): ToolkitUpgrade | undefined {
   if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='toolkit_upgrades'").get()) return;
-  const row = db.prepare(`SELECT u.outcome,u.successor_id, old.root_id, old.revision AS prior, old.status, next.revision, next.root_id AS next_root, next.definitions
+  const row = db.prepare(`SELECT u.outcome,u.successor_id, old.root_id, old.revision AS prior, old.status, old.definitions AS prior_definitions,
+    old.package_count AS prior_count, next.revision, next.root_id AS next_root, next.definitions
     FROM toolkit_upgrades u LEFT JOIN toolkit_installations old ON old.id=u.previous_id
     LEFT JOIN toolkit_installations next ON next.id=u.successor_id WHERE u.previous_id=?`).get(id);
   if (!row) return;
   try {
     const saved = upgradeSchema.parse(JSON.parse(String(row.outcome)));
+    if (saved.rollbackPoint && (saved.rollbackPoint.previousInstallationId !== id || saved.rollbackPoint.definitionsRevision !== row.prior_definitions ||
+        saved.rollbackPoint.packageCount !== row.prior_count)) throw new Error();
     if (!saved.applied || !saved.installationId || saved.installationId === id || saved.fromInstallationId !== id || saved.installationId !== row.successor_id ||
         row.status !== "superseded" || saved.rootId !== row.root_id || saved.rootId !== row.next_root || saved.fromToolkitRevision !== row.prior ||
         saved.toolkitRevision !== row.revision || saved.definitionsRevision !== row.definitions || saved.planRevision !== upgradeDigest(saved)) throw new Error();

@@ -15,6 +15,7 @@ import { activeInstallation, installationIdPattern, installationPage, installati
 import { classifyRemoval, removalDigest, type ToolkitRemoval } from "./toolkit-removal.js";
 import { classifyUpgrade, saveUpgrade, storedUpgrade, upgradeDigest, type ToolkitUpgrade } from "./toolkit-upgrade.js";
 import { matchesRollback, rollbackTarget, type RollbackTarget, type ToolkitRollback } from "./toolkit-rollback.js";
+import { retainPrevious, retainedDefinitions } from "./toolkit-checkpoint.js";
 import { sqliteBusy } from "./receipt-store.js";
 import { DaemonRequestError } from "./request-error.js";
 export { DaemonRequestError } from "./request-error.js";
@@ -27,7 +28,8 @@ export interface RegisterOptions { createOnly?: boolean; replace?: boolean }
 export interface UpdateOptions { expectedRevision?: string }
 export interface BatchRegisterOptions { preview?: boolean; expectedCatalogRevision?: string; signal?: AbortSignal; source?: InstallationSource }
 export interface InstallationChangeOptions { apply?: boolean; expectedPlanRevision?: string; signal?: AbortSignal }
-export interface RollbackOptions extends InstallationChangeOptions { expectedToolkitRevision?: string }
+export interface UpgradeOptions extends InstallationChangeOptions { keepPrevious?: boolean }
+export interface RollbackOptions extends UpgradeOptions { expectedToolkitRevision?: string }
 export interface BatchRegistration { applied: boolean; beforeRevision: string; revision: string; added: string[]; reused: string[]; installationId?: string }
 export const packageRevision = (pkg: ConnectPackage): string => sha256Hex(JSON.stringify(pkg));
 function encodeRecord(pkg: ConnectPackage): string {
@@ -771,8 +773,8 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     return this.readInstallations(undefined, db => storedUpgrade(db, id), signal);
   }
 
-  async rollbackToolkit(id: string, original: { source: InstallationSource; packages: readonly unknown[] } | undefined,
-    { apply = false, expectedPlanRevision, expectedToolkitRevision, signal }: RollbackOptions = {}): Promise<ToolkitRollback> {
+  async rollbackToolkit(id: string, original: { source: InstallationSource; packages: readonly unknown[] } | undefined = undefined,
+    { apply = false, expectedPlanRevision, expectedToolkitRevision, keepPrevious = false, signal }: RollbackOptions = {}): Promise<ToolkitRollback> {
     signal?.throwIfAborted();
     if (!installationIdPattern.test(id)) throw new DaemonRequestError(400, "Invalid toolkit installation ID");
     validateRevision(expectedPlanRevision); validateRevision(expectedToolkitRevision);
@@ -790,9 +792,11 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     if (successor) {
       if (!matchesRollback(successor, target)) throw new DaemonRequestError(409, "Installation was superseded by a different version");
       if (expectedPlanRevision !== undefined && expectedPlanRevision !== successor.planRevision) throw new DaemonRequestError(412, "Committed rollback has a different plan revision");
+      if (keepPrevious && !successor.rollbackPoint) throw new DaemonRequestError(412, "Committed rollback did not retain the previous definitions");
       return { ...successor, restoresInstallationId: target.installationId };
     }
     if (history.status !== "active") throw new DaemonRequestError(409, "Toolkit installation is " + history.status);
+    if (!packages) packages = await this.readInstallations(undefined, db => retainedDefinitions(db, id, target), signal);
     if (!packages) {
       packages = await this.serialize(async () => {
         await this.read(false, undefined, signal, true);
@@ -803,16 +807,16 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
         });
       }, signal);
     }
-    const result = await this.transitionBatch(id, packages, source, { apply, expectedPlanRevision, signal }, target);
+    const result = await this.transitionBatch(id, packages, source, { apply, expectedPlanRevision, keepPrevious, signal }, target);
     return { ...result, restoresInstallationId: target.installationId };
   }
 
-  upgradeBatch(id: string, values: readonly unknown[], source: InstallationSource, options: InstallationChangeOptions = {}): Promise<ToolkitUpgrade> {
+  upgradeBatch(id: string, values: readonly unknown[], source: InstallationSource, options: UpgradeOptions = {}): Promise<ToolkitUpgrade> {
     return this.transitionBatch(id, values, source, options);
   }
 
   private async transitionBatch(id: string, values: readonly unknown[], source: InstallationSource,
-    { apply = false, expectedPlanRevision, signal }: InstallationChangeOptions, predecessor?: RollbackTarget): Promise<ToolkitUpgrade> {
+    { apply = false, expectedPlanRevision, keepPrevious = false, signal }: UpgradeOptions, predecessor?: RollbackTarget): Promise<ToolkitUpgrade> {
     signal?.throwIfAborted();
     validateRevision(expectedPlanRevision);
     const toolkit = { ...source }, incoming = checkBatch(values, toolkit);
@@ -823,6 +827,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
         throw new DaemonRequestError(409, "Installation was upgraded to a different toolkit");
       }
       if (expectedPlanRevision !== undefined && result.planRevision !== expectedPlanRevision) throw new DaemonRequestError(412, "Toolkit upgrade plan changed since preview");
+      if (result.alreadyApplied && keepPrevious && !result.rollbackPoint) throw new DaemonRequestError(412, "Committed upgrade did not retain the previous definitions");
       return result;
     };
     const prior = await this.findToolkitUpgrade(id, signal);
@@ -834,6 +839,13 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
       if (raced) return checked(raced);
       throw new DaemonRequestError(409, "Toolkit installation is " + current.status);
     }
+    const previousDefinition = (name: string, digest: string): ConnectPackage => {
+      const entry = this.parsedFiles.get(name + ".json");
+      if (!entry || !("pkg" in entry) || this.hashPackage(entry.pkg) !== digest) {
+        throw new DaemonRequestError(409, "Cannot retain the original definition of " + name + "; the registered version is missing or changed");
+      }
+      return entry.pkg;
+    };
     const plan = (db: DatabaseSync): { result: ToolkitUpgrade; next?: CatalogSnapshot } => {
       if (predecessor) {
         const target = rollbackTarget(db, id);
@@ -856,9 +868,15 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
       ]) : undefined;
       if (!apply) for (const name of changed) encodeRecord(byId.get(name)!);
       const beforeRevision = this.hashSnapshot(this.packages);
+      const unchanged = target === id && !next;
+      let rollbackPoint: ToolkitUpgrade["rollbackPoint"];
+      if (keepPrevious && !unchanged) {
+        for (const item of old.members) previousDefinition(item.id, item.digest);
+        rollbackPoint = { previousInstallationId: id, definitionsRevision: hashCatalog(old.members.map(m => [m.id, m.digest])), packageCount: old.members.length };
+      }
       const details = { fromInstallationId: id, rootId: toolkit.rootId, fromToolkitRevision: old.toolkitRevision, toolkitRevision: toolkit.toolkitRevision,
-        definitionsRevision: definitions, beforeRevision, revision: next ? this.hashSnapshot(next.packages) : beforeRevision, ...changes };
-      return { result: checked({ ...details, applied: apply, planRevision: upgradeDigest(details), ...(target === id && !next && { installationId: id }) }), next };
+        definitionsRevision: definitions, beforeRevision, revision: next ? this.hashSnapshot(next.packages) : beforeRevision, ...changes, ...(rollbackPoint && { rollbackPoint }) };
+      return { result: checked({ ...details, applied: apply, planRevision: upgradeDigest(details), ...(unchanged && { installationId: id }) }), next };
     };
     return this.changeInstallation(id, apply, signal, plan, async (db, result) => {
       if (result.alreadyApplied || result.installationId === id) return result;
@@ -872,6 +890,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
         throw new DaemonRequestError(412, "Toolkit installation changed before upgrade");
       }
       const successor = await recordInstallation(db, toolkit, definitions, members, writes, false, signal);
+      if (result.rollbackPoint) await retainPrevious(db, successor, result.rollbackPoint, previousDefinition, signal);
       return saveUpgrade(db, result, successor);
     });
   }
