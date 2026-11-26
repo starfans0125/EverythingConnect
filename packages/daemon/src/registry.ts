@@ -8,7 +8,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { errorMessage, parseConnectPackage, sha256Hex, validateConnectPackage, validatePackageCatalog, type ConnectPackage } from "@everything-connect/ir";
 import { ZodError } from "zod";
-import { importStoreName, importStoreStamp, visitImportedPackages, writeImportedPackages } from "./registry-imports.js";
+import { importStoreName, importStoreStamp, visitImportedPackages, writeImportedPackages, type ImportWrite } from "./registry-imports.js";
 
 const require = createRequire(import.meta.url);
 
@@ -179,6 +179,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
   private version = 0;
   private lastStamp?: string;
   private lastFlatStamp?: string;
+  private lastImportStamp?: string;
 
   get catalogVersion(): number { return this.version; }
   get needsRefresh(): boolean { return this.failedObservation; }
@@ -196,6 +197,13 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     let hash = this.packageHashes.get(pkg);
     if (hash === undefined) { hash = packageRevision(pkg); this.packageHashes.set(pkg, hash); }
     return hash;
+  }
+
+  private importRecord(action: "insert" | "update", pkg: ConnectPackage): ImportWrite {
+    const data = encodeRecord(pkg);
+    const digest = this.packageHashes.get(pkg) ?? sha256Hex(data);
+    this.packageHashes.set(pkg, digest);
+    return { action, id: pkg.id, data, digest };
   }
 
   private hashSnapshot(snapshot: Map<string, ConnectPackage>): string {
@@ -354,17 +362,22 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     }
     if (!inventory.importStamp) return this.admitFiles(parsed);
     const flatNames = new Set([...parsed.keys()].map(name => name.toLowerCase()));
+    const addImported = (filename: string, entry: ParsedFile) => {
+      if (flatNames.has(filename.toLowerCase())) throw new Error("Both the imported catalog and a package file claim " + filename);
+      parsed.set(filename, entry);
+    };
     try {
-      visitImportedPackages(join(this.packagesDir, importStoreName), (id, digest, load) => {
+      if (!force && inventory.importStamp === this.lastImportStamp && !(verifyFile && this.parsedFiles.get(verifyFile)?.imported)) {
+        for (const [filename, record] of this.parsedFiles) if (record.imported) addImported(filename, record);
+      } else visitImportedPackages(join(this.packagesDir, importStoreName), (id, digest, load) => {
         assertPackageId(id);
         const filename = id + ".json";
-        if (flatNames.has(filename.toLowerCase())) throw new Error("Both the imported catalog and a package file claim " + id);
         const stamp = "import:" + digest;
         const cached = !force && filename !== verifyFile ? this.parsedFiles.get(filename) : undefined;
-        if (cached?.stamp === stamp) { parsed.set(filename, cached); return; }
+        if (cached?.stamp === stamp) { addImported(filename, cached); return; }
         const pkg = checkPackage(JSON.parse(load()));
         if (pkg.id !== id) throw new Error("Imported package ID does not match its record: " + id);
-        parsed.set(filename, { stamp, imported: true, pkg });
+        addImported(filename, { stamp, imported: true, pkg });
       });
     } catch (error) { throw new DaemonRequestError(503, "Cannot read imported packages: " + errorMessage(error)); }
     return this.admitFiles(new Map([...parsed].sort(([a], [b]) => a.localeCompare(b))));
@@ -374,8 +387,9 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     const parsed = new Map(this.parsedFiles), packages = new Map(this.packages);
     for (const { filename, replacement, imported } of changes) {
       if (replacement) {
-        // A subsequent observation must identify the committed record before reusing its decode.
-        parsed.set(filename, { stamp: "", pkg: replacement, imported: imported ?? parsed.get(filename)?.imported });
+        // SQLite commits the digest with the definition. Flat files need a fresh inode observation.
+        const managed = imported ?? parsed.get(filename)?.imported;
+        parsed.set(filename, { stamp: managed ? "import:" + this.hashPackage(replacement) : "", pkg: replacement, imported: managed });
         packages.set(replacement.id, replacement);
       } else { parsed.delete(filename); packages.delete(filename.slice(0, -5)); }
     }
@@ -399,6 +413,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     this.quarantined = quarantined;
     this.lastStamp = inventory?.stamp;
     this.lastFlatStamp = inventory?.flatStamp;
+    if (inventory) this.lastImportStamp = inventory.importStamp;
     this.loaded = true;
     this.failedObservation = false;
     this.snapshotAt = new Date().toISOString();
@@ -550,19 +565,21 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
 
   private async persist(pkg: ConnectPackage, invalidateApprovals = false): Promise<ConnectPackage> {
     const filename = pkg.id + ".json";
+    const imported = this.parsedFiles.get(filename)?.imported ? this.importRecord("update", pkg) : undefined;
     const next = this.planChanges([{ filename, replacement: pkg }]);
     await ensureStateDirectory(this.stateDir);
     await ensureStateDirectory(this.packagesDir);
-    const file = join(this.packagesDir, filename);
-    const temporary = join(this.packagesDir, "." + randomUUID() + ".tmp");
-    const data = encodeRecord(pkg);
-    if (this.parsedFiles.get(filename)?.imported) {
-      await writeImportedPackages(join(this.packagesDir, importStoreName), [{ action: "update", id: pkg.id, data }]);
-    } else try {
-      await writeFile(temporary, data + "\n", { flag: "wx", mode: 0o600, flush: true });
-      await rename(temporary, file);
-    } finally {
-      await unlink(temporary).catch(error => { if (!hasCode(error, "ENOENT")) throw error; });
+    if (imported) {
+      await writeImportedPackages(join(this.packagesDir, importStoreName), [imported]);
+    } else {
+      const temporary = join(this.packagesDir, "." + randomUUID() + ".tmp");
+      const data = encodeRecord(pkg);
+      try {
+        await writeFile(temporary, data + "\n", { flag: "wx", mode: 0o600, flush: true });
+        await rename(temporary, join(this.packagesDir, filename));
+      } finally {
+        await unlink(temporary).catch(error => { if (!hasCode(error, "ENOENT")) throw error; });
+      }
     }
     this.installSnapshot(next, undefined, { id: pkg.id, invalidateApprovals });
     return structuredClone(pkg);
@@ -613,7 +630,11 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
         if (existing.has(key)) throw new DaemonRequestError(409, "Import conflicts with existing package: " + pkg.id);
         additions.push(pkg);
       }
-      const writes = additions.map(pkg => ({ action: "insert" as const, id: pkg.id, data: encodeRecord(pkg) }));
+      const writes: ImportWrite[] = [];
+      for (const pkg of additions) {
+        const record = this.importRecord("insert", pkg);
+        if (!preview) writes.push(record);
+      }
       const next = additions.length ? this.planChanges(additions.map(pkg => ({ filename: pkg.id + ".json", replacement: pkg, imported: true }))) : undefined;
       if (next && !preview) {
         await ensureStateDirectory(this.packagesDir);

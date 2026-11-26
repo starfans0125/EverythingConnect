@@ -57,7 +57,7 @@ export function visitImportedPackages(path: string, visit: (id: string, digest: 
   } finally { db.close(); }
 }
 
-export type ImportWrite = { action: "insert" | "update"; id: string; data: string } | { action: "delete"; id: string };
+export type ImportWrite = { action: "insert" | "update"; id: string; data: string; digest: string } | { action: "delete"; id: string };
 
 /** Called under the registry writer lock. All members become visible at COMMIT. */
 export async function writeImportedPackages(path: string, writes: ImportWrite[], signal?: AbortSignal, beforeCommit?: () => Promise<void>): Promise<void> {
@@ -87,7 +87,7 @@ export async function writeImportedPackages(path: string, writes: ImportWrite[],
         signal?.throwIfAborted();
       }
       const result = item.action === "delete" ? remove.run(item.id) :
-        (item.action === "insert" ? insert : update).run(sha256Hex(item.data), item.data, item.id);
+        (item.action === "insert" ? insert : update).run(item.digest, item.data, item.id);
       if (result.changes !== 1) throw new Error("Imported package changed before commit: " + item.id);
     }
     if (signal) await yieldToLoop();

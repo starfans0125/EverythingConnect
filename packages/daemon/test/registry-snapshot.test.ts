@@ -8,6 +8,36 @@ import { expect, it } from "vitest";
 const run = promisify(execFile);
 const lib = new URL("../dist/index.js", import.meta.url).href;
 
+it("reuses committed import definitions and scans only the storage that changed", async ctx => {
+  const root = await mkdtemp(join(tmpdir(), "ec-import-snapshot-"));
+  ctx.onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const code = `
+    import { writeFile, unlink } from 'node:fs/promises'; import { join } from 'node:path';
+    import { StatementSync } from 'node:sqlite'; import { PackageRegistry } from ${JSON.stringify(lib)};
+    const root=process.argv[1], registry=new PackageRegistry({stateDir:root});
+    let reads=0,scans=0;
+    const get=StatementSync.prototype.get, iterate=StatementSync.prototype.iterate;
+    StatementSync.prototype.get=function(...a){if(this.sourceSQL.includes('AS definition FROM packages')) reads++;return get.apply(this,a)};
+    StatementSync.prototype.iterate=function(...a){if(this.sourceSQL.startsWith('SELECT id, digest FROM packages')) scans++;return iterate.apply(this,a)};
+    const count=()=>{const out=[reads,scans];reads=scans=0;return out};
+    const pkg=id=>({irVersion:'2.0',id,name:id,version:'1',description:'',sourceType:'custom',sessionStrategy:'stateless',
+      exposedProtocols:{cli:true,mcp:false,acp:false},capabilities:[]});
+    const n=24, source=Array.from({length:n},(_,i)=>pkg('p'+i));
+    await registry.registerBatch(source);count();await registry.refresh();const afterWrite=count();
+    await writeFile(join(registry.packagesDir,'flat.json'),JSON.stringify(pkg('flat')));await registry.refresh();const flat=count();
+    await new PackageRegistry({stateDir:root}).update('p2',{...pkg('p2'),name:'changed'});count();
+    await registry.refresh();const external=count();
+    await registry.loadAll();const forced=count();
+    const shadow=join(registry.packagesDir,'P2.json');await writeFile(shadow,JSON.stringify(pkg('P2')));
+    const conflict=await registry.refresh().then(()=>0,e=>e.status);
+    const retained=registry.get('p2')?.name;await unlink(shadow);await registry.refresh();
+    console.log(JSON.stringify({afterWrite,flat,external,forced,conflict,retained,recovered:registry.observation.state}));
+  `;
+  const { stdout } = await run(process.execPath, ["--input-type=module", "-e", code, root]);
+  expect(JSON.parse(stdout)).toEqual({ afterWrite: [0, 1], flat: [0, 0], external: [1, 1], forced: [24, 1],
+    conflict: 503, retained: "changed", recovered: "ready" });
+});
+
 it("coalesces queued refreshes without sharing an older observation across a writer or late reader", async () => {
   const root = await mkdtemp(join(tmpdir(), "ec-registry-reader-batch-"));
   try {
