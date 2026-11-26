@@ -96,18 +96,64 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
   private validateSnapshot(packages: Map<string, ConnectPackage>): void {
     const catalog = [...packages.values()];
     try {
+      const filenames = new Set<string>();
+      for (const { id } of catalog) {
+        const key = id.toLowerCase();
+        if (filenames.has(key)) throw new Error("Duplicate package ID (case-insensitive): " + id);
+        filenames.add(key);
+      }
       validatePackageCatalog(catalog);
       this.options.validateSnapshot?.(catalog);
     }
     catch (error) { throw new DaemonRequestError(409, errorMessage(error)); }
   }
 
+  private restoreCatalog(files: Map<string, ConnectPackage>, quarantine: (filename: string, error: unknown) => void) {
+    let accepted = new Map<string, ConnectPackage>();
+    const admit = (group: ConnectPackage[]) => {
+      const roots = group.filter(pkg => !accepted.has(pkg.id));
+      if (!roots.length) return;
+      let candidate = files;
+      if (roots.length !== files.size) {
+        candidate = new Map(accepted);
+        // A group must be tested together with every package its pipelines reference.
+        const pending = [...roots].reverse();
+        while (pending.length) {
+          const pkg = pending.pop()!;
+          if (candidate.has(pkg.id)) continue;
+          candidate.set(pkg.id, pkg);
+          for (const cap of pkg.capabilities) {
+            if (cap.binding.type !== "pipeline") continue;
+            for (const step of cap.binding.steps) {
+              const dep = step.packageId && files.get(step.packageId);
+              if (dep && !candidate.has(dep.id)) pending.push(dep);
+            }
+          }
+        }
+      }
+      try {
+        this.validateSnapshot(candidate);
+        accepted = candidate;
+      } catch (error) {
+        if (roots.length === 1) { quarantine(roots[0].id + ".json", error); return; }
+        const middle = Math.ceil(roots.length / 2);
+        admit(roots.slice(0, middle));
+        admit(roots.slice(middle));
+      }
+    };
+    admit([...files.values()]);
+    return accepted;
+  }
+
   private async read(): Promise<void> {
     await checkStateDirectory(this.stateDir, true);
     await checkStateDirectory(this.packagesDir, true);
-    const next = new Map<string, ConnectPackage>();
+    const files = new Map<string, ConnectPackage>();
     const nextQuarantined = new Map<string, QuarantinedPackage>();
-    const filenames = new Set<string>();
+    const quarantine = (filename: string, error: unknown) => {
+      nextQuarantined.set(filename, { filename, reason: errorMessage(error),
+        quarantinedAt: this.quarantined.get(filename)?.quarantinedAt ?? new Date().toISOString() });
+    };
     const entries = (await readdir(this.packagesDir, { withFileTypes: true }).catch(error => {
       if (hasCode(error, "ENOENT")) return [];
       throw error;
@@ -126,23 +172,14 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
         } finally { await file.close(); }
         const pkg = checkPackage(JSON.parse(data));
         if (entry.name !== pkg.id + ".json") throw new Error("Filename does not match the package ID");
-        if (filenames.has(pkg.id.toLowerCase())) {
-          throw new Error("Duplicate package ID (case-insensitive): " + pkg.id);
-        }
-        const candidate = new Map(next).set(pkg.id, pkg);
-        this.validateSnapshot(candidate);
-        filenames.add(pkg.id.toLowerCase());
-        next.set(pkg.id, pkg);
+        files.set(pkg.id, pkg);
       } catch (error) {
-        const existingQ = this.quarantined.get(entry.name);
-        nextQuarantined.set(entry.name, {
-          filename: entry.name,
-          reason: errorMessage(error),
-          quarantinedAt: existingQ?.quarantinedAt ?? new Date().toISOString(),
-        });
+        quarantine(entry.name, error);
       }
     }
 
+    const next = this.restoreCatalog(files, quarantine);
+    for (const id of next.keys()) nextQuarantined.delete(id + ".json");
     const previous = this.loaded ? this.packages : undefined;
     this.packages = next;
     this.quarantined = nextQuarantined;
@@ -196,9 +233,6 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
   }
 
   private async persist(pkg: ConnectPackage, invalidateApprovals = false): Promise<ConnectPackage> {
-    for (const id of this.packages.keys()) {
-      if (id !== pkg.id && id.toLowerCase() === pkg.id.toLowerCase()) throw new DaemonRequestError(409, "Package ID conflicts with " + id);
-    }
     const next = new Map(this.packages).set(pkg.id, pkg);
     this.validateSnapshot(next);
     await ensureStateDirectory(this.stateDir);
