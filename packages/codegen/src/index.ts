@@ -13,11 +13,11 @@ import {
   exportAnthropicTools, exportGeminiTools, exportOpenAiTools, exportOpenApiSpec,
   exportSkillMarkdown, exportToolsManualMarkdown,
 } from "@everything-connect/transpilers";
-import { checkStandaloneIntegrity, type StandaloneIntegrityManifest, type StandaloneIntegrityResult } from "./standalone.js";
+import { checkStandaloneIntegrity, getStandaloneClientConfig, type StandaloneIntegrityManifest, type StandaloneIntegrityResult } from "./standalone.js";
 import { prepareOutputDirectory } from "./output-directory.js";
-import { protocolEntries, protocols, type Protocol } from "./layout.js";
+import { protocolEntries, protocols, toolkitClientConfig, type Protocol, type ToolkitClientProtocol } from "./layout.js";
 
-export type { StandaloneIntegrityManifest, StandaloneIntegrityResult };
+export type { StandaloneIntegrityManifest, StandaloneIntegrityResult, ToolkitClientProtocol };
 export type ExportTarget = Protocol | "all";
 export interface StandaloneExportOptions {
   outDir: string;
@@ -114,6 +114,9 @@ function readme(pkg: ConnectPackage, selected: readonly Protocol[], sqlite: bool
     ...(selected.includes("cli") ? ["- CLI: `node bin/cli.mjs --help`. Use `--dry-run` to preview without driver side effects."] : []),
     ...(selected.includes("mcp") ? ["- MCP (stdio): configure `node src/mcp-server.mjs` in your MCP host (see `schemas/mcp-config.json`)."] : []),
     ...(selected.includes("acp") ? ["- ACP (stdio): configure `node src/acp-agent.mjs` as a deterministic agent (see `schemas/acp-client.json`). Destructive commands require approval."] : []),
+    ...(selected.includes("mcp") || selected.includes("acp") ? [
+      "After moving the toolkit, run `node scripts/invoke.mjs --client-config " + (selected.includes("mcp") ? "mcp" : "acp") + "` to print a host configuration for its current location.",
+    ] : []),
     ...(selected.includes("openapi") ? ["- OpenAPI (loopback HTTP): run `node src/openapi-server.mjs`. Set `EC_OPENAPI_TOKEN` to require bearer authentication; discover operations at `schemas/openapi.json`."] : []),
     "- Function-Calling Schemas: `schemas/tools.openai.json`, `schemas/tools.anthropic.json`, `schemas/tools.gemini.json`.",
     "",
@@ -144,6 +147,7 @@ function buildInvokeMjs(): string {
     "import { fileURLToPath } from 'node:url';",
     "import {",
     "  checkStandaloneIntegrity,",
+    "  getStandaloneClientConfig,",
     "  invokeStandaloneCapability,",
     "  listStandaloneCapabilities,",
     "  loadStandalonePackage,",
@@ -155,6 +159,7 @@ function buildInvokeMjs(): string {
     "export const loadPackage = () => loadStandalonePackage(irUrl);",
     "export const listCapabilities = () => listStandaloneCapabilities(irUrl);",
     "export const checkToolkit = () => checkStandaloneIntegrity(irUrl);",
+    "export const clientConfig = protocol => getStandaloneClientConfig(irUrl, protocol);",
     "export const invokeCapability = (capabilityId, args = {}, options = {}) =>",
     "  invokeStandaloneCapability(irUrl, capabilityId, args, options);",
     "",
@@ -365,6 +370,10 @@ export async function verifyStandaloneToolkit(outDir: string): Promise<Standalon
   return checkStandaloneIntegrity(pathToFileURL(irFile));
 }
 
+export function generateToolkitClientConfig(outDir: string, protocol: ToolkitClientProtocol) {
+  return getStandaloneClientConfig(pathToFileURL(join(resolve(outDir), "connect.ir.json")), protocol);
+}
+
 export async function exportStandalonePackage(value: ConnectPackage, options: StandaloneExportOptions): Promise<StandaloneExport> {
   const pkg = validateConnectPackage(value);
   if (options.target !== "all" && !protocols.includes(options.target)) throw new Error("Unknown standalone export target");
@@ -446,23 +455,8 @@ export async function exportStandalonePackage(value: ConnectPackage, options: St
   add("schemas/tools.anthropic.json", JSON.stringify(exportAnthropicTools(visiblePackage), null, 2) + "\n");
   add("schemas/tools.gemini.json", JSON.stringify(exportGeminiTools(visiblePackage), null, 2) + "\n");
   add("schemas/openapi.json", JSON.stringify(exportOpenApiSpec(visiblePackage), null, 2) + "\n");
-  add("schemas/mcp-config.json", JSON.stringify({
-    mcpServers: {
-      [visiblePackage.id]: {
-        command: "node",
-        args: [join(outDir, "src", "mcp-server.mjs")],
-      },
-    },
-  }, null, 2) + "\n");
-  add("schemas/acp-client.json", JSON.stringify({
-    agent_servers: {
-      [visiblePackage.id]: {
-        type: "custom",
-        command: "node",
-        args: [join(outDir, "src", "acp-agent.mjs")],
-      },
-    },
-  }, null, 2) + "\n");
+  add("schemas/mcp-config.json", JSON.stringify(toolkitClientConfig(pkg.id, outDir, "mcp", selected.includes("mcp")), null, 2) + "\n");
+  add("schemas/acp-client.json", JSON.stringify(toolkitClientConfig(pkg.id, outDir, "acp", selected.includes("acp")), null, 2) + "\n");
 
   const scriptsObj = Object.fromEntries(selected.map(protocol => [protocol, "node ./" + protocolEntries[protocol]]));
 

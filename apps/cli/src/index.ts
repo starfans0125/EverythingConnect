@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { delimiter, isAbsolute, resolve } from "node:path";
 import { Argument, Command, InvalidArgumentError, Option } from "commander";
-import { verifyStandaloneToolkit } from "@everything-connect/codegen";
+import { generateToolkitClientConfig, verifyStandaloneToolkit, type ToolkitClientProtocol } from "@everything-connect/codegen";
 import {
   conversionProfiles, DaemonClient, EverythingConnectControlMcpServer, EverythingConnectDaemon, fingerprintCapability, isPackageId,
   hostLinkTargets, type ControlToolMode, type DestructivePolicy, type ExportRequest, type HostLinksRequest, type IngestRequest,
@@ -845,6 +845,10 @@ program.command("compile <irFile>").description("Validate, migrate (1.0 -> 2.0),
       output(serialized);
     }
   });
+
+program.command("toolkit-config <dir>").description("Verify an exported toolkit and print a client configuration for its current location")
+  .addOption(new Option("--protocol <name>", "Host protocol").choices(["mcp", "acp"]).default("mcp"))
+  .action(async (dir: string, options: { protocol: ToolkitClientProtocol }) => json(await generateToolkitClientConfig(dir, options.protocol)));
 
 program.command("check-package <dir>").description("Verify SHA-256 integrity, executable bits, and ConnectIR fingerprint of an exported standalone toolkit")
   .option("--json", "Print JSON")

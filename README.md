@@ -104,6 +104,8 @@ OpenAPI 监听地址和规范 URL 由启动命令输出；`GET /openapi.json` �
 
 `ec check-package <目录> --json` 会核对清单中的文件摘要与权限、已启用协议的入口，以及跨包流水线的依赖。检查期间文件发生变动时会返回错误，等待复制或编辑结束后可再次校验。
 
+移动工具包后，可在新目录执行 `node scripts/invoke.mjs --client-config mcp` 或 `--client-config acp`，得到可直接交给宿主的配置。已安装 EverythingConnect 的机器也可用 `ec toolkit-config <目录> --protocol mcp`。输出使用当前工具包的绝对路径和当前 Node 运行时。
+
 ## Studio 精修与审计
 
 - 在连接包卡片打开 **精修 IR**，切换 JSON / YAML、编辑能力或添加流水线，再点 **校验并热更新**。更新保留包 ID、刷新在线 MCP 和 OpenAPI 接口，并撤销受变更影响的待审批调用。

@@ -9,7 +9,7 @@ import {
 } from "@everything-connect/ir";
 import { DriverDispatcher, type DriverExecutionContext, type DriverExecutionResult } from "@everything-connect/drivers";
 import { AcpGatewayAgent, McpGatewayServer, OpenApiGatewayServer, parseFlagArguments, parseJsonObject } from "@everything-connect/transpilers";
-import { protocolEntries, protocols, sharedFiles } from "./layout.js";
+import { protocolEntries, protocols, sharedFiles, toolkitClientConfig, type Protocol, type ToolkitClientProtocol } from "./layout.js";
 
 export interface StandaloneIntegrityFileEntry {
   sha256: string;
@@ -32,6 +32,7 @@ export interface StandaloneIntegrityResult {
   irVersion: string;
   configFingerprint: string;
   filesChecked: number;
+  protocols: Protocol[];
 }
 
 type Revisions = Map<string, BigIntStats>;
@@ -138,7 +139,8 @@ export async function checkStandaloneIntegrity(location: URL): Promise<Standalon
     throw new Error("Integrity mismatch: connect.ir.json canonical fingerprint does not match package-integrity.json");
   }
 
-  const launchers = protocols.filter(protocol => pkg.exposedProtocols[protocol]).map(protocol => protocolEntries[protocol]);
+  const enabled = protocols.filter(protocol => pkg.exposedProtocols[protocol]);
+  const launchers = enabled.map(protocol => protocolEntries[protocol]);
   for (const path of [...sharedFiles, ...launchers]) {
     if (!Object.hasOwn(manifest.files, path)) throw new Error("Integrity manifest is missing required file: " + path);
   }
@@ -191,7 +193,18 @@ export async function checkStandaloneIntegrity(location: URL): Promise<Standalon
     irVersion: compiled.package.irVersion,
     configFingerprint: compiled.configFingerprint,
     filesChecked: entries.length,
+    protocols: enabled,
   };
+}
+
+export async function getStandaloneClientConfig(location: URL, protocol: ToolkitClientProtocol) {
+  if (protocol !== "mcp" && protocol !== "acp") throw new Error("Choose mcp or acp for the client configuration");
+  const checked = await checkStandaloneIntegrity(location);
+  if (!checked.protocols.includes(protocol)) throw new Error(protocol.toUpperCase() + " is disabled in this toolkit");
+  const dir = await realpath(dirname(fileURLToPath(location)));
+  return toolkitClientConfig(checked.packageId, dir, protocol, true, {
+    command: process.execPath, ...(process.versions.electron ? { env: { ELECTRON_RUN_AS_NODE: "1" } } : {}),
+  });
 }
 
 export async function loadStandalonePackage(location: URL): Promise<ConnectPackage> {
@@ -249,6 +262,14 @@ function printInvocation(value: unknown): Promise<void> {
 
 export async function runStandaloneInvocation(location: URL, argv: readonly string[]): Promise<number> {
   try {
+    if (argv.includes("--client-config")) {
+      const args = argv.filter(arg => arg !== "--json");
+      if (args.length !== 2 || args[0] !== "--client-config" || (args[1] !== "mcp" && args[1] !== "acp")) {
+        throw new Error("Usage: invoke.mjs --client-config mcp|acp");
+      }
+      await printInvocation(await getStandaloneClientConfig(location, args[1]));
+      return 0;
+    }
     if (argv.includes("--check")) {
       await printInvocation(await checkStandaloneIntegrity(location));
       return 0;
