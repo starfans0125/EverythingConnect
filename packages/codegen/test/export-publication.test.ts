@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { expect, it, type TestContext } from "vitest";
 import { validateConnectPackage } from "@everything-connect/ir";
@@ -17,6 +17,14 @@ async function scratch(ctx: TestContext) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "ec-publish-")));
   ctx.onTestFinished(() => rm(root, { recursive: true, force: true }));
   return root;
+}
+
+async function codegenWithoutPublisher(root: string): Promise<string> {
+  const clean = join(root, "portable-codegen"), installed = fileURLToPath(new URL("..", import.meta.url));
+  await mkdir(join(clean, "dist/standalone"), { recursive: true });
+  for (const path of ["package.json", "dist/index.js", "dist/standalone/runtime.mjs"]) await copyFile(join(installed, path), join(clean, path));
+  await symlink(join(installed, "node_modules"), join(clean, "node_modules"), process.platform === "win32" ? "junction" : "dir");
+  return pathToFileURL(join(clean, "dist/index.js")).href;
 }
 
 it.for([false, true])("can retry after a writer exits mid-export (pre-existing directory: %s)", async (existing, ctx) => {
@@ -119,6 +127,45 @@ it("preserves a file added to the destination while the toolkit is being assembl
   expect(await readdir(root)).toEqual(["edited"]);
   expect(await readdir(outDir)).toEqual(["user-note"]);
   expect(await readFile(join(outDir, "user-note"), "utf8")).toBe("keep this");
+});
+
+it.for(["installed", "portable"])("preserves a new empty directory created after the last observation in %s mode", async (mode, ctx) => {
+  const root = await scratch(ctx), outDir = join(root, "新目标 #"), witness = join(root, "observed.json");
+  const lib = mode === "installed" ? codegen : await codegenWithoutPublisher(root);
+  const script = `
+    import fs from 'node:fs/promises';
+    import { syncBuiltinESMExports } from 'node:module';
+    const [lib,pkg,target,witness] = process.argv.slice(1), inspect = fs.lstat;
+    let misses = 0;
+    fs.lstat = async (...args) => {
+      try { return await inspect(...args); }
+      catch (error) {
+        if (error.code === 'ENOENT' && args[0] === target && ++misses === 2) {
+          await fs.mkdir(target, {mode:0o750});
+          const info = await inspect(target, {bigint:true});
+          await fs.writeFile(witness, JSON.stringify([String(info.dev),String(info.ino),String(info.mode)]));
+        }
+        throw error;
+      }
+    };
+    syncBuiltinESMExports();
+    const { exportStandalonePackage } = await import(lib);
+    await exportStandalonePackage(JSON.parse(pkg), {outDir:target,target:'cli'});
+  `;
+  await expect(run(process.execPath, ["--input-type=module", "-e", script, lib, JSON.stringify(pkg), outDir, witness]))
+    .rejects.toMatchObject({ stderr: expect.stringMatching(/changed|already exists|occupied/i) });
+  const info = await stat(outDir, { bigint: true });
+  expect([String(info.dev), String(info.ino), String(info.mode)]).toEqual(JSON.parse(await readFile(witness, "utf8")));
+  expect(await readdir(outDir)).toEqual([]);
+  if (mode === "portable") {
+    const destination = join(root, "available");
+    await run(process.execPath, ["--input-type=module", "-e", `
+      const { exportStandalonePackage } = await import(process.argv[1]);
+      await exportStandalonePackage(JSON.parse(process.argv[2]), {outDir:process.argv[3],target:'cli'});
+    `, lib, JSON.stringify(pkg), destination]);
+    expect((await verifyStandaloneToolkit(destination)).ok).toBe(true);
+    expect((await readdir(destination)).filter(name => name.startsWith(".ec-"))).toEqual([]);
+  }
 });
 
 it("verifies staged bytes before making the toolkit visible", async ctx => {

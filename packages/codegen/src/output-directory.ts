@@ -1,13 +1,28 @@
 import { createHash, randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
 import { constants, type BigIntStats } from "node:fs";
 import { copyFile, link, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, rmdir, unlink, writeFile, type FileHandle } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { basename, dirname, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import type { StandaloneExport } from "./index.js";
 import { checkStandaloneIntegrity, inspectStandaloneIntegrity, readStandaloneManifest, relocatedSnapshot, stageVerifiedToolkit, type StandaloneIntegrityManifest, type StandaloneIntegrityResult } from "./standalone.js";
 
 const require = createRequire(import.meta.url);
+const run = promisify(execFile);
+const publisher = fileURLToPath(new URL(`./native/ec-publish-directory-${process.platform}-${process.arch}${process.platform === "win32" ? ".exe" : ""}`, import.meta.url));
+
+async function tryExclusiveRename(stage: string, destination: string, signal?: AbortSignal): Promise<boolean> {
+  signal?.throwIfAborted();
+  try { await run(publisher, [stage, destination], { windowsHide: true }); return true; }
+  catch (error) {
+    const status = (error as { code?: number | string }).code;
+    if (status === 2) throw new Error("Standalone output changed during export: " + destination);
+    if (status === 3 || status === "ENOENT" || status === "ENOEXEC" || status === "EACCES" || status === "EPERM") return false;
+    throw error;
+  }
+}
 const emptyRequired = "Standalone output must be a new or empty directory";
 class DestinationOccupied extends Error { constructor() { super(emptyRequired); } }
 const pendingName = ".ec-toolkit-pending";
@@ -417,31 +432,38 @@ export async function prepareOutputDirectory(requested: string, signal?: AbortSi
       const current = await infoAt(outDir);
       signal?.throwIfAborted();
       if (original ? !current || identity(current) !== identity(original) : !!current) throw new Error("Standalone output changed during export");
-      if (!original) {
-        await rename(stage, outDir);
-        ownsStage = false;
-        return exportResult(outDir, manifest, prepared);
+      let root = original;
+      if (!root) {
+        if (await tryExclusiveRename(stage, outDir, signal)) {
+          ownsStage = false;
+          return exportResult(outDir, manifest, prepared);
+        }
+        signal?.throwIfAborted();
+        try { await mkdir(outDir, { mode: 0o700 }); }
+        catch (error) { if (code(error) === "EEXIST") throw new Error("Standalone output changed during export: " + outDir); throw error; }
+        root = await lstat(outDir, { bigint: true });
+        if (!root.isDirectory()) throw new Error("Standalone output changed during export");
       }
 
       const key = signature(manifest);
-      const names = await contents(outDir, original);
+      const names = await contents(outDir, root);
       if (names.includes(pendingName)) throw new Error("Another writer is publishing this toolkit");
       if (names.length) throw new Error(emptyRequired);
       const paths = [...Object.keys(manifest.files), "package-integrity.json"];
       const delivery = await prepareDelivery(stage, paths, signal);
       const stageId = identity(await lstat(stage, { bigint: true }));
-      await writeFile(join(stage, receiptName), JSON.stringify({ format: "ec-toolkit-publication/2", root: identity(original), stage: stageId, signature: key, delivery }), { flag: "wx", mode: 0o600 });
+      await writeFile(join(stage, receiptName), JSON.stringify({ format: "ec-toolkit-publication/2", root: identity(root), stage: stageId, signature: key, delivery }), { flag: "wx", mode: 0o600 });
       await writeFile(join(stage, lockName), "", { flag: "wx", mode: 0o600 });
       const destination = await infoAt(outDir);
-      if (!destination?.isDirectory() || identity(destination) !== identity(original)) throw new Error("Standalone output changed during export");
+      if (!destination?.isDirectory() || identity(destination) !== identity(root)) throw new Error("Standalone output changed during export");
       signal?.throwIfAborted();
       await rename(stage, pending);
       ownsStage = false;
 
-      try { return await finishPending(outDir, original, false, manifest, signal); }
+      try { return await finishPending(outDir, root, false, manifest, signal); }
       catch (error) {
         if (error instanceof DestinationOccupied) {
-          const warning = await retire(pending, outDir, original, paths, directories(paths), delivery, stageId);
+          const warning = await retire(pending, outDir, root, paths, directories(paths), delivery, stageId);
           if (warning) throw new Error(emptyRequired + ". " + warning);
         }
         throw error;

@@ -11,7 +11,7 @@
     }
   },
   "scripts": {
-    "build": "tsup src/index.ts --format esm --dts --clean && tsup --config tsup.standalone.config.ts",
+    "build": "tsup src/index.ts --format esm --dts --clean && tsup --config tsup.standalone.config.ts && node scripts/build-publisher.mjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
