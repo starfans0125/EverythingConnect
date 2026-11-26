@@ -22,9 +22,10 @@ export const installationIdPattern = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89a
 const projection = "id, root_id AS rootId, revision AS toolkitRevision, installed_at AS installedAt, status, package_count AS packageCount, added_count AS addedCount";
 const tracked = (db: DatabaseSync) => Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='toolkit_installations'").get());
 
-function ensurePageIndexes(db: DatabaseSync): void {
+function ensureInstallationIndexes(db: DatabaseSync): void {
   db.exec(`CREATE INDEX IF NOT EXISTS toolkit_history_page ON toolkit_installations(installed_at DESC,id DESC);
-    CREATE INDEX IF NOT EXISTS toolkit_active_page ON toolkit_installations(installed_at DESC,id DESC) WHERE status='active'`);
+    CREATE INDEX IF NOT EXISTS toolkit_active_page ON toolkit_installations(installed_at DESC,id DESC) WHERE status='active';
+    CREATE INDEX IF NOT EXISTS toolkit_active_ids ON toolkit_installations(id) WHERE status='active'`);
 }
 
 function ensureInstallations(db: DatabaseSync): void {
@@ -47,7 +48,7 @@ function ensureInstallations(db: DatabaseSync): void {
     CREATE TRIGGER toolkit_created AFTER INSERT ON toolkit_installations BEGIN UPDATE catalog_revision SET generation=generation+1 WHERE id=1; END;
     CREATE TRIGGER toolkit_closed AFTER UPDATE ON toolkit_installations BEGIN UPDATE catalog_revision SET generation=generation+1 WHERE id=1; END;
   `);
-  ensurePageIndexes(db);
+  ensureInstallationIndexes(db);
 }
 
 export function installationSummaries(db: DatabaseSync, history: boolean): ToolkitInstallation[] {
@@ -102,13 +103,20 @@ export function withdrawalHeader(db: DatabaseSync, id: string): { previous: Tool
   return { rootId: String(row.root_id), definitions: String(row.definitions), packageCount: Number(row.package_count), addedCount: Number(row.added_count) };
 }
 
+// The ordered member index supplies the first/last possible peer without walking its archived receipts.
+const peerBoundary = (order: "ASC" | "DESC") => `(SELECT edge.installation_id FROM toolkit_members edge
+  WHERE edge.package_id=m.package_id AND edge.origin_id=m.origin_id AND edge.installation_id<>m.installation_id
+  ORDER BY edge.installation_id ${order} LIMIT 1)`;
+
 export function removalState(db: DatabaseSync, id: string): { previous: ToolkitRemoval } | { rootId: string; members: RemovalMember[] } {
   const header = withdrawalHeader(db, id);
   if ("previous" in header) return header;
   const members = db.prepare(`SELECT m.package_id AS id, m.digest, m.added, m.origin_id AS origin, o.installation_id AS currentOrigin,
-    (SELECT other.id FROM toolkit_members peer JOIN toolkit_installations other ON other.id=peer.installation_id
-     WHERE peer.package_id=m.package_id AND peer.origin_id=m.origin_id AND other.id<>m.installation_id AND other.status='active'
-     ORDER BY other.id LIMIT 1) AS sharedWith
+    CASE WHEN m.origin_id=o.installation_id THEN (
+      SELECT other.id FROM toolkit_installations other CROSS JOIN toolkit_members peer
+      WHERE other.status='active' AND other.id<>m.installation_id AND other.id BETWEEN ${peerBoundary("ASC")} AND ${peerBoundary("DESC")}
+        AND peer.package_id=m.package_id AND peer.origin_id=m.origin_id AND peer.installation_id=other.id
+      ORDER BY other.id LIMIT 1) END AS sharedWith
     FROM toolkit_members m LEFT JOIN toolkit_origins o ON o.package_id=m.package_id WHERE m.installation_id=?
     ORDER BY m.package_id COLLATE BINARY`).all(id) as unknown as (RemovalMember & { added: number })[];
   if (!members.some(item => item.id === header.rootId) || members.length !== header.packageCount ||
@@ -121,7 +129,7 @@ export function removalState(db: DatabaseSync, id: string): { previous: ToolkitR
 }
 
 export function recordRemoval(db: DatabaseSync, result: ToolkitRemoval): void {
-  ensurePageIndexes(db);
+  ensureInstallationIndexes(db);
   const changes = db.prepare("UPDATE toolkit_installations SET status='removed',removal=? WHERE id=? AND status='active'")
     .run(JSON.stringify(result), result.installationId).changes;
   if (changes !== 1) throw new DaemonRequestError(412, "Installation changed before removal");

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
-import { expect, it, type TestContext } from "vitest";
+import { expect, it, vi, type TestContext } from "vitest";
 import { PackageRegistry } from "../dist/index.js";
 
 async function registry(ctx: TestContext) {
@@ -66,6 +66,43 @@ it("invalidates a preview when another installation claims the same definitions 
   expect((await r.uninstallToolkit(first, { apply: true, expectedPlanRevision: after.planRevision })).removed).toEqual(["root"]);
   expect((await other.uninstallToolkit(second, { apply: true })).removed).toEqual(["shared"]);
   expect(await r.loadAll()).toEqual([]);
+});
+
+it("resolves the same live owner on legacy and indexed stores without migrating during preview", async ctx => {
+  const r = await registry(ctx), member = [pkg("common")];
+  const owner = await install(r, member, "1");
+  const peers: string[] = [];
+  for (const version of ["2", "3", "4", "5"]) peers.push(await install(r, member, version));
+  peers.sort();
+  await r.uninstallToolkit(peers[0], { apply: true });
+  await r.uninstallToolkit(peers[2], { apply: true });
+  const db = new DatabaseSync(join(r.packagesDir, ".ec-imports.sqlite"));
+  try {
+    db.exec("DROP INDEX toolkit_active_ids");
+    const expected = [{ id: "common", reason: "shared", requiredBy: peers[1] }];
+    expect((await r.uninstallToolkit(owner)).retained).toEqual(expected);
+    expect(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='toolkit_active_ids'").get()).toBeUndefined();
+    await install(r, [pkg("unrelated")], "6");
+    expect(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='toolkit_active_ids'").get()).toBeDefined();
+    let lookup = "";
+    const prepare = DatabaseSync.prototype.prepare;
+    const capture = vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(function (this: DatabaseSync, sql) {
+      if (sql.includes(" AS sharedWith")) lookup = sql;
+      return prepare.call(this, sql);
+    });
+    try { expect((await r.uninstallToolkit(owner)).retained).toEqual(expected); }
+    finally { capture.mockRestore(); }
+    expect(lookup).not.toBe("");
+    const steps = db.prepare("EXPLAIN QUERY PLAN " + lookup).all(owner).map(row => String(row.detail));
+    expect(steps).toEqual(expect.arrayContaining([
+      expect.stringMatching(/toolkit_active_ids .*id>\? AND id<\?/),
+      expect.stringMatching(/toolkit_member_owners .*installation_id=\?/),
+    ]));
+    await r.uninstallToolkit(peers[1], { apply: true });
+    expect((await r.uninstallToolkit(owner)).retained[0].requiredBy).toBe(peers[3]);
+    await r.uninstallToolkit(peers[3], { apply: true });
+    expect((await r.uninstallToolkit(owner)).removed).toEqual(["common"]);
+  } finally { db.close(); }
 });
 
 it("preserves later workflows, readable quarantined dependencies, edited definitions and replacement registrations", async ctx => {
