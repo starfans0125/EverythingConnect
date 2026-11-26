@@ -103,7 +103,7 @@ async function acquireCatalogWriter(stateDir: string) {
   } catch (error) { db.close(); throw error; }
 }
 
-export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, invalidateApprovals?: boolean] }> {
+export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, invalidateApprovals?: boolean]; catalogChanged: [] }> {
   readonly stateDir: string;
   readonly packagesDir: string;
   private packages = new Map<string, ConnectPackage>();
@@ -148,6 +148,15 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
       this.options.validateSnapshot?.(catalog);
     }
     catch (error) { throw new DaemonRequestError(409, errorMessage(error)); }
+  }
+
+  private publishChanges(changes: RegistryChange[], invalidateApprovals?: boolean): void {
+    if (!changes.length) return;
+    this.emit("catalogChanged");
+    for (const change of changes) {
+      const event = change.package ? { ...change, package: structuredClone(change.package) } : change;
+      this.emit("change", event, invalidateApprovals);
+    }
   }
 
   private restoreCatalog(files: Map<string, ConnectPackage>, quarantine: (filename: string, error: unknown) => void) {
@@ -230,12 +239,14 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     this.quarantined = nextQuarantined;
     this.loaded = true;
     if (previous) {
+      const changes: RegistryChange[] = [];
       for (const [id, pkg] of next) {
-        if (!isDeepStrictEqual(previous.get(id), pkg)) this.emit("change", {
-          action: previous.has(id) ? "updated" : "registered", packageId: id, package: structuredClone(pkg),
+        if (!isDeepStrictEqual(previous.get(id), pkg)) changes.push({
+          action: previous.has(id) ? "updated" : "registered", packageId: id, package: pkg,
         });
       }
-      for (const id of previous.keys()) if (!next.has(id)) this.emit("change", { action: "removed", packageId: id });
+      for (const id of previous.keys()) if (!next.has(id)) changes.push({ action: "removed", packageId: id });
+      this.publishChanges(changes);
     }
     return reusable;
   }
@@ -328,7 +339,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     this.quarantined.delete(filename);
     const action = this.packages.has(pkg.id) ? "updated" : "registered";
     this.packages = next;
-    this.emit("change", { action, packageId: pkg.id, package: structuredClone(pkg) }, invalidateApprovals);
+    this.publishChanges([{ action, packageId: pkg.id, package: pkg }], invalidateApprovals);
     return structuredClone(pkg);
   }
 
@@ -370,7 +381,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
       await checkStateDirectory(this.packagesDir, true);
       await unlink(join(this.packagesDir, id + ".json")).catch(error => { if (!hasCode(error, "ENOENT")) throw error; });
       this.packages = next;
-      this.emit("change", { action: "removed", packageId: id }, true);
+      this.publishChanges([{ action: "removed", packageId: id }], true);
       return true;
     });
   }

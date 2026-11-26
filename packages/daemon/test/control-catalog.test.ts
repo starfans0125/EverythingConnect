@@ -1,10 +1,10 @@
 import { writeFileSync } from "node:fs";
-import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { expect, it, type TestContext } from "vitest";
+import { expect, it, vi, type TestContext } from "vitest";
 import { EverythingConnectControlMcpServer, PackageRegistry } from "../dist/index.js";
 
 function document(id: string, capability = "read") {
@@ -26,8 +26,9 @@ async function fixture(ctx: TestContext) {
     path: (id: string) => join(registry.packagesDir, id + ".json"),
     async start() {
       const [a, b] = InMemoryTransport.createLinkedPair();
-      await server.connect(b);
+      const protocol = await server.connect(b);
       await client.connect(a);
+      return protocol;
     },
     async tools() { return (await client.listTools()).tools.map(t => t.name); },
   };
@@ -40,6 +41,38 @@ it("observes a package added while the previous catalog was being published", as
   await writeFile(f.path("first"), document("first"));
   await f.start();
   expect(await f.tools()).toContain("late.read");
+});
+
+it("publishes one tool and resource update per snapshot while preserving individual package events", async ctx => {
+  const f = await fixture(ctx);
+  const protocol = await f.start();
+  const toolsChanged = vi.spyOn(protocol, "sendToolListChanged");
+  const resourcesChanged = vi.spyOn(protocol, "sendResourceListChanged");
+  const changed: string[] = [];
+  f.registry.on("change", change => changed.push(change.packageId));
+  for (const id of ["a", "b", "c"]) await writeFile(f.path(id), document(id));
+  expect(await f.tools()).toEqual(expect.arrayContaining(["a.read", "b.read", "c.read"]));
+  expect(changed.sort()).toEqual(["a", "b", "c"]);
+  expect(toolsChanged).toHaveBeenCalledTimes(1);
+  expect(resourcesChanged).toHaveBeenCalledTimes(1);
+  await f.tools();
+  expect(toolsChanged).toHaveBeenCalledTimes(1);
+});
+
+it("releases shared registry listeners and keeps a closed server from reopening storage", async ctx => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ec-mcp-close-"));
+  ctx.onTestFinished(() => rm(stateDir, { recursive: true, force: true }));
+  const registry = new PackageRegistry({ stateDir });
+  const external = vi.fn();
+  registry.on("change", external);
+  const server = new EverythingConnectControlMcpServer({ registry });
+  await server.close();
+  const [, transport] = InMemoryTransport.createLinkedPair();
+  await expect(server.connect(transport)).rejects.toThrow(/closed/);
+  await expect(access(join(stateDir, "receipts.sqlite"))).rejects.toMatchObject({ code: "ENOENT" });
+  expect(registry.eventNames().reduce((n, event) => n + registry.listenerCount(event), 0)).toBe(1);
+  await registry.register(JSON.parse(document("after-close")));
+  expect(external).toHaveBeenCalledTimes(1);
 });
 
 it("detects in-place edits retaining the same file size and modification time", async ctx => {

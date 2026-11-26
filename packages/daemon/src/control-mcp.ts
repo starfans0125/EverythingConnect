@@ -785,6 +785,7 @@ export class EverythingConnectControlMcpServer {
   private converted: ReturnType<typeof convertedCatalog>;
   private stopped = false;
   private initialized = false;
+  private readonly onCatalogChanged = () => this.refreshConvertedCatalog(true);
 
   constructor(private readonly options: ControlMcpOptions = {}) {
     this.registry = options.registry ?? new PackageRegistry({ ...options, validateSnapshot: validateExposures });
@@ -800,13 +801,13 @@ export class EverythingConnectControlMcpServer {
     this.maxFlatTools = options.maxFlatTools ?? 64;
     this.readOnly = options.readOnly === true;
     this.converted = convertedCatalog([], this.toolMode, this.maxFlatTools);
-    this.registry.on("change", () => {
-      this.refreshConvertedCatalog(true);
-    });
+    this.registry.on("catalogChanged", this.onCatalogChanged);
   }
 
   private async ensureLoaded(force = false): Promise<void> {
+    if (this.stopped) throw new Error("Control MCP server is closed");
     await this.registry.refresh(force);
+    if (this.stopped) throw new Error("Control MCP server is closed");
     if (!this.initialized) {
       if (this.ownsReceiptStore && !this.readOnly) {
         try {
@@ -1390,6 +1391,7 @@ export class EverythingConnectControlMcpServer {
 
   async close(): Promise<void> {
     this.stopped = true;
+    this.registry.off("catalogChanged", this.onCatalogChanged);
     await Promise.allSettled([...this.listeners].map(listener => listener.close()));
     await Promise.allSettled([...this.servers].map(server => server.close()));
     await Promise.allSettled([this.guard.close(), this.dispatcher.close()]);

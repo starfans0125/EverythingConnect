@@ -126,20 +126,23 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
   private boundPort?: number;
   private endpoint?: string;
   private openapiUrl?: string;
+  private readonly onCatalogChanged = () => {
+    if (this.stop.signal.aborted || (!this.gateway && !this.openapiGateway)) return;
+    const packages = this.registry.list();
+    this.gateway?.updatePackages(packages);
+    this.openapiGateway?.updatePackages(packages);
+  };
+  private readonly onPackageChange = ({ action, packageId }: RegistryChange, invalidateApprovals?: boolean) => {
+    this.safetyGuard.invalidateStaleApprovals(packageId, invalidateApprovals === true);
+    this.broadcast({ type: "package:updated", timestamp: new Date().toISOString(), action, packageId });
+  };
 
   constructor(private readonly options: DaemonOptions = {}) {
     super();
     this.registry = new PackageRegistry({ ...options, validateSnapshot: validateExposures });
     this.safetyGuard = new SafetyGuard({ ...options, auditDbPath: undefined });
-    this.registry.on("change", ({ action, packageId }, invalidateApprovals) => {
-      if (!this.stop.signal.aborted && (this.gateway || this.openapiGateway)) {
-        const packages = this.registry.list();
-        this.gateway?.updatePackages(packages);
-        this.openapiGateway?.updatePackages(packages);
-      }
-      this.safetyGuard.invalidateStaleApprovals(packageId, invalidateApprovals === true);
-      this.broadcast({ type: "package:updated", timestamp: new Date().toISOString(), action, packageId });
-    });
+    this.registry.on("catalogChanged", this.onCatalogChanged);
+    this.registry.on("change", this.onPackageChange);
     this.safetyGuard.on("call:started", event => this.broadcast({ type: "call:started", ...event }));
     this.safetyGuard.on("call:finished", event => this.broadcast({ type: "call:finished", ...event }));
     this.safetyGuard.on("approval:pending", event => this.broadcast({ type: "approval:pending", timestamp: event.createdAt, ...event }));
@@ -489,6 +492,8 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
   private shutdown(): Promise<void> {
     return this.stopped ??= (async () => {
       this.stop.abort(new Error("Daemon is shutting down"));
+      this.registry.off("catalogChanged", this.onCatalogChanged);
+      this.registry.off("change", this.onPackageChange);
       const audit = this.safetyGuard.close();
       clearInterval(this.heartbeat);
       await this.stopRegistryWatcher?.();
