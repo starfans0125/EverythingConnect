@@ -1,10 +1,10 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
-import { withMacBundleStage } from "../scripts/macos-bundle-publication.mjs";
+import { recoverMacBundleStage, withMacBundleStage } from "../scripts/macos-bundle-publication.mjs";
 import { listMacBundleStages } from "../scripts/macos-publication-record.mjs";
 
 const exec = promisify(execFile);
@@ -24,11 +24,8 @@ async function fixture(ctx) {
   return { root, apps, destination };
 }
 
-describe.skipIf(process.platform !== "darwin")("macOS directory publication", () => {
-  it.for(["before", "after"])("keeps a complete app visible when the publisher dies %s the commit", async (cut, ctx) => {
-    const { root, apps, destination } = await fixture(ctx), hook = join(root, "cut.mjs");
-    const original = (await stat(destination, { bigint: true })).ino;
-    await writeFile(hook, `
+async function cutHook(hook) {
+  await writeFile(hook, `
       import cp from "node:child_process";
       import { syncBuiltinESMExports } from "node:module";
       import { promisify } from "node:util";
@@ -42,6 +39,13 @@ describe.skipIf(process.platform !== "darwin")("macOS directory publication", ()
       };
       syncBuiltinESMExports();
     `);
+}
+
+describe.skipIf(process.platform !== "darwin")("macOS directory publication", () => {
+  it.for(["before", "after"])("keeps a complete app visible when the publisher dies %s the commit", async (cut, ctx) => {
+    const { root, apps, destination } = await fixture(ctx), hook = join(root, "cut.mjs");
+    const original = (await stat(destination, { bigint: true })).ino;
+    await cutHook(hook);
     await expect(exec(process.execPath, ["--import", hook, "--input-type=module", "-e", `
       import { cp, writeFile } from "node:fs/promises";
       import { join } from "node:path";
@@ -154,5 +158,42 @@ describe.skipIf(process.platform !== "darwin")("macOS directory publication", ()
     expect(results.filter(result => result.status === "fulfilled")).toHaveLength(1);
     expect(await readFile(join(destination, "version"), "utf8")).toBe(results[0].status === "fulfilled" ? "one" : "two");
     expect(await readdir(apps)).toEqual([name]);
+  });
+
+  it("resumes and reverses the same signed generations, and rejects a modified retained app", async ctx => {
+    const root = await mkdtemp(join(tmpdir(), "ec-signed-recovery-"));
+    ctx.onTestFinished(() => rm(root, { recursive: true, force: true }));
+    const apps = join(root, "Applications"), dest = join(apps, name), source = join(root, "release", name);
+    for (const [path, version] of [[dest, "1"], [source, "2"]]) {
+      const contents = join(path, "Contents");
+      await mkdir(join(contents, "MacOS"), { recursive: true });
+      const metadata = plist.replace("</dict>", "<key>CFBundleExecutable</key><string>Fixture</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleVersion</key><string>" + version + "</string></dict>");
+      await writeFile(join(contents, "Info.plist"), metadata);
+      await copyFile("/usr/bin/true", join(contents, "MacOS/Fixture"));
+      await exec("/usr/bin/codesign", ["--force", "--sign", "-", path]);
+    }
+    const original = (await stat(dest, { bigint: true })).ino, hook = join(root, "cut.mjs");
+    await cutHook(hook);
+    await expect(exec(process.execPath, ["--import", hook, "--input-type=module", "-e", `
+      import { cp } from "node:fs/promises";
+      const [lib, dest, prefix, src] = process.argv.slice(1);
+      const { withMacBundleStage } = await import(lib);
+      await withMacBundleStage(dest, prefix, candidate => cp(src, candidate, { recursive: true }));
+    `, publication, dest, prefix, source], { env: { ...process.env, EC_TEST_CUT: "before" } })).rejects.toMatchObject({ signal: "SIGKILL" });
+    const [{ name: stage }] = (await listMacBundleStages(dest, prefix)).stages;
+    const recover = restore => recoverMacBundleStage(dest, prefix, stage, restore);
+    expect(await recover(false)).toMatchObject({ state: "published", changed: true });
+    const installed = (await stat(dest, { bigint: true })).ino;
+    expect(installed).not.toBe(original);
+    expect(await recover(false)).toMatchObject({ state: "published", changed: false });
+    expect(await recover(true)).toMatchObject({ state: "ready", changed: true });
+    expect((await stat(dest, { bigint: true })).ino).toBe(original);
+    expect(await recover(true)).toMatchObject({ state: "ready", changed: false });
+    const edited = join(apps, stage, name, "Contents/note");
+    await writeFile(edited, "preserve me");
+    await expect(recover(false)).rejects.toThrow("changed stage");
+    expect(await readFile(edited, "utf8")).toBe("preserve me");
+    expect((await stat(dest, { bigint: true })).ino).toBe(original);
+    await expect(recoverMacBundleStage(dest, prefix, "../" + stage, false)).rejects.toThrow("stage name");
   });
 });

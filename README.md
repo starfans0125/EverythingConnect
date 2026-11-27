@@ -43,6 +43,8 @@ macOS 打包器和安装器先在各自的目标卷准备并验证完整应用�
 
 `pnpm run desktop:install --list-stages` 和 `pnpm run desktop:bundle --list-stages` 可查看暂存目录。列表会区分正在使用、准备完成、已发布、内容有变和缺少可核对记录的状态；查询也适用于尚未创建的目标目录。
 
+对列表中的具体暂存名称，`--resume-stage <名称>` 可继续发布已准备的版本，`--restore-previous <名称>` 可切回此前的版本。两项操作都会核对目录记录和将要使用的应用签名，保留另一版本在暂存目录中。重复执行同一选择会报告 `changed: false`。
+
 Möbius 2.0 Studio 用 `⌘K` 打开命令面板，并可在外观菜单中选择浅色、深色或跟随系统。
 
 ## 命令行

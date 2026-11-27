@@ -1,11 +1,11 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { bundleGeneration, fileIdentity as inode, inspectPath as inspect, sameGeneration } from "./macos-bundle-generation.mjs";
-import { lockStage, recordPublication } from "./macos-publication-record.mjs";
+import { listMacBundleStages, lockStage, readPublicationState, recordPublication, stageNameMatches } from "./macos-publication-record.mjs";
 
 const exec = promisify(execFile);
 const codegen = fileURLToPath(new URL("../../../packages/codegen/", import.meta.url));
@@ -57,6 +57,34 @@ async function commit(candidate, destination, selected, previous, signal, toolBu
   } finally { await rm(scratch, { recursive: true, force: true }); }
 }
 
+// A known rejection leaves the prepared app intact. An uncertain disposition throws and keeps both locations.
+async function commitAndConfirm(candidate, destination, selected, previous, signal, toolBundle = candidate) {
+  let failure;
+  try { await commit(candidate, destination, selected.identity, previous?.identity, signal, toolBundle); } catch (error) { failure = error; }
+  const displaced = inode(await inspect(candidate));
+  if (displaced === selected.identity) {
+    if (!sameGeneration(await snapshot(candidate), selected)) throw new Error("Changed candidate retained at " + dirname(candidate), { cause: failure });
+    return failure ?? new Error("App bundle publication was not committed: " + destination);
+  }
+  if (displaced !== previous?.identity || inode(await inspect(destination)) !== selected.identity ||
+      !sameGeneration(await snapshot(destination, "Unexpected published app at "), selected)) {
+    throw new Error("Could not confirm app publication; inspect the retained stage at " + dirname(candidate), { cause: failure });
+  }
+  if (previous) {
+    let observed;
+    try { observed = await bundleGeneration(candidate, previous.identity); } catch (error) { failure = error; }
+    if (!sameGeneration(observed, previous)) {
+      // The original was edited after the last check. Return that same directory to its name.
+      try { await commit(candidate, destination, previous.identity, selected.identity, undefined, destination); }
+      catch (error) { failure = error; }
+      if (inode(await inspect(destination)) === previous.identity && sameGeneration(await snapshot(candidate), selected)) {
+        return new Error("App changed during publication; its original directory was restored: " + destination, { cause: failure });
+      }
+      throw new Error("Could not confirm restoration; inspect the retained stage at " + dirname(candidate), { cause: failure });
+    }
+  }
+}
+
 /** Prepare privately, then publish at the final name in one filesystem operation. */
 export async function withMacBundleStage(destination, prefix, prepare, signal) {
   const previous = await snapshot(destination, undefined, signal);
@@ -78,35 +106,52 @@ export async function withMacBundleStage(destination, prefix, prepare, signal) {
     if (!sameGeneration(await snapshot(destination, undefined, signal), previous)) throw new Error("App destination changed during preparation: " + destination);
     await recordPublication(stage, destination, selected, previous);
     disposable = false;
-    let failure;
-    try { await commit(candidate, destination, selected.identity, previous?.identity, signal); } catch (error) { failure = error; }
-    const displaced = inode(await inspect(candidate));
-    if (displaced === selected.identity) {
-      if (!sameGeneration(await snapshot(candidate), selected)) throw new Error("Changed candidate retained at " + stage, { cause: failure });
-      disposable = true;
-      throw failure ?? new Error("App bundle publication was not committed: " + destination);
-    }
-    if (displaced !== previous?.identity || inode(await inspect(destination)) !== selected.identity ||
-        !sameGeneration(await snapshot(destination, "Unexpected published app at "), selected)) {
-      throw new Error("Could not confirm app publication; inspect the retained stage at " + stage, { cause: failure });
-    }
-    if (previous) {
-      let observed;
-      try { observed = await bundleGeneration(candidate, previous.identity); } catch (error) { failure = error; }
-      if (!sameGeneration(observed, previous)) {
-        // The original was edited after the last check. Return that same directory to its name.
-        try { await commit(candidate, destination, previous.identity, selected.identity, undefined, destination); }
-        catch (error) { failure = error; }
-        if (inode(await inspect(destination)) === previous.identity && sameGeneration(await snapshot(candidate), selected)) {
-          disposable = true;
-          throw new Error("App changed during publication; its original directory was restored: " + destination, { cause: failure });
-        }
-        throw new Error("Could not confirm restoration; inspect the retained stage at " + stage, { cause: failure });
-      }
-    }
+    const rejection = await commitAndConfirm(candidate, destination, selected, previous, signal);
     disposable = true;
+    if (rejection) throw rejection;
   } finally {
     try { if (disposable) await rm(stage, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); }
     finally { lease?.close(); }
   }
+}
+
+/** Explicit recovery retains the other generation so the reviewed switch can be reversed. */
+export async function recoverMacBundleStage(destination, prefix, name, restorePrevious, signal) {
+  if (!stageNameMatches(name, prefix)) throw new Error("Expected a stage name returned by --list-stages");
+  const parent = await realpath(dirname(destination)), stage = join(parent, name);
+  destination = join(parent, basename(destination));
+  const candidate = join(stage, basename(destination));
+  const lease = await lockStage(stage);
+  if (!lease) throw new Error("This publication stage is still active: " + name);
+  try {
+    const { state, record, detail } = await readPublicationState(stage, destination, signal);
+    if (state !== "ready" && state !== "published") throw new Error("Cannot recover the changed stage " + name + ": " + detail);
+    if (restorePrevious && !record.previous) throw new Error("This publication has no previous app to restore");
+    const desired = restorePrevious ? "ready" : "published", changed = state !== desired;
+    const selected = restorePrevious ? record.previous : record.selected, other = restorePrevious ? record.selected : record.previous;
+    const selectedPath = changed ? candidate : destination;
+    await exec("/usr/bin/codesign", ["--verify", "--deep", "--strict", selectedPath]);
+    signal?.throwIfAborted();
+    if (!sameGeneration(await snapshot(selectedPath, undefined, signal), selected) ||
+        !sameGeneration(await snapshot(changed ? destination : candidate, undefined, signal), other)) {
+      throw new Error("An app changed while verifying the recovery");
+    }
+    if (changed) {
+      const rejection = await commitAndConfirm(candidate, destination, selected, other, signal,
+        state === "ready" ? candidate : destination);
+      if (rejection) throw rejection;
+    }
+    return { destination, stage: name, state: desired, changed, visibleIdentity: selected.identity };
+  } finally { lease.close(); }
+}
+
+export const stageOptions = { "list-stages": { type: "boolean" }, "resume-stage": { type: "string" }, "restore-previous": { type: "string" } };
+
+export function manageMacBundleStage(destination, prefix, values, signal) {
+  const actions = Object.keys(stageOptions).filter(key => values[key] !== undefined);
+  if (!actions.length) return;
+  if (actions.length > 1) throw new Error("Choose one publication stage operation");
+  const [action] = actions;
+  if (action === "list-stages") return listMacBundleStages(destination, prefix, signal);
+  return recoverMacBundleStage(destination, prefix, values[action], action === "restore-previous", signal);
 }

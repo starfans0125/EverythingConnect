@@ -7,7 +7,7 @@ import { bundleGeneration, fileIdentity, inspectPath, sameGeneration } from "./m
 
 const leaseName = ".ec-app-lock", recordName = ".ec-app-publication.json", format = "ec-app-publication/1";
 const privateEntry = info => info && info.uid === BigInt(process.getuid()) && (info.mode & 0o077n) === 0n;
-const stageNameMatches = (name, prefix) => name.startsWith(prefix) && /^[a-zA-Z0-9]{6}$/.test(name.slice(prefix.length));
+export const stageNameMatches = (name, prefix) => typeof name === "string" && name.startsWith(prefix) && /^[a-zA-Z0-9]{6}$/.test(name.slice(prefix.length));
 
 /** A reserved SQLite lock expires with its owner. No table or copy data is stored in the lease. */
 export async function lockStage(stage, create = false) {
