@@ -64,7 +64,7 @@ export interface DaemonOptions extends StateOptions, SafetyGuardOptions {
   studioDistDir?: string;
   cliLaunch?: ClientConfigOptions["cliLaunch"];
   driverContext?: Pick<DriverExecutionContext, "axProbeBinaryPath" | "visionOcrBinaryPath" | "cwd" | "timeoutMs">;
-  driverLimits?: Pick<DriverDispatcherOptions, "maxConcurrentPerPackage" | "maxQueuedPerPackage">;
+  driverLimits?: DriverDispatcherOptions;
 }
 export interface DaemonHealth {
   ok: true;
@@ -75,6 +75,7 @@ export interface DaemonHealth {
   registryObservation?: PackageRegistry["observation"];
   activeApprovals: number;
   driverLoad?: DriverLoad;
+  resultCache?: ReturnType<DriverDispatcher["getResultCacheStats"]>;
   jobWaitLoad?: JobWaitLoad;
   receiptWriteLoad?: ReceiptWriteLoad;
   callJoinLoad?: ReturnType<ReceiptStore["getCallJoinLoad"]>;
@@ -238,7 +239,8 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       ok: true, pid: process.pid, uptimeMs: Math.floor(performance.now() - this.startedAt),
       packageCount: this.registry.size, quarantinedCount: this.registry.quarantinedCount,
       registryObservation: this.registry.observation,
-      activeApprovals: this.safetyGuard.activeApprovals, driverLoad: this.dispatcher.getLoad(), jobWaitLoad: this.receiptStore.getJobWaitLoad(),
+      activeApprovals: this.safetyGuard.activeApprovals, driverLoad: this.dispatcher.getLoad(), resultCache: this.dispatcher.getResultCacheStats(),
+      jobWaitLoad: this.receiptStore.getJobWaitLoad(),
       receiptWriteLoad: this.receiptStore.getReceiptWriteLoad(),
       callJoinLoad: this.receiptStore.getCallJoinLoad(),
       receiptWaitLoad: this.receiptStore.getHistoryWaitLoad(),

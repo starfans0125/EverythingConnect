@@ -106,3 +106,27 @@ it("supports disabling the cache and rejects limits that cannot make progress", 
     }
   } finally { await driver.close(); }
 });
+
+it("bounds cached result bytes, evicts least-recently used reads and keeps oversized reads usable", async () => {
+  expect(() => new DriverDispatcher(undefined, { maxResultCacheBytes: -1 })).toThrow(/nonnegative integer/);
+  const pkg = reader("labels", { type: "sqlite", dbPath: ":memory:", sql: "SELECT ? AS label", params: ["label"] });
+  const driver = new DriverDispatcher(undefined, { maxResultCacheBytes: 2500 });
+  const read = (label: string) => driver.executeCapability(pkg, "read", { label });
+  try {
+    const a = "a".repeat(800), b = "b".repeat(800), c = "c".repeat(800);
+    await read(a); await read(b);
+    expect((await read(a)).cacheHit).toBe(true);
+    await read(c);
+    expect(driver.getResultCacheStats()).toMatchObject({ entries: 2, maxBytes: 2500 });
+    expect(driver.getResultCacheStats().bytes).toBeLessThanOrEqual(2500);
+    expect((await read(a)).cacheHit).toBe(true);
+    expect((await read(b)).cacheHit).toBeUndefined();
+    const large = "大".repeat(2500);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await read(large);
+      expect(result.output).toEqual([{ label: large }]); expect(result.cacheHit).toBeUndefined();
+    }
+    driver.clearResultCache();
+    expect(driver.getResultCacheStats()).toMatchObject({ entries: 0, bytes: 0 });
+  } finally { await driver.close(); }
+});

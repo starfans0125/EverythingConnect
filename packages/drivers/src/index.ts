@@ -3,6 +3,7 @@ import {
   selectPointer, sha256Hex, validateCapabilityInput,
   type Binding, type Capability, type ConnectPackage, type Evidence, type Inputs, type PipelinePreview,
 } from "@everything-connect/ir";
+import { serialize, deserialize } from "node:v8";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -118,7 +119,8 @@ class PackageConcurrencyLimiter {
 
 interface CachedOutcomeEntry {
   expiresAt: number;
-  outcome: DriverOutcome & { evidenceUsed?: Evidence[] };
+  payload: Buffer;
+  bytes: number;
 }
 
 type FailedStep = { kind: "failed"; errorKind: DriverErrorKind; error: string; jobHandle?: string | number; output?: unknown };
@@ -165,6 +167,7 @@ export interface DriverDispatcherOptions {
   maxConcurrentPerPackage?: number;
   maxQueuedPerPackage?: number;
   maxResultCacheEntries?: number;
+  maxResultCacheBytes?: number;
 }
 
 export interface DriverLoad {
@@ -194,6 +197,8 @@ export class DriverDispatcher {
   private cacheGeneration = 0;
   private readonly cachePoolIds = new WeakMap<DriverSessionManager, string>();
   private readonly maxCacheEntries: number;
+  private readonly maxCacheBytes: number;
+  private cacheBytes = 0;
   private readonly stop = new AbortController();
   private executing = 0;
   private onIdle?: () => void;
@@ -202,6 +207,10 @@ export class DriverDispatcher {
   constructor(readonly plugins = new L4PluginRegistry(), options: DriverDispatcherOptions = {}) {
     this.hook = new L4HookDriver(plugins);
     this.bulkhead = new PackageConcurrencyLimiter(options.maxConcurrentPerPackage, options.maxQueuedPerPackage);
+    this.maxCacheBytes = options.maxResultCacheBytes ?? 32 * 1024 * 1024;
+    if (!Number.isSafeInteger(this.maxCacheBytes) || this.maxCacheBytes < 0) {
+      throw new RangeError("maxResultCacheBytes must be a nonnegative integer");
+    }
     this.maxCacheEntries = options.maxResultCacheEntries ?? 256;
     if (!Number.isSafeInteger(this.maxCacheEntries) || this.maxCacheEntries < 0) {
       throw new RangeError("maxResultCacheEntries must be a nonnegative integer");
@@ -210,7 +219,12 @@ export class DriverDispatcher {
 
   clearResultCache(): void {
     this.resultCache.clear();
+    this.cacheBytes = 0;
     this.cacheGeneration++;
+  }
+
+  getResultCacheStats() {
+    return { entries: this.resultCache.size, bytes: this.cacheBytes, maxEntries: this.maxCacheEntries, maxBytes: this.maxCacheBytes };
   }
 
   getLoad(): DriverLoad { return this.bulkhead.load(); }
@@ -300,28 +314,39 @@ export class DriverDispatcher {
     ]);
   }
 
+  private dropCachedOutcome(key: string): void {
+    const entry = this.resultCache.get(key);
+    if (entry) {
+      this.cacheBytes -= entry.bytes;
+      this.resultCache.delete(key);
+    }
+  }
+
   private lookupCachedOutcome(key: string): (DriverOutcome & { evidenceUsed?: Evidence[]; cacheHit: true }) | undefined {
     const hit = this.resultCache.get(key);
     if (!hit) return undefined;
-    if (Date.now() >= hit.expiresAt) {
-      this.resultCache.delete(key);
+    if (performance.now() >= hit.expiresAt) {
+      this.dropCachedOutcome(key);
       return undefined;
     }
     this.resultCache.delete(key);
     this.resultCache.set(key, hit);
-    return { ...structuredClone(hit.outcome), cacheHit: true };
+    // V8 can deserialize typed arrays as views into the retained bytes. Isolate every caller.
+    return { ...structuredClone(deserialize(hit.payload)), cacheHit: true };
   }
 
   private storeCachedOutcome(generation: number, key: string, ttlMs: number, outcome: DriverOutcome & { evidenceUsed?: Evidence[] }): void {
     if (generation !== this.cacheGeneration || !outcome.ok) return;
     try {
-      const cloned = structuredClone(outcome);
-      this.resultCache.delete(key);
-      if (this.resultCache.size >= this.maxCacheEntries) {
-        const oldest = this.resultCache.keys().next().value;
-        if (oldest !== undefined) this.resultCache.delete(oldest);
+      const payload = serialize(outcome);
+      const bytes = payload.byteLength + Buffer.byteLength(key);
+      this.dropCachedOutcome(key);
+      if (bytes > this.maxCacheBytes) return;
+      while (this.resultCache.size >= this.maxCacheEntries || this.cacheBytes + bytes > this.maxCacheBytes) {
+        this.dropCachedOutcome(this.resultCache.keys().next().value!);
       }
-      this.resultCache.set(key, { expiresAt: Date.now() + ttlMs, outcome: cloned });
+      this.resultCache.set(key, { expiresAt: performance.now() + ttlMs, payload, bytes });
+      this.cacheBytes += bytes;
     } catch { /* Non-cloneable output is skipped safely. */ }
   }
 
@@ -330,7 +355,7 @@ export class DriverDispatcher {
     const binding = cap.binding;
     try {
       const input = unresolved.length ? args as Inputs : validateCapabilityInput(cap, args);
-      const canCache = this.maxCacheEntries > 0 && !context.dryRun && !context.bypassCache && !context.signal?.aborted;
+      const canCache = this.maxCacheEntries > 0 && this.maxCacheBytes > 0 && !context.dryRun && !context.bypassCache && !context.signal?.aborted;
       const ttlMs = canCache && !unresolved.length && cap.safetyLevel === "read-only"
         ? (cap.cacheTtlMs ?? 0) : 0;
       const generation = this.cacheGeneration;
