@@ -32,7 +32,12 @@ const require = createRequire(import.meta.url);
 
 export interface StateOptions { stateDir?: string; workspaceDir?: string }
 export type ProtocolExposure = Partial<ConnectPackage["exposedProtocols"]>;
-export interface RegisterOptions { createOnly?: boolean; replace?: boolean }
+export interface RegisterOptions {
+  createOnly?: boolean;
+  replace?: boolean;
+  /** Local publication boundary for resources referenced by the package. */
+  beforePublish?: () => void;
+}
 export interface UpdateOptions { expectedRevision?: string }
 export interface BatchRegisterOptions { preview?: boolean; expectedCatalogRevision?: string; signal?: AbortSignal; source?: InstallationSource }
 export interface InstallationChangeOptions { apply?: boolean; expectedPlanRevision?: string; signal?: AbortSignal }
@@ -644,19 +649,21 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     } else await unlink(join(this.packagesDir, filename)).catch(error => { if (!hasCode(error, "ENOENT")) throw error; });
   }
 
-  private async persist(pkg: ConnectPackage, invalidateApprovals = false): Promise<ConnectPackage> {
+  private async persist(pkg: ConnectPackage, invalidateApprovals = false, beforePublish?: () => void): Promise<ConnectPackage> {
     const filename = pkg.id + ".json";
     const imported = this.parsedFiles.get(filename)?.imported ? this.importRecord("update", pkg) : undefined;
     const next = this.planChanges([{ filename, replacement: pkg }]);
     await ensureStateDirectory(this.stateDir);
     await ensureStateDirectory(this.packagesDir);
     if (imported) {
+      beforePublish?.();
       await writeImportedPackages(join(this.packagesDir, importStoreName), [imported], { expectedRevision: this.observedImportRevision });
     } else {
       const temporary = join(this.packagesDir, "." + randomUUID() + ".tmp");
       const data = encodeRecord(pkg);
       try {
         await writeFile(temporary, data + "\n", { flag: "wx", mode: 0o600, flush: true });
+        beforePublish?.();
         await rename(temporary, join(this.packagesDir, filename));
       } finally {
         await unlink(temporary).catch(error => { if (!hasCode(error, "ENOENT")) throw error; });
@@ -666,7 +673,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     return structuredClone(pkg);
   }
 
-  async register(value: unknown, { createOnly = false, replace }: RegisterOptions = {}): Promise<ConnectPackage> {
+  async register(value: unknown, { createOnly = false, replace, beforePublish }: RegisterOptions = {}): Promise<ConnectPackage> {
     const pkg = checkPackage(value);
     return this.mutate(async () => {
       if ((createOnly || replace === false) && this.packages.has(pkg.id)) {
@@ -679,7 +686,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
           throw new DaemonRequestError(409, "Quarantined file already exists: " + existing + ". Repair it or explicitly replace the matching package ID");
         }
       }
-      return this.persist(pkg, replace === true);
+      return this.persist(pkg, replace === true, beforePublish);
     }, { filename: pkg.id + ".json" });
   }
 

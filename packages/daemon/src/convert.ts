@@ -767,8 +767,10 @@ export async function convertSoftware(
     }
     if (request.register) {
       signal.throwIfAborted();
-      unpublished = undefined;
-      try { pkg = await registry.register(pkg, { replace: request.replace }); }
+      try {
+        pkg = await registry.register(pkg, { replace: request.replace,
+          beforePublish: unpublished ? () => { unpublished = undefined; } : undefined });
+      }
       catch (error) {
         if (!exported) throw error;
         throw new DaemonRequestError(error instanceof DaemonRequestError ? error.status : 422,
