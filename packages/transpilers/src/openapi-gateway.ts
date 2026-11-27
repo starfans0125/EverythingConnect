@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { DriverDispatcher, type DriverExecutionResult } from "@everything-connect/drivers";
 import { errorMessage, validateCapabilityInput, validateCapabilityOutput, validateConnectPackage, type ConnectPackage } from "@everything-connect/ir";
 import { parseJsonObject } from "./commands.js";
+import { PendingHttpBinds } from "./http-binds.js";
 import { indexGatewayCatalog } from "./gateway-catalog.js";
 import { openApiDocument } from "./exporters.js";
 import { executeGatewayCommand, type GatewayOptions } from "./gateway-execution.js";
@@ -67,6 +68,7 @@ function failureStatus(result: DriverExecutionResult): 403 | 502 {
 
 export class OpenApiGatewayServer {
   private readonly dispatcher = new DriverDispatcher();
+  private readonly opening = new PendingHttpBinds<OpenApiHttpListener>();
   private readonly listeners = new Set<OpenApiHttpListener>();
   private readonly authDigest?: Buffer;
   private catalog: ReturnType<typeof buildCatalog>;
@@ -111,8 +113,12 @@ export class OpenApiGatewayServer {
     res.end(req.method === "HEAD" ? undefined : doc.body);
   }
 
-  async listen(options?: { port?: number }): Promise<OpenApiHttpListener> {
-    if (this.closing) throw new Error("OpenAPI gateway is closed");
+  listen(options?: { port?: number }): Promise<OpenApiHttpListener> {
+    if (this.closing) return Promise.reject(new Error("OpenAPI gateway is closed"));
+    return this.opening.track(this.openListener(options));
+  }
+
+  private async openListener(options?: { port?: number }): Promise<OpenApiHttpListener> {
     const requested = options?.port ?? 0;
     if (!Number.isInteger(requested) || requested < 0 || requested > 65535) throw new Error("Invalid OpenAPI port");
     let port: number;
@@ -185,6 +191,13 @@ export class OpenApiGatewayServer {
 
   close(): Promise<void> {
     this.cachedSpec = undefined;
-    return this.closing ??= Promise.all([...this.listeners].map(listener => listener.close()).concat(this.dispatcher.close())).then(() => undefined);
+    return this.closing ??= this.stop();
+  }
+
+  private async stop(): Promise<void> {
+    const results = await Promise.allSettled([this.opening.settle(), ...[...this.listeners].map(listener => listener.close()),
+      this.dispatcher.close()]);
+    const failed = results.find(result => result.status === "rejected");
+    if (failed) throw failed.reason;
   }
 }

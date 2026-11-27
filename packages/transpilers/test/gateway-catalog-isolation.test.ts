@@ -118,3 +118,22 @@ it("validates authenticated OpenAPI reads against the document for this listener
     expect(await changed.json()).toHaveProperty("paths", {});
   } finally { await gateway.close(); }
 });
+
+it("settles overlapping OpenAPI binds before close returns and releases their ports", async () => {
+  const gateway = new OpenApiGatewayServer([]);
+  const active = await gateway.listen();
+  const previous = await gateway.listen();
+  await previous.close();
+  let outcome: string | undefined;
+  const opening = gateway.listen({ port: previous.port }).then(() => { outcome = "opened"; },
+    (error: Error) => { outcome = error.message; });
+  try {
+    const closing = gateway.close();
+    expect(gateway.close()).toBe(closing);
+    await closing;
+    expect(outcome).toMatch(/closed/i);
+    await expect(fetch(active.specUrl)).rejects.toThrow();
+    await expect(fetch(previous.specUrl)).rejects.toThrow();
+    await expect(gateway.listen()).rejects.toThrow(/closed/i);
+  } finally { await opening; await gateway.close(); }
+});

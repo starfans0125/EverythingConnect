@@ -1,5 +1,6 @@
 import type { McpHttpListener } from "./mcp-gateway.js";
 import type { IncomingMessage } from "node:http";
+import { PendingHttpBinds } from "./http-binds.js";
 
 export class McpHttpBodyError extends Error {
   constructor(readonly status: 400 | 413, message: string) { super(message); }
@@ -30,7 +31,7 @@ export async function readMcpHttpBody(req: IncomingMessage, maxMiB: number): Pro
 /** Tracks bound sockets and binds in flight until both have finished shutting down. */
 export class McpHttpListeners {
   private stopped = false;
-  private readonly opening = new Set<Promise<McpHttpListener>>();
+  private readonly opening = new PendingHttpBinds<McpHttpListener>();
   private readonly active = new Set<McpHttpListener>();
 
   constructor(private readonly closedMessage: string) {}
@@ -48,14 +49,11 @@ export class McpHttpListeners {
       this.active.add(listener);
       return listener;
     });
-    this.opening.add(pending);
-    const settled = () => this.opening.delete(pending);
-    void pending.then(settled, settled);
-    return pending;
+    return this.opening.track(pending);
   }
 
   async close(): Promise<void> {
     this.stopped = true;
-    await Promise.allSettled([...this.opening, ...[...this.active].map(listener => listener.close())]);
+    await Promise.allSettled([this.opening.settle(), ...[...this.active].map(listener => listener.close())]);
   }
 }
