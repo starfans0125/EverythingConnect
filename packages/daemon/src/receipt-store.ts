@@ -67,7 +67,7 @@ export interface TaskReceipt {
 }
 
 type ReceiptInput = Pick<TaskReceipt, "packageId" | "capabilityId" | "protocol">
-  & Partial<Pick<TaskReceipt, "id" | "dryRun" | "idempotencyKey" | "requestFingerprint">>;
+  & Partial<Pick<TaskReceipt, "id" | "dryRun" | "idempotencyKey" | "requestFingerprint">> & { retainResult?: boolean };
 
 interface ReceiptRow {
   id: string;
@@ -881,7 +881,7 @@ export class ReceiptStore {
     };
     if (this.db) {
       const db = this.db, path = this.filePath;
-      this.setWriteDurability(!!receipt.idempotencyKey);
+      this.setWriteDurability(!!receipt.idempotencyKey || input.retainResult === true);
       const insert = () => {
         if (path && !this.lease) this.acquireOwner(path, db);
         receiptInserter(db)(receipt, this.ownerId);
@@ -908,10 +908,10 @@ export class ReceiptStore {
     return receipt;
   }
 
-  markDispatched(id: string, expected?: TaskReceipt): void {
+  markDispatched(id: string, expected?: TaskReceipt, durable = false): void {
     const now = new Date().toISOString();
     if (this.db) {
-      if (expected) this.setWriteDurability(!!expected.idempotencyKey); else this.setReceiptDurability(id);
+      if (durable || expected) this.setWriteDurability(durable || !!expected?.idempotencyKey); else this.setReceiptDurability(id);
       const db = this.db;
       return writeTransaction(db, () => {
         const row = expected ? undefined : receiptStatement(db, `SELECT ${receiptColumns} FROM task_receipts WHERE id=? AND owner_id=?`).get(id, this.ownerId);
@@ -1012,12 +1012,12 @@ export class ReceiptStore {
   }
 
   /** Parallel leaves of one call share the committed transition, with independent admission and cancellation. */
-  prepareDispatch(receipt: TaskReceipt) {
+  prepareDispatch(receipt: TaskReceipt, durable = false) {
     let confirmed = false;
     return {
       get confirmed() { return confirmed; },
       confirm: (signal: AbortSignal, recheck?: () => Promise<void>) => this.waitForReceiptWrite("dispatches", () => {
-        if (!confirmed) { this.markDispatched(receipt.id, receipt); confirmed = true; }
+        if (!confirmed) { this.markDispatched(receipt.id, receipt, durable); confirmed = true; }
       }, signal, recheck),
     };
   }
@@ -1261,10 +1261,12 @@ export class ReceiptStore {
     return this.get(id);
   }
 
-  finishExecution(receipt: TaskReceipt, phase: DispatchPhase, outcome: ReceiptOutcome, options: { waitForWriter?: boolean } = {}): void | Promise<void> {
+  finishExecution(receipt: TaskReceipt, phase: DispatchPhase, outcome: ReceiptOutcome, options: { waitForWriter?: boolean; reportRetention: true }): boolean | Promise<boolean>;
+  finishExecution(receipt: TaskReceipt, phase: DispatchPhase, outcome: ReceiptOutcome, options?: { waitForWriter?: boolean }): void | Promise<void>;
+  finishExecution(receipt: TaskReceipt, phase: DispatchPhase, outcome: ReceiptOutcome, options: { waitForWriter?: boolean; reportRetention?: boolean } = {}): boolean | void | Promise<boolean | void> {
     if (!this.db) {
       if (this.finish(receipt.id, outcome)?.state !== outcome.state) throw new Error("Stored receipt does not match the execution outcome");
-      return;
+      return options.reportRetention ? this.memory.get(receipt.id)?.cachedResult !== undefined : undefined;
     }
     const db = this.db, value = prepareOutcome(outcome);
     if (this.pendingRepairs.get(receipt.id)) throw new Error("A terminal observation is already pending for this receipt");
@@ -1272,13 +1274,14 @@ export class ReceiptStore {
     try {
       if (options.waitForWriter) db.exec("PRAGMA busy_timeout = 0");
       try {
-        this.setReceiptDurability(receipt.id);
+        if (options.reportRetention) this.setWriteDurability(true); else this.setReceiptDurability(receipt.id);
         if (!writeOutcome(db, receipt.id, this.ownerId, value, phase, receipt)) {
           ownsPhase = !!receiptStatement(db, "SELECT 1 FROM task_receipts WHERE id=? AND owner_id=? AND state=?").get(receipt.id, this.ownerId, phase);
           throw new Error("Could not confirm the task receipt transition");
         }
         this.resultWatches.wake(resultWaitKey(receipt));
       } finally { if (options.waitForWriter) db.exec("PRAGMA busy_timeout = 3000"); }
+      return options.reportRetention ? value.resultJson !== null : undefined;
     } catch (error) {
       if (!ownsPhase) throw error;
       const pending: PendingOutcome = { receipt: receiptMetadata(receipt), phase, value, bytes: value.resultJson === null ? 0 : Buffer.byteLength(value.resultJson) };
@@ -1296,9 +1299,12 @@ export class ReceiptStore {
       this.pendingRepairs.set(receipt.id, pending);
       if (options.waitForWriter && sqliteBusy(error)) {
         // Preserve the existing three-second foreground wait while allowing the daemon to serve other requests.
-        return new Promise<void>((resolve, reject) => {
+        return new Promise<boolean | void>((resolve, reject) => {
           const timeout = setTimeout(() => { pending.acknowledge = undefined; reject(error); }, 3000);
-          pending.acknowledge = written => { clearTimeout(timeout); if (written) resolve(); else reject(error); };
+          pending.acknowledge = written => {
+            clearTimeout(timeout);
+            if (written) resolve(options.reportRetention ? !!pending.spilled || pending.value.resultJson !== null : undefined); else reject(error);
+          };
           if (!this.repairTimer || this.repairDue > performance.now() + 10) this.scheduleRepair(10, 10);
         });
       }

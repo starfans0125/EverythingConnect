@@ -413,7 +413,7 @@ export class DaemonClient {
 
   call(body: CallRequest, signal?: AbortSignal): Promise<CallResult> {
     return this.apply("/api/call", { method: "POST", body, signal }, async () => {
-      const stop = this.getSignal(signal), store = await this.ensureLocalReceiptStore(body.idempotencyKey !== undefined, stop);
+      const stop = this.getSignal(signal), store = await this.ensureLocalReceiptStore(body.idempotencyKey !== undefined || body.retainResult === true, stop);
       return callCapability(this.registry, this.dispatcher, this.guard, body, { ...this.options.driverContext, signal: stop }, store);
     });
   }

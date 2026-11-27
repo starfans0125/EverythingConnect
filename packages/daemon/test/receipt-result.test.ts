@@ -59,9 +59,61 @@ it("marks volatile calls, finds their receipts in the same client and adopts the
   expect(result).toMatchObject({ ok: true, receiptStorage: "session", receiptState: "completed" });
   expect(await local.getReceipt(id)).toMatchObject({ id, state: "completed", receiptStorage: "session" });
   await expect(local.call({ ...body, idempotencyKey: "durable" })).rejects.toMatchObject({ status: 503 }); expect(calls).toBe(1);
+  await expect(local.call({ ...body, retainResult: true })).rejects.toMatchObject({ status: 503 }); expect(calls).toBe(1);
   await rename(path, join(dir, "unavailable-directory"));
   expect(await local.listReceipts()).toMatchObject([{ id, receiptStorage: "session" }]); expect(await cold.getReceipt(id)).toBeUndefined();
   const persisted = await local.call({ ...body, idempotencyKey: "durable" }); expect(persisted.ok).toBe(true); expect(persisted.receiptStorage).toBeUndefined();
   const adopted = await cold.getReceipt(id); expect(adopted).toMatchObject({ state: "completed" }); expect(adopted).not.toHaveProperty("receiptStorage");
   expect(calls).toBe(2);
+});
+
+it("durably retains an explicitly requested ordinary result and keeps independent calls independent", async ctx => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-unkeyed-retained-")), path = join(dir, "receipts.sqlite"), seed = new ReceiptStore();
+  seed.open(path); seed.close();
+  const client = new DaemonClient({ stateDir: dir }), after = new DaemonClient({ stateDir: dir }), db = new DatabaseSync(path);
+  let n = 0, large = false;
+  const service = createServer((_req, res) => { ++n; res.end(large ? "x".repeat(550000) : JSON.stringify({ number: n })); });
+  ctx.onTestFinished(async () => { db.close(); await client.close(); await after.close(); service.closeAllConnections(); await new Promise<void>(r => service.close(() => r())); await rm(dir, { recursive: true, force: true }); });
+  db.exec("CREATE TABLE sampled(receipt,stage,sync)");
+  for (const [event, name] of [["INSERT", "new"], ["UPDATE OF state", "change"]]) db.exec("CREATE TRIGGER sample_" + name + " AFTER " + event +
+    " ON task_receipts BEGIN INSERT INTO sampled SELECT NEW.id,NEW.state,synchronous FROM pragma_synchronous; END");
+  await new Promise<void>(r => service.listen(0, "127.0.0.1", r)); const a = service.address(); if (!a || typeof a === "string") throw new Error("Missing service");
+  await client.register({ irVersion: "2.0", id: "report", name: "Report", version: "1", description: "", sourceType: "custom", sessionStrategy: "stateless",
+    exposedProtocols: { cli: true, mcp: false, acp: false }, capabilities: [{ id: "save", name: "Save", description: "", inputSchema: { type: "object" }, safetyLevel: "mutating",
+      evidence: [], binding: { type: "http", method: "POST", urlTemplate: "http://127.0.0.1:" + a.port + "/save" } }] });
+  const body = { packageId: "report", capabilityId: "save" }, retained = { ...body, retainResult: true };
+  const one = await client.call(retained), two = await client.call(retained), plain = await client.call(body);
+  expect(one).toMatchObject({ ok: true, resultRetained: true, output: { number: 1 } });
+  expect(two).toMatchObject({ ok: true, resultRetained: true, output: { number: 2 } }); expect(two.receiptId).not.toBe(one.receiptId);
+  const sync = (id: string) => db.prepare("SELECT sync FROM sampled WHERE receipt=? ORDER BY rowid").all(id).map(r => r.sync);
+  expect(sync(one.receiptId!)).toEqual([2,2,2]); expect(sync(plain.receiptId!)).toEqual([1,1,1]);
+  large = true; const big = await client.call(retained);
+  expect(big).toMatchObject({ ok: true, resultRetained: false, receiptState: "completed" }); expect(String(big.output)).toHaveLength(550000);
+  await client.close();
+  expect(await after.getReceipt(one.receiptId!, { includeResult: true })).toMatchObject({ resultEvidence: "verified", resultAvailable: true, cachedResult: { output: { number: 1 } } });
+  expect((await after.getReceipt(one.receiptId!))?.idempotencyKey).toBeUndefined();
+  expect((await after.getReceipt(big.receiptId!, { includeResult: true }))?.resultAvailable).toBe(false);
+  expect((await after.getReceipt(plain.receiptId!, { includeResult: true }))?.resultAvailable).toBe(false);
+  db.prepare("UPDATE task_receipts SET result_json='{}' WHERE id=?").run(two.receiptId!);
+  await expect(after.getReceipt(two.receiptId!, { includeResult: true })).rejects.toMatchObject({ status: 503, receiptId: two.receiptId });
+  expect(n).toBe(4);
+});
+
+it("acknowledges a deferred unkeyed save only after commit and recovers its body from the retired writer", async ctx => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-unkeyed-result-witness-")), path = join(dir, "receipts.sqlite");
+  const writer = new ReceiptStore(), reader = new DaemonClient({ stateDir: dir }); writer.open(path);
+  const db = new DatabaseSync(path);
+  ctx.onTestFinished(async () => { if (db.isTransaction) db.exec("ROLLBACK"); db.close(); writer.close(); await reader.close(); await rm(dir, { recursive: true, force: true }); });
+  const first = writer.create({ ...input, retainResult: true }); writer.markDispatched(first.id, first, true);
+  db.exec("BEGIN IMMEDIATE"); const pending = writer.finishExecution(first, "dispatched", { state: "completed", cachedResult: false }, { waitForWriter: true, reportRetention: true });
+  expect(db.prepare("SELECT state FROM task_receipts WHERE id=?").get(first.id)?.state).toBe("dispatched");
+  db.exec("COMMIT"); expect(await pending).toBe(true);
+  const other = writer.create({ ...input, retainResult: true }); writer.markDispatched(other.id, other, true);
+  db.exec("CREATE TRIGGER skip_finish BEFORE UPDATE OF state ON task_receipts WHEN NEW.state='completed' BEGIN SELECT RAISE(IGNORE); END");
+  expect(() => writer.finishExecution(other, "dispatched", { state: "completed", cachedResult: null }, { waitForWriter: true, reportRetention: true })).toThrow();
+  writer.close();
+  expect(await reader.getReceipt(other.id, { includeResult: true })).toMatchObject({ outcomeSource: "writer-checkpoint", resultEvidence: "writer-checkpoint", resultAvailable: true, cachedResult: null });
+  db.exec("DROP TRIGGER skip_finish");
+  await reader.recoverReceipt(other.id);
+  expect(await reader.getReceipt(other.id, { includeResult: true })).toMatchObject({ resultEvidence: "verified", resultAvailable: true, cachedResult: null });
 });

@@ -48,6 +48,7 @@ export const callSchema = z.strictObject({
   forceRetryUnknown: z.boolean().optional(),
   retryOf: z.string().min(1).max(128).optional(),
   joinWaitMs: z.number().int().min(1).max(2_147_483_647).optional(),
+  retainResult: z.boolean().optional(),
 });
 export const receiptKeySchema = callSchema.pick({ packageId: true, capabilityId: true, idempotencyKey: true }).required();
 export const exposureSchema = z.strictObject({ cli: z.boolean().optional(), mcp: z.boolean().optional(), acp: z.boolean().optional(), openapi: z.boolean().optional() });
@@ -118,7 +119,7 @@ export interface CdpTrafficPreview {
   operations: { method: string; pathTemplate: string; count: number }[];
 }
 export type CallRequest = Omit<z.input<typeof callSchema>, "args"> & { args?: Inputs };
-export type CallResult = DriverExecutionResult & { auditId?: string; auditSource?: "writer-checkpoint"; receiptId?: string; receiptState?: ReceiptOutcome["state"]; receiptStorage?: "session"; deduplicated?: boolean; joined?: true };
+export type CallResult = DriverExecutionResult & { auditId?: string; auditSource?: "writer-checkpoint"; receiptId?: string; receiptState?: ReceiptOutcome["state"]; receiptStorage?: "session"; resultRetained?: boolean; deduplicated?: boolean; joined?: true };
 export type ExportRequest = z.input<typeof exportSchema>;
 export type DeconstructProgress = {
   id: string; appPath: string;
@@ -318,7 +319,8 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
   if (!exposed(pkg)) throw new DaemonRequestError(403, protocol.toUpperCase() + " exposure is disabled for " + pkg.id);
 
   if (request.idempotencyKey && !receiptStore) throw new DaemonRequestError(503, "Idempotent calls require a receipt store");
-  const requestFingerprint = request.idempotencyKey ? sha256Hex(canonicalJson({
+  if (request.retainResult && (!receiptStore || receiptStore.sessionOnly)) throw new DaemonRequestError(503, "Saving a call result requires a persistent receipt store");
+  const requestFingerprint = request.idempotencyKey || request.retainResult ? sha256Hex(canonicalJson({
     fingerprint, dryRun: Boolean(request.dryRun), args: request.args ?? {},
   })) : undefined;
   let checkedVersion = registry.catalogVersion;
@@ -336,7 +338,7 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
   try {
     claim = await receiptStore?.reserveExecution({
       packageId: pkg.id, capabilityId: capability.id, protocol, dryRun: request.dryRun,
-      idempotencyKey: request.idempotencyKey, requestFingerprint,
+      idempotencyKey: request.idempotencyKey, requestFingerprint, retainResult: request.retainResult,
     }, request.forceRetryUnknown, request.retryOf, context.signal, async () => {
       await registry.refresh(); context.signal?.throwIfAborted();
       if (!currentPackage()) throw new DaemonRequestError(409, "Capability changed while waiting to reserve a task receipt");
@@ -366,7 +368,7 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
     if (prior.state === "completed") {
       const cached = prior.cachedResult as DriverExecutionResult | undefined;
       if (cached?.ok === true) return { ...cached, receiptId: prior.id, receiptState: "completed", deduplicated: true,
-        ...(receiptStore?.sessionOnly && { receiptStorage: "session" }), ...(joined && { joined: true }) };
+        ...(receiptStore?.sessionOnly && { receiptStorage: "session" }), ...(request.retainResult && { resultRetained: true }), ...(joined && { joined: true }) };
       throw new TaskReceiptError(409, "Call already completed (receipt " + prior.id + "); its result is unavailable for replay", prior.id, prior.state);
     }
     if (prior.state === "unknown") {
@@ -381,12 +383,15 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
   }
 
   const receipt = claim?.receipt;
-  const dispatch = receipt && receiptStore?.prepareDispatch(receipt);
+  const dispatch = receipt && receiptStore?.prepareDispatch(receipt, request.retainResult);
+  let resultRetained: boolean | undefined;
   let dispatchedWrite = false;
   const recordOutcome = async (outcome: ReceiptOutcome) => {
     if (!receipt || !receiptStore) return;
     try {
-      await receiptStore.finishExecution(receipt, dispatch?.confirmed ? "dispatched" : "accepted", outcome, { waitForWriter: true });
+      const phase = dispatch?.confirmed ? "dispatched" : "accepted";
+      if (request.retainResult) resultRetained = await receiptStore.finishExecution(receipt, phase, outcome, { waitForWriter: true, reportRetention: true });
+      else await receiptStore.finishExecution(receipt, phase, outcome, { waitForWriter: true });
     } catch (error) {
       throw new TaskReceiptError(503, "Could not record " + outcome.state + " for task receipt " + receipt.id + ": " + errorMessage(error), receipt.id);
     }
@@ -402,7 +407,7 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
       async onOutcome(result, observed) {
         state = observed ?? classifyOutcome(result);
         await recordOutcome({ state, errorKind: result.errorKind, error: result.error, durationMs: result.durationMs,
-          ...(state === "completed" && request.idempotencyKey ? { cachedResult: result } : {}) });
+          ...(state === "completed" && (request.idempotencyKey || request.retainResult) ? { cachedResult: result } : {}) });
       },
     }, async args => {
       const current = currentPackage();
@@ -439,7 +444,8 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
         } : undefined,
       });
     });
-    return receipt ? { ...result, receiptId: receipt.id, receiptState: state, ...(receiptStore?.sessionOnly && { receiptStorage: "session" }) } : result;
+    return receipt ? { ...result, receiptId: receipt.id, receiptState: state, ...(receiptStore?.sessionOnly && { receiptStorage: "session" }),
+      ...(resultRetained !== undefined && { resultRetained }) } : result;
   } catch (error) {
     if (state !== undefined) {
       if (receipt && error instanceof AuditPersistenceError) throw new TaskReceiptError(error.status, error.message, receipt.id, state, error.auditId);
