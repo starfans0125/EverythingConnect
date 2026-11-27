@@ -278,13 +278,13 @@ describe("ConnectIR v2.0 formal grammar, bounds, migration, and runtime projecti
         "});",
       ].join("\n"));
 
-      const ptyScript = join(dir, "pty-worker.sh");
+      const ptyScript = join(dir, "pty-worker.mjs");
       await writeFile(ptyScript, [
-        "#!/bin/sh",
-        "printf '\\033[32mREADY>\\033[0m'",
-        "read line",
-        "printf '\\033[1mRESULT:%s\\033[0m\\nEND_TURN\\n' \"$line\"",
-      ].join("\n"), { mode: 0o700 });
+        'import { createInterface } from "node:readline";',
+        'const lines = createInterface({ input: process.stdin });',
+        'lines.once("line", line => { process.stdout.write("\\x1b[1mRESULT:" + line + "\\x1b[0m\\nEND_TURN\\n"); lines.close(); });',
+        'process.stdout.write("\\x1b[32mREADY>\\x1b[0m");',
+      ].join("\n"));
 
       const flakyFile = join(dir, "flaky-counter");
       const flakyScript = join(dir, "flaky.mjs");
@@ -340,7 +340,7 @@ describe("ConnectIR v2.0 formal grammar, bounds, migration, and runtime projecti
             },
             binding: {
               type: "pty",
-              command: ptyScript,
+              command: process.execPath, args: [ptyScript],
               inputTemplate: "{{cmd}}\n",
               readyMarker: "READY>",
               doneMarker: "END_TURN",
@@ -362,7 +362,7 @@ describe("ConnectIR v2.0 formal grammar, bounds, migration, and runtime projecti
             description: "Fails deterministically",
             safetyLevel: "read-only",
             inputSchema: { type: "object", properties: {}, additionalProperties: false },
-            binding: { type: "exec", binary: "/usr/bin/false", argsTemplate: [] },
+            binding: { type: "exec", binary: process.execPath, argsTemplate: ["-e", "process.exit(1)"] },
             evidence: [],
           },
           {

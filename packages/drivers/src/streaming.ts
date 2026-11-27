@@ -137,6 +137,7 @@ export class JsonlProcessDriver {
         windowsHide: true,
       });
 
+      const closed = new Promise<void>(done => child.once("close", () => done()));
       const cleanup = () => {
         killProcessGroupSafe(child);
         child.stdout?.destroy();
@@ -148,7 +149,7 @@ export class JsonlProcessDriver {
         settled = true;
         signal.removeEventListener("abort", onAbort);
         cleanup();
-        resolveOutcome(outcome);
+        void closed.then(() => resolveOutcome(outcome));
       };
 
       const onAbort = () => {
@@ -390,6 +391,7 @@ export class PtyTerminalDriver {
         windowsHide: true,
       });
 
+      const closed = new Promise<void>(done => child.once("close", () => done()));
       const cleanup = () => {
         killProcessGroupSafe(child);
         child.stdout?.destroy();
@@ -401,7 +403,7 @@ export class PtyTerminalDriver {
         settled = true;
         signal.removeEventListener("abort", onAbort);
         cleanup();
-        resolveOutcome(outcome);
+        void closed.then(() => resolveOutcome(outcome));
       };
 
       const onAbort = () => {

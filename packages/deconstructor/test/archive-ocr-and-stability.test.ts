@@ -242,13 +242,13 @@ describe("Safe archive unpacking, AppIntents/Vision OCR fallback, WebSocket corr
       store2.close();
 
       const pidFile = join(root, "grandchild.pid");
-      const spawner = join(root, "spawn-tree.sh");
+      const spawner = join(root, "spawn-tree.mjs");
       await writeFile(spawner, [
-        "#!/bin/sh",
-        "/bin/sleep 60 &",
-        `printf '%s\\n' "$!" > ${JSON.stringify(pidFile)}`,
-        "wait",
-      ].join("\n"), { mode: 0o700 });
+        'import { spawn } from "node:child_process";',
+        'import { writeFileSync } from "node:fs";',
+        'const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 15000)"], { stdio: "ignore" });',
+        'writeFileSync(process.argv[2], String(child.pid));',
+      ].join("\n"));
 
       const timeoutPkg = validateConnectPackage({
         irVersion: "2.0",
@@ -265,7 +265,7 @@ describe("Safe archive unpacking, AppIntents/Vision OCR fallback, WebSocket corr
           description: "Spawns child sleep and hangs",
           safetyLevel: "read-only",
           inputSchema: { type: "object", properties: {}, additionalProperties: false },
-          binding: { type: "exec", binary: "/bin/sh", argsTemplate: [spawner] },
+          binding: { type: "exec", binary: process.execPath, argsTemplate: [spawner, pidFile] },
           evidence: [],
         }],
       });
@@ -275,12 +275,12 @@ describe("Safe archive unpacking, AppIntents/Vision OCR fallback, WebSocket corr
         const timedOut = await dispatcher.executeCapability(timeoutPkg, "hang", {}, { timeoutMs: 800 });
         expect(timedOut.ok).toBe(false);
         expect(timedOut.errorKind).toBe("timeout");
-        await delay(150);
         const childPid = Number((await readFile(pidFile, "utf8")).trim());
         expect(Number.isInteger(childPid)).toBe(true);
-        let alive = true;
-        try { process.kill(childPid, 0); } catch { alive = false; }
-        expect(alive).toBe(false);
+        await expect.poll(() => {
+          try { process.kill(childPid, 0); return true; }
+          catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return false; throw error; }
+        }, { timeout: 2500 }).toBe(false);
       } finally {
         await dispatcher.close();
       }

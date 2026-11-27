@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { errorMessage, type ConnectPackage, type Evidence, type Inputs, type SafetyLevel } from "@everything-connect/ir";
 
@@ -149,7 +150,7 @@ export function killProcessGroupSafe(target: number | ChildProcess | undefined, 
   if (process.platform === "win32") {
     if (child && (child.exitCode !== null || child.signalCode !== null)) return;
     try {
-      const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+      const killer = spawn(join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe"), ["/PID", String(pid), "/T", "/F"], {
         shell: false,
         stdio: "ignore",
         windowsHide: true,
@@ -208,20 +209,8 @@ export function runFile(binary: string, args: readonly string[], options: Driver
       resolve(outcome);
     };
 
-    const onAbort = () => {
-      terminate();
-      const stdout = Buffer.concat(outChunks, outBytes).toString("utf8");
-      const stderr = Buffer.concat(errChunks, errBytes).toString("utf8");
-      const rawText = options.includeStderr ? [stdout, stderr].filter(Boolean).join("\n") : stdout;
-      finish({
-        ok: false,
-        output: parseOutput(rawText),
-        rawText,
-        errorKind: abortKind(signal),
-        error: errorMessage(signal.reason),
-      });
-    };
-
+    // The close handler retains the output and the abort reason after the child has relinquished its handles.
+    const onAbort = terminate;
     signal.addEventListener("abort", onAbort, { once: true });
 
     child.stdout?.on("data", (chunk: Buffer) => {
