@@ -1,9 +1,31 @@
 import { renameWithoutReplacement } from "@everything-connect/codegen";
 import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, type BigIntStats } from "node:fs";
 import { access, link, lstat, open, readlink, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
+
+const absent = (error: NodeJS.ErrnoException): undefined => { if (error.code !== "ENOENT") throw error; return undefined; };
+
+function sameFileVersion(before: BigIntStats | undefined, after: BigIntStats | undefined): boolean {
+  return before?.dev === after?.dev && before?.ino === after?.ino && before?.size === after?.size &&
+    before?.ctimeNs === after?.ctimeNs && before?.mtimeNs === after?.mtimeNs;
+}
+
+export async function readCompileInput(path: string) {
+  const file = await open(path, "r");
+  try {
+    const before = await file.stat({ bigint: true });
+    const verify = async () => {
+      if (before.isFile() && !sameFileVersion(before, await stat(path, { bigint: true }).catch(absent))) {
+        throw new Error("Compilation input changed; retry with the current file");
+      }
+    };
+    const bytes = await file.readFile();
+    await verify();
+    return { bytes, verify };
+  } finally { await file.close(); }
+}
 
 /** Compare the canonical bytes without loading an arbitrarily large destination into memory. */
 export async function checkCompileOutput(path: string, expected: Buffer): Promise<"current" | "outdated" | "missing"> {
@@ -22,13 +44,10 @@ export async function checkCompileOutput(path: string, expected: Buffer): Promis
       offset += bytesRead;
     }
     const after = await stat(path, { bigint: true });
-    if (before.dev !== after.dev || before.ino !== after.ino || before.ctimeNs !== after.ctimeNs ||
-        before.mtimeNs !== after.mtimeNs || before.size !== after.size) throw new Error("Compiled output changed during comparison");
+    if (!sameFileVersion(before, after)) throw new Error("Compiled output changed during comparison");
     return "current";
   } finally { await file.close(); }
 }
-
-const absent = (error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; };
 
 async function outputTarget(path: string): Promise<string> {
   for (let depth = 0; depth < 40; depth++) {
@@ -42,11 +61,12 @@ async function outputTarget(path: string): Promise<string> {
 }
 
 /** Publish a complete generation while leaving an existing file intact on a failed write or sync. */
-export async function writeCompileOutput(path: string, content: string, createOnly = false): Promise<void> {
+export async function writeCompileOutput(path: string, content: string, verifyInput: () => Promise<void>, createOnly = false): Promise<void> {
   const target = await outputTarget(path);
   const prior = await lstat(target, { bigint: true }).catch(absent);
   if (createOnly && prior) throw new Error("Compiled output already exists");
   if (prior && !prior.isFile()) {
+    await verifyInput();
     await writeFile(path, content, { encoding: "utf8", mode: 0o600 });
     return;
   }
@@ -66,8 +86,8 @@ export async function writeCompileOutput(path: string, content: string, createOn
     } finally { await file.close(); }
     for (let attempt = 0; ; attempt++) {
       const current = await lstat(target, { bigint: true }).catch(absent);
-      if (await outputTarget(path) !== target || current?.ino !== prior?.ino || current?.dev !== prior?.dev ||
-          current?.ctimeNs !== prior?.ctimeNs || current?.mtimeNs !== prior?.mtimeNs || current?.size !== prior?.size) {
+      await verifyInput();
+      if (await outputTarget(path) !== target || !sameFileVersion(prior, current)) {
         throw new Error("Compiled output changed before publication");
       }
       if (!prior) {

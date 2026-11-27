@@ -129,3 +129,26 @@ it("publishes a new output exclusively when another writer arrives at the last s
   expect(JSON.parse(await readFile(out, "utf8")).id).toBe("notes");
   expect((await readdir(root)).some(n => n.startsWith(".ec-compile-"))).toBe(false);
 }, 20_000);
+
+it("keeps an edit to the source made after compilation has started", async ctx => {
+  const root = await mkdtemp(join(tmpdir(), "ec-compile-source-"));
+  ctx.onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const source = join(root, "source.json"), output = join(root, "existing.json"), hook = join(root, "edit.mjs");
+  const pkg = { irVersion: "2.0", id: "notes", name: "Before", description: "", version: "1", sourceType: "custom",
+    sessionStrategy: "stateless", exposedProtocols: { cli: true, acp: false, mcp: false }, capabilities: [] };
+  await writeFile(hook, `
+    import fs from 'node:fs/promises';import {basename} from 'node:path';import {syncBuiltinESMExports} from 'node:module';
+    const open=fs.open;fs.open=async function(path,...args){const file=await open(path,...args);
+      if(basename(path).startsWith('.ec-compile-'))await fs.writeFile(process.env.EC_SOURCE_EDIT, 'edited by another writer');
+      return file;
+    };syncBuiltinESMExports();`);
+  for (const destination of [source, output]) {
+    await writeFile(source, JSON.stringify(pkg)); await writeFile(output, "previous output");
+    const args = ["--import", pathToFileURL(hook).href, fileURLToPath(new URL("../dist/index.js", import.meta.url)), "compile", source, "--out", destination];
+    await expect(promisify(execFile)(process.execPath, args, { env: { ...process.env, EC_SOURCE_EDIT: source } }))
+      .rejects.toMatchObject({ code: 1, stderr: expect.stringContaining("input changed") });
+    expect(await readFile(source, "utf8")).toBe("edited by another writer");
+    expect(await readFile(output, "utf8")).toBe("previous output");
+    expect((await readdir(root)).some(n => n.startsWith(".ec-compile-"))).toBe(false);
+  }
+}, 20_000);

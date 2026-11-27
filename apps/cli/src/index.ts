@@ -17,7 +17,7 @@ import { startSelfHostMcpServer } from "@everything-connect/deconstructor/self-h
 import { compileConnectPackage, errorMessage, parseConnectPackage, type ConnectPackage } from "@everything-connect/ir";
 import { stringifyStructuredDocument } from "@everything-connect/ir/document";
 import { AcpGatewayAgent, McpGatewayServer, OpenApiGatewayServer, parseFlagArguments, readCliJsonObject, readCliJsonStream, startMcpStdioBridge, withCliSignals } from "@everything-connect/transpilers";
-import { checkCompileOutput, writeCompileOutput } from "./compile-output.js";
+import { checkCompileOutput, readCompileInput, writeCompileOutput } from "./compile-output.js";
 import { completionScript, completionShells, type CompletionShell } from "./completion.js";
 
 const program = new Command().name("ec").description("Discover, inspect and connect local capabilities across CLI, MCP, ACP and OpenAPI.")
@@ -933,18 +933,19 @@ program.command("compile <irFile>").description("Validate, migrate (1.0 -> 2.0),
   .option("--json", "Print compiler metadata and canonical package as JSON")
   .action(async (irFile: string, options: { out?: string; createOnly?: boolean; check?: boolean; yaml?: boolean; json?: boolean }) => {
     if (options.createOnly && !options.out) throw new Error("--create-only requires --out");
-    const raw = await readFile(resolve(irFile));
-    const compiled = compileConnectPackage(raw);
+    const input = await readCompileInput(resolve(irFile));
+    const compiled = compileConnectPackage(input.bytes);
     const serialize = () => stringifyStructuredDocument(compiled.package, options.yaml ? "yaml" : "json");
     if (options.check) {
       const path = resolve(options.out ?? irFile);
       const status = await checkCompileOutput(path, Buffer.from(serialize()));
+      await input.verify();
       if (options.json) json({ status, path, format: options.yaml ? "yaml" : "json", configFingerprint: compiled.configFingerprint });
       else output(status + "  " + path);
       if (status !== "current") process.exitCode = 1;
       return;
     }
-    if (options.out) await writeCompileOutput(resolve(options.out), serialize(), options.createOnly);
+    if (options.out) await writeCompileOutput(resolve(options.out), serialize(), input.verify, options.createOnly);
     if (options.json) {
       json(compiled);
     } else if (options.out) {
