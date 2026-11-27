@@ -1,3 +1,4 @@
+import { notifyObservers } from "./notifications.js";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { performance } from "node:perf_hooks";
@@ -241,12 +242,7 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
 
   private notify<K extends keyof SafetyEvents>(name: K, event: SafetyEvents[K][0]): void {
     const failed = () => { this.notificationIssue = { event: name, count: (this.notificationIssue?.count ?? 0) + 1, lastAt: new Date().toISOString() }; };
-    for (const listener of this.rawListeners(name)) {
-      try {
-        const delivery = Reflect.apply(listener, this, [{ ...event }]);
-        if (delivery && typeof delivery.then === "function") void Promise.resolve(delivery).catch(failed);
-      } catch { failed(); }
-    }
+    notifyObservers(this.rawListeners(name), this, () => [{ ...event }], failed);
   }
 
   invalidateStaleApprovals(packageId?: string, includeOwnPackage = true): void {

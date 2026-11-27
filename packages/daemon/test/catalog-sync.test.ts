@@ -57,3 +57,18 @@ it("falls back to a full snapshot after a revision ages out", { timeout: 20_000 
     expect(await registry.syncCatalog(recent)).toMatchObject({ mode: "delta", packages: [{ id: "a", name: "66" }], removed: [] });
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+it("reports notification failures without losing a committed registration or corrupting later deliveries", async ctx => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-publish-observers-")), registry = new PackageRegistry({ stateDir: dir });
+  ctx.onTestFinished(() => rm(dir, { recursive: true, force: true }));
+  const received: string[] = [];
+  registry.once("catalogChanged", () => { throw new Error("consumer unavailable"); });
+  registry.once("change", async change => { if (change.package) change.package.name = "edited by subscriber"; throw new Error("listener rejected"); });
+  registry.on("change", change => { if (change.package) received.push(change.package.name); });
+  expect((await registry.register(pkg("notes", "First"))).name).toBe("First");
+  await expect.poll(() => registry.observation.notificationIssue).toMatchObject({ event: "change", count: 2 });
+  expect((await registry.update("notes", pkg("notes", "Second"))).name).toBe("Second");
+  expect(received).toEqual(["First", "Second"]);
+  const cold = new PackageRegistry({ stateDir: dir });
+  await cold.refresh(); expect(cold.get("notes")?.name).toBe("Second");
+});

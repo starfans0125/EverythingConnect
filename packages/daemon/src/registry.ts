@@ -1,3 +1,4 @@
+import { notifyObservers } from "./notifications.js";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { constants, existsSync, type BigIntStats } from "node:fs";
@@ -67,7 +68,12 @@ export interface QuarantinedPackage {
   reason: string;
   quarantinedAt: string;
 }
-export interface RegistryObservation { state: "ready" | "unavailable" | "unloaded"; snapshotAt?: string }
+interface RegistryEvents { change: [RegistryChange, invalidateApprovals?: boolean]; catalogChanged: [deferOwnApprovalsFor?: string]; observation: [RegistryObservation] }
+export interface RegistryObservation {
+  state: "ready" | "unavailable" | "unloaded";
+  snapshotAt?: string;
+  notificationIssue?: { event: keyof RegistryEvents; count: number; lastAt: string };
+}
 export interface RegistryOptions extends StateOptions {
   validateSnapshot?: (packages: readonly ConnectPackage[]) => void;
 }
@@ -200,7 +206,7 @@ async function acquireCatalogWriter(stateDir: string, signal?: AbortSignal) {
   }
 }
 
-export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, invalidateApprovals?: boolean]; catalogChanged: [deferOwnApprovalsFor?: string]; observation: [RegistryObservation] }> {
+export class PackageRegistry extends EventEmitter<RegistryEvents> {
   readonly stateDir: string;
   readonly packagesDir: string;
   private packages = new Map<string, ConnectPackage>();
@@ -215,6 +221,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
   private loaded = false;
   private failedObservation = false;
   private snapshotAt?: string;
+  private notificationIssue?: RegistryObservation["notificationIssue"];
   private version = 0;
   private lastStamp?: string;
   private lastFlatStamp?: string;
@@ -225,13 +232,20 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
   get catalogVersion(): number { return this.version; }
   get needsRefresh(): boolean { return this.failedObservation; }
   get observation(): RegistryObservation {
-    return { state: this.failedObservation ? "unavailable" : this.loaded ? "ready" : "unloaded", snapshotAt: this.snapshotAt };
+    return { state: this.failedObservation ? "unavailable" : this.loaded ? "ready" : "unloaded", snapshotAt: this.snapshotAt,
+      ...(this.notificationIssue && { notificationIssue: { ...this.notificationIssue } }) };
+  }
+
+  private notify<K extends keyof RegistryEvents>(name: K, args: () => RegistryEvents[K]): void {
+    notifyObservers(this.rawListeners(name), this, args, () => {
+      this.notificationIssue = { event: name, count: (this.notificationIssue?.count ?? 0) + 1, lastAt: new Date().toISOString() };
+    });
   }
 
   private unavailable(): void {
     if (this.failedObservation) return;
     this.failedObservation = true;
-    this.emit("observation", this.observation);
+    this.notify("observation", () => [this.observation]);
   }
 
   private hashPackage(pkg: ConnectPackage): string {
@@ -329,10 +343,9 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
     this.version++;
     // Preserve implicit single-package registration's decision-time check. Other changes can settle stale requests now.
     const deferred = changes.length === 1 && invalidateApprovals === false && changes[0].action === "updated" ? changes[0].packageId : undefined;
-    this.emit("catalogChanged", deferred);
+    this.notify("catalogChanged", () => [deferred]);
     for (const change of changes) {
-      const event = change.package ? { ...change, package: structuredClone(change.package) } : change;
-      this.emit("change", event, invalidateApprovals);
+      this.notify("change", () => [structuredClone(change), invalidateApprovals]);
     }
   }
 
@@ -486,7 +499,7 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
       this.rememberChanges(previous, next, changes);
       this.publishChanges(changes, mutation?.invalidateApprovals);
     }
-    if (recovered) this.emit("observation", this.observation);
+    if (recovered) this.notify("observation", () => [this.observation]);
   }
 
   private async inventory(flatOnly = false, signal?: AbortSignal, verifyFlatContent = false): Promise<CatalogInventory> {
