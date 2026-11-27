@@ -1,4 +1,5 @@
 import { Worker } from "node:worker_threads";
+import { untilAborted } from "@everything-connect/drivers";
 import type { AuditFileId } from "./audit-database.js";
 import { auditCompactionSchema, type AuditCompaction, type AuditDatabase } from "./audit-space.js";
 
@@ -32,12 +33,34 @@ function startWorker(task: AuditMaintenanceTask) {
 
 export const startAuditWalWorker = (request: AuditWalRequest) => startWorker({ action: "wal", request });
 
+type CompactionJob = { ready: Promise<AuditCompaction>; stop: () => void; waiters: number; stopping: boolean };
+const compacting = new Map<string, CompactionJob>();
+
 export async function compactInWorker(request: AuditCompactRequest, signal?: AbortSignal): Promise<AuditCompaction> {
   signal?.throwIfAborted();
-  const worker = startWorker({ action: "compact", request });
-  signal?.addEventListener("abort", worker.stop, { once: true });
+  const identity = (file: AuditFileId) => [String(file.dev), String(file.ino), String(file.birthtimeNs)];
+  const key = JSON.stringify([request.path, request.storeId, request.database, identity(request.primary), request.checkpoint && identity(request.checkpoint)]);
+  let job = compacting.get(key);
+  if (job?.stopping) {
+    const stopped = job.ready.catch(() => undefined);
+    await (signal ? untilAborted(stopped, signal) : stopped);
+    return compactInWorker(request, signal);
+  }
+  if (!job) {
+    const worker = startWorker({ action: "compact", request });
+    job = { ready: worker.done.then(reply => auditCompactionSchema.parse(reply)), stop: worker.stop, waiters: 0, stopping: false };
+    compacting.set(key, job);
+    const clear = () => { if (compacting.get(key) === job) compacting.delete(key); };
+    void job.ready.then(clear, clear);
+  }
+  job.waiters++;
   try {
-    const reply = await worker.done; signal?.throwIfAborted();
-    return auditCompactionSchema.parse(reply);
-  } finally { signal?.removeEventListener("abort", worker.stop); }
+    const result = await (signal ? untilAborted(job.ready, signal) : job.ready);
+    return structuredClone(result);
+  } finally {
+    if (!--job.waiters && compacting.get(key) === job) {
+      job.stopping = true; job.stop();
+      await job.ready.catch(() => undefined);
+    }
+  }
 }
