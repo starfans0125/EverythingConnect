@@ -1,6 +1,14 @@
 import { parseDocument, stringify } from "yaml";
 
-export function parseStructuredDocument(source: string): unknown {
+const utf8 = new TextDecoder("utf-8", { fatal: true });
+
+export function decodeDocumentBytes(bytes: Uint8Array): string {
+  try { return utf8.decode(bytes); }
+  catch { throw new Error("Document must contain valid UTF-8"); }
+}
+
+export function parseStructuredDocument(input: string | Uint8Array): unknown {
+  const source = typeof input === "string" ? input : decodeDocumentBytes(input);
   const json = source.charCodeAt(0) === 0xfeff ? source.slice(1) : source;
   if (json.startsWith("{") || json.startsWith("[")) {
     try {

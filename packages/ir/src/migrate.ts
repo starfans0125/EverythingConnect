@@ -16,7 +16,7 @@ export interface CompiledConnectPackage {
  * Preserves all existing capability bindings, schemas, safety levels, and protocol exposures.
  */
 export function migrateConnectPackage(raw: unknown): { migratedFrom: "1.0" | "2.0"; package: ConnectPackage } {
-  const parsed = typeof raw === "string" ? parseStructuredDocument(raw) : raw;
+  const parsed = typeof raw === "string" || raw instanceof Uint8Array ? parseStructuredDocument(raw) : raw;
   const pkg = validateConnectPackage(parsed);
   return { migratedFrom: pkg.irVersion, package: { ...pkg, irVersion: "2.0",
     exposedProtocols: { ...pkg.exposedProtocols, openapi: pkg.exposedProtocols.openapi ?? false } } };

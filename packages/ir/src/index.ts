@@ -8,7 +8,7 @@ import {
   resolveInputPath, sha256Hex, validateJsonStructure,
 } from "./syntax.js";
 
-export { parseStructuredDocument } from "./document.js";
+export { decodeDocumentBytes, parseStructuredDocument } from "./document.js";
 export * from "./syntax.js";
 export * from "./migrate.js";
 
@@ -496,7 +496,7 @@ export function validateConnectPackage(value: unknown): ConnectPackage {
   return pkg;
 }
 
-export function parseConnectPackage(source: string): ConnectPackage {
+export function parseConnectPackage(source: string | Uint8Array): ConnectPackage {
   return validateConnectPackage(parseStructuredDocument(source));
 }
 

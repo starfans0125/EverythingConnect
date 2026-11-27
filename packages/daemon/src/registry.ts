@@ -8,7 +8,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { untilAborted } from "@everything-connect/drivers";
-import { errorMessage, parseConnectPackage, sha256Hex, validateConnectPackage, validatePackageCatalog, type ConnectPackage } from "@everything-connect/ir";
+import { decodeDocumentBytes, errorMessage, parseConnectPackage, sha256Hex, validateConnectPackage, validatePackageCatalog, type ConnectPackage } from "@everything-connect/ir";
 import { ZodError } from "zod";
 import { applyImportWrites, hasImportSchema, importedCatalogRevision, importStoreName, importStoreStamp, readImportSnapshot, retryRegistryBusy, transactionRevision, visitImportedPackages, writeImportedPackages, writeImportTransaction, type ImportTransactionOptions, type ImportWrite } from "./registry-imports.js";
 import { activeInstallation, installationIdPattern, installationPage, installationSummaries, installationSummary, membershipHeader, parseInstallationPage,
@@ -393,7 +393,7 @@ export class PackageRegistry extends EventEmitter<RegistryEvents> {
     const digest = sha256Hex(data);
     if (entry.digest !== undefined && entry.digest !== digest) throw new CatalogChangedDuringRead();
     try {
-      const pkg = checkPackage(JSON.parse(data.toString("utf8")));
+      const pkg = checkPackage(JSON.parse(decodeDocumentBytes(data)));
       if (entry.name !== pkg.id + ".json") throw new Error("Filename does not match the package ID");
       return { stamp, digest, pkg };
     } catch (error) { return { stamp, digest, reason: errorMessage(error) }; }

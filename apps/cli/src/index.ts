@@ -436,7 +436,7 @@ program.command("register <irFile>").description("Register a JSON or YAML Connec
   .option("--replace", "Replace an already registered package")
   .option("--if-revision <digest>", "Replace only the revision returned by inspect --revision")
   .action((file: string, options: { replace?: boolean; ifRevision?: string }) => useClient(async client => {
-    const input = parseConnectPackage(await readFile(file, "utf8"));
+    const input = parseConnectPackage(await readFile(file));
     const pkg = options.ifRevision !== undefined ? await client.updatePackage(input.id, input, { expectedRevision: options.ifRevision })
       : await client.register(input, { replace: options.replace === true });
     output("Registered " + pkg.id + " (" + pkg.capabilities.length + " capabilities)");
@@ -929,7 +929,7 @@ program.command("compile <irFile>").description("Validate, migrate (1.0 -> 2.0),
   .option("--yaml", "Emit the compiled package as YAML to stdout or --out")
   .option("--json", "Print compiler metadata and canonical package as JSON")
   .action(async (irFile: string, options: { out?: string; yaml?: boolean; json?: boolean }) => {
-    const raw = await readFile(resolve(irFile), "utf8");
+    const raw = await readFile(resolve(irFile));
     const compiled = compileConnectPackage(raw);
     const serialize = () => stringifyStructuredDocument(compiled.package, options.yaml ? "yaml" : "json");
     if (options.out) {
