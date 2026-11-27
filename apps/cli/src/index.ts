@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import manifest from "../package.json" with { type: "json" };
 import { spawn } from "node:child_process";
 import { createReadStream } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -17,7 +18,7 @@ import { AcpGatewayAgent, McpGatewayServer, OpenApiGatewayServer, parseFlagArgum
 import { completionScript, completionShells, type CompletionShell } from "./completion.js";
 
 const program = new Command().name("ec").description("Discover, inspect and connect local capabilities across CLI, MCP, ACP and OpenAPI.")
-  .version("0.5.0").enablePositionalOptions();
+  .version(manifest.version).enablePositionalOptions();
 const bundledLauncher = process.versions.electron && process.env.ECONNECT_BUNDLED_CLI;
 const cliLaunch = bundledLauncher && isAbsolute(bundledLauncher)
   ? { command: bundledLauncher } : { command: process.execPath, args: [resolve(process.argv[1])] };

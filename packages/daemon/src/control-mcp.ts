@@ -1,3 +1,4 @@
+import manifest from "../package.json" with { type: "json" };
 import { randomUUID } from "node:crypto";
 import { readdir, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -70,7 +71,7 @@ export interface ControlMcpOptions extends StateOptions {
   receiptStore?: ReceiptStore;
 }
 
-const serverInfo = { name: "everything-connect-control", version: "0.5.0" };
+const serverInfo = { name: "everything-connect-control", version: manifest.version };
 const textBlock = (text: string) => ({ type: "text" as const, text });
 const jsonResult = (value: unknown): CallToolResult => ({ content: [textBlock(JSON.stringify(value, null, 2))] });
 const toolError = (message: string): CallToolResult => ({ isError: true, content: [textBlock(message)] });

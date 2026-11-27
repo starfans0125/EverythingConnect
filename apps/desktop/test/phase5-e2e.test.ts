@@ -1,3 +1,4 @@
+import manifest from "../package.json" with { type: "json" };
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -178,11 +179,11 @@ it("hot-updates a guarded, projected cross-package pipeline and exports all four
   } finally { await daemon.close(); }
 }, 25_000);
 
-it.skipIf(process.platform !== "darwin")("ships the v0.5.0 commands and AXReadValue in the macOS app", async context => {
+it.skipIf(process.platform !== "darwin")("ships the current CLI commands and AXReadValue in the macOS app", async context => {
   const dirs = await sandbox(context);
   const bin = join(workspace, "release/EverythingConnect.app/Contents/Resources/bin");
   const ec = (...args: string[]) => exec(join(bin, "ec"), args, dirs.options);
-  expect((await ec("--version")).stdout.trim()).toBe("0.5.0");
+  expect((await ec("--version")).stdout.trim()).toBe(manifest.version);
   expect(JSON.parse((await ec("verify", "--json")).stdout)).toEqual({ status: "passed", packages: [] });
   expect((await ec("serve", "openapi", "--help")).stdout).toContain("--token <token>");
   const completion = (await ec("completion", "zsh")).stdout;

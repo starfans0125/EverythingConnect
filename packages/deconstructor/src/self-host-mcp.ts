@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import manifest from "../package.json" with { type: "json" };
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
@@ -31,7 +32,7 @@ const readOnly = { readOnlyHint: true, destructiveHint: false, openWorldHint: fa
 export async function createSelfHostMcpServer(options: SelfHostOptions = {}): Promise<McpServer> {
   const roots = await Promise.all((options.allowedReadRoots ?? [process.cwd()]).map(path => realpath(path)));
   const outputRoot = options.outputRoot && await realpath(options.outputRoot);
-  const server = new McpServer({ name: "everything-connect-deconstructor", version: "0.5.0" });
+  const server = new McpServer({ name: "everything-connect-deconstructor", version: manifest.version });
   const allowed = async (path: string) => {
     const actual = await realpath(path);
     if (actual !== resolve(path)) throw new Error("Symbolic paths are not allowed");
