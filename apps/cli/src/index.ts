@@ -33,7 +33,7 @@ const formatProtocols = (pkg: ConnectPackage) =>
   (["cli", "mcp", "acp", ...(pkg.exposedProtocols.openapi === undefined ? [] : ["openapi"] as const)] as const)
     .map(key => key.toUpperCase() + ":" + (pkg.exposedProtocols[key] ? "on" : "off")).join("  ");
 
-async function useClient<T>(run: (client: DaemonClient) => Promise<T>, options: { persistLocalAudit?: boolean } = {}): Promise<T> {
+async function useClient<T>(run: (client: DaemonClient) => Promise<T>, options: { persistLocalAudit?: boolean; stateDir?: string } = {}): Promise<T> {
   const client = new DaemonClient({ cliLaunch, ...options });
   try { return await run(client); }
   finally { await client.close(); }
@@ -796,12 +796,13 @@ addControlMcpOptions(
 ).action((options: ControlMcpCliOptions) => runControlMcp(options));
 
 serve.command("mcp [pkgId]").description("Serve registered capabilities over MCP")
+  .option("--state-dir <dir>", "Registry and daemon state directory (defaults to ECONNECT_HOME)")
   .option("--all", "Expose all MCP-enabled packages (the default without a package ID)")
   .option("--http-port <port>", "Use Streamable HTTP instead of stdio", port)
   .option("--upstream <url>", "Bridge stdio to an existing loopback MCP HTTP endpoint")
-  .action((id: string | undefined, options: { all?: boolean; httpPort?: number; upstream?: string }) => {
+  .action((id: string | undefined, options: { stateDir?: string; all?: boolean; httpPort?: number; upstream?: string }) => {
     if (options.upstream !== undefined) {
-      if (id || options.all || options.httpPort !== undefined) throw new Error("--upstream cannot be combined with a package ID, --all, or --http-port");
+      if (id || options.all || options.stateDir !== undefined || options.httpPort !== undefined) throw new Error("--upstream cannot be combined with a package ID, --all, --state-dir, or --http-port");
       let bridge: Awaited<ReturnType<typeof startMcpStdioBridge>> | undefined;
       return holdServer(async stop => {
         bridge = await startMcpStdioBridge(options.upstream!);
@@ -824,13 +825,14 @@ serve.command("mcp [pkgId]").description("Serve registered capabilities over MCP
           server.onclose = () => { close?.(); stop(); };
         }
       }, () => gateway.close(), options.httpPort === undefined);
-    });
+    }, { stateDir: options.stateDir });
   });
 
 serve.command("acp [pkgId]").description("Serve a deterministic ACP agent over stdio")
+  .option("--state-dir <dir>", "Registry and daemon state directory (defaults to ECONNECT_HOME)")
   .option("--all", "Expose all ACP-enabled packages (the default without a package ID)")
   .option("--no-confirm", "Explicitly permit destructive ACP commands without host confirmation")
-  .action((id: string | undefined, options: { all?: boolean; confirm: boolean }) => useClient(async client => {
+  .action((id: string | undefined, options: { stateDir?: string; all?: boolean; confirm: boolean }) => useClient(async client => {
     const { selected, resolvePackage } = await selectPackages(client, "acp", id, options.all);
     const agent = new AcpGatewayAgent(selected, {
       requireConfirmation: options.confirm,
@@ -843,13 +845,14 @@ serve.command("acp [pkgId]").description("Serve a deterministic ACP agent over s
       },
     });
     return holdServer(stop => { void agent.start().closed.then(stop, stop); }, () => agent.close(), true);
-  }));
+  }, { stateDir: options.stateDir }));
 
 serve.command("openapi [pkgId]").description("Serve registered capabilities as a loopback OpenAPI gateway")
+  .option("--state-dir <dir>", "Registry and daemon state directory (defaults to ECONNECT_HOME)")
   .option("--all", "Expose all OpenAPI-enabled packages (the default without a package ID)")
   .option("--port <port>", "Loopback port (0 picks a free port)", port, 0)
   .option("--token <token>", "Require bearer authentication (defaults to EC_OPENAPI_TOKEN)")
-  .action((id: string | undefined, options: { all?: boolean; port: number; token?: string }) => useClient(async client => {
+  .action((id: string | undefined, options: { stateDir?: string; all?: boolean; port: number; token?: string }) => useClient(async client => {
     const { selected, resolvePackage } = await selectPackages(client, "openapi", id, options.all);
     const gateway = new OpenApiGatewayServer(selected, {
       bearerToken: options.token ?? process.env.EC_OPENAPI_TOKEN,
@@ -863,7 +866,7 @@ serve.command("openapi [pkgId]").description("Serve registered capabilities as a
       output("OpenAPI: " + listener.url);
       output("OpenAPI spec: " + listener.specUrl);
     }, () => gateway.close());
-  }));
+  }, { stateDir: options.stateDir }));
 
 program.command("export <pkgId>").description("Export a zero-install standalone protocol toolkit")
   .requiredOption("--out <dir>", "New or empty output directory")

@@ -108,8 +108,7 @@ fi
     const state = join(root, "state");
     await mkdir(join(state, "packages"), { recursive: true, mode: 0o700 });
     await writeFile(join(state, "packages", "from-mcp.json"), serializeConnectPackage(mcpIR));
-    const acpEndpoint = { command: "/usr/bin/env", args: ["ECONNECT_HOME=" + state, process.execPath, cli,
-      "serve", "acp", "from-mcp"], cwd: root, timeoutMs: 4_000 };
+    const acpEndpoint = { command: process.execPath, args: [cli, "serve", "acp", "from-mcp", "--state-dir", state], cwd: root, timeoutMs: 4_000 };
     const child = spawn(acpEndpoint.command, acpEndpoint.args, { cwd: root, stdio: ["pipe", "pipe", "inherit"] });
     const exited = new Promise<void>(resolve => { child.once("close", () => resolve()); });
     const updates: SessionUpdate[] = [];

@@ -104,13 +104,13 @@ it("runs and exports a federated SQLite-to-Obsidian workflow through Studio and 
   await ec("export", workflow.id, "--out", join(root, "standalone-cli"), "--target", "cli");
   expect(await readFile(join(root, "standalone-cli/bundled-packages.json"), "utf8")).toContain("obsidian-vault");
   const mcp = await connectMcp({
-    transport: "stdio", endpoint: process.execPath, args: [cli, "serve", "mcp", workflow.id], env: { ECONNECT_HOME: stateDir },
+    transport: "stdio", endpoint: process.execPath, args: [cli, "serve", "mcp", workflow.id, "--state-dir", stateDir],
   }, { cwd: root, timeoutMs: 5000 });
   try {
     expect((await mcp.client.callTool({ name: report.id }, undefined, { timeout: 5000 })).isError).not.toBe(true);
   } finally { await mcp.close(); }
   expect(await new AcpClientDriver().execute({
-    type: "acp-client", command: "/usr/bin/env", args: ["ECONNECT_HOME=" + stateDir, process.execPath, cli, "serve", "acp", workflow.id],
+    type: "acp-client", command: process.execPath, args: [cli, "serve", "acp", workflow.id, "--state-dir", stateDir],
     cwd: root, mode: "slash-command", commandName: report.id,
   }, {}, { timeoutMs: 5000 })).toMatchObject({ ok: true });
 }), 20_000);
