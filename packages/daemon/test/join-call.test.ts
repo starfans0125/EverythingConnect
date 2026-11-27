@@ -1,0 +1,75 @@
+import { createServer, type RequestListener } from "node:http";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it, vi, type TestContext } from "vitest";
+import { DaemonClient, EverythingConnectDaemon } from "../dist/index.js";
+
+const key = { packageId: "reports", capabilityId: "save", idempotencyKey: "one" };
+async function setup(ctx: TestContext, handle: RequestListener, readOnly = false) {
+  const stateDir = await mkdtemp(join(tmpdir(), "ec-join-call-")), daemon = new EverythingConnectDaemon({ stateDir, port: 0 }), client = new DaemonClient({ stateDir, fallback: false });
+  let requests = 0;
+  const service = createServer((req, res) => { requests++; handle(req, res); });
+  ctx.onTestFinished(async () => { service.closeAllConnections(); await client.close(); await daemon.close(); await new Promise<void>(r => service.close(() => r())); await rm(stateDir, { recursive: true, force: true }); });
+  await new Promise<void>(r => service.listen(0, "127.0.0.1", r)); const a = service.address(); if (!a || typeof a === "string") throw new Error("Missing report service");
+  await daemon.start();
+  const pkg = await client.register({ irVersion: "2.0", id: "reports", name: "Reports", version: "1", description: "", sourceType: "custom", sessionStrategy: "stateless",
+    exposedProtocols: { cli: true, mcp: true, acp: false }, capabilities: [{ id: "save", name: "Save", description: "", inputSchema: { type: "object" },
+      safetyLevel: readOnly ? "read-only" : "mutating", evidence: [], binding: { type: "http", method: readOnly ? "GET" : "POST", urlTemplate: "http://127.0.0.1:" + a.port + "/report" } }] });
+  return { client, daemon, pkg, requests: () => requests };
+}
+
+it("shares the original result and audit ID with matching callers while cancellation and timeout affect one observer", async ctx => {
+  let received!: () => void, finish!: () => void; const entered = new Promise<void>(r => { received = r; });
+  const { client, daemon, requests } = await setup(ctx, (_req, res) => { finish = () => res.end('{"pages":0}'); received(); });
+  const original = client.call({ ...key, joinWaitMs: 1000 }); void original.catch(() => {}); await entered;
+  const id = (await client.getReceipt(key))!.id;
+  const observed = vi.spyOn(daemon.receiptStore, "waitForExecution");
+  const observers = Array.from({ length: 12 }, () => client.call({ ...key, joinWaitMs: 3000 }));
+  const stop = new AbortController(), cancelled = daemon.call({ ...key, joinWaitMs: 3000 }, stop.signal).catch(error => error);
+  await expect.poll(() => observed.mock.calls.length).toBe(13); stop.abort(new Error("left")); expect((await cancelled).message).toBe("left");
+  await expect(client.call(key)).rejects.toMatchObject({ status: 409, receiptId: id });
+  await expect(client.call({ ...key, joinWaitMs: 60 })).rejects.toMatchObject({ status: 408, receiptId: id, receiptState: "dispatched" });
+  await expect(client.call({ ...key, args: { other: true }, joinWaitMs: 1000 })).rejects.toMatchObject({ status: 409, receiptId: id });
+  finish(); const write = await original; expect(write.joined).toBeUndefined();
+  const results = await Promise.all(observers);
+  for (const seen of results) expect(seen).toMatchObject({ receiptId: id, auditId: write.auditId, ok: true, joined: true, deduplicated: true, output: { pages: 0 } });
+  const later = await client.call({ ...key, joinWaitMs: 1000 });
+  expect(later).toMatchObject({ receiptId: id, deduplicated: true }); expect(later.joined).toBeUndefined(); expect(requests()).toBe(1);
+});
+
+it("pins a failed attempt across a reviewed retry and does not implicitly rerun a failed call", async ctx => {
+  let finish!: () => void, received!: () => void, n = 0;
+  const entered = new Promise<void>(r => { received = r; });
+  const { client, daemon, requests } = await setup(ctx, (_req, res) => { if (++n === 1) { finish = () => res.writeHead(503).end(); received(); } else res.end("second"); }, true);
+  const first = client.call(key); await entered;
+  const r = (await client.getReceipt(key))!, observed = vi.spyOn(daemon.receiptStore, "waitForExecution");
+  const following = client.call({ ...key, joinWaitMs: 3000 }).catch(error => error);
+  await expect.poll(() => observed.mock.calls.length).toBe(1); finish(); expect((await first).receiptState).toBe("failed");
+  await expect(client.call({ ...key, joinWaitMs: 1000 })).rejects.toMatchObject({ status: 409, receiptId: r.id, receiptState: "failed" });
+  expect(requests()).toBe(1);
+  const retry = await client.call({ ...key, retryOf: r.id, joinWaitMs: 1000 }); expect(retry).toMatchObject({ ok: true, output: "second" });
+  expect(await following).toMatchObject({ status: 409, receiptId: r.id, receiptState: "failed" });
+  expect(await client.call({ ...key, retryOf: r.id, joinWaitMs: 1000 })).toMatchObject({ receiptId: retry.receiptId, deduplicated: true });
+  expect(requests()).toBe(2);
+});
+
+it("keeps uncertain results reserved and rejects legacy or unkeyed joins that cannot establish request identity", async ctx => {
+  const { client, daemon, requests } = await setup(ctx, (_req, res) => res.writeHead(503).end());
+  const uncertain = await client.call(key); expect(uncertain.receiptState).toBe("unknown");
+  await expect(client.call({ ...key, joinWaitMs: 1000 })).rejects.toMatchObject({ status: 409, receiptId: uncertain.receiptId, receiptState: "unknown" });
+  const legacy = daemon.receiptStore.claim({ ...key, idempotencyKey: "legacy", protocol: "cli" }).receipt;
+  await expect(client.call({ ...key, idempotencyKey: "legacy", joinWaitMs: 1000 })).rejects.toMatchObject({ status: 409, receiptId: legacy.id });
+  await expect(client.call({ packageId: key.packageId, capabilityId: key.capabilityId, joinWaitMs: 1000 })).rejects.toMatchObject({ status: 400 });
+  expect(requests()).toBe(1);
+});
+
+it("rechecks protocol exposure before handing the saved body to a follower", async ctx => {
+  let received!: () => void, finish!: () => void; const entered = new Promise<void>(r => { received = r; });
+  const { client, daemon, pkg, requests } = await setup(ctx, (_req, res) => { finish = () => res.end("original"); received(); });
+  const first = client.call(key); await entered;
+  const observed = vi.spyOn(daemon.receiptStore, "waitForExecution"), joined = client.call({ ...key, protocol: "cli", joinWaitMs: 2000 }).catch(error => error);
+  await expect.poll(() => observed.mock.calls.length).toBe(1);
+  await client.updatePackage(pkg.id, { ...pkg, exposedProtocols: { ...pkg.exposedProtocols, cli: false } }); finish();
+  const write = await first; expect(await joined).toMatchObject({ status: 409, receiptId: write.receiptId }); expect(requests()).toBe(1);
+});

@@ -13,6 +13,7 @@ import { DaemonRequestError, TaskReceiptError } from "./request-error.js";
 import { ReceiptJobWatches, type ReceiptDataVersion } from "./receipt-job-watch.js";
 import { ReceiptWriteWaits, type ReceiptWriteKind } from "./receipt-write-wait.js";
 import { checkResultProof, receiptKeyScope, recordResultProof } from "./receipt-result-proof.js";
+import { waitForTerminalReceipt } from "./receipt-wait.js";
 import { jobHistoryPage, parseJobHistory, type JobHistoryPage } from "./receipt-job-history.js";
 import { handleHistoryPage, parseHandleHistory, readRecordedHandle, type JobHandlePage } from "./receipt-handle-history.js";
 import { handleHistoryIndexes, historyIndexSql, monitorHistoryIndexes, receiptOrderIndex } from "./job-history-indexes.js";
@@ -745,7 +746,7 @@ export class ReceiptStore {
     }
   }
 
-  private readForReplay(selector: string | ReceiptKey, fingerprint: string | undefined): TaskReceipt | undefined {
+  private readForReplay(selector: string | ReceiptKey, fingerprint: string | undefined, allowRollback = true): TaskReceipt | undefined {
     if (this.db) {
       const byId = typeof selector === "string", values = byId ? [selector] : [selector.packageId, selector.capabilityId, selector.idempotencyKey];
       const db = this.db;
@@ -755,7 +756,7 @@ export class ReceiptStore {
           FROM task_receipts WHERE ${byId ? "id=?" : keyMatch}`).get(fingerprint ?? null, ...values) as OwnedReceiptRow | undefined;
         const include = !row?.request_fingerprint || row.request_fingerprint === fingerprint;
         checkResultProof(db, row && rowToReceipt(row, false), selector, include ? row?.result_json : undefined);
-        return row && observeClaim(row, this.filePath, include, true);
+        return row && observeClaim(row, this.filePath, include, allowRollback);
       };
       return db.isTransaction ? read() : readSnapshot(db, read);
     }
@@ -788,7 +789,7 @@ export class ReceiptStore {
     return this.db ? hasRetries(this.db) && !!receiptStatement(this.db, "SELECT 1 FROM receipt_retries WHERE receipt_id=?").get(id) : this.memoryParents.has(id);
   }
 
-  claim(input: ReceiptInput, forceRetryUnknown = false, retryOf?: string): { created: boolean; receipt: TaskReceipt } {
+  claim(input: ReceiptInput, forceRetryUnknown = false, retryOf?: string, followExisting = false): { created: boolean; receipt: TaskReceipt } {
     const key = input.idempotencyKey;
     if (retryOf !== undefined && (!key || typeof retryOf !== "string" || !retryOf.length || retryOf.length > 128)) {
       throw new DaemonRequestError(400, "A reviewed retry requires an idempotency key and a receipt ID");
@@ -805,7 +806,7 @@ export class ReceiptStore {
       if (retryOf !== undefined && prior?.id !== retryOf) throw new DaemonRequestError(412, "Reviewed receipt does not match this idempotency key");
       if (!prior) return {};
       if (prior.requestFingerprint && prior.requestFingerprint !== input.requestFingerprint) return { reuse: prior };
-      if (prior.state === "failed" || prior.state === "cancelled" ||
+      if (((prior.state === "failed" || prior.state === "cancelled") && (!followExisting || retryOf !== undefined)) ||
           (prior.state === "unknown" && (retryOf !== undefined || (forceRetryUnknown && !this.isRetry(prior.id))))) return { previous: prior };
       return { reuse: prior };
     };
@@ -968,8 +969,23 @@ export class ReceiptStore {
     }
   }
 
-  reserveExecution(input: ReceiptInput, forceRetryUnknown: boolean | undefined, retryOf: string | undefined, signal?: AbortSignal, recheck?: () => Promise<void>) {
-    return this.waitForReceiptWrite("reservations", () => this.claim(input, forceRetryUnknown, retryOf), signal, recheck);
+  reserveExecution(input: ReceiptInput, forceRetryUnknown: boolean | undefined, retryOf: string | undefined, signal?: AbortSignal, recheck?: () => Promise<void>, followExisting = false) {
+    return this.waitForReceiptWrite("reservations", () => this.claim(input, forceRetryUnknown, retryOf, followExisting), signal, recheck);
+  }
+
+  /** Follow only the original admission, even if a later reviewed retry takes over the logical key. */
+  waitForExecution(original: TaskReceipt, timeoutMs: number, signal: AbortSignal): Promise<TaskReceipt> {
+    return waitForTerminalReceipt(original.id, timeoutMs, signal, () => {
+      const read = () => this.readForReplay(original.id, original.requestFingerprint, false);
+      const current = this.db ? withoutBusyWait(this.db, read) : read();
+      const releasedKey = current?.idempotencyKey === undefined && (current?.state === "failed" || current?.state === "cancelled" || current?.state === "unknown");
+      if (!current || current.id !== original.id || current.packageId !== original.packageId || current.capabilityId !== original.capabilityId ||
+          current.protocol !== original.protocol || current.dryRun !== original.dryRun || current.createdAt !== original.createdAt ||
+          current.requestFingerprint !== original.requestFingerprint || (!releasedKey && current.idempotencyKey !== original.idempotencyKey)) {
+        throw new TaskReceiptError(503, "Cannot verify the original receipt while joining the call", original.id);
+      }
+      return current;
+    });
   }
 
   /** Parallel leaves of one call share the committed transition, with independent admission and cancellation. */

@@ -2,7 +2,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { untilAborted } from "@everything-connect/drivers";
 import { DaemonRequestError } from "./registry.js";
 import { TaskReceiptError } from "./request-error.js";
-import { sqliteBusy, type ReceiptKey, type TaskReceipt } from "./receipt-store.js";
+import { sqliteBusy } from "./receipt-files.js";
+import type { ReceiptKey, TaskReceipt } from "./receipt-store.js";
 
 export async function waitForTerminalReceipt(
   selector: string | ReceiptKey, timeoutMs: number, signal: AbortSignal,

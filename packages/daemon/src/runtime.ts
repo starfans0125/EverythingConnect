@@ -47,6 +47,7 @@ export const callSchema = z.strictObject({
   idempotencyKey: z.string().min(1).max(256).regex(/^[A-Za-z0-9_.:-]+$/).optional(),
   forceRetryUnknown: z.boolean().optional(),
   retryOf: z.string().min(1).max(128).optional(),
+  joinWaitMs: z.number().int().min(1).max(2_147_483_647).optional(),
 });
 export const receiptKeySchema = callSchema.pick({ packageId: true, capabilityId: true, idempotencyKey: true }).required();
 export const exposureSchema = z.strictObject({ cli: z.boolean().optional(), mcp: z.boolean().optional(), acp: z.boolean().optional(), openapi: z.boolean().optional() });
@@ -117,7 +118,7 @@ export interface CdpTrafficPreview {
   operations: { method: string; pathTemplate: string; count: number }[];
 }
 export type CallRequest = Omit<z.input<typeof callSchema>, "args"> & { args?: Inputs };
-export type CallResult = DriverExecutionResult & { auditId?: string; auditSource?: "writer-checkpoint"; receiptId?: string; receiptState?: ReceiptOutcome["state"]; deduplicated?: boolean };
+export type CallResult = DriverExecutionResult & { auditId?: string; auditSource?: "writer-checkpoint"; receiptId?: string; receiptState?: ReceiptOutcome["state"]; deduplicated?: boolean; joined?: true };
 export type ExportRequest = z.input<typeof exportSchema>;
 export type DeconstructProgress = {
   id: string; appPath: string;
@@ -303,6 +304,7 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
   if (registry.needsRefresh) await registry.refresh();
   if (request.forceRetryUnknown && !request.idempotencyKey) throw new DaemonRequestError(400, "forceRetryUnknown requires an idempotency key");
   if (request.retryOf !== undefined && !request.idempotencyKey) throw new DaemonRequestError(400, "retryOf requires an idempotency key");
+  if (request.joinWaitMs !== undefined && !request.idempotencyKey) throw new DaemonRequestError(400, "joinWaitMs requires an idempotency key");
   const protocol = request.protocol ?? "http";
   const pkg = requirePackage(registry, request.packageId);
   const capability = findCapabilityOrThrow(pkg, request.capabilityId);
@@ -338,20 +340,32 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
     }, request.forceRetryUnknown, request.retryOf, context.signal, async () => {
       await registry.refresh(); context.signal?.throwIfAborted();
       if (!currentPackage()) throw new DaemonRequestError(409, "Capability changed while waiting to reserve a task receipt");
-    });
+    }, request.joinWaitMs !== undefined);
   } catch (error) {
     context.signal?.throwIfAborted();
     if (error instanceof DaemonRequestError) throw error;
     throw new DaemonRequestError(503, "Could not reserve a task receipt: " + errorMessage(error));
   }
   if (claim && !claim.created) {
-    const prior = claim.receipt;
+    let prior = claim.receipt, joined = false;
+    context.signal?.throwIfAborted();
     if (prior.requestFingerprint && prior.requestFingerprint !== requestFingerprint) {
       throw new TaskReceiptError(409, "Idempotency key '" + request.idempotencyKey + "' was already used with different arguments or capability definition", prior.id, prior.state);
     }
+    if (request.joinWaitMs !== undefined) {
+      if (!prior.requestFingerprint) throw new TaskReceiptError(409, "The original receipt has no request fingerprint for joining", prior.id, prior.state);
+      if (prior.state === "accepted" || prior.state === "dispatched") {
+        prior = await receiptStore!.waitForExecution(prior, request.joinWaitMs, context.signal ?? AbortSignal.any([])); joined = true;
+      }
+    }
+    if (request.joinWaitMs !== undefined || registry.needsRefresh) {
+      try { await registry.refresh(); } catch { throw new TaskReceiptError(503, "Cannot recheck the registered capability for this receipt", prior.id, prior.state); }
+    }
+    context.signal?.throwIfAborted();
+    if (!currentPackage()) throw new TaskReceiptError(409, "Capability changed before the existing result could be returned", prior.id, prior.state);
     if (prior.state === "completed") {
       const cached = prior.cachedResult as DriverExecutionResult | undefined;
-      if (cached?.ok === true) return { ...cached, receiptId: prior.id, receiptState: "completed", deduplicated: true };
+      if (cached?.ok === true) return { ...cached, receiptId: prior.id, receiptState: "completed", deduplicated: true, ...(joined && { joined: true }) };
       throw new TaskReceiptError(409, "Call already completed (receipt " + prior.id + "); its result is unavailable for replay", prior.id, prior.state);
     }
     if (prior.state === "unknown") {
@@ -360,7 +374,7 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
         "); verify external state and set retryOf to that receipt ID. Unscoped forceRetryUnknown is limited to the first retry", prior.id, prior.state);
     }
     if (prior.state === "failed" || prior.state === "cancelled") {
-      throw new TaskReceiptError(409, "The reviewed retry already ended in '" + prior.state + "' state (receipt " + prior.id + ")", prior.id, prior.state);
+      throw new TaskReceiptError(409, (request.joinWaitMs !== undefined ? "The matching call" : "The reviewed retry") + " already ended in '" + prior.state + "' state (receipt " + prior.id + ")", prior.id, prior.state);
     }
     throw new TaskReceiptError(409, "A call with idempotencyKey '" + request.idempotencyKey + "' is already in flight (receipt " + prior.id + ")", prior.id, prior.state);
   }
