@@ -142,7 +142,7 @@ export function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<
 }
 
 export function parseOutput(text: string): unknown {
-  try { return JSON.parse(text); } catch { return text; }
+  try { return JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text); } catch { return text; }
 }
 
 const secretTokenPattern = /(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi;
@@ -178,8 +178,23 @@ export function killProcessGroupSafe(target: number | ChildProcess | undefined, 
   try { process.kill(-pid, sig); } catch { signalLeader(); }
 }
 
+type ProcessEncoding = "utf-8" | "utf-16le" | "utf-16be";
+
+function decodeProcessOutput(chunks: Buffer[], size: number, selected?: ProcessEncoding) {
+  const bytes = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, size);
+  let encoding: ProcessEncoding = selected ?? "utf-8";
+  if (!selected && bytes.length >= 2) {
+    const mark = bytes.readUInt16BE(0);
+    if (mark === 0xfffe) encoding = "utf-16le";
+    else if (mark === 0xfeff) encoding = "utf-16be";
+  }
+  // Preserve a leading BOM in rawText; JSON parsing treats it as an encoding marker.
+  try { return { text: new TextDecoder(encoding, { fatal: true, ignoreBOM: true }).decode(bytes), valid: true }; }
+  catch { return { text: new TextDecoder(encoding, { ignoreBOM: true }).decode(bytes), valid: false }; }
+}
+
 export function runFile(binary: string, args: readonly string[], options: DriverExecutionContext & {
-  env?: NodeJS.ProcessEnv; maxBuffer?: number; includeStderr?: boolean; stdin?: string;
+  env?: NodeJS.ProcessEnv; maxBuffer?: number; includeStderr?: boolean; stdin?: string; stdoutEncoding?: ProcessEncoding; strictStdout?: boolean;
 } = {}): Promise<DriverOutcome> {
   const signal = deadline(options);
   signal.throwIfAborted();
@@ -252,10 +267,10 @@ export function runFile(binary: string, args: readonly string[], options: Driver
     });
 
     child.once("close", code => {
-      const stdout = Buffer.concat(outChunks, outBytes).toString("utf8");
-      const stderr = Buffer.concat(errChunks, errBytes).toString("utf8");
-      const rawText = options.includeStderr ? [stdout, stderr].filter(Boolean).join("\n") : stdout;
-      const output = parseOutput(rawText);
+      const stdout = decodeProcessOutput(outChunks, outBytes, options.stdoutEncoding);
+      const stderr = decodeProcessOutput(errChunks, errBytes);
+      const rawText = options.includeStderr ? [stdout.text, stderr.text].filter(Boolean).join("\n") : stdout.text;
+      const output = stdout.valid && (!options.includeStderr || stderr.valid) ? parseOutput(rawText) : rawText;
 
       if (overflowError) {
         finish({ ok: false, output, rawText, errorKind: "output_limit", error: overflowError });
@@ -274,10 +289,14 @@ export function runFile(binary: string, args: readonly string[], options: Driver
         return;
       }
       if (code === 0) {
+        if (!stdout.valid && (options.strictStdout || options.stdoutEncoding)) {
+          finish({ ok: false, output: null, rawText, exitCode: 0, errorKind: "malformed_output", error: "Invalid text encoding in subprocess output" });
+          return;
+        }
         finish({ ok: true, output, rawText, exitCode: 0 });
         return;
       }
-      const diag = redactDiagnostic(stderr) || (code !== null ? `${binary} failed (${code})` : `${binary} failed`);
+      const diag = redactDiagnostic(stderr.text) || (code !== null ? `${binary} failed (${code})` : `${binary} failed`);
       const errorKind: DriverErrorKind = /PERMISSION_DENIED|AX_SECURE_FIELD_BLOCKED|SCREEN_CAPTURE_DENIED/i.test(diag)
         ? "permission_denied" : "exit_nonzero";
       finish({ ok: false, output, rawText, exitCode: code ?? undefined, errorKind, error: diag });

@@ -38,10 +38,10 @@ export class ExecDriver {
     const tempDir = tempParam ? await mkdtemp(join(tmpdir(), "ec-exec-")) : undefined;
     try {
       const result = await runFile(binding.binary, tempDir ? render(pathToFileURL(tempDir).href) : args,
-        { ...ctx, cwd, stdin, env: binding.env ? { ...process.env, ...binding.env } : undefined });
+        { ...ctx, cwd, stdin, stdoutEncoding: binding.stdoutEncoding, strictStdout: !!binding.jsonOutputPrefix, env: binding.env ? { ...process.env, ...binding.env } : undefined });
       if (!result.ok || !binding.jsonOutputPrefix) return result;
       const prefix = binding.jsonOutputPrefix;
-      const line = result.rawText?.split(/\r?\n/).reverse().find(entry => entry.startsWith(prefix));
+      const line = result.rawText?.replace(/^\uFEFF/, "").split(/\r?\n/).reverse().find(entry => entry.startsWith(prefix));
       try {
         if (line !== undefined) return { ...result, output: JSON.parse(line.slice(prefix.length)) };
       } catch { /* Report malformed structured output as a driver failure. */ }

@@ -112,7 +112,7 @@ export type PipelineRetry = z.infer<typeof PipelineRetrySchema>;
 export const DriverBindingSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("exec"), binary: text, argsTemplate: z.array(z.string()),
     cwd: text.optional(), env: strings.optional(), stdinParam: text.optional(),
-    jsonOutputPrefix: text.optional(), tempDirUrlParam: identifier.optional() }),
+    jsonOutputPrefix: text.optional(), stdoutEncoding: z.enum(["utf-8", "utf-16le", "utf-16be"]).optional(), tempDirUrlParam: identifier.optional() }),
   z.strictObject({ type: z.literal("http"), method: text, urlTemplate: text,
     headers: strings.optional(), bodyTemplate: z.json().optional(),
     followRedirects: z.enum(["none", "same-origin", "https"]).optional(),
