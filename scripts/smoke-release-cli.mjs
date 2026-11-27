@@ -15,7 +15,8 @@ try {
     execFileSync("/usr/bin/ditto", ["-x", "-k", archive, stage]);
     launcher = join(stage, "EverythingConnect.app/Contents/Resources/bin/ec");
   } else if (process.platform === "win32") {
-    execFileSync("tar.exe", ["-xf", join(assets, stem + "-win-" + process.arch + "-portable.zip"), "-C", stage]);
+    const tar = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe");
+    execFileSync(tar, ["-xf", join(assets, stem + "-win-" + process.arch + "-portable.zip"), "-C", stage]);
     launcher = "resources\\bin\\ec.cmd";
   } else if (process.platform === "linux") {
     const name = stem + "-linux-" + process.arch;

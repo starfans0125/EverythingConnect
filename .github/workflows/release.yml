@@ -142,10 +142,7 @@ jobs:
           pnpm run desktop:package:linux --skip-build --arch ${{ matrix.arch }} --out-dir dist-release
 
       - name: Run the CLI from the packaged archive
-        env:
-          VERIFIER: ${{ github.sha != needs.source.outputs.commit && '.release-verifier/scripts/smoke-release-cli.mjs' || 'scripts/smoke-release-cli.mjs' }}
-        shell: bash
-        run: node "$VERIFIER" dist-release
+        run: node "${{ github.sha != needs.source.outputs.commit && '.release-verifier/scripts/smoke-release-cli.mjs' || 'scripts/smoke-release-cli.mjs' }}" dist-release
 
       - name: Upload platform release artifacts
         uses: actions/upload-artifact@v4
