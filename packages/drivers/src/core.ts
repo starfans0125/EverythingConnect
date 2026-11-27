@@ -108,11 +108,15 @@ export function deadline(ctx: DriverExecutionContext, fallback = DEFAULT_TIMEOUT
   return signal;
 }
 
+export function deadlineElapsed(signal?: AbortSignal): boolean {
+  const end = signal && deadlines.get(signal);
+  return end !== undefined && performance.now() >= end;
+}
+
 /** Synchronous native work can outlast its timer before Node delivers the abort event. */
 export function checkDeadline(signal: AbortSignal): void {
   signal.throwIfAborted();
-  const end = deadlines.get(signal);
-  if (end !== undefined && performance.now() >= end) {
+  if (deadlineElapsed(signal)) {
     throw new DOMException("The operation exceeded its deadline", "TimeoutError");
   }
 }
@@ -122,8 +126,8 @@ export const abortKind = (signal: AbortSignal): "timeout" | "cancelled" =>
 
 export function interruptWith(signal: AbortSignal, stop: AbortSignal): AbortSignal {
   const combined = AbortSignal.any([signal, stop]);
-  const expires = deadlines.get(signal);
-  if (expires !== undefined) deadlines.set(combined, expires);
+  const expires = Math.min(deadlines.get(signal) ?? Infinity, deadlines.get(stop) ?? Infinity);
+  if (Number.isFinite(expires)) deadlines.set(combined, expires);
   return combined;
 }
 
@@ -309,14 +313,14 @@ function closeSession(session: DriverSession): Promise<void> {
 async function runSession<T extends DriverSession, R>(owner: { session?: DriverSession },
   open: (signal: AbortSignal) => Promise<T>, task: (session: T, signal: AbortSignal, queued: boolean) => Promise<R>,
   signal: AbortSignal, queued: boolean): Promise<R> {
-  signal.throwIfAborted();
+  checkDeadline(signal);
   if (!owner.session) {
     await untilAborted(open(signal).then(session => {
       if (signal.aborted) void closeSession(session).catch(() => undefined);
       else owner.session = session;
     }), signal);
   }
-  signal.throwIfAborted();
+  checkDeadline(signal);
   const session = owner.session as T | undefined;
   if (!session?.isAlive()) throw new Error("Driver session closed before sending the request");
   return untilAborted(task(session, signal, queued), signal);
@@ -333,7 +337,7 @@ export class DriverSessionManager {
 
   async use<T extends DriverSession, R>(key: string, open: (signal: AbortSignal) => Promise<T>,
     task: (session: T, signal: AbortSignal, queued: boolean) => Promise<R>, signal: AbortSignal): Promise<R> {
-    signal.throwIfAborted();
+    checkDeadline(signal);
     if (this.closed) throw new Error("Driver session manager is closed");
     let slot = this.entries.get(key);
     if (!slot) {
@@ -353,7 +357,7 @@ export class DriverSessionManager {
     active.busy = true;
     let entered = false;
     try {
-      callSignal.throwIfAborted();
+      checkDeadline(callSignal);
       entered = true;
       if (active.session && !active.session.isAlive()) {
         this.dispose(active.session);
@@ -417,12 +421,12 @@ export async function withSession<T extends DriverSession, R>(
   const admit = ctx.sessionAdmission;
   const connect = !admit ? open : async (current: AbortSignal) => {
     await admit("connect", false, current);
-    current.throwIfAborted();
+    checkDeadline(current);
     return open(current);
   };
   const request = !admit ? task : async (session: T, current: AbortSignal, queued: boolean) => {
     await admit("request", queued, current);
-    current.throwIfAborted();
+    checkDeadline(current);
     return task(session, current);
   };
   if (ctx.sessionPool) return ctx.sessionPool.use(key, connect, request, signal);

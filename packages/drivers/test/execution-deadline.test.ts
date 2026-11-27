@@ -1,6 +1,6 @@
 import { createServer, type ServerResponse } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { validateConnectPackage } from "@everything-connect/ir";
 import { DriverDispatcher, JsonlProcessDriver, deadline, runFile } from "../dist/index.js";
 
@@ -137,4 +137,27 @@ it("does not enter a driver when an asynchronous admission check finishes after 
     release(); await driver.close(); server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
+});
+
+
+it("rejects an overdue synchronous admission before sending a write or using a pipeline fallback", async () => {
+  let writes = 0, now = 100;
+  const server = createServer((_req, res) => { writes++; res.end("saved"); });
+  const driver = new DriverDispatcher();
+  await new Promise<void>(r => server.listen(0, "127.0.0.1", r));
+  const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+  try {
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing fixture port");
+    const base = reader("http://127.0.0.1:" + address.port);
+    const write = base.capabilities[1];
+    const pkg = validateConnectPackage({ ...base, capabilities: [write, { ...write, id: "flow",
+      binding: { type: "pipeline", steps: [{ id: "save", capabilityId: write.id, onError: "fallback", fallbackValue: "unused" }] } }] });
+    const context = { timeoutMs: 1000, beforeDriverStart() { now += 2000; } };
+    expect(await driver.executeCapability(pkg, "write", {}, context)).toMatchObject({ ok: false, errorKind: "timeout" });
+    expect(await driver.executeCapability(pkg, "flow", {}, context)).toMatchObject({
+      ok: false, errorKind: "timeout", output: { failedStep: "save", completedSteps: [] },
+    });
+    expect(writes).toBe(0);
+  } finally { clock.mockRestore(); await driver.close(); server.closeAllConnections(); await new Promise<void>(r => server.close(() => r())); }
 });

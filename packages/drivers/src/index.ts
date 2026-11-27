@@ -8,7 +8,7 @@ import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
-import { abortKind, deadline, DEFAULT_TIMEOUT, DriverAdmissionError, DriverSessionCapacityError, DriverSessionManager, interruptWith, JobObservationError, untilAborted,
+import { abortKind, checkDeadline, deadline, deadlineElapsed, DEFAULT_TIMEOUT, DriverAdmissionError, DriverSessionCapacityError, DriverSessionManager, interruptWith, JobObservationError, untilAborted,
   type DriverErrorKind, type DriverExecutionContext, type DriverExecutionResult, type DriverJobMonitor, type DriverJobReference, type DriverOutcome,
   type JobObservation, type JobObservationContext } from "./core.js";
 import { ExecDriver, OsAutomationDriver, ScriptHookDriver, L4HookDriver, L4PluginRegistry } from "./local.js";
@@ -99,7 +99,7 @@ class PackageConcurrencyLimiter {
     }
 
     try {
-      signal?.throwIfAborted();
+      if (signal) checkDeadline(signal);
       return await task(current >= this.maxPerPackage);
     } finally {
       const q = this.queues.get(packageId);
@@ -237,11 +237,12 @@ export class DriverDispatcher {
     }
     const request = prepareJobObservation(cap.binding, cap.inputSchema, monitor.proof, monitor.handle, recovery);
     const signal = interruptWith(deadline(ctx), this.stop.signal);
-    signal.throwIfAborted(); this.executing++;
+    checkDeadline(signal); this.executing++;
     try {
       const admit = async (queued: boolean, current: AbortSignal) => {
         if (ctx.beforeDriverStart) await untilAborted(Promise.resolve(ctx.beforeDriverStart({ packageId: pkg.id, capabilityId: cap.id,
           safetyLevel: "read-only", queued, signal: current })), current);
+        checkDeadline(current);
       };
       const key = monitor.capabilityRevision + "/" + monitor.proof.nonce + "/" + monitor.proof.requestDigest;
       const earliest = Math.max(typeof schedule === "number" ? schedule : schedule.notBefore, monitor.proof.notBefore);
@@ -363,7 +364,10 @@ export class DriverDispatcher {
       const cacheKey = ttlMs > 0 ? this.resultCacheKey(pkg, cap, input, context) : undefined;
       if (cacheKey) {
         const cached = this.lookupCachedOutcome(cacheKey);
-        if (cached) return cached;
+        if (cached) {
+          if (context.signal) checkDeadline(context.signal);
+          return cached;
+        }
       }
 
       if (binding.type === "pipeline") {
@@ -377,21 +381,21 @@ export class DriverDispatcher {
       }
 
       const runLeaf = async (queued = false): Promise<DriverOutcome> => {
-        context.signal?.throwIfAborted();
+        if (context.signal) checkDeadline(context.signal);
         let sessionContext = context;
         const beforeStart = context.beforeDriverStart;
         if (beforeStart) {
           const admit = async (sessionStage: "connect" | "request" | undefined, waited: boolean, signal: AbortSignal) => {
-            signal.throwIfAborted();
+            checkDeadline(signal);
             try {
               const check = beforeStart({ packageId: pkg.id, capabilityId: cap.id, safetyLevel: cap.safetyLevel,
                 queued: queued || waited, sessionStage, signal });
               if (check) await untilAborted(check, signal);
             } catch (error) {
-              signal.throwIfAborted();
+              checkDeadline(signal);
               throw new DriverAdmissionError(errorMessage(error));
             }
-            signal.throwIfAborted();
+            checkDeadline(signal);
           };
           if (!context.dryRun && ["ws", "cdp", "mcp-client", "acp-client"].includes(binding.type)) {
             sessionContext = { ...context, sessionAdmission: admit };
@@ -440,13 +444,13 @@ export class DriverDispatcher {
       return enriched;
     } catch (error) {
       if (error instanceof DriverAdmissionError) return { ok: false, output: null, errorKind: "admission_rejected", error: error.message };
-      if (unresolved.length && binding.type !== "pipeline" && !context.signal?.aborted) {
-        return { ok: true, output: { driver: binding.type, deferred: true, unresolved, message: errorMessage(error) } };
-      }
       if (context.signal?.aborted) {
         return { ok: false, output: null, errorKind: abortKind(context.signal), error: errorMessage(context.signal.reason), evidenceUsed: undefined };
       }
       if (error instanceof DOMException && error.name === "TimeoutError") return { ok: false, output: null, errorKind: "timeout", error: error.message };
+      if (unresolved.length && binding.type !== "pipeline") {
+        return { ok: true, output: { driver: binding.type, deferred: true, unresolved, message: errorMessage(error) } };
+      }
       if (error instanceof DriverSessionCapacityError) return { ok: false, output: null, errorKind: "queue_full", error: error.message };
       return { ok: false, output: null, errorKind: "validation_error", error: errorMessage(error), evidenceUsed: undefined };
     } finally {
@@ -475,7 +479,7 @@ export class DriverDispatcher {
     let failure: string;
     let errorKind: DriverErrorKind = "driver_error";
     try {
-      context.signal?.throwIfAborted();
+      if (context.signal) checkDeadline(context.signal);
       const unresolved = new Set<string>();
       if (step.when) {
         const decision = evaluatePipelineCondition(step.when, input, stepsSnapshot, previewFor(unresolved));
@@ -491,12 +495,12 @@ export class DriverDispatcher {
       if (!targetPackage) throw new Error("Missing pipeline package: " + step.packageId);
       const target = targetPackage.capabilities.find(item => item.id === step.capabilityId)!;
       await Promise.resolve();
-      context.signal?.throwIfAborted();
+      if (context.signal) checkDeadline(context.signal);
       const maxAttempts = !context.dryRun && step.retry && target.safetyLevel === "read-only" ? step.retry.maxAttempts : 1;
       const backoffMs = step.retry?.backoffMs ?? 150;
       let result!: DriverOutcome & { evidenceUsed?: Evidence[] };
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-        context.signal?.throwIfAborted();
+        if (context.signal) checkDeadline(context.signal);
         result = await this.dispatch(targetPackage, target, args, context, [...unresolved], jobSteps);
         if (result.errorKind === "job_unknown") {
           return { kind: "failed", errorKind: "job_unknown", error: result.error ?? "Unknown job outcome",
@@ -515,6 +519,7 @@ export class DriverDispatcher {
       failure = errorMessage(error);
     }
     if (context.signal?.aborted) return { kind: "failed", errorKind: abortKind(context.signal), error: errorMessage(context.signal.reason) };
+    if (deadlineElapsed(context.signal)) return { kind: "failed", errorKind: "timeout", error: "The pipeline exceeded its deadline" };
     if (step.onError === "skip") {
       return { kind: "skipped", recovered: { id: step.id, error: failure, policy: "skip" } };
     }
