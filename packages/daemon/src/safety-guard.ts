@@ -142,13 +142,17 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
     catch (error) { throw new DaemonRequestError(503, "Cannot inspect audit storage: " + errorMessage(error)); }
   }
 
-  async compactAudit(path: string, database: AuditDatabase, signal?: AbortSignal): Promise<AuditCompaction> {
+  async compactAudit(path: string, database: AuditDatabase, signal?: AbortSignal, ifStoreId?: string): Promise<AuditCompaction> {
     const stop = signal ? AbortSignal.any([this.storageStop.signal, signal]) : this.storageStop.signal;
     stop.throwIfAborted();
-    const job = this.store?.path === path ? this.store.compact(database, stop) : compactAuditStorage(path, database, stop);
+    const job = this.store?.path === path ? this.store.compact(database, stop, ifStoreId) : compactAuditStorage(path, database, stop, undefined, ifStoreId);
     this.maintenance.add(job);
     try { return await job; }
-    catch (error) { stop.throwIfAborted(); throw new DaemonRequestError(503, "Cannot compact audit storage: " + errorMessage(error)); }
+    catch (error) {
+      stop.throwIfAborted();
+      if (error instanceof DaemonRequestError) throw error;
+      throw new DaemonRequestError(503, "Cannot compact audit storage: " + errorMessage(error));
+    }
     finally { this.maintenance.delete(job); }
   }
 

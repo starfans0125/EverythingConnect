@@ -6,6 +6,7 @@ import { auditFileId, auditTransaction, openAuditFile, prepareAuditFile, verifyA
 import { auditFileSpace, configureNewAuditFile, needsAuditCheckpoint, reclaimAuditPages, type AuditCompaction, type AuditDatabase, type AuditStorage } from "./audit-space.js";
 import { compactInWorker, startAuditWalWorker, type AuditCompactRequest } from "./audit-maintenance.js";
 import { sqliteBusy } from "./receipt-files.js";
+import { DaemonRequestError } from "./request-error.js";
 import { retrySqliteBusy } from "./sqlite-retry.js";
 import { AuditCheckpoints, verifyAuditCheckpoint, type AuditCheckpoint, type AuditCheckpointView } from "./audit-checkpoint.js";
 import { auditHistoryView, compactAudit, fullAudit, primaryEntries, type AuditProjection } from "./audit-history.js";
@@ -109,7 +110,7 @@ export function readAuditStorage(path: string): AuditStorage {
 }
 
 export async function compactAuditStorage(path: string, database: AuditDatabase, signal?: AbortSignal,
-  expected?: { id: AuditFileId; storeId: string }): Promise<AuditCompaction> {
+  expected?: { id: AuditFileId; storeId: string }, ifStoreId?: string): Promise<AuditCompaction> {
   signal?.throwIfAborted();
   if (expected) verifyAuditFile(path, expected.id);
   const original = openSavedAudit(path);
@@ -117,12 +118,14 @@ export async function compactAuditStorage(path: string, database: AuditDatabase,
     ({ format: "ec-audit-compaction/1", storeId, database, status: "absent", operation: "none", before: null, after: null,
       summaries: { refreshed: 0, unverified: 0 } });
   if (!original) {
+    if (ifStoreId !== undefined) throw new DaemonRequestError(412, "The selected audit store has changed");
     if (expected) throw new Error("The selected primary audit database disappeared");
     return absent(null);
   }
   let request: AuditCompactRequest;
   try {
     const storeId = inspectAuditStore(original.db)?.storeId ?? null;
+    if (ifStoreId !== undefined && ifStoreId !== storeId) throw new DaemonRequestError(412, "The selected audit store has changed");
     if (expected && expected.storeId !== storeId) throw new Error("Audit store identity has changed");
     const checkpoint = database === "checkpoint" && storeId ? new AuditCheckpoints(path + ".pending", storeId).storageFile()?.id : undefined;
     verifyAuditFile(path, expected?.id ?? original.info);
@@ -281,8 +284,8 @@ export class AuditStore {
 
   storage(): AuditStorage { return storageSnapshot(this.db, this.path, this.info, this.storeId); }
 
-  compact(database: AuditDatabase, signal?: AbortSignal) {
-    return compactAuditStorage(this.path, database, signal, { id: this.info, storeId: this.storeId });
+  compact(database: AuditDatabase, signal?: AbortSignal, ifStoreId?: string) {
+    return compactAuditStorage(this.path, database, signal, { id: this.info, storeId: this.storeId }, ifStoreId);
   }
 
   load(): AuditEntry[] { return this.history().reverse(); }

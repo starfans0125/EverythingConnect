@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -8,6 +8,28 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { expect, it } from "vitest";
 import { DaemonClient, EverythingConnectDaemon } from "@everything-connect/daemon";
+
+it("refuses a stale compaction selection across a state-directory switch, offline and online", async ctx => {
+  const root = await mkdtemp(join(tmpdir(), "ec-selected-audit-")), stateDir = join(root, "state");
+  const cli = fileURLToPath(new URL("../dist/index.js", import.meta.url)), run = promisify(execFile);
+  const compact = (database: string, id: string) => run(process.execPath, [cli, "audit-storage", "--compact", database, "--if-store", id, "--json"],
+    { env: { ...process.env, ECONNECT_HOME: stateDir }, timeout: 6000 });
+  const client = new DaemonClient({ stateDir }), original = new EverythingConnectDaemon({ stateDir, port: 0 }), fresh = new EverythingConnectDaemon({ stateDir, port: 0 });
+  ctx.onTestFinished(async () => { await client.close(); await fresh.close(); await original.close(); await rm(root, { recursive: true, force: true }); });
+  await original.start();
+  const selected = (await client.getAuditStorage()).storeId!;
+  await original.close(); await rename(stateDir, join(root, "previous"));
+  await expect(compact("primary", selected)).rejects.toMatchObject({ stdout: expect.stringContaining('"status": 412') });
+  await mkdir(stateDir, { mode: 0o700 });
+  const path = join(stateDir, "audit.sqlite"), old = new DatabaseSync(path);
+  old.exec("CREATE TABLE audit_entries(sequence INTEGER PRIMARY KEY,entry TEXT NOT NULL)"); old.close(); await chmod(path, 0o600);
+  await expect(compact("primary", selected)).rejects.toMatchObject({ stdout: expect.stringContaining('"status": 412') });
+  await fresh.start(); const other = (await client.getAuditStorage()).storeId!;
+  expect(other).not.toBe(selected);
+  for (const kind of ["primary", "checkpoint"]) await expect(compact(kind, selected)).rejects.toMatchObject({ stdout: expect.stringContaining('"status": 412') });
+  expect((await client.getAuditStorage()).primary!.autoVacuum).toBe("none");
+  expect(JSON.parse((await compact("primary", other)).stdout)).toMatchObject({ storeId: other, status: "complete", operation: "rebuilt" });
+}, 15_000);
 
 it("queries verified audit metadata and exact details through the daemon and after it exits", async ctx => {
   const dir = await mkdtemp(join(tmpdir(), "ec-audit-cli-")), stateDir = join(dir, "state");

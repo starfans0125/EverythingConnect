@@ -14,6 +14,8 @@ export const auditStorageSchema = z.strictObject({
 export type AuditStorage = z.infer<typeof auditStorageSchema>;
 export const auditDatabaseSchema = z.enum(["primary", "checkpoint"]);
 export type AuditDatabase = z.infer<typeof auditDatabaseSchema>;
+export const auditCompactSelection = z.strictObject({ database: auditDatabaseSchema, ifStoreId: z.uuidv4().optional() });
+export type AuditCompactSelection = z.infer<typeof auditCompactSelection>;
 export const auditCompactionSchema = z.strictObject({
   format: z.literal("ec-audit-compaction/1"), database: auditDatabaseSchema, storeId: z.uuidv4().nullable(),
   status: z.enum(["absent", "complete", "writer-busy", "checkpoint-busy"]),

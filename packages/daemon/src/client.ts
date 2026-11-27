@@ -23,7 +23,7 @@ import { readHistoryWitness, type JobHistoryWitness } from "./job-history-page.j
 import { TaskReceiptError } from "./request-error.js";
 import { observeJobSchema, observeRecordedJob, type ObservedJob, type ObserveJobRequest } from "./observe-job.js";
 import { readAuditHistory, readAuditSummaries } from "./audit-store.js";
-import { auditCompactionSchema, auditDatabaseSchema, auditStorageSchema, type AuditCompaction, type AuditDatabase, type AuditStorage } from "./audit-space.js";
+import { auditCompactionSchema, auditCompactSelection, auditStorageSchema, type AuditCompaction, type AuditCompactSelection, type AuditDatabase, type AuditStorage } from "./audit-space.js";
 import { auditListItem, mergeAuditOverview, mergeAuditSnapshot, selectedAudit, summarizeAuditSnapshot } from "./audit-history.js";
 import { matchesAuditDetail, matchesAuditOverview, matchesAuditSnapshot, type AuditDetail, type AuditOverview, type AuditSelection } from "./audit-view.js";
 import { installationIdPattern, type InstallationPageQuery } from "./toolkit-installations.js";
@@ -707,12 +707,16 @@ export class DaemonClient {
     return result.data;
   }
 
-  async compactAuditStorage(database: AuditDatabase, signal?: AbortSignal): Promise<AuditCompaction> {
-    parseRequest(auditDatabaseSchema, database);
-    const view = await this.apply("/api/audit/storage/compact", { method: "POST", body: { database }, signal },
-      () => this.guard.compactAudit(this.localAuditPath, database, this.getSignal(signal)), false);
+  async compactAuditStorage(selected: AuditDatabase | AuditCompactSelection, signal?: AbortSignal): Promise<AuditCompaction> {
+    const selection = parseRequest(auditCompactSelection, typeof selected === "string" ? { database: selected } : selected);
+    const { database, ifStoreId } = selection;
+    const path = "/api/audit/storage/compact" + (ifStoreId ? "/if-current" : "");
+    const view = await this.apply(path, { method: "POST", body: selection, signal },
+      () => this.guard.compactAudit(this.localAuditPath, database, this.getSignal(signal), ifStoreId), false);
     const checked = auditCompactionSchema.safeParse(view);
-    if (!checked.success || checked.data.database !== database) throw new DaemonRequestError(502, "Received inconsistent audit compaction measurements");
+    if (!checked.success || checked.data.database !== database || (ifStoreId && checked.data.storeId !== ifStoreId)) {
+      throw new DaemonRequestError(502, "Received inconsistent audit compaction measurements");
+    }
     return checked.data;
   }
 

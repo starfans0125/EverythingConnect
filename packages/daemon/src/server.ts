@@ -22,7 +22,7 @@ import { callJoinHeader, decodeCallJoin } from "./call-join.js";
 import { ReceiptStore, sqliteBusy, type TaskReceipt } from "./receipt-store.js";
 import { receiptWaitHeader } from "./receipt-wait.js";
 import { selectedAudit } from "./audit-history.js";
-import { auditDatabaseSchema } from "./audit-space.js";
+import { auditCompactSelection } from "./audit-space.js";
 import { studioReceiptFragment } from "./studio-receipt.js";
 import type { JobWaitLoad } from "./receipt-job-watch.js";
 import type { ReceiptWriteLoad } from "./receipt-write-wait.js";
@@ -341,9 +341,10 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
     }
     const cancellation = method === "DELETE" && /^\/api\/toolkits\/operations\/([0-9a-f-]{36})$/.exec(path);
     if (cancellation) { respond(res, 200, this.toolkitOperations.cancel(cancellation[1], auth)); return; }
-    if (method === "POST" && path === "/api/audit/storage/compact") {
-      const { database } = parseRequest(z.strictObject({ database: auditDatabaseSchema }), await requestJson(req));
-      const result = await this.safetyGuard.compactAudit(this.options.auditDbPath ?? join(this.stateDir, "audit.sqlite"), database, context.signal);
+    if (method === "POST" && (path === "/api/audit/storage/compact" || path === "/api/audit/storage/compact/if-current")) {
+      const schema = path.endsWith("/if-current") ? auditCompactSelection.required({ ifStoreId: true }) : auditCompactSelection;
+      const { database, ifStoreId } = parseRequest(schema, await requestJson(req));
+      const result = await this.safetyGuard.compactAudit(this.options.auditDbPath ?? join(this.stateDir, "audit.sqlite"), database, context.signal, ifStoreId);
       respond(res, 200, result); return;
     }
     if (method === "POST" && path === "/api/audit/detail") {

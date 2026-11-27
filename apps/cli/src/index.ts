@@ -1134,9 +1134,14 @@ async function inspectReceipt(client: DaemonClient, selector: string | ReceiptKe
 program.command("audit-storage").description("Inspect audit database files and reusable SQLite pages")
   .option("--json", "Print structured storage measurements")
   .addOption(new Option("--compact <database>", "Reclaim free pages in one audit database and checkpoint its WAL").choices(["primary", "checkpoint"]))
-  .action((options: { json?: boolean; compact?: "primary" | "checkpoint" }) => withInterrupts(signal => useClient(async client => {
+  .option("--if-store <id>", "Require the selected history's storeId before compacting")
+  .action((options: { json?: boolean; compact?: "primary" | "checkpoint"; ifStore?: string }) => withInterrupts(signal => useClient(async client => {
+    if (options.ifStore !== undefined && !options.compact) throw new Error("--if-store requires --compact");
     if (options.compact) {
-      const result = await client.compactAuditStorage(options.compact, signal);
+      const result = await client.compactAuditStorage({ database: options.compact, ifStoreId: options.ifStore }, signal).catch(error => {
+        if (options.json && error instanceof DaemonRequestError) json({ ok: false, status: error.status, error: error.message });
+        throw error;
+      });
       if (options.json) json(result);
       else {
         output(result.database + "  " + result.status + "  " + result.operation);
