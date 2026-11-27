@@ -575,6 +575,7 @@ class CapabilityCommand extends Command {
 const call = new CapabilityCommand("call").description("Execute a capability, or preview it without driver side effects");
 const callOnce = new CapabilityCommand("call-once").description("Execute a capability with a persistent idempotency key")
   .argument("<key>", "Stable identifier for this logical request")
+  .option("--join <ms>", "Wait for the original matching attempt if it already exists", integer("Join timeout", 1, 2_147_483_647))
   .option("--retry-of <receiptId>", "Retry the reviewed attempt once, using the same key and arguments")
   .option("--force-retry-unknown", "Allow the first unscoped retry after verifying an uncertain outcome");
 for (const command of [call, callOnce]) {
@@ -585,7 +586,7 @@ for (const command of [call, callOnce]) {
   program.addCommand(command);
 }
 
-type CallOptions = { inputJson?: string; dryRun?: boolean; yes?: boolean; json?: boolean; forceRetryUnknown?: boolean; retryOf?: string };
+type CallOptions = { inputJson?: string; dryRun?: boolean; yes?: boolean; json?: boolean; forceRetryUnknown?: boolean; retryOf?: string; join?: number };
 const runCall = async (id: string, capabilityId: string, flags: string[], options: CallOptions, idempotencyKey?: string) => {
   const status = await withCliSignals(signal => useClient(async client => {
     const { resolvePackage } = await packageCatalog(client, signal);
@@ -599,7 +600,7 @@ const runCall = async (id: string, capabilityId: string, flags: string[], option
     const result = await client.call({
       packageId: id, capabilityId, args, dryRun: options.dryRun, approveDestructive: options.yes, protocol: "cli",
       expectedCapability: fingerprintCapability(cap, pkg, resolvePackage),
-      idempotencyKey, forceRetryUnknown: options.forceRetryUnknown, retryOf: options.retryOf,
+      idempotencyKey, forceRetryUnknown: options.forceRetryUnknown, retryOf: options.retryOf, joinWaitMs: options.join,
     }, signal).catch(error => {
       if (options.json && error instanceof TaskReceiptError) json({ ok: false, status: error.status, error: error.message, receiptId: error.receiptId,
         receiptState: error.receiptState, auditId: error.auditId });
@@ -614,6 +615,7 @@ const runCall = async (id: string, capabilityId: string, flags: string[], option
     else if (typeof result.output === "string") output(result.output);
     else json(result.output);
     if (!options.json && result.jobMonitorWarning) process.stderr.write(result.jobMonitorWarning + "\n");
+    if (!options.json && result.joined) process.stderr.write("Joined original task receipt " + result.receiptId + "\n");
     return result.ok ? 0 : 1;
   }));
   if (status) process.exitCode = status;

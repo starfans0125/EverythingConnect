@@ -100,6 +100,8 @@ OpenAPI 监听地址和规范 URL 由启动命令输出；`GET /openapi.json` �
 
 向 `POST /api/receipts/result` 提供 `receiptId` 或 `byKey` 可读取一张回执的留存正文，`waitMs` 可选。SDK 的 `getReceipt`、`waitForReceipt` 和只读 Control MCP 的 `ec_get_receipt` 支持 `includeResult: true`。结果在 `cachedResult` 中，`resultAvailable` 标明是否可读，`resultEvidence` 区分主库摘要、写入方独立记录、旧式未加摘要的正文和会话内结果。CLI 显式请求正文但没有可用正文时退出码为 1。
 
+`ec call-once <键> <包ID> <能力ID> --join 30000 --json` 会在首次请求时执行，遇到完全匹配的在途请求时等待原回执。HTTP 和 Control MCP 对应 `joinWaitMs`，Studio 在「幂等调用」中提供同一选项。等候者复用原结果和原审计 ID，返回 `joined: true`。取消或超时只影响该等候者。已匹配的失败、取消或不确定调用保留原状态，发起新尝试可按原回执显式重试。
+
 其他进程持有回执写锁时，预留和首次派发会在原有的三秒等待期限内重试，同时继续处理健康检查和回执查询。预留前取消会撤出等待。派发前会重新核对原能力及协议设置，确认回执已进入派发状态后才访问目标服务。并行步骤共享同一次回执状态变更。
 
 同一回执库的等待者共用写锁检查，解锁后分批重试各自的事务。`GET /api/health` 的 `receiptWriteLoad` 分别给出等候数据库打开、回执预留、派发及异步任务记录的数量。离线 CLI 冷启动遇到数据库独占锁时，也会等待原库。期限内解锁后，普通调用的回执可以跨客户端读取。持续占用至超时会返回存储错误，目标服务收到的调用次数为零。

@@ -34,8 +34,12 @@ it("waits for an original keyed call through the CLI and reads its verified outp
   expect(short.code).toBe(1); expect(JSON.parse(short.stdout)).toMatchObject({ status: 408, receiptId: first.id, receiptState: "dispatched" });
   const observed = vi.spyOn(daemon.receiptStore, "get");
   const waiting = run("receipt-key", "one", "reports", "create", "--wait", "3000", "--result"); void waiting.catch(() => {});
+  const following = vi.spyOn(daemon.receiptStore, "waitForExecution");
+  const joined = run("call-once", "one", "reports", "create", "--join", "3000"); void joined.catch(() => {});
   await expect.poll(() => observed.mock.calls.some(args => args[2] === true)).toBe(true);
+  await expect.poll(() => following.mock.calls.length).toBe(1);
   complete!(); expect((await original).receiptId).toBe(first.id);
+  expect(JSON.parse((await joined).stdout)).toMatchObject({ ok: true, receiptId: first.id, joined: true, deduplicated: true, output: { pages: 0 } });
   expect(JSON.parse((await waiting).stdout)).toMatchObject({ id: first.id, resultAvailable: true, resultEvidence: "verified", cachedResult: { ok: true, output: { pages: 0 } } });
   await daemon.close(); service.closeAllConnections(); await new Promise<void>(r => service.close(() => r()));
   expect(JSON.parse((await run("receipt", first.id)).stdout)).not.toHaveProperty("cachedResult");

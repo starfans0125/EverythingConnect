@@ -191,6 +191,7 @@ const callCapInput = z.strictObject({
   idempotencyKey: z.string().min(1).max(256).regex(/^[A-Za-z0-9_.:-]+$/).optional(),
   forceRetryUnknown: z.boolean().optional(),
   retryOf: z.string().min(1).max(128).optional(),
+  joinWaitMs: z.number().int().min(1).max(2_147_483_647).optional(),
 });
 
 const controlTools: Tool[] = [
@@ -685,6 +686,7 @@ const controlTools: Tool[] = [
         approveDestructive: { type: "boolean", description: "Explicitly confirm a destructive capability call (default false)." },
         idempotencyKey: { type: "string", description: "Optional replay-safe idempotency key to deduplicate mutating retries." },
         retryOf: { type: "string", description: "ID of a reviewed receipt for this key. Repeating this request refers to its same successor." },
+        joinWaitMs: { type: "integer", minimum: 1, maximum: 2147483647, description: "With an idempotency key, wait for an existing matching attempt. A failed or cancelled attempt requires an explicit reviewed retry." },
         forceRetryUnknown: { type: "boolean", description: "Allow the first unscoped retry of an uncertain result. For further retries use retryOf." },
       },
       required: ["packageId", "capabilityId"],
@@ -1451,6 +1453,7 @@ export class EverythingConnectControlMcpServer {
           idempotencyKey: req.idempotencyKey,
           forceRetryUnknown: req.forceRetryUnknown,
           retryOf: req.retryOf,
+          joinWaitMs: req.joinWaitMs,
           protocol: "http",
           expectedCapability,
         }, ctx, this.receiptStore);

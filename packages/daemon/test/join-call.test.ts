@@ -3,7 +3,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi, type TestContext } from "vitest";
-import { DaemonClient, EverythingConnectDaemon } from "../dist/index.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { DaemonClient, EverythingConnectControlMcpServer, EverythingConnectDaemon } from "../dist/index.js";
 
 const key = { packageId: "reports", capabilityId: "save", idempotencyKey: "one" };
 async function setup(ctx: TestContext, handle: RequestListener, readOnly = false) {
@@ -16,7 +18,7 @@ async function setup(ctx: TestContext, handle: RequestListener, readOnly = false
   const pkg = await client.register({ irVersion: "2.0", id: "reports", name: "Reports", version: "1", description: "", sourceType: "custom", sessionStrategy: "stateless",
     exposedProtocols: { cli: true, mcp: true, acp: false }, capabilities: [{ id: "save", name: "Save", description: "", inputSchema: { type: "object" },
       safetyLevel: readOnly ? "read-only" : "mutating", evidence: [], binding: { type: "http", method: readOnly ? "GET" : "POST", urlTemplate: "http://127.0.0.1:" + a.port + "/report" } }] });
-  return { client, daemon, pkg, requests: () => requests };
+  return { client, daemon, pkg, stateDir, requests: () => requests };
 }
 
 it("shares the original result and audit ID with matching callers while cancellation and timeout affect one observer", async ctx => {
@@ -72,4 +74,22 @@ it("rechecks protocol exposure before handing the saved body to a follower", asy
   await expect.poll(() => observed.mock.calls.length).toBe(1);
   await client.updatePackage(pkg.id, { ...pkg, exposedProtocols: { ...pkg.exposedProtocols, cli: false } }); finish();
   const write = await first; expect(await joined).toMatchObject({ status: 409, receiptId: write.receiptId }); expect(requests()).toBe(1);
+});
+
+it("lets a writable Control MCP call join a matching invocation owned by the HTTP daemon", async ctx => {
+  let received!: () => void, finish!: () => void; const entered = new Promise<void>(r => { received = r; });
+  const { client, stateDir, requests } = await setup(ctx, (_req, res) => { finish = () => res.end("shared"); received(); });
+  const control = new EverythingConnectControlMcpServer({ stateDir }), agent = new Client({ name: "joined-reports", version: "1" });
+  const [a,b] = InMemoryTransport.createLinkedPair();
+  try {
+    await control.connect(b); await agent.connect(a); const first = client.call(key); await entered;
+    const view = vi.spyOn(control.receiptStore, "waitForExecution");
+    const following = agent.callTool({ name: "ec_call_capability", arguments: { ...key, joinWaitMs: 2000 } });
+    await expect.poll(() => view.mock.calls.length).toBe(1); finish();
+    const saved = await first, reply = await following;
+    const text = Array.isArray(reply.content) && reply.content.find(block => block.type === "text");
+    expect(reply.isError).not.toBe(true);
+    expect(JSON.parse(text.text)).toMatchObject({ ok: true, joined: true, receiptId: saved.receiptId, auditId: saved.auditId, output: "shared" });
+    expect(requests()).toBe(1);
+  } finally { await agent.close(); await control.close(); }
 });

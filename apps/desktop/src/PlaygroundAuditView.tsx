@@ -54,6 +54,7 @@ function CapabilityForm({ pkg, cap, update }: { pkg: ConnectPackage; cap: Capabi
   const keyOptions = useRef<HTMLDetailsElement>(null);
   const [outcome, setOutcome] = useState<CallResult>();
   const [keyDraft, setKeyDraft] = useState("");
+  const [join, setJoin] = useState(false);
   const idempotencyKey = keyDraft.trim();
   const validKey = /^[A-Za-z0-9_.:-]{1,256}$/.test(idempotencyKey);
 
@@ -89,7 +90,7 @@ function CapabilityForm({ pkg, cap, update }: { pkg: ConnectPackage; cap: Capabi
     catch (error) { setProblem(message(error)); return; }
     setOutcome(undefined); setBusy(true);
     const body: CallRequest = { packageId: pkg.id, capabilityId: cap.id, args: data, dryRun, idempotencyKey: idempotencyKey || undefined,
-      retryOf: retryId.trim() || undefined };
+      retryOf: retryId.trim() || undefined, joinWaitMs: validKey && join ? 30000 : undefined };
     try { setOutcome(await api<CallResult>("call", { method: "POST", body })); }
     catch (error) { setProblem(message(error)); if (error instanceof ApiError) setErrorReceipt(error.receiptId); }
     finally { setBusy(false); void update(); }
@@ -122,6 +123,7 @@ function CapabilityForm({ pkg, cap, update }: { pkg: ConnectPackage; cap: Capabi
           onClick={() => inspect({ packageId: pkg.id, capabilityId: cap.id, idempotencyKey })}>按键查回执</button>
       </div>{(validKey || retryId) && <label className="field">已核对的回执 ID（重试时填写）<input value={retryId} disabled={busy}
         onChange={event => setRetryId(event.target.value)} maxLength={128} spellCheck={false} /></label>}
+        {validKey && <label className="protocol-toggle"><input type="checkbox" checked={join} disabled={busy} onChange={e => setJoin(e.target.checked)} />等待已有同键调用（30 秒）</label>}
         <small className="muted">重试同一次调用时复用原键及参数。切换预演或更改参数时，请使用新键。</small></details>
       <div className="call-controls row spread wrap"><label className="protocol-toggle"><input type="checkbox" className="switch" role="switch" aria-label="Dry-Run 安全预演" checked={dryRun} disabled={busy} onChange={event => setDryRun(event.target.checked)} />Dry-Run 安全预演</label><button className={`button ${!dryRun && cap.safetyLevel === "destructive" ? "danger" : "primary"}`} disabled={busy}>{busy ? <LoaderCircle size={16} className="spin" /> : dryRun ? <FlaskConical size={16} /> : <Play size={16} />}{busy ? "调用进行中" : retryId.trim() ? "按此回执重试" : "执行调用"}</button></div>
       {!dryRun && cap.safetyLevel === "destructive" && <p className="warning"><ShieldAlert size={16} />此能力会产生高危变更。是否进入审批队列由守护进程策略决定。</p>}
@@ -131,7 +133,7 @@ function CapabilityForm({ pkg, cap, update }: { pkg: ConnectPackage; cap: Capabi
     <section className="outcome" aria-live="polite"><h3>调用输出</h3>{outcome ? <div className="form">
       <div className="row wrap"><Badge tone={outcome.ok ? "mint" : outcome.receiptState === "unknown" ? "amber" : "red"}>
         {outcome.ok ? "调用成功" : outcome.receiptState === "unknown" ? "结果待核对" : "调用未完成"}</Badge>{outcome.dryRun && <Badge tone="cyan">安全预演</Badge>}<Badge><Clock3 size={13} />{Math.round(outcome.durationMs)} ms</Badge>
-        {outcome.deduplicated && <Badge>已复用原结果</Badge>}{outcome.receiptId && <button className="button compact" onClick={() => inspect(outcome.receiptId!)}>查看本次回执</button>}</div>
+        {outcome.deduplicated && <Badge>{outcome.joined ? "已等候并复用原结果" : "已复用原结果"}</Badge>}{outcome.receiptId && <button className="button compact" onClick={() => inspect(outcome.receiptId!)}>查看本次回执</button>}</div>
       {outcome.error && <p className="error">{outcome.error}</p>}
       {outcome.jobMonitorWarning && <p className="warning">回执未能完整记录异步任务的观测信息。</p>}
       {outcome.auditSource === "writer-checkpoint" && <p className="muted">本次调用的审计已写入独立记录。</p>}
