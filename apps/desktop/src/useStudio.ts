@@ -4,7 +4,7 @@ import type { ApprovalHeader } from "@everything-connect/daemon/audit-view";
 import type { ConnectPackage } from "@everything-connect/ir";
 import { api, ApiError, convertTarget, deconstruct, doctor, doctorPackage, enableToolkit, installHubTemplate as installTemplate,
   listHubTemplates, message, nativeControl, readPackageSnapshot, route, runBuiltinTool, synthesizeCdpTraffic, togglePackageProtocol, toolkitCatalog, unpackTarget, updatePackage, verify, verifyPackage, type AuditFilter, type StudioCatalog } from "./api.js";
-import { getAuditEntry, getAuditOverview } from "./studio-audit.js";
+import { createAuditRefresh, getAuditEntry, getAuditOverview } from "./studio-audit.js";
 
 type Pending = ApprovalHeader & { key?: string; args?: Record<string, unknown>; readProblem?: string };
 export type CallEvent = Extract<DaemonEvent, { type: "call:started" | "call:finished" }>;
@@ -30,8 +30,6 @@ export function useStudio() {
   const [liveCalls, setLiveCalls] = useState<CallEvent[]>([]);
   const [lastCall, setLastCall] = useState<CallEvent>();
   const [probes, setProbes] = useState<ProbeEvent[]>([]);
-  const auditVersion = useRef(0);
-  const auditRead = useRef<AbortController>(undefined);
   const approvalReads = useRef(new Map<string, { controller: AbortController; args?: Record<string, unknown> }>());
   const filterRef = useRef(auditFilter);
   const packagesVersion = useRef(0);
@@ -46,17 +44,16 @@ export function useStudio() {
       if (version === packagesVersion.current) { setReady(false); setProblem(message(error)); }
     }
   }, []);
-  const reloadAudit = useCallback(async () => {
-    const version = ++auditVersion.current;
-    auditRead.current?.abort();
-    const controller = new AbortController(); auditRead.current = controller;
+  const [auditRefresh] = useState(() => createAuditRefresh(async (filter, signal, changedApprovals) => {
     try {
-      const snapshot = await getAuditOverview(filterRef.current, controller.signal);
-      if (version === auditVersion.current) {
-        setAudit(snapshot.entries);
+      const snapshot = await getAuditOverview(filter, AbortSignal.any([signal, AbortSignal.timeout(15_000)]));
+      if (!signal.aborted) {
+        const changed = new Set(changedApprovals);
+        setAudit(changed.size ? snapshot.entries.filter(item => item.status !== "pending-approval" || !changed.has(item.id)) : snapshot.entries);
         const revisions = new Map(snapshot.entries.filter(e => e.status === "pending-approval").map(e => [e.id, e.entryRevision]));
         const keep = new Set<string>();
-        const pending = snapshot.pendingApprovals.map(header => {
+        // WebSocket decisions received during this read supersede its headers for those IDs.
+        const pending = snapshot.pendingApprovals.filter(header => !changed.has(header.id)).map(header => {
           const entryRevision = revisions.get(header.id), key = JSON.stringify([header.id, header.receiptId, header.packageId, header.capabilityId, header.createdAt, entryRevision]);
           keep.add(key);
           const existing = approvalReads.current.get(key);
@@ -77,19 +74,21 @@ export function useStudio() {
           return { ...header, key };
         });
         for (const [key, read] of approvalReads.current) if (!keep.has(key)) { read.controller.abort(); approvalReads.current.delete(key); }
-        setPending(pending);
+        setPending(items => changed.size ? [...pending, ...items.filter(item => changed.has(item.id))] : pending);
         setAuditError("");
       }
     } catch (error) {
-      if (version === auditVersion.current) {
-        setAudit([]); setPending([]); setAuditError(message(error));
+      if (!signal.aborted) {
+        const changed = new Set(changedApprovals);
+        setAudit([]); setPending(items => items.filter(item => changed.has(item.id))); setAuditError(message(error));
         for (const read of approvalReads.current.values()) read.controller.abort();
         approvalReads.current.clear();
       }
     } finally {
-      if (version === auditVersion.current) setAuditLoading(false);
+      if (!signal.aborted) setAuditLoading(false);
     }
-  }, []);
+  }));
+  const reloadAudit = useCallback(() => auditRefresh.reload(filterRef.current), [auditRefresh]);
   const changeAuditFilter = useCallback((filter: AuditFilter) => {
     filterRef.current = filter;
     setAuditFilter(filter);
@@ -129,11 +128,11 @@ export function useStudio() {
   const decide = useCallback(async (id: string, approve: boolean) => {
     try {
       await api(route("approvals", id), { method: "POST", body: { approve } });
-      ++auditVersion.current;
+      auditRefresh.approvalChanged(id);
       setPending(current => current.filter(item => item.id !== id));
     } catch (error) { if (!(error instanceof ApiError && error.status === 404)) throw error; }
     finally { void reloadAudit(); }
-  }, [reloadAudit]);
+  }, [auditRefresh, reloadAudit]);
 
   useEffect(() => { void reloadApps(); }, [reloadApps]);
   useEffect(() => {
@@ -167,12 +166,12 @@ export function useStudio() {
           break;
         case "audit:updated": syncAuditSoon(); break;
         case "approval:pending":
-          ++auditVersion.current;
+          auditRefresh.approvalChanged(event.id);
           setPending(items => items.some(item => item.id === event.id) ? items : [...items, event]);
           syncAuditSoon();
           break;
         case "approval:resolved":
-          ++auditVersion.current;
+          auditRefresh.approvalChanged(event.id);
           setPending(items => items.filter(item => item.id !== event.id));
           syncAuditSoon();
           break;
@@ -201,12 +200,12 @@ export function useStudio() {
     sync(); connect();
     const poll = setInterval(() => { if (socket?.readyState !== WebSocket.OPEN) sync(); else void reloadHealth(); }, 6_000);
     return () => {
-      closed = true; ++auditVersion.current; auditRead.current?.abort();
+      closed = true; auditRefresh.cancel();
       for (const read of approvalReads.current.values()) read.controller.abort();
       approvalReads.current.clear();
       clearInterval(poll); clearTimeout(timer); clearTimeout(auditTimer); clearTimeout(catalogTimer); socket?.close();
     };
-  }, [reloadAudit, reloadHealth, reloadPackages]);
+  }, [auditRefresh, reloadAudit, reloadHealth, reloadPackages]);
   return { health, packages, catalogRevision: catalog.revision, ready, problem, ws, running, appsLoading, appsError, audit, auditFilter, auditError, auditLoading,
     pending, liveCalls, lastCall, probes, changeAuditFilter, reloadApps, reloadAudit, reloadPackages, savePackage, toggleProtocol,
     doctor, doctorPackage, verify, verifyPackage, deconstruct, convertTarget, unpackTarget, nativeControl, toolkitCatalog, enableToolkit, runBuiltinTool, listHubTemplates, installHubTemplate, synthesizeCdpTraffic, decide };
