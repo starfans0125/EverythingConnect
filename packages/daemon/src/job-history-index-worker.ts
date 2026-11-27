@@ -3,13 +3,13 @@ import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { parentPort, workerData } from "node:worker_threads";
 import { historyIndexSql } from "./job-history-indexes.js";
-import { inspectReceiptFiles, sqliteBusy } from "./receipt-files.js";
+import { inspectReceiptFiles, sqliteBusy, type ReceiptFileId } from "./receipt-files.js";
 
-const { path, dev, ino, cancellation, missing } = workerData as { path: string; dev: number; ino: number; cancellation: SharedArrayBuffer; missing: string[] };
+const { path, dev, ino, birthtimeNs, cancellation, missing } = workerData as ReceiptFileId & { path: string; cancellation: SharedArrayBuffer; missing: string[] };
 const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
 const stopped = new Int32Array(cancellation), stop = new AbortController();
 parentPort!.once("message", () => stop.abort());
-const original = () => { const info = inspectReceiptFiles(path); return info?.dev === dev && info.ino === ino; };
+const original = () => { const info = inspectReceiptFiles(path); return info?.dev === dev && info.ino === ino && info.birthtimeNs === birthtimeNs; };
 
 async function build(): Promise<boolean> {
   // mode=rw cannot create a different database if the selected state directory is moved during startup.

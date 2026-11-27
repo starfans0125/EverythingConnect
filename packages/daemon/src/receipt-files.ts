@@ -1,12 +1,25 @@
-import { lstatSync } from "node:fs";
+import { lstatSync, type BigIntStats } from "node:fs";
+import { DaemonRequestError } from "./request-error.js";
 
 export const sqliteSuffixes = ["-wal", "-shm", "-journal"];
 export function receiptFile(path: string) {
-  const info = lstatSync(path, { throwIfNoEntry: false });
-  if (info && (!info.isFile() || info.nlink !== 1 || (process.getuid && info.uid !== process.getuid()))) {
+  const info = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  if (info && (!info.isFile() || info.nlink !== 1n || (process.getuid && info.uid !== BigInt(process.getuid())))) {
     throw new Error("Expected a local receipt database owned by the current user");
   }
   return info;
+}
+
+export type ReceiptFileId = Pick<BigIntStats, "dev" | "ino" | "birthtimeNs">;
+
+export class ReceiptDatabaseChanged extends DaemonRequestError {
+  constructor() { super(503, "The original receipt database is no longer at its opened path"); }
+}
+
+export function verifyReceiptFile(path: string, expected: ReceiptFileId): void {
+  let current: ReturnType<typeof receiptFile>;
+  try { current = receiptFile(path); } catch { throw new ReceiptDatabaseChanged(); }
+  if (!current || current.dev !== expected.dev || current.ino !== expected.ino || current.birthtimeNs !== expected.birthtimeNs) throw new ReceiptDatabaseChanged();
 }
 
 export function inspectReceiptFiles(path: string) {

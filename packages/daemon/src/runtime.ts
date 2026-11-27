@@ -431,7 +431,9 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
         prior = await receiptStore!.waitForExecution(prior, request.joinWaitMs, context.signal ?? AbortSignal.any([])); joined = true;
       }
     }
-    return existingCallResult(registry, request, Boolean(receiptStore?.sessionOnly), prior, currentPackage, joined, context.signal);
+    const result = await existingCallResult(registry, request, Boolean(receiptStore?.sessionOnly), prior, currentPackage, joined, context.signal);
+    receiptStore?.verifyLocation();
+    return result;
   }
 
   const receipt = claim?.receipt;
@@ -471,6 +473,7 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
           if (registry.needsRefresh || entry.sessionStage || entry.queued || (!request.dryRun && entry.safetyLevel !== "read-only")) await registry.refresh();
           entry.signal.throwIfAborted();
           if (!currentPackage()) throw new Error("Capability changed while the call was pending; refresh its definition");
+          receiptStore?.verifyLocation();
           if (entry.sessionStage === "connect") return;
           if (dispatch && !dispatch.confirmed) {
             await dispatch.confirm(entry.signal, async () => {
@@ -479,6 +482,7 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
             });
             entry.signal.throwIfAborted();
             if (!currentPackage()) throw new Error("Capability changed while the call was pending; refresh its definition");
+            receiptStore?.verifyLocation();
           }
           if (!request.dryRun && entry.safetyLevel !== "read-only") dispatchedWrite = true;
         },
