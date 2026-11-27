@@ -1,11 +1,12 @@
-import { execFile } from "node:child_process";
+import { execFile, fork, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { expect, it } from "vitest";
-import { DaemonClient } from "../dist/index.js";
+import { DaemonClient, EverythingConnectDaemon } from "../dist/index.js";
 
 it("keeps ambiguous and damaged discovery records out of the connection path and its diagnostics", async ctx => {
   const dir = await mkdtemp(join(tmpdir(), "ec-discovery-input-")), client = new DaemonClient({ stateDir: dir });
@@ -44,3 +45,41 @@ it("reopens discovery if the name is replaced after opening the old record", asy
   const result = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", script, dir, lib]);
   expect(JSON.parse(result.stdout)).toMatchObject({ count: 2, message: expect.stringMatching(/starting/i) });
 });
+
+it("admits one process per state directory and reclaims its record after an ungraceful exit", async ctx => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-discovery-lease-"));
+  const probe = join(dir, "probe.mjs"), stateDir = join(dir, "state");
+  const children: ChildProcess[] = [];
+  ctx.onTestFinished(async () => {
+    await Promise.all(children.map(async child => {
+      if (child.exitCode !== null || child.signalCode) return;
+      const ended = once(child, "exit"); child.kill(); await ended;
+    }));
+    await rm(dir, { recursive: true, force: true });
+  });
+  await writeFile(probe, `
+    const {EverythingConnectDaemon}=await import(process.argv[3]);
+    const daemon=new EverythingConnectDaemon({stateDir:process.argv[2],port:0});
+    process.on('message',async msg=>{
+      if(msg==='start'){
+        try{await daemon.start();process.send('owner')}catch(e){process.send(/already owns/.test(e.message)?'contender':e.message)}
+      } else process.exit(0);
+    });
+    process.send('ready');
+  `);
+  const spawn = async () => {
+    const child = fork(probe, [stateDir, new URL("../dist/index.js", import.meta.url).href], { silent: true, execArgv: [] });
+    children.push(child);
+    expect((await once(child, "message"))[0]).toBe("ready");
+    return child;
+  };
+  const peers = await Promise.all([spawn(), spawn(), spawn()]);
+  const states = await Promise.all(peers.map(async child => {
+    const reply = once(child, "message"); child.send("start"); return (await reply)[0];
+  }));
+  expect(states.slice().sort()).toEqual(["contender", "contender", "owner"]);
+  const owner = peers[states.indexOf("owner")], ended = once(owner, "exit");
+  owner.send("exit-without-close"); await ended;
+  const next = new EverythingConnectDaemon({ stateDir, port: 0 });
+  try { await next.start(); expect(next.url).toMatch(/^http:/); } finally { await next.close(); }
+}, 40_000);

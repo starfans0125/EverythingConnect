@@ -4,6 +4,7 @@ import { link, lstat, open, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { parseJsonDocument } from "@everything-connect/ir";
 import { z } from "zod";
+import { lockDiscovery } from "./discovery-lock.js";
 import { ensureStateDirectory, hasCode } from "./registry.js";
 
 const discoverySchema = z.strictObject({
@@ -59,6 +60,27 @@ export async function claimDiscovery(stateDir: string): Promise<{
   token: string; publish(port: number, socket: boolean): Promise<void>; close(): Promise<void>;
 }> {
   await ensureStateDirectory(stateDir);
+  const lock = lockDiscovery(stateDir);
+  try {
+    const record = await claimRecord(lock.directory);
+    let closing: Promise<void> | undefined;
+    return {
+      token: record.token,
+      async publish(port, socket) {
+        if (closing) throw new Error("Daemon ownership has been released");
+        lock.verify();
+        await record.publish(port, socket);
+      },
+      close() {
+        return closing ??= (async () => {
+          try { await record.close(); } finally { lock.close(); }
+        })();
+      },
+    };
+  } catch (error) { lock.close(); throw error; }
+}
+
+async function claimRecord(stateDir: string) {
   const token = newToken(), record = { pid: process.pid, token }, path = recordPath(stateDir);
   const temporary = join(stateDir, ".daemon-" + newToken());
   const write = (value: DiscoveryRecord) => writeFile(temporary, JSON.stringify(value) + "\n", { flag: "wx", mode: 0o600 });
@@ -93,7 +115,7 @@ export async function claimDiscovery(stateDir: string): Promise<{
 
   return {
     token,
-    async publish(port, socket) {
+    async publish(port: number, socket: boolean) {
       try {
         await write({ ...record, port, socket });
         try {
