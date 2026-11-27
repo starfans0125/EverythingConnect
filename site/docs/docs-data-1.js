@@ -1,4 +1,4 @@
-// EverythingConnect v0.5.1 Technical Manual — Chapters 01–05 (Bilingual ZH / EN)
+// EverythingConnect v0.5.2 Technical Manual — Chapters 01–05 (Bilingual ZH / EN)
 window.EC_DOCS_PART_1 = [
   {
     slug: 'overview',
@@ -6,8 +6,8 @@ window.EC_DOCS_PART_1 = [
     group: 'start',
     titleZh: '手册导览与系统架构',
     titleEn: 'Manual Index & Architecture',
-    summaryZh: 'EverythingConnect v0.5.1 的核心设计原则、零 LLM 确定性数据流、Monorepo 模块职责以及按任务划分的章节导航。',
-    summaryEn: 'Core principles, zero-LLM deterministic pipeline, monorepo package boundaries, and task-oriented navigation for EverythingConnect v0.5.1.',
+    summaryZh: 'EverythingConnect v0.5.2 的核心设计原则、零 LLM 确定性数据流、Monorepo 模块职责以及按任务划分的章节导航。',
+    summaryEn: 'Core principles, zero-LLM deterministic pipeline, monorepo package boundaries, and task-oriented navigation for EverythingConnect v0.5.2.',
     bodyZh: `
       <div class="doc-index-grid">
         <a class="doc-index-card" href="?doc=quickstart" data-doc-jump="quickstart">
@@ -158,11 +158,11 @@ window.EC_DOCS_PART_1 = [
     group: 'start',
     titleZh: '安装、启动与源码构建',
     titleEn: 'Install, Start & Build from Source',
-    summaryZh: '选择 v0.5.1 官方发布包，启动 Studio、使用内置 CLI，或按需从该版本源码构建。',
-    summaryEn: 'Choose a v0.5.1 release package, start Studio, use the bundled CLI, or build from the tagged source.',
+    summaryZh: '选择 v0.5.2 官方发布包，启动 Studio、使用内置 CLI，或按需从该版本源码构建。',
+    summaryEn: 'Choose a v0.5.2 release package, start Studio, use the bundled CLI, or build from the tagged source.',
     bodyZh: `
-      <h2 id="release-install">下载安装 v0.5.1</h2>
-      <p>从 <a href="https://github.com/jiangxingfan1-coder/EverythingConnect/releases/tag/v0.5.1">GitHub Releases</a> 获取对应平台的文件。下载后可与同一版本的 <a href="https://github.com/jiangxingfan1-coder/EverythingConnect/releases/download/v0.5.1/SHA256SUMS.txt"><code>SHA256SUMS.txt</code></a> 比对。发布包含桌面 Studio、守护进程和 CLI。</p>
+      <h2 id="release-install">下载安装 v0.5.2</h2>
+      <p>从 <a href="https://github.com/jiangxingfan1-coder/EverythingConnect/releases/tag/v0.5.2">GitHub Releases</a> 获取对应平台的文件。下载后可与同一版本的 <a href="https://github.com/jiangxingfan1-coder/EverythingConnect/releases/download/v0.5.2/SHA256SUMS.txt"><code>SHA256SUMS.txt</code></a> 比对。发布包含桌面 Studio、守护进程和 CLI。</p>
       <div class="doc-table-wrap"><table class="doc-table">
         <thead><tr><th>平台</th><th>选择</th></tr></thead>
         <tbody>
@@ -175,7 +175,7 @@ window.EC_DOCS_PART_1 = [
       <p>打开桌面应用，它会连接同一状态目录下的守护进程，或启动内置实例。macOS 默认使用 <code>~/.econnect</code>。将 App 放到「应用程序」后，可在当前终端加入内置 CLI 的路径。</p>
       <div class="doc-code"><div class="doc-code-bar"><span>Shell · macOS</span><button type="button" class="btn-sm" data-doc-copy>复制</button></div><pre><code>export PATH="/Applications/EverythingConnect.app/Contents/Resources/bin:$PATH"
 ec --version</code></pre></div>
-      <p>输出应为 <code>0.5.1</code>。Windows 包含 <code>bin/ec.cmd</code>，Linux 包含 <code>bin/ec</code>。让 CLI 与 Studio 使用同一个状态目录即可共享连接包和回执。</p>
+      <p>输出应为 <code>0.5.2</code>。Windows 包含 <code>resources/bin/ec.cmd</code>，Linux 包含 <code>resources/bin/ec</code>。让 CLI 与 Studio 使用同一个状态目录即可共享连接包和回执。</p>
 
       <h2 id="prerequisites">源码构建的环境要求</h2>
       <ul>
@@ -185,7 +185,7 @@ ec --version</code></pre></div>
       </ul>
 
       <h2 id="full-build-test">macOS 构建、打包与测试</h2>
-      <p>以下命令在 <a href="https://github.com/jiangxingfan1-coder/EverythingConnect/tree/v0.5.1"><code>v0.5.1</code> 源码</a>的根目录运行。</p>
+      <p>以下命令在 <a href="https://github.com/jiangxingfan1-coder/EverythingConnect/tree/v0.5.2"><code>v0.5.2</code> 源码</a>的根目录运行。</p>
       <div class="doc-code"><div class="doc-code-bar"><span>Shell · 仓库根目录</span><button type="button" class="btn-sm" data-doc-copy>复制</button></div><pre><code>pnpm install --frozen-lockfile
 pnpm run build
 pnpm run desktop:bundle
@@ -216,8 +216,8 @@ source &lt;(ec completion bash)
 ec completion fish | source</code></pre></div>
     `,
     bodyEn: `
-      <h2 id="release-install">Download and install v0.5.1</h2>
-      <p>Get the package for your platform from <a href="https://github.com/jiangxingfan1-coder/EverythingConnect/releases/tag/v0.5.1">GitHub Releases</a>. The matching <a href="https://github.com/jiangxingfan1-coder/EverythingConnect/releases/download/v0.5.1/SHA256SUMS.txt"><code>SHA256SUMS.txt</code></a> contains the download checksums. Release packages bundle Studio, the daemon, and the CLI.</p>
+      <h2 id="release-install">Download and install v0.5.2</h2>
+      <p>Get the package for your platform from <a href="https://github.com/jiangxingfan1-coder/EverythingConnect/releases/tag/v0.5.2">GitHub Releases</a>. The matching <a href="https://github.com/jiangxingfan1-coder/EverythingConnect/releases/download/v0.5.2/SHA256SUMS.txt"><code>SHA256SUMS.txt</code></a> contains the download checksums. Release packages bundle Studio, the daemon, and the CLI.</p>
       <div class="doc-table-wrap"><table class="doc-table">
         <thead><tr><th>Platform</th><th>Package</th></tr></thead>
         <tbody>
@@ -230,7 +230,7 @@ ec completion fish | source</code></pre></div>
       <p>Open the app to connect to a daemon in the same state directory or start the bundled one. macOS defaults to <code>~/.econnect</code>. After moving the app to Applications, add the bundled CLI to your current shell path.</p>
       <div class="doc-code"><div class="doc-code-bar"><span>Shell · macOS</span><button type="button" class="btn-sm" data-doc-copy>Copy</button></div><pre><code>export PATH="/Applications/EverythingConnect.app/Contents/Resources/bin:$PATH"
 ec --version</code></pre></div>
-      <p>Expect <code>0.5.1</code>. Windows bundles <code>bin/ec.cmd</code> and Linux bundles <code>bin/ec</code>. Use the same state directory in Studio and the CLI to share packages and receipts.</p>
+      <p>Expect <code>0.5.2</code>. Windows bundles <code>resources/bin/ec.cmd</code> and Linux bundles <code>resources/bin/ec</code>. Use the same state directory in Studio and the CLI to share packages and receipts.</p>
 
       <h2 id="prerequisites">Source build requirements</h2>
       <ul>
@@ -240,7 +240,7 @@ ec --version</code></pre></div>
       </ul>
 
       <h2 id="full-build-test">Build, bundle, and test on macOS</h2>
-      <p>Run these commands at the root of the <a href="https://github.com/jiangxingfan1-coder/EverythingConnect/tree/v0.5.1"><code>v0.5.1</code> source tree</a>.</p>
+      <p>Run these commands at the root of the <a href="https://github.com/jiangxingfan1-coder/EverythingConnect/tree/v0.5.2"><code>v0.5.2</code> source tree</a>.</p>
       <div class="doc-code"><div class="doc-code-bar"><span>Shell · Repository Root</span><button type="button" class="btn-sm" data-doc-copy>Copy</button></div><pre><code>pnpm install --frozen-lockfile
 pnpm run build
 pnpm run desktop:bundle
@@ -537,6 +537,8 @@ pnpm --silent ec list --since &lt;catalogDigest&gt;</code></pre></div>
         </tbody>
       </table></div>
 
+      <p>只读能力可以设置 <code>cacheTtlMs</code>。驱动默认最多缓存 256 条结果，缓存键和序列化结果合计最多 32 MiB。超出容量的单条结果仍会返回给调用方。写操作结束后，同一驱动实例会清空旧缓存。</p>
+
       <h2 id="http-async-jobs">HTTP 异步任务轮询协议</h2>
       <p>当上游 HTTP 接口返回异步作业时，可在 <code>http</code> 绑定中配置 <code>job</code>（<code>statusUrlTemplate</code> 与 <code>statusUrlHeader</code> 二选一；<code>handlePointer</code> 与 <code>handleHeader</code> 至多选一）：</p>
       <ul>
@@ -546,6 +548,7 @@ pnpm --silent ec list --since &lt;catalogDigest&gt;</code></pre></div>
       </ul>
 
       <h2 id="federated-pipeline">跨包联邦流水线（pipeline · 1–32 步）</h2>
+      <p>在数组模板中，<code>["header", {"$ecSpread": "steps.fetch.output"}]</code> 会在 <code>"header"</code> 后追加上一步返回的数组元素，并保留各元素的类型。路径缺失或其值为 <code>null</code> 时会跳过，其余非数组值会报告错误。</p>
       <div class="doc-code"><div class="doc-code-bar"><span>ConnectIR · Federated DAG Pipeline</span><button type="button" class="btn-sm" data-doc-copy>复制</button></div><pre><code>{
   "type": "pipeline",
   "parallel": true,
@@ -594,6 +597,8 @@ pnpm --silent ec list --since &lt;catalogDigest&gt;</code></pre></div>
         </tbody>
       </table></div>
 
+      <p>Read-only capabilities can set <code>cacheTtlMs</code>. Each dispatcher caches up to 256 results and 32 MiB of keys and serialized payloads by default. An oversized result is returned to the caller. Finishing a write clears the dispatcher’s earlier cached reads.</p>
+
       <h2 id="http-async-jobs">Async HTTP Job Polling</h2>
       <ul>
         <li>Supports <code>statusUrlTemplate</code> or header-based <code>statusUrlHeader</code> (e.g. <code>Location</code> / <code>Operation-Location</code>), strictly enforcing same-origin resolution.</li>
@@ -602,6 +607,7 @@ pnpm --silent ec list --since &lt;catalogDigest&gt;</code></pre></div>
       </ul>
 
       <h2 id="federated-pipeline">Federated Pipelines (1–32 Steps)</h2>
+      <p>In an array template, <code>["header", {"$ecSpread": "steps.fetch.output"}]</code> appends the preceding step’s array elements after <code>"header"</code> and preserves their types. A missing or null value contributes no elements. Other non-array values raise an error.</p>
       <ul>
         <li><code>parallel: true</code> executes independent read-only steps concurrently while serializing write operations; failures report both the failing step and sibling completed steps.</li>
         <li><code>when</code> operators: <code>exists</code>, <code>equals</code>, <code>notEquals</code>, <code>gt</code>, <code>lt</code>, <code>in</code>, <code>contains</code>, <code>matchesRegex</code>.</li>

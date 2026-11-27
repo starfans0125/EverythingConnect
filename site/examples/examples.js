@@ -35,11 +35,11 @@ cat "$demo_dir/project/.mcp.json"`;
       slug: 'overview', num: '01', group: 'recipes',
       titleZh: 'EverythingConnect 实操手册',
       titleEn: 'EverythingConnect Cookbook',
-      summaryZh: '用一份临时 Git 仓库跑通 v0.5.1 的能力试调、回执查询、MCP 配置和独立导出。',
-      summaryEn: 'Use a temporary Git repository to try capability calls, receipt lookup, MCP configuration, and standalone export in v0.5.1.',
+      summaryZh: '用一份临时 Git 仓库跑通 v0.5.2 的能力试调、回执查询、MCP 配置和独立导出。',
+      summaryEn: 'Use a temporary Git repository to try capability calls, receipt lookup, MCP configuration, and standalone export in v0.5.2.',
       bodyZh: `
         <h2 id="before-you-start">开始前</h2>
-        <p>先启动 EverythingConnect Studio，并在终端确认 <code>ec --version</code> 输出 <code>0.5.1</code>。安装和 CLI 路径见<a href="../docs/?doc=quickstart#release-install">安装指南</a>。命令块使用 macOS 的 Bash 或 Zsh 和 Git，独立工具包示例另需 Node.js 24.10+。</p>
+        <p>先启动 EverythingConnect Studio，并在终端确认 <code>ec --version</code> 输出 <code>0.5.2</code>。安装和 CLI 路径见<a href="../docs/?doc=quickstart#release-install">安装指南</a>。命令块使用 macOS 的 Bash 或 Zsh 和 Git，独立工具包示例另需 Node.js 24.10+。</p>
         <p>从第一项开始，并在同一个终端继续后面的命令。所有示例共用临时目录变量 <code>demo_dir</code> 和连接包 <code>demo-git</code>。已有同名连接时可换用一个新 ID，并在后续命令中沿用它。</p>
         <h2 id="recipes">操作路线</h2>
         <div class="doc-index-grid">
@@ -50,7 +50,7 @@ cat "$demo_dir/project/.mcp.json"`;
         </div>`,
       bodyEn: `
         <h2 id="before-you-start">Before you start</h2>
-        <p>Open EverythingConnect Studio and verify that <code>ec --version</code> prints <code>0.5.1</code>. See the <a href="../docs/?doc=quickstart#release-install">installation guide</a> for the CLI path. These commands use Bash or Zsh and Git on macOS. The standalone toolkit also requires Node.js 24.10 or later.</p>
+        <p>Open EverythingConnect Studio and verify that <code>ec --version</code> prints <code>0.5.2</code>. See the <a href="../docs/?doc=quickstart#release-install">installation guide</a> for the CLI path. These commands use Bash or Zsh and Git on macOS. The standalone toolkit also requires Node.js 24.10 or later.</p>
         <p>Start with the first example and keep using the same terminal. The examples share the <code>demo_dir</code> shell variable and the <code>demo-git</code> package. If that package ID is already in use, choose a new ID and use it throughout.</p>
         <h2 id="recipes">Recipes</h2>
         <div class="doc-index-grid">

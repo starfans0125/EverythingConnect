@@ -97,6 +97,9 @@ jobs:
         run: |
           pnpm run desktop:package:linux --skip-build --arch ${{ matrix.arch }} --out-dir dist-release
 
+      - name: Run the CLI from the packaged archive
+        run: node scripts/smoke-release-cli.mjs dist-release
+
       - name: Upload platform release artifacts
         uses: actions/upload-artifact@v4
         with:

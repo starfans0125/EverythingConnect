@@ -1,0 +1,47 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+
+const { version } = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
+const assets = resolve(process.argv[2] ?? "dist-release");
+const stage = await mkdtemp(join(tmpdir(), "ec release "));
+try {
+  const stem = "EverythingConnect-" + version;
+  let bundle = stage, launcher;
+  if (process.platform === "darwin") {
+    const archive = join(assets, stem + "-macOS-" + process.arch + ".zip");
+    execFileSync("/usr/bin/ditto", ["-x", "-k", archive, stage]);
+    launcher = join(stage, "EverythingConnect.app/Contents/Resources/bin/ec");
+  } else if (process.platform === "win32") {
+    execFileSync("tar.exe", ["-xf", join(assets, stem + "-win-" + process.arch + "-portable.zip"), "-C", stage]);
+    launcher = "resources\\bin\\ec.cmd";
+  } else if (process.platform === "linux") {
+    const name = stem + "-linux-" + process.arch;
+    execFileSync("tar", ["-xf", join(assets, name + ".tar.gz"), "-C", stage]);
+    bundle = join(stage, name);
+    launcher = join(bundle, "resources/bin/ec");
+  } else {
+    throw new Error("Unsupported release platform " + process.platform);
+  }
+
+  const env = { ...process.env, ECONNECT_HOME: join(stage, "state") };
+  const run = args => {
+    const options = { cwd: bundle, env, encoding: "utf8", timeout: 30_000 };
+    return process.platform === "win32"
+      ? execFileSync("cmd.exe", ["/d", "/c", launcher, ...args], options)
+      : execFileSync(launcher, args, options);
+  };
+  assert.equal(run(["--version"]).trim(), version);
+  await writeFile(join(bundle, "smoke.json"), JSON.stringify({ irVersion: "1.0", id: "smoke", name: "Smoke",
+    version: "1", description: "", sourceType: "custom", sessionStrategy: "stateless",
+    exposedProtocols: { cli: true, mcp: false, acp: false }, capabilities: [] }));
+  const result = JSON.parse(run(["compile", "smoke.json", "--json"]));
+  assert.equal(result.migratedFrom, "1.0");
+  assert.equal(result.package.irVersion, "2.0");
+  assert.match(result.configFingerprint, /^[a-f0-9]{64}$/);
+  console.log(`Verified archived CLI ${version} on ${process.platform} ${process.arch}`);
+} finally {
+  await rm(stage, { recursive: true, force: true });
+}
