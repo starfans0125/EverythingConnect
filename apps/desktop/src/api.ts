@@ -13,7 +13,7 @@ export type CallResult = Awaited<ReturnType<DaemonClient["call"]>>;
 export type ExportResult = Awaited<ReturnType<DaemonClient["export"]>>;
 
 export class ApiError extends Error {
-  constructor(readonly status: number, message: string, readonly affectedInstallationId?: string, readonly receiptId?: string) { super(message); }
+  constructor(readonly status: number, message: string, readonly affectedInstallationId?: string, readonly receiptId?: string, readonly serverMessage?: string) { super(message); }
 }
 
 interface ApiOptions { method?: string; body?: unknown; text?: boolean; signal?: AbortSignal;
@@ -33,7 +33,7 @@ export async function apiResponse(path: string, options: ApiOptions = {}): Promi
     throw new ApiError(response.status, response.status === 401 ? "Studio 会话未连接或已失效，请重新从终端或桌面应用打开。" :
       problem?.error ? `请求失败：${problem.error}` : `请求失败（HTTP ${response.status}）`,
       typeof problem?.affectedInstallationId === "string" ? problem.affectedInstallationId : undefined,
-      typeof problem?.receiptId === "string" ? problem.receiptId : undefined);
+      typeof problem?.receiptId === "string" ? problem.receiptId : undefined, typeof problem?.error === "string" ? problem.error : undefined);
   }
   return response;
 }
@@ -102,14 +102,15 @@ export const planHostLinks = (body: HostLinksRequest) =>
   api<HostProjectLinkPlan>("host-links/plan", { method: "POST", body });
 export const applyHostLinks = (body: ApplyHostLinksRequest) =>
   api<HostProjectLinkResult>("host-links/apply", { method: "POST", body });
-export async function jsonDigest(value: unknown): Promise<string> {
-  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(value)));
+export async function textDigest(text: string): Promise<string> {
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
   return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
 }
-export function getAudit(filter: AuditFilter = {}, signal?: AbortSignal) {
+export const jsonDigest = (value: unknown) => textDigest(JSON.stringify(value));
+export function auditPath(path: string, filter: AuditFilter) {
   const query = new URLSearchParams();
   for (const [key, value] of Object.entries(filter)) if (value !== undefined) query.set(key, String(value));
-  return api<AuditSnapshot>("audit" + (query.size ? `?${query}` : ""), { signal });
+  return path + (query.size ? "?" + query : "");
 }
 
 export async function copyText(value: string): Promise<void> {

@@ -192,7 +192,8 @@ export function ApprovalDecision({ item, decide }: { item: Decision; decide: Stu
   return <div className="form approval-item approval-prompt">
     <span className="seal-stamp" aria-hidden="true">待批</span>
     <div className="approval-heading"><p className="seal-kicker"><ShieldAlert size={14} />高危操作待审批</p><strong className="mono break-text">{item.packageId} / {item.capabilityId}</strong><time>{time(item.createdAt)}</time></div>
-    <details className="details"><summary>审批参数</summary>{item.args ? <pre>{json(item.args)}</pre> : <p className="muted">正在读取审批参数…</p>}</details>
+    <details className="details"><summary>审批参数</summary>{item.args ? <pre>{json(item.args)}</pre> : item.readProblem ?
+      <p className="error" role="alert">{item.readProblem}</p> : <p className="muted">正在读取审批参数…</p>}</details>
     <div className="row wrap approval-actions"><button className="button seal-allow compact" disabled={busy || !item.args} onClick={() => void resolve(true)}><ShieldAlert size={15} />批准执行</button><button className="button compact" disabled={busy} onClick={() => void resolve(false)}><CircleSlash2 size={15} />拒绝拦截</button></div>
     {problem && <p className="error" role="alert">{problem}</p>}
   </div>;
@@ -231,7 +232,7 @@ export function PlaygroundAuditView({ studio, selection, select, goLab, goMatrix
           </div>
           {auditError && <p className="error" role="alert">{auditError}</p>}
           {live.map(item => <div className="audit-row live-row" key={item.id}><time>{time(item.timestamp)}</time><span className="audit-name">{item.packageId} / {item.capabilityId}</span><Badge tone="cyan" dot>{callStates.active}</Badge></div>)}
-          {audit.map(item => <CallAuditEntry key={item.id} item={item} showReceipt={initial => setInspector({ initial })} />)}
+          {audit.map(item => <CallAuditEntry key={item.id + ":" + item.entryRevision} item={item} showReceipt={initial => setInspector({ initial })} />)}
           {!audit.length && !live.length && !auditError && <p className="inline-empty">{auditLoading ? "正在读取审计记录…" :
             auditFilter.protocol || auditFilter.status ? "没有符合筛选条件的调用记录" : "尚无调用记录"}</p>}
         </div>

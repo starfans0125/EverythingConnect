@@ -5,7 +5,7 @@ export type AuditSummary = Pick<AuditEntry, "id" | "receiptId" | "packageId" | "
 export interface AuditListItem extends AuditSummary { entryRevision: string }
 export type AuditSelection = Omit<AuditFilter, "limit" | "auditId"> & { auditId: string; entryRevision?: string };
 export interface AuditDetail { format: "ec-audit-detail/1"; entry: AuditEntry; entryRevision: string }
-type ApprovalHeader = Omit<ApprovalSummary, "args"> & { receiptId?: string };
+export type ApprovalHeader = Omit<ApprovalSummary, "args"> & { receiptId?: string };
 export interface AuditOverview {
   format: "ec-audit-overview/1";
   entries: AuditListItem[];

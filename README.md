@@ -324,6 +324,7 @@ Control MCP 的 `ec_recover_toolkit` 和本地守护进程的 `POST /api/toolkit
 - 审计列表使用 `GET /api/audit/summary`，响应仅含调用和待审批项的元数据。SDK 的 `getAuditOverview(filter)` 默认要求服务端提供摘要。CLI 连接旧守护进程时继续使用原接口并在本地提取摘要。
 - 选中列表项后，`ec audit <审计ID> --if-revision <entryRevision> --json` 可读取当时看到的那份审计。SDK 的 `getAuditEntry({ auditId, receiptId, entryRevision })` 和 HTTP 的 `POST /api/audit/detail` 支持相同条件。版本已变化时返回 412，补记到主库时保持同一观察版本。
 - 在 Studio 的「任务回执」里点「查看调用审计」，可核对同一次调用的参数、证据和审计保存位置。审计流的「查看关联回执」可回到原任务。已派发写操作的外部结果无法确认时，审计详情会提示核对目标软件。
+- Studio 的审计流先加载摘要。展开一条记录时才读取该版本的参数、结果说明和证据，收起时释放正文。待审批操作按自己的审计 ID 单独读取参数，核对成功后方可批准。
 
 ## 自托管反构建 MCP
 

@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { DaemonEvent, DaemonHealth, HubInstallRequest, RunningAppsResult } from "@everything-connect/daemon";
+import type { AuditListItem, DaemonEvent, DaemonHealth, HubInstallRequest, RunningAppsResult } from "@everything-connect/daemon";
+import type { ApprovalHeader } from "@everything-connect/daemon/audit-view";
 import type { ConnectPackage } from "@everything-connect/ir";
-import { api, ApiError, convertTarget, deconstruct, doctor, doctorPackage, enableToolkit, getAudit, installHubTemplate as installTemplate,
-  listHubTemplates, message, nativeControl, readPackageSnapshot, route, runBuiltinTool, synthesizeCdpTraffic, togglePackageProtocol, toolkitCatalog, unpackTarget, updatePackage, verify, verifyPackage, type AuditFilter, type AuditSnapshot, type StudioCatalog } from "./api.js";
+import { api, ApiError, convertTarget, deconstruct, doctor, doctorPackage, enableToolkit, installHubTemplate as installTemplate,
+  listHubTemplates, message, nativeControl, readPackageSnapshot, route, runBuiltinTool, synthesizeCdpTraffic, togglePackageProtocol, toolkitCatalog, unpackTarget, updatePackage, verify, verifyPackage, type AuditFilter, type StudioCatalog } from "./api.js";
+import { getAuditEntry, getAuditOverview } from "./studio-audit.js";
 
-type Pending = { id: string; packageId: string; capabilityId: string; createdAt: string; args?: Record<string, unknown> };
+type Pending = ApprovalHeader & { key?: string; args?: Record<string, unknown>; readProblem?: string };
 export type CallEvent = Extract<DaemonEvent, { type: "call:started" | "call:finished" }>;
 export type ProbeEvent = Extract<DaemonEvent, { type: "deconstruct:progress" }>;
 export type Studio = ReturnType<typeof useStudio>;
@@ -20,7 +22,7 @@ export function useStudio() {
   const [running, setRunning] = useState<RunningAppsResult>();
   const [appsError, setAppsError] = useState("");
   const [appsLoading, setAppsLoading] = useState(false);
-  const [audit, setAudit] = useState<AuditSnapshot["entries"]>([]);
+  const [audit, setAudit] = useState<AuditListItem[]>([]);
   const [auditFilter, setAuditFilter] = useState<AuditFilter>({});
   const [auditError, setAuditError] = useState("");
   const [auditLoading, setAuditLoading] = useState(true);
@@ -29,6 +31,8 @@ export function useStudio() {
   const [lastCall, setLastCall] = useState<CallEvent>();
   const [probes, setProbes] = useState<ProbeEvent[]>([]);
   const auditVersion = useRef(0);
+  const auditRead = useRef<AbortController>(undefined);
+  const approvalReads = useRef(new Map<string, { controller: AbortController; args?: Record<string, unknown> }>());
   const filterRef = useRef(auditFilter);
   const packagesVersion = useRef(0);
   const runningVersion = useRef(0);
@@ -44,15 +48,44 @@ export function useStudio() {
   }, []);
   const reloadAudit = useCallback(async () => {
     const version = ++auditVersion.current;
+    auditRead.current?.abort();
+    const controller = new AbortController(); auditRead.current = controller;
     try {
-      const snapshot = await getAudit(filterRef.current);
+      const snapshot = await getAuditOverview(filterRef.current, controller.signal);
       if (version === auditVersion.current) {
         setAudit(snapshot.entries);
-        setPending(snapshot.pendingApprovals);
+        const revisions = new Map(snapshot.entries.filter(e => e.status === "pending-approval").map(e => [e.id, e.entryRevision]));
+        const keep = new Set<string>();
+        const pending = snapshot.pendingApprovals.map(header => {
+          const entryRevision = revisions.get(header.id), key = JSON.stringify([header.id, header.receiptId, header.packageId, header.capabilityId, header.createdAt, entryRevision]);
+          keep.add(key);
+          const existing = approvalReads.current.get(key);
+          if (existing) return { ...header, key, args: existing.args };
+          const read: { controller: AbortController; args?: Record<string, unknown> } = { controller: new AbortController() };
+          approvalReads.current.set(key, read);
+          void getAuditEntry({ auditId: header.id, receiptId: header.receiptId, packageId: header.packageId, capabilityId: header.capabilityId,
+            status: "pending-approval", entryRevision }, read.controller.signal).then(entry => {
+            if (read.controller.signal.aborted) return;
+            if (entry.timestamp !== header.createdAt) throw new Error("审批创建时间与审计不匹配。");
+            read.args = entry.args;
+            setPending(items => items.map(item => item.key === key ? { ...item, args: entry.args } : item));
+          }).catch(error => {
+            if (read.controller.signal.aborted) return;
+            approvalReads.current.delete(key);
+            setPending(items => items.map(item => item.key === key ? { ...item, args: undefined, readProblem: message(error) } : item));
+          });
+          return { ...header, key };
+        });
+        for (const [key, read] of approvalReads.current) if (!keep.has(key)) { read.controller.abort(); approvalReads.current.delete(key); }
+        setPending(pending);
         setAuditError("");
       }
     } catch (error) {
-      if (version === auditVersion.current) setAuditError(message(error));
+      if (version === auditVersion.current) {
+        setAudit([]); setPending([]); setAuditError(message(error));
+        for (const read of approvalReads.current.values()) read.controller.abort();
+        approvalReads.current.clear();
+      }
     } finally {
       if (version === auditVersion.current) setAuditLoading(false);
     }
@@ -167,7 +200,12 @@ export function useStudio() {
     };
     sync(); connect();
     const poll = setInterval(() => { if (socket?.readyState !== WebSocket.OPEN) sync(); else void reloadHealth(); }, 6_000);
-    return () => { closed = true; clearInterval(poll); clearTimeout(timer); clearTimeout(auditTimer); clearTimeout(catalogTimer); socket?.close(); };
+    return () => {
+      closed = true; ++auditVersion.current; auditRead.current?.abort();
+      for (const read of approvalReads.current.values()) read.controller.abort();
+      approvalReads.current.clear();
+      clearInterval(poll); clearTimeout(timer); clearTimeout(auditTimer); clearTimeout(catalogTimer); socket?.close();
+    };
   }, [reloadAudit, reloadHealth, reloadPackages]);
   return { health, packages, catalogRevision: catalog.revision, ready, problem, ws, running, appsLoading, appsError, audit, auditFilter, auditError, auditLoading,
     pending, liveCalls, lastCall, probes, changeAuditFilter, reloadApps, reloadAudit, reloadPackages, savePackage, toggleProtocol,
