@@ -158,7 +158,9 @@ async function main() {
   if (process.platform !== "linux") {
     throw new Error("desktop:package:linux requires Linux");
   }
+  const rawArgs = process.argv.slice(2);
   const { values } = parseArgs({
+    args: rawArgs[0] === "--" ? rawArgs.slice(1) : rawArgs,
     options: {
       "skip-bundle": { type: "boolean" },
       "skip-build": { type: "boolean" },

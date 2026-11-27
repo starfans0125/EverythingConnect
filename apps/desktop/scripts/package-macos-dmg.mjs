@@ -18,7 +18,9 @@ async function main() {
   if (process.platform !== "darwin") {
     throw new Error("desktop:package:macos requires macOS");
   }
+  const rawArgs = process.argv.slice(2);
   const { values } = parseArgs({
+    args: rawArgs[0] === "--" ? rawArgs.slice(1) : rawArgs,
     options: {
       "skip-bundle": { type: "boolean" },
       arch: { type: "string" },

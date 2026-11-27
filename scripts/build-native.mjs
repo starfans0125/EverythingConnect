@@ -48,10 +48,13 @@ function verifyWindowsProbe() {
   if (process.platform === "win32") {
     const checkExpr = [
       "$errors = $null;",
-      "[void][System.Management.Automation.Language.Parser]::ParseFile($args[0], [ref]$null, [ref]$errors);",
+      "[void][System.Management.Automation.Language.Parser]::ParseFile($env:EC_WIN_PROBE_PS1, [ref]$null, [ref]$errors);",
       "if ($errors -and $errors.Count -gt 0) { Write-Error ($errors | Out-String); exit 1 }",
     ].join(" ");
-    run("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", checkExpr, ps1]);
+    run("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", checkExpr], {
+      ...process.env,
+      EC_WIN_PROBE_PS1: ps1,
+    });
   }
 }
 

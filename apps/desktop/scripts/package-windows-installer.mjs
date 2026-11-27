@@ -35,7 +35,9 @@ async function main() {
   if (process.platform !== "win32") {
     throw new Error("desktop:package:win requires Windows");
   }
+  const rawArgs = process.argv.slice(2);
   const { values } = parseArgs({
+    args: rawArgs[0] === "--" ? rawArgs.slice(1) : rawArgs,
     options: {
       "skip-bundle": { type: "boolean" },
       "skip-build": { type: "boolean" },
@@ -64,9 +66,12 @@ async function main() {
   await rm(zipPath, { force: true });
   execFileSync("powershell.exe", [
     "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-    "-Command", "Compress-Archive -Path $args[0] -DestinationPath $args[1] -CompressionLevel Optimal -Force",
-    join(bundleDir, "*"), zipPath,
-  ], { cwd: workspace, stdio: "inherit" });
+    "-Command", "Compress-Archive -Path $env:EC_ZIP_SRC -DestinationPath $env:EC_ZIP_DST -CompressionLevel Optimal -Force",
+  ], {
+    cwd: workspace,
+    stdio: "inherit",
+    env: { ...process.env, EC_ZIP_SRC: join(bundleDir, "*"), EC_ZIP_DST: zipPath },
+  });
 
   const iscc = findInnoSetupCompiler();
   if (!iscc) {

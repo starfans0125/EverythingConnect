@@ -63,7 +63,7 @@ jobs:
       - name: Package macOS installers (.dmg, .zip)
         if: matrix.platform == 'macos'
         run: |
-          pnpm run desktop:package:macos -- --arch ${{ matrix.arch }} --out-dir dist-release
+          pnpm run desktop:package:macos --arch ${{ matrix.arch }} --out-dir dist-release
 
       - name: Ensure Inno Setup 6 (Windows)
         if: matrix.platform == 'win'
@@ -77,7 +77,7 @@ jobs:
         if: matrix.platform == 'win'
         shell: pwsh
         run: |
-          pnpm run desktop:package:win -- --skip-build --arch ${{ matrix.arch }} --out-dir dist-release
+          pnpm run desktop:package:win --skip-build --arch ${{ matrix.arch }} --out-dir dist-release
 
       - name: Install appimagetool (Linux)
         if: matrix.platform == 'linux'
@@ -89,7 +89,7 @@ jobs:
       - name: Package Linux installers (.AppImage, .deb, .tar.gz)
         if: matrix.platform == 'linux'
         run: |
-          pnpm run desktop:package:linux -- --skip-build --arch ${{ matrix.arch }} --out-dir dist-release
+          pnpm run desktop:package:linux --skip-build --arch ${{ matrix.arch }} --out-dir dist-release
 
       - name: Upload platform release artifacts
         uses: actions/upload-artifact@v4
