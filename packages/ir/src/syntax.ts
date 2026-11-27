@@ -251,6 +251,11 @@ export function interpolateTemplateString(
   return renderTemplateString(template, key => resolveInputPath(params, key).value, encode);
 }
 
+/** Embed an already known literal in a ConnectIR string template. */
+export function escapeTemplateLiteral(value: string): string {
+  return value.replaceAll("{{", "\\{{").replaceAll("}}", "\\}}");
+}
+
 export function renderTemplateString(template: string, lookup: (key: string) => unknown,
   encode: (value: unknown, key: string) => string): string {
   return template.replace(templateExprToken, (_, literal: string | undefined, expr: string) => {

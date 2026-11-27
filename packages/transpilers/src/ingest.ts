@@ -1,7 +1,7 @@
 import { stat } from "node:fs/promises";
 import { basename, resolve, sep } from "node:path";
 import { connectAcp, connectMcp, deadline, runFile, type AcpEndpoint, type McpEndpoint } from "@everything-connect/drivers";
-import { capabilityId, emptyInput, validateConnectPackage, JsonSchemaObjectSchema,
+import { capabilityId, emptyInput, escapeTemplateLiteral, validateConnectPackage, JsonSchemaObjectSchema,
   type Capability, type ConnectPackage, type Evidence, type JsonSchema, type SafetyLevel } from "@everything-connect/ir";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { ACP_INPUT_SCHEMA_META, ACP_SAFETY_META } from "./commands.js";
@@ -258,7 +258,7 @@ export async function ingestCli(binary: string, options: CliIngestOptions = {}):
   if (entry && !(await stat(entry)).isFile()) throw new Error("Expected a regular CLI entry file: " + entry);
   const source = entry ?? command, name = basename(entry ?? binary);
   // The path is a literal even when its spelling contains ConnectIR template delimiters.
-  const entryTemplate = entry ? [entry.replaceAll("{{", "\\{{").replaceAll("}}", "\\}}")] : [];
+  const entryTemplate = entry ? [escapeTemplateLiteral(entry)] : [];
   const env = { ...process.env, NO_COLOR: "1", LC_ALL: "C", GIT_PAGER: "cat", PAGER: "cat" };
 
   const collect = async (args: string[]): Promise<{ help: Help; locator: string; fingerprint: string }> => {

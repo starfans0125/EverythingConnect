@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { basename, extname, resolve } from "node:path";
 import {
-  capabilityId, emptyInput, isSafePathKey, validateConnectPackage,
+  capabilityId, emptyInput, escapeTemplateLiteral, isSafePathKey, validateConnectPackage,
   type Capability, type ConnectPackage, type JsonSchema, type SafetyLevel,
 } from "@everything-connect/ir";
 
@@ -488,7 +488,7 @@ export async function ingestScriptFile(scriptPath: string, options: { id?: strin
   const flagArgs: string[] = [];
 
   // 1. Parse explicit `# @param name [string|integer|boolean] description`, `// @param ...`, or `REM @param ...` annotations
-  for (const match of content.matchAll(/^(?:#|\/\/|--|::|REM\b)\s*@param\s+([A-Za-z_][A-Za-z0-9_-]*)(?:\s+\[(string|integer|number|boolean)\])?(?:\s+(.*))?$/gim)) {
+  for (const match of content.matchAll(/^[ \t]*(?:#|\/\/|--|::|REM\b)[ \t]*@param[ \t]+([A-Za-z_][A-Za-z0-9_-]*)(?:[ \t]+\[(string|integer|number|boolean)\])?(?:[ \t]+(.*))?$/gim)) {
     const [, rawName, rawType, desc] = match;
     const key = rawName.replace(/-/g, "_");
     if (!isSafePathKey(key) || Object.hasOwn(properties, key)) continue;
@@ -539,7 +539,10 @@ export async function ingestScriptFile(scriptPath: string, options: { id?: strin
   let prefixArgs: string[];
   if (ext === ".py") { binary = process.platform === "win32" ? "python" : "python3"; prefixArgs = [fullPath]; }
   else if (ext === ".mjs" || ext === ".js") { binary = process.execPath; prefixArgs = [fullPath]; }
-  else if (ext === ".sh" || ext === ".bash" || ext === ".zsh") { binary = "/bin/sh"; prefixArgs = [fullPath]; }
+  else if (ext === ".sh" || ext === ".bash" || ext === ".zsh") {
+    binary = ext === ".sh" && process.platform !== "win32" ? "/bin/sh" : ext.slice(1);
+    prefixArgs = [fullPath];
+  }
   else if (ext === ".ps1") {
     binary = process.platform === "win32" ? "powershell.exe" : "pwsh";
     prefixArgs = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", fullPath];
@@ -561,7 +564,7 @@ export async function ingestScriptFile(scriptPath: string, options: { id?: strin
     ? { type: "object", properties, ...(required.length ? { required } : {}), additionalProperties: false }
     : { type: "object", properties: { args: { type: "array", items: { type: "string" }, description: "Optional CLI arguments" } }, additionalProperties: false };
 
-  const argsTemplate = hasParams ? [...prefixArgs, ...flagArgs] : [...prefixArgs, "{{...args}}"];
+  const argsTemplate = [...prefixArgs.map(escapeTemplateLiteral), ...(hasParams ? flagArgs : ["{{...args}}"])];
   const cap: Capability = {
     id: "run-" + capabilityId(base.toLowerCase()),
     name: "Run " + basename(fullPath),

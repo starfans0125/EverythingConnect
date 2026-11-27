@@ -92,18 +92,26 @@ it("compiles cURL, HAR, Postman Collection v2.1, local scripts, and formats mini
   expect(pmConverted.detectedKind).toBe("postman");
   expect(pmConverted.verification?.summary.failed).toBe(0);
 
-  // 4. Local script (.sh) compiler + real execution!
-  const shFile = join(root, "greeter.sh");
-  await writeFile(shFile, [
-    "#!/bin/sh",
-    "# @param who [string] Target name",
-    'echo "BuiltInScript:$2"',
-  ].join("\n"), { mode: 0o700 });
-  const shPkg = await ingestScriptFile(shFile);
-  expect(shPkg.capabilities).toHaveLength(1);
-  const shExec = await executeCapability(shPkg, shPkg.capabilities[0].id, { who: "ZeroAI" });
-  expect(shExec.ok).toBe(true);
-  expect(shExec.rawText).toContain("BuiltInScript:ZeroAI");
+  const windows = process.platform === "win32";
+  const scriptFile = join(root, windows ? "greeter.ps1" : "greeter.sh");
+  await writeFile(scriptFile, windows
+    ? '# @param who [string] Target name\nparam([string]$who)\nWrite-Output "BuiltInScript:$who"'
+    : '#!/bin/sh\n# @param who [string] Target name\necho "BuiltInScript:$2"', { mode: 0o700 });
+  const scriptPkg = await ingestScriptFile(scriptFile);
+  expect(scriptPkg.capabilities).toHaveLength(1);
+  const scriptResult = await executeCapability(scriptPkg, scriptPkg.capabilities[0].id, { who: "ZeroAI" });
+  expect(scriptResult).toMatchObject({ ok: true, rawText: expect.stringContaining("BuiltInScript:ZeroAI") });
+
+  const literalPath = join(root, "report {{quarter}}.mjs");
+  await writeFile(literalPath, [
+    "// @param region [string]", "// @param count [integer] Total",
+    "console.log(JSON.stringify(process.argv.slice(2)));",
+  ].join("\r\n"));
+  const report = await ingestScriptFile(literalPath);
+  expect(report.capabilities[0].inputSchema).toMatchObject({ required: ["region", "count"],
+    properties: { region: { type: "string" }, count: { type: "integer", description: "Total" } } });
+  expect(await executeCapability(report, report.capabilities[0].id, { region: "East", count: 3 }))
+    .toMatchObject({ ok: true, output: ["--region", "East", "--count", "3"] });
 
   // 5. Structural JS formatter on minified code
   const minified = `const a={foo:(x)=>{const s="a;b{c}";return x+s;}};ipcMain.handle("x",()=>a);`;
