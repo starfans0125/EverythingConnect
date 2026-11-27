@@ -90,8 +90,9 @@ async function commitAndConfirm(candidate, destination, selected, previous, sign
 }
 
 /** Prepare privately, then publish at the final name in one filesystem operation. */
-export async function withMacBundleStage(destination, prefix, prepare, signal) {
-  const previous = await snapshot(destination, undefined, signal);
+export async function withMacBundleStage(destination, prefix, prepare, signal, { onlyIfMissing = false } = {}) {
+  if (onlyIfMissing && await inspect(destination)) throw new Error("Recovery destination is already occupied: " + destination);
+  const previous = onlyIfMissing ? undefined : await snapshot(destination, undefined, signal);
   signal?.throwIfAborted();
   const stage = await mkdtemp(join(dirname(destination), prefix));
   const candidate = join(stage, basename(destination));
@@ -226,8 +227,10 @@ export function macPublicationHelp(command) {
   return [
     "pnpm run desktop:" + command + (install ? " [--dir <directory>] [--skip-bundle]" : ""),
     "pnpm run desktop:" + command + (install ? " [--dir <directory>]" : "") + " <stage operation>",
+    ...(install ? ["pnpm run desktop:install [--dir <directory>] --restore-copy <signed-app>"] : []),
     ...(install ? ["", "  --dir <directory>          Set the Applications directory (default /Applications).",
-      "  --skip-bundle              Install the existing signed release."] : []),
+      "  --skip-bundle              Install the existing signed release.",
+      "  --restore-copy <app>       Copy a signed backup into a missing installation."] : []),
     "", "Stage operations",
     "  --list-stages              Inspect stage names and states as JSON.",
     "  --resume-stage <name>      Make the recorded new app visible.",

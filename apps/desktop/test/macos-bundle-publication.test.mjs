@@ -90,6 +90,39 @@ async function signedStage(ctx, cut = "before") {
 }
 
 describe.skipIf(process.platform !== "darwin")("macOS directory publication", () => {
+  it("restores an explicitly selected signed legacy backup only into an unoccupied app path", async ctx => {
+    const { root, dest, alternate, installer } = await installerFixture(ctx);
+    const directory = join(root, "Applications"), legacy = join(directory, prefix + "Old123"), backup = join(legacy, "previous.app");
+    await mkdir(legacy, { mode: 0o700 }); await rename(dest, backup); await writeFile(join(legacy, "note"), "mine");
+    const original = (await stat(backup, { bigint: true })).ino;
+    const restore = dir => exec(process.execPath, [installer, "--restore-copy", backup, "--dir", dir]);
+    expect((await listMacBundleStages(dest, prefix)).stages).toMatchObject([{ state: "unverified" }]);
+    await restore(directory); await exec("/usr/bin/codesign", ["--verify", "--deep", "--strict", dest]);
+    expect((await stat(dest, { bigint: true })).ino).not.toBe(original); expect((await stat(backup, { bigint: true })).ino).toBe(original);
+    await expect(restore(directory)).rejects.toMatchObject({ stderr: expect.stringContaining("already occupied") });
+    const arriving = join(root, "arriving"), target = join(arriving, name), hook = join(root, "arrival.mjs");
+    const actual = (await stat(alternate, { bigint: true })).ino;
+    await writeFile(hook, `
+      import cp from "node:child_process"; import { renameSync } from "node:fs"; import { promisify } from "node:util";
+      import { syncBuiltinESMExports } from "node:module";
+      const base = cp.execFile, run = base[promisify.custom]; cp.execFile = (...args) => base(...args);
+      cp.execFile[promisify.custom] = (file, args, ...rest) => {
+        if (args[0] === "--publish-app") renameSync(process.env.EC_TEST_ARRIVAL, process.env.EC_TEST_TARGET);
+        return run(file, args, ...rest);
+      }; syncBuiltinESMExports();
+    `);
+    await expect(exec(process.execPath, ["--import", hook, installer, "--restore-copy", backup, "--dir", arriving], {
+      env: { ...process.env, EC_TEST_ARRIVAL: alternate, EC_TEST_TARGET: target },
+    })).rejects.toMatchObject({ stderr: expect.stringContaining("changed before publication") });
+    expect((await stat(target, { bigint: true })).ino).toBe(actual);
+    const metadata = join(backup, "Contents/Info.plist");
+    await writeFile(metadata, (await readFile(metadata, "utf8")) + "\n");
+    const absent = join(root, "missing");
+    await expect(restore(absent)).rejects.toMatchObject({ code: 1 });
+    await expect(stat(absent)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(join(legacy, "note"), "utf8")).toBe("mine");
+  });
+
   it("rejects nested install destinations before creating them and verifies a source already in place", async ctx => {
     const { root, source, installer } = await installerFixture(ctx), alias = join(root, "alias");
     await symlink(join(source, "Contents"), alias, "dir");

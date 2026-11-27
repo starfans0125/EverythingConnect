@@ -8,7 +8,7 @@ import { bundleGeneration, fileIdentity, inspectPath, sameGeneration, withPinned
 
 const appName = "EverythingConnect.app";
 const systemApplications = "/Applications";
-const source = fileURLToPath(new URL("../../../release/" + appName, import.meta.url));
+const releaseApp = fileURLToPath(new URL("../../../release/" + appName, import.meta.url));
 const bundler = fileURLToPath(new URL("./bundle-macos-app.mjs", import.meta.url));
 const lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
 
@@ -51,7 +51,7 @@ async function encloses(root, child) {
   return false;
 }
 
-async function installDestination(requested) {
+async function installDestination(requested, source) {
   const [directory, input] = await Promise.all([physicalPath(requested), physicalPath(source)]);
   const output = join(directory, appName), sourceId = fileIdentity(await inspectPath(input));
   if (output === input || (sourceId && fileIdentity(await inspectPath(output)) === sourceId)) return { directory, same: true };
@@ -59,9 +59,9 @@ async function installDestination(requested) {
   return { directory, same: false };
 }
 
-async function withVerifiedSource(signal, installFrom) {
-  const identity = await macBundleIdentity(source, "Expected a built EverythingConnect bundle at ");
-  if (!identity) throw new Error("Missing built app: " + source);
+async function withVerifiedSource(source, signal, installFrom) {
+  const identity = await macBundleIdentity(source, "Expected an EverythingConnect bundle at ");
+  if (!identity) throw new Error("Missing app: " + source);
   const message = "Source app changed during installation: ";
   return withPinnedBundleName(source, identity, message, async checkName => {
     const original = await bundleGeneration(source, identity, signal);
@@ -76,32 +76,41 @@ async function withVerifiedSource(signal, installFrom) {
 }
 
 async function install(signal) {
-  const { values } = parseArgs({ options: { dir: { type: "string" }, "skip-bundle": { type: "boolean" },
+  const { values } = parseArgs({ options: { dir: { type: "string" }, "skip-bundle": { type: "boolean" }, "restore-copy": { type: "string" },
     help: { type: "boolean", short: "h" }, ...stageOptions } });
   if (values.help) { process.stdout.write(macPublicationHelp("install")); return; }
   if (process.platform !== "darwin") throw new Error("desktop:install requires macOS");
   const directory = values.dir ?? process.env.EC_INSTALL_APPLICATIONS_DIR ?? systemApplications;
   if (!directory.trim()) throw new Error("Applications directory must not be empty");
+  const backup = values["restore-copy"];
+  if (backup !== undefined && (!backup.trim() || Object.keys(stageOptions).some(key => values[key] !== undefined))) {
+    throw new Error("--restore-copy requires a signed app path and a separate invocation from stage operations");
+  }
   const managed = await manageMacBundleStage(join(resolve(directory), appName), ".EverythingConnect.install-", values, signal);
   if (managed) {
     if (managed.visibleIdentity && await realpath(directory) === await realpath(systemApplications)) await run(lsregister, ["-f", managed.destination]);
     process.stdout.write(JSON.stringify(managed, null, 2) + "\n");
     return;
   }
-  await installDestination(directory);
+  const source = backup === undefined ? releaseApp : resolve(backup);
+  const proposed = await installDestination(directory, source);
+  if (backup !== undefined && await inspectPath(join(proposed.directory, appName))) throw new Error("Recovery destination is already occupied: " + join(proposed.directory, appName));
   // Let an independent bundle publication finish its own staging before leaving installation.
-  if (!values["skip-bundle"]) await run(process.execPath, [bundler]);
+  if (!values["skip-bundle"] && backup === undefined) await run(process.execPath, [bundler]);
   signal.throwIfAborted();
-  const target = await withVerifiedSource(signal, async recheck => {
-    const proposed = await installDestination(directory);
-    if (!proposed.same) await mkdir(proposed.directory, { recursive: true });
-    const current = await installDestination(proposed.directory);
-    if (current.same) { await recheck(); return current; }
+  const target = await withVerifiedSource(source, signal, async recheck => {
+    const checked = await installDestination(directory, source);
+    if (!checked.same) await mkdir(checked.directory, { recursive: true });
+    const current = await installDestination(checked.directory, source);
+    if (current.same) {
+      if (backup !== undefined) throw new Error("Recovery destination is already occupied: " + join(current.directory, appName));
+      await recheck(); return current;
+    }
     await withMacBundleStage(join(current.directory, appName), ".EverythingConnect.install-", async candidate => {
       await run("/usr/bin/ditto", [source, candidate], signal);
       await recheck(); await verifySignature(candidate, signal);
       const now = new Date(); await utimes(candidate, now, now);
-    }, signal);
+    }, signal, { onlyIfMissing: backup !== undefined });
     return current;
   });
   const destination = join(target.directory, appName);
