@@ -4,7 +4,7 @@ import { dirname } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 
 const require = createRequire(import.meta.url);
-function privateFile(path: string): BigIntStats | undefined {
+export function auditFileIdentity(path: string): BigIntStats | undefined {
   const info = lstatSync(path, { bigint: true, throwIfNoEntry: false });
   if (info && (!info.isFile() || info.nlink !== 1n || (process.getuid && (info.uid !== BigInt(process.getuid()) || (info.mode & 0o077n))))) {
     throw new Error("Audit database files must be private regular files: " + path);
@@ -13,23 +13,30 @@ function privateFile(path: string): BigIntStats | undefined {
 }
 
 export function verifyAuditFile(path: string, original: BigIntStats): void {
-  const current = privateFile(path);
-  if (!current || current.dev !== original.dev || current.ino !== original.ino) throw new Error("Audit database was replaced: " + path);
+  const current = auditFileIdentity(path);
+  if (!current || current.dev !== original.dev || current.ino !== original.ino || current.birthtimeNs !== original.birthtimeNs) throw new Error("Audit database was replaced: " + path);
 }
 
-export function openAuditFile(path: string, mode: "create" | "write" | "read", timeout = 0) {
-  let info = privateFile(path);
+export function prepareAuditFile(path: string, mode: "create" | "write" | "read", expected?: BigIntStats) {
+  let info = auditFileIdentity(path);
+  if (expected && (info?.dev !== expected.dev || info.ino !== expected.ino || info.birthtimeNs !== expected.birthtimeNs)) throw new Error("Audit database was replaced: " + path);
   for (const suffix of ["-wal", "-shm", "-journal"]) {
-    if (privateFile(path + suffix) && !info && !(info = privateFile(path))) throw new Error("Audit journal exists without its database");
+    if (auditFileIdentity(path + suffix) && !info && !(info = auditFileIdentity(path))) throw new Error("Audit journal exists without its database");
   }
   if (!info) {
     if (mode !== "create") return;
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     try { closeSync(openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600)); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
-    info = privateFile(path);
+    info = auditFileIdentity(path);
     if (!info) throw new Error("Audit database disappeared during open");
   }
+  return info;
+}
+
+export function openAuditFile(path: string, mode: "create" | "write" | "read", timeout = 0, expected?: BigIntStats) {
+  const info = prepareAuditFile(path, mode, expected);
+  if (!info) return;
   const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
   const db = new DatabaseSync(path, { readOnly: mode === "read", timeout });
   try {

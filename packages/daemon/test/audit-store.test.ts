@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { expect, it, vi, type TestContext } from "vitest";
 import { AuditStore, readAuditHistory, readAuditSummaries } from "../src/audit-store.js";
 import type { AuditEntry } from "../dist/index.js";
+import { SafetyGuard } from "../src/safety-guard.js";
 
 const entry = (id: string): AuditEntry => ({ id, timestamp: new Date().toISOString(), packageId: "notes", capabilityId: "save", protocol: "cli",
   safetyLevel: "mutating", args: {}, dryRun: false, status: "completed", durationMs: 1, resultSummary: "saved", evidenceUsed: [] });
@@ -258,6 +259,27 @@ it("keeps a healthy receipt query available when another checkpoint body is unre
     journal.prepare("UPDATE pending_audits SET entry=? WHERE id=?").run(JSON.stringify({ ...other, receiptId: "misfiled" }), other.id);
     expect(() => readAuditHistory(path, { receiptId: "misfiled" })).toThrow(/digest/);
   } finally { journal.close(); primary.close(); store.close(); }
+});
+
+it("coalesces audit openings without blocking the lock owner's timer or cancelling another reader", async ctx => {
+  const path = join(await temporary(ctx), "audit.sqlite"), lock = new DatabaseSync(path), guard = new SafetyGuard();
+  await chmod(path, 0o600); lock.exec("CREATE TABLE audit_entries(sequence INTEGER PRIMARY KEY,entry TEXT NOT NULL) STRICT; BEGIN EXCLUSIVE");
+  const cancelled = new AbortController(), first = guard.openAuditWhenAvailable(path, cancelled.signal), second = guard.openAuditWhenAvailable(path);
+  const released = setTimeout(() => lock.exec("ROLLBACK"), 80);
+  try {
+    cancelled.abort(new Error("first caller left")); await expect(first).rejects.toThrow("first caller left");
+    await second; expect(guard.auditPath).toBe(path); expect(guard.listAudit()).toEqual([]);
+  } finally { clearTimeout(released); if (lock.isTransaction) lock.exec("ROLLBACK"); lock.close(); await guard.close(); }
+});
+
+it.skipIf(process.platform === "win32")("rejects replacement of the audit file while waiting to open it", async ctx => {
+  const path = join(await temporary(ctx), "audit.sqlite"), lock = new DatabaseSync(path), guard = new SafetyGuard();
+  await chmod(path, 0o600); lock.exec("CREATE TABLE audit_entries(sequence INTEGER PRIMARY KEY,entry TEXT NOT NULL) STRICT; PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE");
+  try {
+    const waiting = guard.openAuditWhenAvailable(path), failed = expect(waiting).rejects.toThrow(/replaced/);
+    await rename(path, path + ".old"); await writeFile(path, "", { mode: 0o600 });
+    await failed; expect(await readFile(path, "utf8")).toBe(""); expect(guard.auditPath).toBeUndefined();
+  } finally { lock.close(); await guard.close(); }
 });
 
 it("projects checkpoint metadata from its verified head and falls back to the original when the projection is damaged", async ctx => {

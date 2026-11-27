@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { performance } from "node:perf_hooks";
-import type { DriverExecutionResult } from "@everything-connect/drivers";
+import { untilAborted, type DriverExecutionResult } from "@everything-connect/drivers";
 import { errorMessage, validateCapabilityInput, type Capability, type Evidence, type Inputs, type SafetyLevel } from "@everything-connect/ir";
 import { AuditStore } from "./audit-store.js";
 import { DaemonRequestError } from "./request-error.js";
@@ -98,6 +98,7 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
   private readonly maxPending: number;
   private readonly audit: (AuditEntry | undefined)[];
   private store?: AuditStore;
+  private opening?: { path: string; ready: Promise<void>; stop: AbortController; waiters: number };
   private cursor = 0;
   private readonly pending = new Map<string, {
     summary: ApprovalSummary;
@@ -122,8 +123,39 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
   }
 
   openAudit(path: string): void {
-    if (this.closed || this.store || this.active || this.cursor || this.audit[0]) throw new Error("Audit persistence must be initialized before calls");
+    if (this.closed || this.opening || this.store || this.active || this.cursor || this.audit[0]) throw new Error("Audit persistence must be initialized before calls");
     this.store = new AuditStore(path, this.audit.length, () => this.notify("audit:updated", { timestamp: new Date().toISOString() }));
+  }
+
+  get auditPath(): string | undefined { return this.store?.path; }
+
+  async openAuditWhenAvailable(path: string, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    if (this.closed) throw new Error("Safety guard is closed");
+    if (this.store?.path === path) return;
+    let job = this.opening;
+    if (job?.stop.signal.aborted) {
+      await job.ready.catch(() => undefined);
+      return this.openAuditWhenAvailable(path, signal);
+    }
+    if (job && job.path !== path) throw new Error("A different audit history is being opened");
+    if (!job) {
+      if (this.store || this.active || this.cursor || this.audit[0]) throw new Error("Audit persistence must be initialized before calls");
+      const stop = new AbortController();
+      const ready = AuditStore.openWhenAvailable(path, this.audit.length, () => this.notify("audit:updated", { timestamp: new Date().toISOString() }), stop.signal)
+        .then(store => {
+          if (stop.signal.aborted) { store.close(); throw stop.signal.reason; }
+          this.store = store;
+        });
+      job = { path, ready, stop, waiters: 0 }; this.opening = job;
+      const finished = () => { if (this.opening === job) this.opening = undefined; };
+      void ready.then(finished, finished);
+    }
+    job.waiters++;
+    try { await (signal ? untilAborted(job.ready, signal) : job.ready); }
+    finally {
+      if (!--job.waiters && this.opening === job && !this.store) job.stop.abort(new Error("Audit opening has no remaining callers"));
+    }
   }
 
   private record(entry: AuditEntry): void {
@@ -227,6 +259,7 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
   }
 
   async execute(call: GuardCall, run: (args: Inputs) => Promise<DriverExecutionResult>): Promise<AuditedResult> {
+    if (this.opening) await this.openAuditWhenAvailable(this.opening.path, call.signal);
     this.active++;
     try { return await this.executeCall(call, run); }
     finally { if (--this.active === 0) this.onIdle?.(); }
@@ -290,8 +323,10 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
   close(): Promise<void> {
     if (this.closing) return this.closing;
     this.closed = true;
+    const opening = this.opening;
+    opening?.stop.abort(new Error("Safety guard is closed"));
     const idle = this.active ? new Promise<void>(resolve => { this.onIdle = resolve; }) : Promise.resolve();
-    this.closing = idle.then(() => {
+    this.closing = Promise.all([idle, opening?.ready.catch(() => undefined)]).then(() => {
       this.onIdle = undefined;
       try { this.store?.close(); } finally { this.store = undefined; }
     });

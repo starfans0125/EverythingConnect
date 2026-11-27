@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { lstatSync, type BigIntStats } from "node:fs";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { AuditEntry, AuditFilter } from "./safety-guard.js";
-import { auditTransaction, openAuditFile, verifyAuditFile } from "./audit-database.js";
+import { auditTransaction, openAuditFile, prepareAuditFile, verifyAuditFile } from "./audit-database.js";
+import { retrySqliteBusy } from "./sqlite-retry.js";
 import { AuditCheckpoints, verifyAuditCheckpoint, type AuditCheckpoint, type AuditCheckpointView } from "./audit-checkpoint.js";
 import { auditHistoryView, compactAudit, fullAudit, primaryEntries, type AuditProjection } from "./audit-history.js";
 import { auditProofLayout, ensureAuditProofs, writeAuditProof } from "./audit-primary-proof.js";
@@ -93,8 +94,15 @@ export class AuditStore {
   private timer?: NodeJS.Timeout;
   private after = "";
 
-  constructor(readonly path: string, private readonly capacity: number, private readonly updated?: () => void) {
-    const { db, info } = openAuditFile(path, "create", 3000)!;
+  static async openWhenAvailable(path: string, capacity: number, updated?: () => void, signal?: AbortSignal): Promise<AuditStore> {
+    signal?.throwIfAborted();
+    const expected = prepareAuditFile(path, "create")!;
+    return retrySqliteBusy(() => new AuditStore(path, capacity, updated, { timeout: 0, expected }), signal, 3000);
+  }
+
+  constructor(readonly path: string, private readonly capacity: number, private readonly updated?: () => void,
+    options: { timeout?: number; expected?: BigIntStats } = {}) {
+    const { db, info } = openAuditFile(path, "create", options.timeout ?? 3000, options.expected)!;
     try {
       let meta = inspectAuditStore(db);
       if (db.prepare("PRAGMA journal_mode").get()?.journal_mode !== "wal" &&

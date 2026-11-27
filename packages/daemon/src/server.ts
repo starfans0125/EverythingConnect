@@ -594,7 +594,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       if (!(error instanceof DaemonRequestError && error.status === 503 && this.registry.needsRefresh)) throw error;
     }
     this.stop.signal.throwIfAborted();
-    this.safetyGuard.openAudit(this.options.auditDbPath ?? join(this.stateDir, "audit.sqlite"));
+    await this.safetyGuard.openAuditWhenAvailable(this.options.auditDbPath ?? join(this.stateDir, "audit.sqlite"), this.stop.signal);
     await this.receiptStore.openWhenAvailable(join(this.stateDir, "receipts.sqlite"), { signal: this.stop.signal });
     void this.receiptStore.prepareJobHistoryIndexes().catch(() => { this.jobHistoryIndexIssue = "Could not prepare job history indexes"; });
     this.studioRoot = await findStudio(this.options);

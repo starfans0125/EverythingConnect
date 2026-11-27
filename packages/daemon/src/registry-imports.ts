@@ -1,9 +1,9 @@
 import { closeSync, constants, lstatSync, openSync } from "node:fs";
 import { createRequire } from "node:module";
 import type { DatabaseSync } from "node:sqlite";
-import { setImmediate as yieldToLoop, setTimeout as delay } from "node:timers/promises";
+import { setImmediate as yieldToLoop } from "node:timers/promises";
 import { sha256Hex } from "@everything-connect/ir";
-import { sqliteBusy } from "./receipt-store.js";
+import { retrySqliteBusy as retryRegistryBusy } from "./sqlite-retry.js";
 import { DaemonRequestError } from "./request-error.js";
 
 const require = createRequire(import.meta.url);
@@ -11,19 +11,7 @@ export const importStoreName = ".ec-imports.sqlite";
 const applicationId = 0x45434931;
 const suffixes = ["", "-journal", "-wal", "-shm"];
 
-/** A synchronous SQLite busy timeout would also stall the owner that needs to release the lock. */
-export async function retryRegistryBusy<T>(work: () => T | Promise<T>, signal?: AbortSignal): Promise<T> {
-  const deadline = performance.now() + 5000;
-  for (let backoff = 5; ; backoff = Math.min(50, backoff * 2)) {
-    signal?.throwIfAborted();
-    try { return await work(); }
-    catch (error) {
-      if (!sqliteBusy(error) || performance.now() >= deadline) throw error;
-      try { await delay(backoff, undefined, { signal }); }
-      catch (aborted) { signal?.throwIfAborted(); throw aborted; }
-    }
-  }
-}
+export { retryRegistryBusy };
 
 /** The database and rollback journal are part of the same catalog observation. */
 export function importStoreStamp(path: string): string | undefined {
