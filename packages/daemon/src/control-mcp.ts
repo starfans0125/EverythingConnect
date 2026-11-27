@@ -192,6 +192,7 @@ const callCapInput = z.strictObject({
   forceRetryUnknown: z.boolean().optional(),
   retryOf: z.string().min(1).max(128).optional(),
   joinWaitMs: z.number().int().min(1).max(2_147_483_647).optional(),
+  retainResult: z.boolean().optional(),
 });
 
 const controlTools: Tool[] = [
@@ -687,6 +688,7 @@ const controlTools: Tool[] = [
         idempotencyKey: { type: "string", description: "Optional replay-safe idempotency key to deduplicate mutating retries." },
         retryOf: { type: "string", description: "ID of a reviewed receipt for this key. Repeating this request refers to its same successor." },
         joinWaitMs: { type: "integer", minimum: 1, maximum: 2147483647, description: "With an idempotency key, wait for an existing matching attempt. A failed or cancelled attempt requires an explicit reviewed retry." },
+        retainResult: { type: "boolean", description: "Persist the eligible successful result, including for unkeyed calls. Requires writable control access." },
         forceRetryUnknown: { type: "boolean", description: "Allow the first unscoped retry of an uncertain result. For further retries use retryOf." },
       },
       required: ["packageId", "capabilityId"],
@@ -1435,6 +1437,7 @@ export class EverythingConnectControlMcpServer {
       }
       case "ec_call_capability": {
         const req = parseRequest(callCapInput, args);
+        if (req.retainResult) this.assertWritable("ec_call_capability(retainResult=true)");
         const pkg = requirePackage(this.registry, req.packageId);
         const cap = findCapabilityOrThrow(pkg, req.capabilityId);
         if (!req.dryRun && this.readOnly && cap.safetyLevel !== "read-only") {
@@ -1443,7 +1446,7 @@ export class EverythingConnectControlMcpServer {
         if (req.idempotencyKey && this.ownsReceiptStore && this.readOnly) throw new Error("Cannot persist an idempotency key in read-only mode");
         const resolvePackage = (id: string) => this.registry.get(id);
         const expectedCapability = fingerprintCapability(cap, pkg, resolvePackage);
-        await this.openExecutionReceipts(signal, req.idempotencyKey !== undefined);
+        await this.openExecutionReceipts(signal, req.idempotencyKey !== undefined || req.retainResult === true);
         const result = await callCapability(this.registry, this.dispatcher, this.guard, {
           packageId: req.packageId,
           capabilityId: req.capabilityId,
@@ -1454,6 +1457,7 @@ export class EverythingConnectControlMcpServer {
           forceRetryUnknown: req.forceRetryUnknown,
           retryOf: req.retryOf,
           joinWaitMs: req.joinWaitMs,
+          retainResult: req.retainResult,
           protocol: "http",
           expectedCapability,
         }, ctx, this.receiptStore);

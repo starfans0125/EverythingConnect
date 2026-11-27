@@ -46,6 +46,7 @@ function CapabilityForm({ pkg, cap, update }: { pkg: ConnectPackage; cap: Capabi
   const [mode, setMode] = useState<"form" | "json">("form");
   const [raw, setRaw] = useState(() => json(args));
   const [dryRun, setDryRun] = useState(true);
+  const [retainResult, setRetainResult] = useState(false);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
   const [errorReceipt, setErrorReceipt] = useState<string>();
@@ -90,7 +91,7 @@ function CapabilityForm({ pkg, cap, update }: { pkg: ConnectPackage; cap: Capabi
     catch (error) { setProblem(message(error)); return; }
     setOutcome(undefined); setBusy(true);
     const body: CallRequest = { packageId: pkg.id, capabilityId: cap.id, args: data, dryRun, idempotencyKey: idempotencyKey || undefined,
-      retryOf: retryId.trim() || undefined, joinWaitMs: validKey && join ? 30000 : undefined };
+      retryOf: retryId.trim() || undefined, joinWaitMs: validKey && join ? 30000 : undefined, retainResult: retainResult || undefined };
     try { setOutcome(await api<CallResult>("call", { method: "POST", body })); }
     catch (error) { setProblem(message(error)); if (error instanceof ApiError) setErrorReceipt(error.receiptId); }
     finally { setBusy(false); void update(); }
@@ -117,6 +118,7 @@ function CapabilityForm({ pkg, cap, update }: { pkg: ConnectPackage; cap: Capabi
         </label>;
       })}</div> : <p className="inline-empty">没有声明的表单参数。</p>}
       <details className="details"><summary>查看输入 JSON Schema</summary><pre>{json(cap.inputSchema)}</pre></details>
+      <label className="protocol-toggle"><input type="checkbox" checked={retainResult} disabled={busy} onChange={event => setRetainResult(event.target.checked)} />保存调用结果（最多 512 KiB）</label>
       <details className="details" ref={keyOptions}><summary>幂等调用</summary><div className="receipt-lookup">
         <label className="field">幂等键（可选）<input value={keyDraft} disabled={busy} onChange={event => setKeyDraft(event.target.value)} maxLength={256} spellCheck={false} /></label>
         <button type="button" className="button compact" disabled={!validKey}
@@ -135,6 +137,8 @@ function CapabilityForm({ pkg, cap, update }: { pkg: ConnectPackage; cap: Capabi
         {outcome.ok ? "调用成功" : outcome.receiptState === "unknown" ? "结果待核对" : "调用未完成"}</Badge>{outcome.dryRun && <Badge tone="cyan">安全预演</Badge>}<Badge><Clock3 size={13} />{Math.round(outcome.durationMs)} ms</Badge>
         {outcome.deduplicated && <Badge>{outcome.joined ? "已等候并复用原结果" : "已复用原结果"}</Badge>}{outcome.receiptId && <button className="button compact" onClick={() => inspect(outcome.receiptId!)}>查看本次回执</button>}</div>
       {outcome.error && <p className="error">{outcome.error}</p>}
+      {outcome.ok && outcome.resultRetained === true && <p className="muted">原调用结果已写入回执。</p>}
+      {outcome.ok && outcome.resultRetained === false && <p className="warning">调用已完成，回执未能保留结果正文。当前输出仍可复制。</p>}
       {outcome.jobMonitorWarning && <p className="warning">回执未能完整记录异步任务的观测信息。</p>}
       {outcome.auditSource === "writer-checkpoint" && <p className="muted">本次调用的审计已写入独立记录。</p>}
       {cap.binding.type === "pipeline" && outcome.output !== null ? <PipelineOutput binding={cap.binding} output={outcome.output} /> :

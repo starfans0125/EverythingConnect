@@ -49,3 +49,24 @@ it("waits for an original keyed call through the CLI and reads its verified outp
   const damaged = await run("receipt", first.id, "--result").catch(error => error);
   expect(damaged.code).toBe(1); expect(JSON.parse(damaged.stdout)).toMatchObject({ ok: false, status: 503, receiptId: first.id }); expect(calls).toBe(1);
 }, 12_000);
+
+it("explicitly retains independent CLI outputs and returns the actual oversized output with an unsuccessful archive status", async ctx => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ec-cli-save-result-")), client = new DaemonClient({ stateDir });
+  const cli = fileURLToPath(new URL("../dist/index.js", import.meta.url)), options = { env: { ...process.env, ECONNECT_HOME: stateDir }, timeout: 8000, maxBuffer: 4 * 1024 * 1024 };
+  const run = async (...args: string[]) => JSON.parse((await promisify(execFile)(process.execPath, [cli, ...args, "--json"], options)).stdout);
+  let large = false, posts = 0;
+  const service = createServer((_req, res) => { posts++; res.end(large ? "x".repeat(550000) : JSON.stringify({ report: posts })); });
+  ctx.onTestFinished(async () => { await client.close(); service.closeAllConnections(); await new Promise<void>(r => service.close(() => r())); await rm(stateDir, { recursive: true, force: true }); });
+  await new Promise<void>(r => service.listen(0, "127.0.0.1", r)); const a = service.address(); if (!a || typeof a === "string") throw new Error("Missing report service");
+  await client.register({ irVersion: "2.0", id: "reports", name: "Reports", version: "1", description: "", sourceType: "custom", sessionStrategy: "stateless",
+    exposedProtocols: { cli: true, mcp: false, acp: false }, capabilities: [{ id: "create", name: "Create", description: "", inputSchema: { type: "object" },
+      safetyLevel: "mutating", evidence: [], binding: { type: "http", method: "POST", urlTemplate: "http://127.0.0.1:" + a.port + "/create" } }] });
+  const first = await run("call", "reports", "create", "--retain-result");
+  expect(first).toMatchObject({ resultRetained: true, ok: true, output: { report: 1 } });
+  expect(await run("receipt", first.receiptId, "--result")).toMatchObject({ resultEvidence: "verified", cachedResult: { output: { report: 1 } } });
+  large = true; const failure = await run("call", "reports", "create", "--retain-result").catch(error => error);
+  expect(failure.code).toBe(1);
+  const second = JSON.parse(failure.stdout);
+  expect(second).toMatchObject({ ok: true, resultRetained: false, receiptState: "completed" }); expect(second.output.length).toBe(550000);
+  expect(second.receiptId).not.toBe(first.receiptId); expect(posts).toBe(2);
+});

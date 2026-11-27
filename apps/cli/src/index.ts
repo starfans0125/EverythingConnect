@@ -581,12 +581,13 @@ const callOnce = new CapabilityCommand("call-once").description("Execute a capab
 for (const command of [call, callOnce]) {
   command.argument("<pkgId>").argument("<capabilityId>").argument("[extraFlags...]").allowUnknownOption()
     .option("--input-json <json>", "Provide a JSON object, or - to read UTF-8 JSON from stdin")
+    .option("--retain-result", "Persist an eligible successful result for later receipt lookup")
     .option("--dry-run", "Preview without executing").option("--yes", "Approve this destructive call once")
     .option("--json", "Print the full driver result as JSON");
   program.addCommand(command);
 }
 
-type CallOptions = { inputJson?: string; dryRun?: boolean; yes?: boolean; json?: boolean; forceRetryUnknown?: boolean; retryOf?: string; join?: number };
+type CallOptions = { inputJson?: string; dryRun?: boolean; yes?: boolean; json?: boolean; forceRetryUnknown?: boolean; retryOf?: string; join?: number; retainResult?: boolean };
 const runCall = async (id: string, capabilityId: string, flags: string[], options: CallOptions, idempotencyKey?: string) => {
   const status = await withCliSignals(signal => useClient(async client => {
     const { resolvePackage } = await packageCatalog(client, signal);
@@ -600,10 +601,12 @@ const runCall = async (id: string, capabilityId: string, flags: string[], option
     const result = await client.call({
       packageId: id, capabilityId, args, dryRun: options.dryRun, approveDestructive: options.yes, protocol: "cli",
       expectedCapability: fingerprintCapability(cap, pkg, resolvePackage),
-      idempotencyKey, forceRetryUnknown: options.forceRetryUnknown, retryOf: options.retryOf, joinWaitMs: options.join,
+      idempotencyKey, forceRetryUnknown: options.forceRetryUnknown, retryOf: options.retryOf, joinWaitMs: options.join, retainResult: options.retainResult,
     }, signal).catch(error => {
-      if (options.json && error instanceof TaskReceiptError) json({ ok: false, status: error.status, error: error.message, receiptId: error.receiptId,
-        receiptState: error.receiptState, auditId: error.auditId });
+      if (options.json && error instanceof DaemonRequestError && (options.join || options.retainResult || error instanceof TaskReceiptError)) {
+        json({ ok: false, status: error.status, error: error.message,
+          ...(error instanceof TaskReceiptError && { receiptId: error.receiptId, receiptState: error.receiptState, auditId: error.auditId }) });
+      }
       throw error;
     });
     if (options.json) json(result);
@@ -617,7 +620,8 @@ const runCall = async (id: string, capabilityId: string, flags: string[], option
     if (!options.json && result.jobMonitorWarning) process.stderr.write(result.jobMonitorWarning + "\n");
     if (!options.json && result.joined) process.stderr.write("Joined original task receipt " + result.receiptId + "\n");
     if (!options.json && result.receiptStorage === "session") process.stderr.write("Task receipt " + result.receiptId + " is held in this session only\n");
-    return result.ok ? 0 : 1;
+    if (!options.json && result.ok && options.retainResult) process.stderr.write((result.resultRetained ? "Result saved in receipt " : "Call completed without a retained result in receipt ") + result.receiptId + "\n");
+    return result.ok && (!options.retainResult || result.resultRetained === true) ? 0 : 1;
   }));
   if (status) process.exitCode = status;
 };

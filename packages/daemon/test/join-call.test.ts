@@ -112,3 +112,21 @@ it("delivers separate payloads to joined SDK callers and releases the shared wai
     expect(store.getCallJoinLoad().subscribers).toBe(0);
   } finally { store.close(); }
 });
+
+it("lets writable MCP retain an ordinary result and read-only MCP read that selected output", async ctx => {
+  const { stateDir, requests } = await setup(ctx, (_req, res) => res.end("report"), true);
+  const open = async (readOnly: boolean) => {
+    const control = new EverythingConnectControlMcpServer({ stateDir, readOnly }), agent = new Client({ name: "retained-reports", version: "1" });
+    const [a,b] = InMemoryTransport.createLinkedPair(); await control.connect(b); await agent.connect(a);
+    ctx.onTestFinished(async () => { await agent.close(); await control.close(); });
+    return agent;
+  };
+  const read = await open(true), write = await open(false);
+  const call = { name: "ec_call_capability", arguments: { packageId: "reports", capabilityId: "save", retainResult: true } };
+  expect((await read.callTool(call)).isError).toBe(true); expect(requests()).toBe(0);
+  const saved = await write.callTool(call), content = Array.isArray(saved.content) && saved.content.find(b => b.type === "text");
+  const result = JSON.parse(content.text); expect(result).toMatchObject({ resultRetained: true, ok: true, output: "report" });
+  const lookup = await read.callTool({ name: "ec_get_receipt", arguments: { receiptId: result.receiptId, includeResult: true } });
+  const block = Array.isArray(lookup.content) && lookup.content.find(b => b.type === "text");
+  expect(JSON.parse(block.text)).toMatchObject({ resultEvidence: "verified", cachedResult: { output: "report" } }); expect(requests()).toBe(1);
+});

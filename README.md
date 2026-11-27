@@ -100,6 +100,8 @@ OpenAPI 监听地址和规范 URL 由启动命令输出；`GET /openapi.json` �
 
 向 `POST /api/receipts/result` 提供 `receiptId` 或 `byKey` 可读取一张回执的留存正文，`waitMs` 可选。SDK 的 `getReceipt`、`waitForReceipt` 和只读 Control MCP 的 `ec_get_receipt` 支持 `includeResult: true`。结果在 `cachedResult` 中，`resultAvailable` 标明是否可读，`resultEvidence` 区分主库摘要、写入方独立记录、旧式未加摘要的正文和会话内结果。CLI 显式请求正文但没有可用正文时退出码为 1。
 
+普通调用可用 `ec call <包ID> <能力ID> --retain-result --json` 主动保存结果，以返回的 `receiptId` 读取。SDK、HTTP 和可写 Control MCP 使用 `retainResult: true`，Studio 对应「保存调用结果」。同样参数的两次无键调用分别执行、分别保存。完整调用记录序列化后上限为 512 KiB。若调用成功但无法保留正文，响应同时返回实际输出、`ok: true` 和 `resultRetained: false`，CLI 退出码为 1。
+
 `ec call-once <键> <包ID> <能力ID> --join 30000 --json` 会在首次请求时执行，遇到完全匹配的在途请求时等待原回执。HTTP 和 Control MCP 对应 `joinWaitMs`，Studio 在「幂等调用」中提供同一选项。等候者复用原结果和原审计 ID，返回 `joined: true`。取消或超时只影响该等候者。已匹配的失败、取消或不确定调用保留原状态，发起新尝试可按原回执显式重试。
 
 同时等候相同调用的客户端共享结果核对，各自拿到独立的返回值。`GET /api/health` 的 `callJoinLoad` 显示等候者、关联回执和只读 SQLite 连接的数量。
