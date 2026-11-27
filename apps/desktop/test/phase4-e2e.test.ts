@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process";
 import { once } from "node:events";
-import { constants } from "node:fs";
-import { access, mkdir, mkdtemp, readFile, readdir, readlink, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { constants, existsSync } from "node:fs";
+import { access, mkdir, mkdtemp, readFile, readdir, readlink, rm, writeFile } from "node:fs/promises";
+import { delimiter, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -144,7 +144,7 @@ it("invalidates pending and one-shot approvals when a transitive dependency chan
   } finally { await Promise.all([client.close(), daemon.close()]); }
 }));
 
-it("prints sourceable zsh, bash, and fish completions without status output", async () => fixture(async root => {
+it("prints zsh, bash, and fish completions without status output", async () => fixture(async root => {
   const env = { ...process.env, ECONNECT_HOME: join(root, "state") };
   for (const shell of ["zsh", "bash", "fish"]) {
     const { stdout, stderr } = await exec(process.execPath, [cli, "completion", shell], { env, timeout: 5000 });
@@ -156,16 +156,27 @@ it("prints sourceable zsh, bash, and fish completions without status output", as
     if (shell === "fish") {
       expect(stdout).toMatch(/^function __ec_completion_path_is/);
       expect(stdout).toContain("complete -c ec -n");
-    } else {
-      await exec("/bin/" + shell, ["-n", "-c", stdout], { timeout: 5000 });
-      const assertion = shell === "zsh" ?
-        'compdef() { [[ "$1 $2" == "_ec_completion ec" ]]; };\n' + stdout :
-        stdout + '\nCOMP_WORDS=(ec hub install --vault); COMP_CWORD=3; _ec_completion; [[ "${COMPREPLY[0]}" == --vault-dir ]]';
-      await exec("/bin/" + shell, ["-c", assertion], { timeout: 5000 });
     }
   }
   await expect(exec(process.execPath, [cli, "completion", "unsupported"], { env, timeout: 5000 })).rejects.toMatchObject({ stdout: "" });
 }));
+
+for (const shell of ["bash", "zsh", "fish"]) {
+  // On Windows use Git Bash, independently of whether the WSL launcher is on PATH.
+  const interpreter = process.platform === "win32"
+    ? (shell === "bash" ? join(process.env.ProgramFiles ?? "C:\\Program Files", "Git/bin/bash.exe") : undefined)
+    : (process.env.PATH ?? "").split(delimiter).filter(Boolean).map(dir => join(dir, shell)).find(path => existsSync(path));
+  it.skipIf(!interpreter || !existsSync(interpreter))("loads generated completion in " + shell, async () => fixture(async root => {
+    const { stdout } = await exec(process.execPath, [cli, "completion", shell]);
+    const assertion = shell === "zsh" ? 'compdef() { [[ "$1 $2" == "_ec_completion ec" ]]; };\n' + stdout :
+      shell === "fish" ? stdout + "\ncomplete -C 'ec hub install --vault' | string match -q -- '--vault-dir*'" :
+      stdout + '\nCOMP_WORDS=(ec hub install --vault); COMP_CWORD=3; _ec_completion; [[ "${COMPREPLY[0]}" == --vault-dir ]]';
+    await writeFile(join(root, "completion-script"), assertion);
+    const options = { cwd: root, timeout: 5000, env: { ...process.env, HOME: root, XDG_CONFIG_HOME: root } };
+    await exec(interpreter!, ["-n", "completion-script"], options);
+    await exec(interpreter!, ["completion-script"], options);
+  }));
+}
 
 it.skipIf(process.platform !== "darwin")("ships a signed app with a working embedded CLI and AX probe", async () => fixture(async root => {
   const contents = join(workspace, "release/EverythingConnect.app/Contents");

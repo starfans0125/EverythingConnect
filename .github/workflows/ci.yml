@@ -52,6 +52,10 @@ jobs:
           pnpm run desktop:bundle
           /usr/bin/codesign --verify --deep --strict release/EverythingConnect.app
 
+      - name: Install shells for completion tests
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends zsh fish
+
       - name: Run tests (POSIX)
         if: runner.os != 'Windows'
         run: |
