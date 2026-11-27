@@ -14,6 +14,10 @@
       "types": "./dist/call-join.d.ts",
       "import": "./dist/call-join.js"
     },
+    "./call-receipt": {
+      "types": "./dist/call-receipt.d.ts",
+      "import": "./dist/call-receipt.js"
+    },
     "./audit-view": {
       "types": "./dist/audit-view.d.ts",
       "import": "./dist/audit-view.js"
@@ -24,7 +28,7 @@
     }
   },
   "scripts": {
-    "build": "tsup src/index.ts src/audit-view.ts src/call-join.ts src/studio-receipt.ts src/job-history-index-worker.ts src/audit-maintenance-worker.ts --format esm --dts --clean",
+    "build": "tsup src/index.ts src/audit-view.ts src/call-join.ts src/call-receipt.ts src/studio-receipt.ts src/job-history-index-worker.ts src/audit-maintenance-worker.ts --format esm --dts --clean",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

@@ -1,6 +1,9 @@
 import { z } from "zod";
-import { receiptReferenceSchema, taskReceiptStates, type ReceiptReference } from "./receipt-identity.js";
+import { taskReceiptStates, type ReceiptReference } from "./receipt-identity.js";
+import { receiptReferenceSchema } from "./receipt-reference-schema.js";
+export { receiptReferenceSchema } from "./receipt-reference-schema.js";
 import { DaemonRequestError, TaskReceiptError } from "./request-error.js";
+export { TaskReceiptError } from "./request-error.js";
 import type { CallRequest, CallResult } from "./runtime.js";
 
 export const callReceiptHeader = "x-ec-receipt-request";

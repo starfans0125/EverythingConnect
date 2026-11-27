@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, ChevronRight, RefreshCw } from "lucide-react";
-import type { JobMonitorSummary, ReceiptKey, TaskReceipt, TaskReceiptState } from "@everything-connect/daemon";
+import type { JobMonitorSummary, ReceiptKey, ReceiptReference, TaskReceipt, TaskReceiptState } from "@everything-connect/daemon";
 import { matchesReceiptView, receiptIdentity, type ReceiptIdentity } from "@everything-connect/daemon/studio-receipt";
 import { api, ApiError, message, route } from "./api.js";
 import { Badge, CopyButton, DialogSurface } from "./ui.js";
@@ -10,7 +10,7 @@ import { JobHistory } from "./JobHistory.js";
 import { ReceiptResult } from "./ReceiptResult.js";
 import { receiptLink } from "./receipt-location.js";
 
-export type ReceiptTarget = string | ReceiptKey;
+export type ReceiptTarget = string | ReceiptKey | ReceiptReference;
 interface RetrySelection { scope: ReceiptKey; choose: (receipt: TaskReceipt) => void }
 const states = {
   accepted: ["已受理", "cyan"], dispatched: ["已派发", "cyan"], completed: ["已完成", "mint"],
@@ -25,7 +25,8 @@ function StateBadge({ state }: { state: TaskReceiptState }) {
 }
 
 function ReceiptDetail({ target, select, review }: { target: ReceiptTarget; select: (id: string) => void; review?: RetrySelection }) {
-  const pinned = useRef<ReceiptIdentity>(undefined);
+  const reference = typeof target === "object" && "format" in target ? target : undefined;
+  const pinned = useRef<ReceiptIdentity>(reference?.receipt);
   const readRequest = useRef<AbortController>(undefined), recoveryRequest = useRef<AbortController>(undefined);
   const [receipt, setReceipt] = useState<TaskReceipt>();
   const [problem, setProblem] = useState("");
@@ -43,10 +44,11 @@ function ReceiptDetail({ target, select, review }: { target: ReceiptTarget; sele
     let timer: ReturnType<typeof setTimeout> | undefined;
     let checkpointInterval = 1000;
     async function read() {
-      const current = pinned.current?.id ?? target;
+      const current = pinned.current?.id ?? (typeof target === "object" && "format" in target ? target.receipt.id : target);
       const path = typeof current === "string" ? route("receipts", current) + "?availableJobs=true" : "receipt-lookup?" + new URLSearchParams({ ...current, availableJobs: "true" });
       try {
-        const next = await api<TaskReceipt>(path, { signal: controller.signal });
+        const next = reference ? await api<TaskReceipt>("receipts/selected", { method: "POST", body: { reference, availableJobs: true }, signal: controller.signal })
+          : await api<TaskReceipt>(path, { signal: controller.signal });
         if (controller.signal.aborted) return;
         if (!matchesReceiptView(current, next, false, pinned.current)) {
           throw new ApiError(502, "收到的回执与当前查询不匹配。");
@@ -70,14 +72,16 @@ function ReceiptDetail({ target, select, review }: { target: ReceiptTarget; sele
     }
     void read();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [target, reload, recovering, auditOpen, resultOpen, job]);
+  }, [target, reference, reload, recovering, auditOpen, resultOpen, job]);
   async function recover() {
     if (!recoveryId || recoveryRequest.current) return;
     readRequest.current?.abort();
     const controller = new AbortController();
     recoveryRequest.current = controller; setRecovering(true); setRecoveryProblem(""); setPrimaryConfirmed(false);
     try {
-      const stored = await api<TaskReceipt>("receipts/recover", { method: "POST", body: { receiptId: recoveryId }, signal: controller.signal });
+      const stored = await api<TaskReceipt>(reference ? "receipts/recover/if-current" : "receipts/recover", {
+        method: "POST", body: reference ? { reference } : { receiptId: recoveryId }, signal: controller.signal,
+      });
       if (controller.signal.aborted) return;
       if (!matchesReceiptView(recoveryId, stored, false, pinned.current)) throw new ApiError(502, "补记返回的回执与当前查询不匹配。");
       pinned.current ??= receiptIdentity(stored); setReceipt(stored); setProblem(""); setRecoveryId(undefined); setPrimaryConfirmed(true);
@@ -89,7 +93,7 @@ function ReceiptDetail({ target, select, review }: { target: ReceiptTarget; sele
     receipt.packageId === review.scope.packageId && receipt.capabilityId === review.scope.capabilityId && !receipt.retriedBy;
   const link = receipt && receiptLink(receipt.id);
   if (auditOpen && receipt) return <ReceiptAudit id={receipt.id} back={() => setAuditOpen(false)} />;
-  if (resultOpen && receipt) return <ReceiptResult original={receipt} back={() => setResultOpen(false)} />;
+  if (resultOpen && receipt) return <ReceiptResult original={receipt} reference={reference} back={() => setResultOpen(false)} />;
   if (job && receipt) return <RemoteJob receiptId={receipt.id} monitor={job} back={() => setJob(undefined)} />;
   return <div className="form">
     {problem && <div className="form"><p role="alert" className="error">{problem}</p>

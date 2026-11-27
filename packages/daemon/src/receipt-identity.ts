@@ -1,12 +1,8 @@
 import type { ReceiptKey, TaskReceipt } from "./receipt-store.js";
-import { z } from "zod";
 
 export const taskReceiptStates = ["accepted", "dispatched", "completed", "failed", "cancelled", "unknown"] as const;
 export type ReceiptIdentity = Pick<TaskReceipt, "id" | "packageId" | "capabilityId" | "protocol" | "dryRun" | "idempotencyKey" | "requestFingerprint" | "createdAt">;
-export const receiptIdentitySchema = z.strictObject({ id: z.string().min(1).max(128), createdAt: z.string(), packageId: z.string(),
-  capabilityId: z.string(), protocol: z.string(), dryRun: z.boolean(), idempotencyKey: z.string().optional(), requestFingerprint: z.string().optional() });
-export const receiptReferenceSchema = z.strictObject({ format: z.literal("ec-receipt-reference/1"), receipt: receiptIdentitySchema });
-export type ReceiptReference = z.infer<typeof receiptReferenceSchema>;
+export interface ReceiptReference { format: "ec-receipt-reference/1"; receipt: ReceiptIdentity }
 
 export function receiptIdentity({ id, packageId, capabilityId, protocol, dryRun, idempotencyKey, requestFingerprint, createdAt }: ReceiptIdentity): ReceiptIdentity {
   return { id, packageId, capabilityId, protocol, dryRun, idempotencyKey, requestFingerprint, createdAt };

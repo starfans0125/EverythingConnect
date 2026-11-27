@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { TaskReceipt } from "@everything-connect/daemon";
+import type { ReceiptReference, TaskReceipt } from "@everything-connect/daemon";
 import { matchesReceiptView } from "@everything-connect/daemon/studio-receipt";
 import { api, ApiError, json, message } from "./api.js";
 import { CopyButton } from "./ui.js";
@@ -7,7 +7,7 @@ import { CopyButton } from "./ui.js";
 const evidence = { verified: "主库结果摘要已核对", unsealed: "原记录没有结果摘要", "writer-checkpoint": "已核对原写入方的独立记录", session: "本次会话记录" };
 const states = { accepted: "调用已受理", dispatched: "调用已派发", completed: "调用已完成", failed: "调用失败", cancelled: "调用已取消", unknown: "调用结果待核对" };
 
-export function ReceiptResult({ original, back }: { original: TaskReceipt; back: () => void }) {
+export function ReceiptResult({ original, reference, back }: { original: TaskReceipt; reference?: ReceiptReference; back: () => void }) {
   const active = useRef<AbortController>(undefined);
   const [receipt, setReceipt] = useState<TaskReceipt>(), [busy, setBusy] = useState<"read" | "wait">();
   const [problem, setProblem] = useState(""), [notice, setNotice] = useState(""), [expanded, setExpanded] = useState(false);
@@ -22,8 +22,9 @@ export function ReceiptResult({ original, back }: { original: TaskReceipt; back:
     const controller = new AbortController(); active.current = controller;
     setBusy(wait ? "wait" : "read"); setProblem(""); setNotice(""); setExpanded(false); setFull(false); setReceipt(undefined);
     try {
-      const next = await api<TaskReceipt>("receipts/result", { method: "POST", signal: controller.signal,
-        body: { receiptId: id, availableJobs: true, ...(wait && { waitMs: 30000 }) } });
+      const path = reference ? (wait ? "receipts/selected/wait" : "receipts/selected") : "receipts/result";
+      const next = await api<TaskReceipt>(path, { method: "POST", signal: controller.signal,
+        body: { ...(reference ? { reference, includeResult: true } : { receiptId: id }), availableJobs: true, ...(wait && { waitMs: 30000 }) } });
       if (controller.signal.aborted) return;
       if (!matchesReceiptView(id, next, true, original)) throw new ApiError(502, "回执身份或结果记录与本次请求不符。");
       setReceipt(next);
@@ -33,7 +34,7 @@ export function ReceiptResult({ original, back }: { original: TaskReceipt; back:
         else setProblem(message(error));
       }
     } finally { if (active.current === controller) { active.current = undefined; setBusy(undefined); } }
-  }, [id, original]);
+  }, [id, original, reference]);
   useEffect(() => {
     void read(false);
     return () => { active.current?.abort(); active.current = undefined; };

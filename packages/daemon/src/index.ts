@@ -1,7 +1,8 @@
 export { DaemonClient, DaemonUnavailableError, type DaemonClientOptions, type JoinedCallReceipt, type ReceiptLookupOptions, type ReceiptSelector } from "./client.js";
 export { TaskReceiptError } from "./request-error.js";
 export { studioReceiptFragment, isStudioView } from "./studio-receipt.js";
-export { receiptIdentity, receiptReference, receiptReferenceSchema, type ReceiptIdentity, type ReceiptReference } from "./receipt-identity.js";
+export { receiptIdentity, receiptReference, type ReceiptIdentity, type ReceiptReference } from "./receipt-identity.js";
+export { receiptReferenceSchema } from "./receipt-reference-schema.js";
 export { summarizeAudit } from "./audit-history.js";
 export type { AuditOverview, AuditSummary, AuditListItem, AuditDetail, AuditSelection } from "./audit-view.js";
 export type { AuditStorage, AuditCompaction, AuditCompactSelection, AuditDatabase } from "./audit-space.js";

@@ -32,7 +32,7 @@ import { generateClientConfigs, type ClientConfigOptions } from "./client-config
 import { convertSchema, convertSoftware } from "./convert.js";
 import { readReceiptHistoryWhenAvailable, ReceiptStore, sqliteBusy, taskReceiptStates, type ReceiptKey } from "./receipt-store.js";
 import { TaskReceiptError } from "./request-error.js";
-import { receiptReferenceSchema } from "./receipt-identity.js";
+import { receiptReferenceSchema } from "./receipt-reference-schema.js";
 import { observeJobSchema, observeRecordedJob } from "./observe-job.js";
 import { jobHistoryStates } from "./receipt-job-history.js";
 import { readAuditSummaries } from "./audit-store.js";

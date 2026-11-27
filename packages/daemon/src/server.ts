@@ -22,7 +22,7 @@ import { callJoinHeader, decodeCallJoin } from "./call-join.js";
 import { callReceiptHeader, callReceiptMediaType } from "./call-receipt.js";
 import { ReceiptStore, sqliteBusy, type TaskReceipt } from "./receipt-store.js";
 import { receiptWaitHeader } from "./receipt-wait.js";
-import { receiptIdentitySchema, receiptReferenceSchema } from "./receipt-identity.js";
+import { receiptIdentitySchema, receiptReferenceSchema } from "./receipt-reference-schema.js";
 import { selectedAudit } from "./audit-history.js";
 import { auditCompactSelection } from "./audit-space.js";
 import { studioReceiptFragment } from "./studio-receipt.js";
@@ -79,6 +79,7 @@ export interface DaemonHealth {
   receiptWriteLoad?: ReceiptWriteLoad;
   callJoinLoad?: ReturnType<ReceiptStore["getCallJoinLoad"]>;
   receiptWaitLoad?: ReturnType<ReceiptStore["getHistoryWaitLoad"]>;
+  callReceiptVersion?: 1;
   jobHistoryIndexIssue?: string;
   mcpEndpoint?: string;
   openapiEndpoint?: string;
@@ -241,6 +242,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       receiptWriteLoad: this.receiptStore.getReceiptWriteLoad(),
       callJoinLoad: this.receiptStore.getCallJoinLoad(),
       receiptWaitLoad: this.receiptStore.getHistoryWaitLoad(),
+      ...(!this.receiptStore.sessionOnly && { callReceiptVersion: 1 }),
       ...(this.jobHistoryIndexIssue && { jobHistoryIndexIssue: this.jobHistoryIndexIssue }),
       ...(this.endpoint ? { mcpEndpoint: this.endpoint } : {}),
       ...(this.openapiEndpoint ? { openapiEndpoint: this.openapiEndpoint } : {}),

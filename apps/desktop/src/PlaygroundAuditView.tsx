@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Activity, CircleSlash2, Clock3, Code2, FlaskConical, ListFilter, LoaderCircle, Play, ShieldAlert, ShieldCheck } from "lucide-react";
-import type { CallRequest, JoinedCallReceipt } from "@everything-connect/daemon";
+import type { CallRequest, JoinedCallReceipt, ReceiptReference } from "@everything-connect/daemon";
 import type { Capability, ConnectPackage, JsonSchema } from "@everything-connect/ir";
 import { ApiError, json, message, type AuditFilter, type CallResult } from "./api.js";
 import { PipelineOutput } from "./Phase3PackageTools.js";
 import { ReceiptInspector, type ReceiptTarget } from "./ReceiptInspector.js";
 import { studioCall } from "./studio-call.js";
-import { receiptLink, rememberReceipt } from "./receipt-location.js";
+import { clearReceiptAddress, receiptLink, rememberReceipt } from "./receipt-location.js";
 import { auditLabels, CallAuditEntry } from "./CallAuditView.js";
 import { Badge, CopyButton, DriverBadge, Empty, EvidenceList, PageHead, safetyLabels, safetyTone, time } from "./ui.js";
 import type { Studio } from "./useStudio.js";
@@ -40,7 +40,7 @@ function fieldSchema(value: unknown, root: JsonSchema): FieldSchema {
 }
 const isScalar = (value: unknown): value is Scalar => value === null || ["string", "number", "boolean"].includes(typeof value);
 
-function CapabilityForm({ pkg, cap, update }: { pkg: ConnectPackage; cap: Capability; update: () => Promise<void> }) {
+function CapabilityForm({ pkg, cap, update, earlyReceipts }: { pkg: ConnectPackage; cap: Capability; update: () => Promise<void>; earlyReceipts: boolean }) {
   const fields = Object.entries(object(cap.inputSchema.properties) ? cap.inputSchema.properties : {}).map(([name, schema]) => [name, fieldSchema(schema, cap.inputSchema)] as const);
   const required = new Set(Array.isArray(cap.inputSchema.required) ? cap.inputSchema.required : []);
   const [args, setArgs] = useState<Fields>(() => Object.fromEntries(fields.flatMap(([name, schema]) => schema.default !== undefined ? [[name, schema.default]] : [])));
@@ -52,6 +52,7 @@ function CapabilityForm({ pkg, cap, update }: { pkg: ConnectPackage; cap: Capabi
   const [busy, setBusy] = useState(false);
   const observer = useRef<AbortController>(undefined);
   const [joined, setJoined] = useState<JoinedCallReceipt>();
+  const [admission, setAdmission] = useState<ReceiptReference>();
   const joinedLink = joined && receiptLink(joined.receiptId);
   useEffect(() => () => { observer.current?.abort(); observer.current = undefined; }, []);
   const [problem, setProblem] = useState("");
@@ -100,18 +101,24 @@ function CapabilityForm({ pkg, cap, update }: { pkg: ConnectPackage; cap: Capabi
     catch (error) { setProblem(message(error)); return; }
     const active = new AbortController();
     observer.current = active;
-    setOutcome(undefined); setJoined(undefined); setBusy(true);
+    setOutcome(undefined); setJoined(undefined); setAdmission(undefined); setBusy(true);
     const body: CallRequest = { packageId: pkg.id, capabilityId: cap.id, args: data, dryRun, idempotencyKey: idempotencyKey || undefined,
       retryOf: retryId.trim() || undefined, joinWaitMs: validKey && join ? 30000 : undefined, retainResult: retainResult || undefined };
     try {
       const result = await studioCall(body, active.signal, receipt => {
         rememberReceipt(receipt.receiptId); setJoined(receipt);
-      });
-      if (!active.signal.aborted) setOutcome(result);
+      }, earlyReceipts && retainResult && !body.joinWaitMs ? ref => { rememberReceipt(ref); setAdmission(ref); } : undefined);
+      if (!active.signal.aborted) {
+        if (result.receiptStoreUnavailable && result.receiptId) clearReceiptAddress(result.receiptId);
+        setOutcome(result);
+      }
     } catch (error) {
       if (!active.signal.aborted) {
         setProblem(message(error));
-        if (error instanceof ApiError && error.receiptId) setErrorReceipt({ id: error.receiptId, unavailable: error.receiptStoreUnavailable });
+        if (error instanceof ApiError && error.receiptId) {
+          if (error.receiptStoreUnavailable) clearReceiptAddress(error.receiptId);
+          setErrorReceipt({ id: error.receiptId, unavailable: error.receiptStoreUnavailable });
+        }
       }
     } finally {
       if (observer.current === active) { observer.current = undefined; setBusy(false); }
@@ -152,7 +159,8 @@ function CapabilityForm({ pkg, cap, update }: { pkg: ConnectPackage; cap: Capabi
       <div className="call-controls row spread wrap"><label className="protocol-toggle"><input type="checkbox" className="switch" role="switch" aria-label="Dry-Run 安全预演" checked={dryRun} disabled={busy} onChange={event => setDryRun(event.target.checked)} />Dry-Run 安全预演</label><button className={`button ${!dryRun && cap.safetyLevel === "destructive" ? "danger" : "primary"}`} disabled={busy}>{busy ? <LoaderCircle size={16} className="spin" /> : dryRun ? <FlaskConical size={16} /> : <Play size={16} />}{busy ? "调用进行中" : retryId.trim() ? "按此回执重试" : "执行调用"}</button></div>
       {!dryRun && cap.safetyLevel === "destructive" && <p className="warning"><ShieldAlert size={16} />此能力会产生高危变更。是否进入审批队列由守护进程策略决定。</p>}
       {problem && <p className="error" role="alert">{problem}</p>}
-      {errorReceipt && !originalReceipt && errorReceipt.id !== joined?.receiptId && <button type="button" className="button compact" onClick={() => inspect(errorReceipt.id)}>查看关联回执</button>}
+      {errorReceipt && !originalReceipt && errorReceipt.id !== joined?.receiptId && errorReceipt.id !== admission?.receipt.id &&
+        <button type="button" className="button compact" onClick={() => inspect(errorReceipt.id)}>查看关联回执</button>}
     </form>
     <section className="outcome" aria-live="polite"><h3>调用输出</h3>
       {originalReceipt && <div className="form" role="status">
@@ -162,7 +170,9 @@ function CapabilityForm({ pkg, cap, update }: { pkg: ConnectPackage; cap: Capabi
       {outcome ? <div className="form">
       <div className="row wrap"><Badge tone={outcome.ok ? "mint" : outcome.receiptState === "unknown" ? "amber" : "red"}>
         {outcome.ok ? "调用成功" : outcome.receiptState === "unknown" ? "结果待核对" : "调用未完成"}</Badge>{outcome.dryRun && <Badge tone="cyan">安全预演</Badge>}<Badge><Clock3 size={13} />{Math.round(outcome.durationMs)} ms</Badge>
-        {outcome.deduplicated && <Badge>{outcome.joined ? "已等候并复用原结果" : "已复用原结果"}</Badge>}{outcome.receiptId && !originalReceipt && <button className="button compact" onClick={() => inspect(outcome.receiptId!)}>查看本次回执</button>}</div>
+        {outcome.deduplicated && <Badge>{outcome.joined ? "已等候并复用原结果" : "已复用原结果"}</Badge>}{outcome.receiptId && !originalReceipt &&
+          <button className="button compact" onClick={() => inspect(admission ?? outcome.receiptId!)}>查看本次回执</button>}
+        {admission && !originalReceipt && <CopyButton value={JSON.stringify(admission)} label="复制回执引用" className="button compact" />}</div>
       {outcome.error && <p className="error">{outcome.error}</p>}
       {outcome.ok && outcome.resultRetained === true && <p className="muted">原调用结果已写入回执。</p>}
       {outcome.ok && outcome.resultRetained === false && <p className="warning">调用已完成，回执未能保留结果正文。当前输出仍可复制。</p>}
@@ -172,7 +182,11 @@ function CapabilityForm({ pkg, cap, update }: { pkg: ConnectPackage; cap: Capabi
         <><CopyButton value={json(outcome.output)} label="复制输出" /><pre>{json(outcome.output)}</pre></>}
       {outcome.rawText && outcome.rawText !== outcome.output && <details className="details"><summary>原始输出</summary><pre>{outcome.rawText}</pre></details>}
       <details className="details" open><summary>匹配证据（{outcome.evidenceUsed?.length ?? 0}）</summary><EvidenceList evidence={outcome.evidenceUsed ?? []} /></details>
-    </div> : originalReceipt ? null : joined ? <div className="form" role="region" aria-label="原调用回执">
+    </div> : originalReceipt ? null : admission ? <div className="form" role="region" aria-label="已受理回执">
+      <span>已受理回执</span><code className="break-text">{admission.receipt.id}</code>
+      <div className="row wrap"><button type="button" className="button compact" onClick={() => inspect(admission)}>查看本次回执</button>
+        <CopyButton value={JSON.stringify(admission)} label="复制回执引用" className="button compact" /></div>
+    </div> : joined ? <div className="form" role="region" aria-label="原调用回执">
       <span>{busy ? "正在等候原调用" : problem ? "原调用回执" : "已停止本次等待"}</span>
       <code className="break-text">{joined.receiptId}</code>
       <div className="row wrap"><button type="button" className="button compact" onClick={() => inspect(joined.receiptId)}>查看原回执</button>
@@ -223,7 +237,7 @@ export function PlaygroundAuditView({ studio, selection, select, goLab, goMatrix
       <section className="surface tool-panel"><header className="section-head"><div className="section-title"><FlaskConical size={18} /><h2>能力调试</h2></div></header>
         <div className="tool-body form">{pkg ? <><div className="form form-pair"><label className="field">连接包<select aria-label="连接包" value={pkg.id} onChange={event => select({ packageId: event.target.value })}>{studio.packages.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}</select></label>
           <label className="field">能力<select aria-label="能力" value={cap?.id ?? ""} disabled={!cap} onChange={event => select({ packageId: pkg.id, capabilityId: event.target.value })}>{!cap && <option value="">暂无能力</option>}{pkg.capabilities.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}</select></label></div>
-          {cap ? <CapabilityForm key={`${pkg.id}/${JSON.stringify(cap)}`} cap={cap} pkg={pkg} update={studio.reloadAudit} /> : <Empty title="此连接包没有可调用能力"><button className="button" onClick={goMatrix}>查看转换矩阵</button></Empty>}
+          {cap ? <CapabilityForm key={`${pkg.id}/${JSON.stringify(cap)}`} cap={cap} pkg={pkg} update={studio.reloadAudit} earlyReceipts={studio.health?.callReceiptVersion === 1} /> : <Empty title="此连接包没有可调用能力"><button className="button" onClick={goMatrix}>查看转换矩阵</button></Empty>}
         </> : <Empty icon={FlaskConical} title="没有可调试的连接包"><button className="button" onClick={goLab}>接入来源</button></Empty>}</div>
       </section>
       <section className="surface tool-panel"><header className="section-head"><div className="section-title"><ShieldCheck size={18} /><h2>安全护栏</h2></div><Badge tone={studio.pending.length ? "red" : "mint"}>{studio.pending.length} 项待审批</Badge></header>

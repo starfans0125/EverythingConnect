@@ -18,7 +18,7 @@ export class ApiError extends Error {
 }
 
 interface ApiOptions { method?: string; body?: unknown; text?: boolean; signal?: AbortSignal;
-  toolkitOperation?: string; keepalive?: boolean; joinHeader?: string }
+  toolkitOperation?: string; keepalive?: boolean; joinHeader?: string; receiptRequestId?: string }
 
 export async function apiResponse(path: string, options: ApiOptions = {}): Promise<Response> {
   const response = await fetch("/api/" + path, {
@@ -26,7 +26,8 @@ export async function apiResponse(path: string, options: ApiOptions = {}): Promi
     keepalive: options.keepalive,
     headers: { ...(options.body !== undefined && { "Content-Type": "application/json" }),
       ...(options.toolkitOperation && { "X-EC-Toolkit-Operation": options.toolkitOperation }),
-      ...(options.joinHeader && { "X-EC-Call-Join": options.joinHeader }) },
+      ...(options.joinHeader && { "X-EC-Call-Join": options.joinHeader }),
+      ...(options.receiptRequestId && { "X-EC-Receipt-Request": options.receiptRequestId }) },
     ...(options.body !== undefined && { body: JSON.stringify(options.body) }),
   });
   if (!response.ok) {

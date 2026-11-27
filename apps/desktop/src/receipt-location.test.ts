@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { isStudioView, studioReceiptFragment } from "@everything-connect/daemon/studio-receipt";
-import { clearReceiptAddress, receiptInFragment, receiptLink, rememberReceipt } from "./receipt-location.js";
+import { clearReceiptAddress, receiptAtAddress, receiptInFragment, receiptLink, rememberReceipt } from "./receipt-location.js";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -27,4 +27,16 @@ it("admits only the current Studio root and valid receipt fragments for native n
     expect(isStudioView(target, origin)).toBe(false);
   }
   expect(() => studioReceiptFragment("\n")).toThrow("Invalid Studio receipt ID");
+});
+
+it("restores the exact receipt only from its own history entry", async () => {
+  const reference = { format: "ec-receipt-reference/1", receipt: { id: "selected", packageId: "reports", capabilityId: "save", protocol: "studio",
+    dryRun: false, createdAt: "2026-11-20T00:00:00.000Z", requestFingerprint: "a".repeat(64) } };
+  const location = { hash: "#receipt=selected" }, history = { state: { ecReceiptReference: reference } };
+  vi.stubGlobal("window", { location, history });
+  expect(await receiptAtAddress()).toEqual(reference);
+  location.hash = "#receipt=other";
+  await expect(receiptAtAddress()).rejects.toThrow(/不匹配/);
+  vi.stubGlobal("window", { location, history: { state: null } });
+  expect(await receiptAtAddress()).toBe("other");
 });

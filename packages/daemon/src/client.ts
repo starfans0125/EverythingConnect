@@ -14,7 +14,8 @@ import { processExists, readDiscovery, socketPath, type DiscoveryRecord } from "
 import { maxRequestBytes } from "./http.js";
 import { boundedReceiptLimit, readReceiptHistoryWhenAvailable, ReceiptStore, sqliteBusy, type ReceiptHistoryQuery, type ReceiptKey, type TaskReceipt, type TaskReceiptState } from "./receipt-store.js";
 import { receiptWaitHeader, waitForTerminalReceipt } from "./receipt-wait.js";
-import { matchesReceiptView, receiptIdentity, receiptReferenceSchema, type ReceiptIdentity, type ReceiptReference } from "./receipt-identity.js";
+import { matchesReceiptView, receiptIdentity, type ReceiptIdentity, type ReceiptReference } from "./receipt-identity.js";
+import { receiptReferenceSchema } from "./receipt-reference-schema.js";
 import { studioReceiptFragment } from "./studio-receipt.js";
 import { acknowledgedCall, callJoinHeader, encodeCallJoin, observedCallRequest } from "./call-join.js";
 import { callReceiptHeader, callReceiptMediaType, readCallReceiptStream } from "./call-receipt.js";

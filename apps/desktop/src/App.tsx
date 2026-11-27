@@ -12,11 +12,11 @@ import { PackageMatrixView, PackageOverlay, useMatrixActions, type PackageDialog
 import { HostLinker } from "./Phase3PackageTools.js";
 import { ApprovalDecision, PlaygroundAuditView, type PlaySelection } from "./PlaygroundAuditView.js";
 import { ReceiptInspector } from "./ReceiptInspector.js";
-import { clearReceiptAddress, receiptInFragment } from "./receipt-location.js";
+import { clearReceiptAddress, receiptAtAddress, receiptInFragment } from "./receipt-location.js";
 import { StatusMenu } from "./StatusMenu.js";
 import { useTheme } from "./theme.js";
 import { TopologyMeshView } from "./TopologyMeshView.js";
-import { Badge, Disclosure } from "./ui.js";
+import { Badge, DialogSurface, Disclosure } from "./ui.js";
 import { useStudio } from "./useStudio.js";
 
 const tabs = [
@@ -50,8 +50,10 @@ export default function App() {
   const matrix = useMatrixActions(studio);
   const [theme, setTheme] = useTheme();
   const [commandOpen, setCommandOpen] = useState(false);
-  const [linkedReceipt, setLinkedReceipt] = useState(() => receiptInFragment(window.location.hash));
-  const [tab, setTab] = useState<Tab>(linkedReceipt ? "play" : "connect");
+  const [linkedReceipt, setLinkedReceipt] = useState<Awaited<ReturnType<typeof receiptAtAddress>>>();
+  const [invalidReceiptLink, setInvalidReceiptLink] = useState<string>();
+  const linkedId = typeof linkedReceipt === "string" ? linkedReceipt : linkedReceipt?.receipt.id;
+  const [tab, setTab] = useState<Tab>(() => receiptInFragment(window.location.hash) ? "play" : "connect");
   const [visited, setVisited] = useState<ReadonlySet<Tab>>(() => new Set([tab]));
   const [dialog, setDialog] = useState<PackageDialog>();
   const [draft, setDraft] = useState<ConnectPackage>();
@@ -63,16 +65,25 @@ export default function App() {
   const currentTab = tabs.find(view => view.id === tab)!;
 
   useEffect(() => {
-    const followAddress = () => {
-      const id = receiptInFragment(window.location.hash);
-      setLinkedReceipt(id);
-      if (id) {
+    let version = 0;
+    const followAddress = async () => {
+      const current = ++version;
+      let selection: Awaited<ReturnType<typeof receiptAtAddress>>;
+      try { selection = await receiptAtAddress(); }
+      catch {
+        if (current === version) { setLinkedReceipt(undefined); setInvalidReceiptLink(receiptInFragment(window.location.hash)); }
+        return;
+      }
+      if (current !== version) return;
+      setInvalidReceiptLink(undefined); setLinkedReceipt(selection);
+      if (selection) {
         setVisited(previous => previous.has("play") ? previous : new Set([...previous, "play"]));
         setTab("play");
       }
     };
+    void followAddress();
     window.addEventListener("hashchange", followAddress);
-    return () => window.removeEventListener("hashchange", followAddress);
+    return () => { version++; window.removeEventListener("hashchange", followAddress); };
   }, []);
 
   useEffect(() => {
@@ -248,8 +259,11 @@ export default function App() {
         />
       )}
       {matrix.showHost && <HostLinker packages={studio.packages} close={() => matrix.setShowHost(false)} />}
-      {linkedReceipt && <ReceiptInspector key={linkedReceipt} initial={linkedReceipt} close={() => {
-        clearReceiptAddress(linkedReceipt);
+      {invalidReceiptLink && <DialogSurface title="任务回执" close={() => {
+        clearReceiptAddress(invalidReceiptLink); setInvalidReceiptLink(undefined);
+      }}><p className="error" role="alert">此标签页无法核对原回执引用，请从原调用重新打开。</p></DialogSurface>}
+      {linkedReceipt && linkedId && <ReceiptInspector key={linkedId} initial={linkedReceipt} close={() => {
+        clearReceiptAddress(linkedId);
         setLinkedReceipt(undefined);
       }} />}
       {commandOpen && (
