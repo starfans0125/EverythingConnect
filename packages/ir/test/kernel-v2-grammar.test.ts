@@ -87,6 +87,10 @@ describe("ConnectIR v2.0 formal grammar, bounds, migration, and runtime projecti
     expect(migrated.package.irVersion).toBe("2.0");
     expect(migrated.package.exposedProtocols).toEqual({ cli: true, mcp: true, acp: false, openapi: false });
 
+    const special = compileConnectPackage({ ...v1, capabilities: [{ ...v1.capabilities[0], id: "__proto__" }] });
+    expect(Object.keys(special.capabilityFingerprints)).toEqual(["__proto__"]);
+    expect(JSON.parse(JSON.stringify(special.capabilityFingerprints))["__proto__"]).toMatch(/^[a-f0-9]{64}$/);
+
     const compiledA = compileConnectPackage(v1);
     const reorderedRaw = JSON.stringify({
       capabilities: v1.capabilities.map(c => ({

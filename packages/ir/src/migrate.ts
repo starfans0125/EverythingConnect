@@ -87,9 +87,7 @@ function collectReferencedInputKeys(cap: Capability): string[] {
  */
 export function compileConnectPackage(raw: unknown): CompiledConnectPackage {
   const { migratedFrom, package: pkg } = migrateConnectPackage(raw);
-  const capabilityFingerprints: Record<string, string> = {};
-
-  for (const cap of pkg.capabilities) {
+  const capabilityFingerprints = Object.fromEntries(pkg.capabilities.map(cap => {
     // Check that explicit reserved tempDirUrlParam does not collide with declared input properties
     if (cap.binding.type === "exec" && cap.binding.tempDirUrlParam) {
       const props = cap.inputSchema.properties;
@@ -109,8 +107,8 @@ export function compileConnectPackage(raw: unknown): CompiledConnectPackage {
         }
       }
     }
-    capabilityFingerprints[cap.id] = sha256Hex(canonicalJson(cap));
-  }
+    return [cap.id, sha256Hex(canonicalJson(cap))];
+  }));
 
   const configFingerprint = sha256Hex(canonicalJson(pkg));
   return {

@@ -13,7 +13,8 @@ import {
   type AuditFilter, type JobHistoryQuery, type NativeControlRequest, type ProtocolExposure, type TaskReceipt, type TaskReceiptState,
 } from "@everything-connect/daemon";
 import { startSelfHostMcpServer } from "@everything-connect/deconstructor/self-host-mcp";
-import { compileConnectPackage, errorMessage, parseConnectPackage, serializeConnectPackage, type ConnectPackage } from "@everything-connect/ir";
+import { compileConnectPackage, errorMessage, parseConnectPackage, type ConnectPackage } from "@everything-connect/ir";
+import { stringifyStructuredDocument } from "@everything-connect/ir/document";
 import { AcpGatewayAgent, McpGatewayServer, OpenApiGatewayServer, parseFlagArguments, readCliJsonObject, readCliJsonStream, startMcpStdioBridge, withCliSignals } from "@everything-connect/transpilers";
 import { completionScript, completionShells, type CompletionShell } from "./completion.js";
 
@@ -906,22 +907,22 @@ program.command("toolkit <targetOrPkgId>").description("Convert or select a pack
 
 program.command("compile <irFile>").description("Validate, migrate (1.0 -> 2.0), and canonically compile a ConnectIR JSON/YAML file offline")
   .option("--out <file>", "Write canonical ConnectIR v2.0 output to a file")
-  .option("--yaml", "Emit YAML instead of JSON when writing --out or --raw")
+  .option("--yaml", "Emit the compiled package as YAML to stdout or --out")
   .option("--json", "Print compiler metadata and canonical package as JSON")
   .action(async (irFile: string, options: { out?: string; yaml?: boolean; json?: boolean }) => {
     const raw = await readFile(resolve(irFile), "utf8");
     const compiled = compileConnectPackage(raw);
-    const serialized = serializeConnectPackage(compiled.package, options.yaml ? "yaml" : "json");
+    const serialize = () => stringifyStructuredDocument(compiled.package, options.yaml ? "yaml" : "json");
     if (options.out) {
       const { writeFile } = await import("node:fs/promises");
-      await writeFile(resolve(options.out), serialized, { encoding: "utf8", mode: 0o600 });
+      await writeFile(resolve(options.out), serialize(), { encoding: "utf8", mode: 0o600 });
     }
     if (options.json) {
       json(compiled);
     } else if (options.out) {
       output(`Compiled ${compiled.package.id} (irVersion=${compiled.package.irVersion}, migratedFrom=${compiled.migratedFrom}, sha256=${compiled.configFingerprint}) -> ${resolve(options.out)}`);
     } else {
-      output(serialized);
+      output(serialize());
     }
   });
 
