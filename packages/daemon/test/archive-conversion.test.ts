@@ -1,0 +1,40 @@
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { promisify } from "node:util";
+import { expect, it } from "vitest";
+import { convertSoftware, PackageRegistry } from "../dist/index.js";
+import { DriverDispatcher } from "@everything-connect/drivers";
+
+it("keeps each returned archive-backed database when another conversion uses the same ID or fails", { timeout: 20_000 }, async ctx => {
+  const root = await mkdtemp(join(tmpdir(), "ec-conversion-store-")), stateDir = join(root, "state");
+  const registry = new PackageRegistry({ stateDir }), driver = new DriverDispatcher();
+  ctx.onTestFinished(async () => { await driver.close(); await rm(root, { recursive: true, force: true }); });
+  const store = join(stateDir, "archives"), legacy = join(store, "reports");
+  await mkdir(legacy, { recursive: true }); await writeFile(join(legacy, "user-note.txt"), "retained");
+
+  async function archive(label: string) {
+    const dir = join(root, label);
+    await mkdir(dir);
+    const db = new DatabaseSync(join(dir, "report.sqlite"));
+    try { db.exec("CREATE TABLE notes(label TEXT)"); db.prepare("INSERT INTO notes VALUES (?)").run(label); }
+    finally { db.close(); }
+    const path = join(dir, "reports.zip");
+    await promisify(execFile)("python3", ["-m", "zipfile", "-c", path, "report.sqlite"], { cwd: dir });
+    return path;
+  }
+
+  const options = { id: "reports", verify: false };
+  const first = await convertSoftware(registry, { ...options, target: await archive("first"), register: true });
+  const second = await convertSoftware(registry, { ...options, target: await archive("second") });
+  const entries = (await readdir(store)).sort();
+  await writeFile(join(root, "bad.zip"), "incomplete download");
+  await expect(convertSoftware(registry, { ...options, target: join(root, "bad.zip") })).rejects.toThrow();
+  expect((await readdir(store)).sort()).toEqual(entries);
+  for (const [pkg, label] of [[first.package, "first"], [second.package, "second"], [registry.get("reports")!, "first"]] as const) {
+    expect(await driver.executeCapability(pkg, "list_notes")).toMatchObject({ ok: true, output: [{ label }] });
+  }
+  expect(await readFile(join(legacy, "user-note.txt"), "utf8")).toBe("retained");
+});

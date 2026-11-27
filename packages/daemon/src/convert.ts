@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { access, mkdir, readdir, readFile, realpath, rm, stat } from "node:fs/promises";
+import { access, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat } from "node:fs/promises";
 import { createServer as createTcpServer } from "node:net";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -26,7 +26,7 @@ import {
   ingestOpenApi, ingestPostman, ingestProjectDirectory, ingestProtobuf, ingestScriptFile,
   isNonElectronProjectDirectory, looksLikeAsyncOrRpcSpec, looksLikeGraphqlIntrospection, looksLikeMcpConfig,
 } from "@everything-connect/transpilers";
-import { assertPackageId, checkPackage, DaemonRequestError, type PackageRegistry } from "./registry.js";
+import { assertPackageId, checkPackage, DaemonRequestError, ensureStateDirectory, type PackageRegistry } from "./registry.js";
 import { exposureSchema, parseRequest, type DeconstructProgress } from "./runtime.js";
 
 const text = z.string().min(1);
@@ -88,6 +88,7 @@ export type DetectedTargetKind =
 export interface ConvertResult {
   detectedKind: DetectedTargetKind;
   resolvedTarget: string;
+  archiveDirectory?: string;
   strategies: string[];
   package: ConnectPackage;
   fusion: CapabilityFusionResult["summary"];
@@ -325,6 +326,8 @@ export async function convertSoftware(
   let basePkg: ConnectPackage;
   let deconstructReport: DeconstructReport | undefined;
   let rawCapabilities: Capability[] = [];
+  let archiveDirectory: string | undefined;
+  let unpublished: { dev: bigint; ino: bigint } | undefined;
 
   try {
     if (/^\s*curl\s+/i.test(request.target)) {
@@ -394,9 +397,12 @@ export async function convertSoftware(
           detectedKind = "archive";
           const stem = basename(canonical).replace(/\.(?:tar\.gz|tgz|tar|zip|pkg|dmg)$/i, "") || "archive";
           const archiveSlug = capabilityId((request.id ?? stem).toLowerCase());
-          const extractDir = join(registry.stateDir, "archives", archiveSlug);
-          await rm(extractDir, { recursive: true, force: true });
-          await mkdir(extractDir, { recursive: true, mode: 0o700 });
+          const archiveRoot = join(registry.stateDir, "archives");
+          await ensureStateDirectory(registry.stateDir);
+          await ensureStateDirectory(archiveRoot);
+          const extractDir = await mkdtemp(join(await realpath(archiveRoot), archiveSlug.slice(0, 80) + "-"));
+          archiveDirectory = extractDir;
+          unpublished = await lstat(extractDir, { bigint: true });
           const inv = await unpackArchiveSafely(canonical, extractDir, { signal });
           strategies.push("archive-unpack:" + inv.archiveKind);
 
@@ -749,6 +755,8 @@ export async function convertSoftware(
     pkg = checkPackage(pkg);
     let exported: StandaloneExport | undefined;
     if (request.exportOutDir) {
+      // Even an interrupted export can leave a recoverable toolkit referring to this generation.
+      unpublished = undefined;
       exported = await exportStandalonePackage(pkg, {
         outDir: resolve(cwd, request.exportOutDir),
         signal,
@@ -759,6 +767,7 @@ export async function convertSoftware(
     }
     if (request.register) {
       signal.throwIfAborted();
+      unpublished = undefined;
       try { pkg = await registry.register(pkg, { replace: request.replace }); }
       catch (error) {
         if (!exported) throw error;
@@ -770,6 +779,7 @@ export async function convertSoftware(
     return {
       detectedKind,
       resolvedTarget,
+      ...(archiveDirectory && { archiveDirectory }),
       strategies,
       package: pkg,
       fusion: fusion.summary,
@@ -781,6 +791,14 @@ export async function convertSoftware(
       warnings,
     };
   } catch (error) {
+    if (archiveDirectory && unpublished) {
+      const current = await lstat(archiveDirectory, { bigint: true }).catch(e => {
+        if (e.code !== "ENOENT") throw e;
+      });
+      if (current?.isDirectory() && current.dev === unpublished.dev && current.ino === unpublished.ino) {
+        await rm(archiveDirectory, { recursive: true, force: true });
+      }
+    }
     if (error instanceof DaemonRequestError) throw error;
     throw new DaemonRequestError(422, errorMessage(error));
   }
