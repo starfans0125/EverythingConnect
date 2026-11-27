@@ -13,7 +13,8 @@ import { processExists, readDiscovery, socketPath, type DiscoveryRecord } from "
 import { maxRequestBytes } from "./http.js";
 import { boundedReceiptLimit, readReceiptHistory, ReceiptStore, sqliteBusy, type ReceiptHistoryQuery, type ReceiptKey, type TaskReceipt, type TaskReceiptState } from "./receipt-store.js";
 import { waitForTerminalReceipt } from "./receipt-wait.js";
-import { waitForRecordedOutcome } from "./client-job-wait.js";
+import { callJoinHeader, callJoinSelection, encodeCallJoin } from "./call-join.js";
+import { waitForCallResult, waitForRecordedOutcome } from "./client-receipt-wait.js";
 import type { JobHistoryQuery, JobHistoryPage } from "./receipt-job-history.js";
 import type { JobHandleQuery, JobHandlePage } from "./receipt-handle-history.js";
 import { readHistoryWitness, type JobHistoryWitness } from "./job-history-page.js";
@@ -24,7 +25,7 @@ import { mergeAuditSnapshot } from "./audit-history.js";
 import { installationIdPattern, type InstallationPageQuery } from "./toolkit-installations.js";
 import { catalogRevision, DaemonRequestError, hasCode, PackageRegistry, type CatalogSyncResult, type ProtocolExposure, type QuarantinedPackage, type StateOptions, type UpdateOptions } from "./registry.js";
 import {
-  applyHostLinks, auditFilterSchema, callCapability, deconstructPackage, doctorPackage, doctorPackages, exportPackage,
+  applyHostLinks, auditFilterSchema, callCapability, callSchema, deconstructPackage, doctorPackage, doctorPackages, exportPackage,
   getKernelStatus, getRunningApps, importToolkit, ingestPackage, parseRequest, planHostLinks, receiptKeySchema, receiptStateSchema, recoverToolkit, requirePackage, rollbackToolkit, uninstallToolkit, upgradeToolkit, validateExposures, verifyPackage, verifyPackages,
   backupInstallation, verifyInstallation, type MembershipBackupRequest, type InstallationVerificationRequest, type ApplyHostLinksRequest, type DoctorReport, type HostLinksRequest, type KernelStatus,
   type CallRequest, type CallResult, type CdpPreviewRequest, type CdpTrafficPreview, type DeconstructRequest, type ExportRequest,
@@ -62,11 +63,18 @@ function interruptedReceiptRead(error: unknown): boolean {
     (error instanceof DaemonRequestError && error.status === 503 && error.message === "Daemon is shutting down");
 }
 
+function retryableReceiptRead(error: unknown): boolean {
+  return interruptedReceiptRead(error) || (error instanceof Error &&
+    (error.name === "TimeoutError" || (hasCode(error, "ABORT_ERR") && error.cause instanceof Error && error.cause.name === "TimeoutError")));
+}
+
 interface RemoteRequest {
   method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   body?: unknown;
   signal?: AbortSignal;
   text?: boolean;
+  joinHeader?: string;
+  onStatus?: (status: number) => void;
 }
 const idPath = (section: string, id: string) => "/api/" + section + "/" + encodeURIComponent(id);
 const revisionQuery = ({ expectedRevision }: UpdateOptions) => expectedRevision === undefined ? "" : "?expectedRevision=" + encodeURIComponent(expectedRevision);
@@ -144,6 +152,7 @@ export class DaemonClient {
         headers: {
           Host: socket ? "localhost" : "127.0.0.1:" + record.port,
           Authorization: "Bearer " + record.token,
+          ...(options.joinHeader && { [callJoinHeader]: options.joinHeader }),
           ...(body !== undefined ? { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) } : {}),
         },
       }, response => {
@@ -179,7 +188,10 @@ export class DaemonClient {
                 }
               } catch { /* No API error body. */ }
               reject(receipt ? new TaskReceiptError(status, message, receipt, receiptState, auditId) : new DaemonRequestError(status, message, affected));
-            } else done((options.text ? text : JSON.parse(text)) as T);
+            } else {
+              const value = options.text ? text : JSON.parse(text);
+              options.onStatus?.(status); done(value as T);
+            }
           } catch (error) { reject(error); }
         });
       });
@@ -292,9 +304,7 @@ export class DaemonClient {
   async observeJob(body: ObserveJobRequest, signal?: AbortSignal): Promise<ObservedJob> {
     if (body?.waitMs !== undefined && (body.recordedOnly || body.until === "accepted")) {
       const request = parseRequest(observeJobSchema, body);
-      return waitForRecordedOutcome(request, request.waitMs!, this.timeout, this.getSignal(signal), (query, stop) => this.observeJobOnce(query, stop),
-        error => interruptedReceiptRead(error) ||
-          (error instanceof Error && (error.name === "TimeoutError" || (hasCode(error, "ABORT_ERR") && error.cause instanceof Error && error.cause.name === "TimeoutError"))));
+      return waitForRecordedOutcome(request, request.waitMs!, this.timeout, this.getSignal(signal), (query, stop) => this.observeJobOnce(query, stop), retryableReceiptRead);
     }
     return this.observeJobOnce(body, signal);
   }
@@ -411,11 +421,31 @@ export class DaemonClient {
     }
   }
 
-  call(body: CallRequest, signal?: AbortSignal): Promise<CallResult> {
-    return this.apply("/api/call", { method: "POST", body, signal }, async () => {
+  async call(body: CallRequest, signal?: AbortSignal): Promise<CallResult> {
+    const joining = body.joinWaitMs !== undefined;
+    if (joining) body = parseRequest(callSchema, body);
+    let selected = false;
+    const response = await this.apply<CallResult | { joinReceipt: unknown }>("/api/call", { method: "POST", body, signal,
+      ...(joining && { joinHeader: "1", onStatus: status => { selected = status === 202; } }),
+    }, async () => {
       const stop = this.getSignal(signal), store = await this.ensureLocalReceiptStore(body.idempotencyKey !== undefined || body.retainResult === true, stop);
       return callCapability(this.registry, this.dispatcher, this.guard, body, { ...this.options.driverContext, signal: stop }, store);
     });
+    if (!response || typeof response !== "object") throw new DaemonRequestError(502, "Invalid call response");
+    if (!selected && "ok" in response && typeof response.ok === "boolean") return response;
+    const parsed = callJoinSelection.safeParse(selected && "joinReceipt" in response && response.joinReceipt);
+    if (!parsed.success || parsed.data.protocol !== (body.protocol ?? "http")) throw new DaemonRequestError(502, "Invalid call join acknowledgement");
+    const { approveDestructive: _approval, forceRetryUnknown: _force, retryOf: _retry, ...follow } = body;
+    const header = encodeCallJoin(parsed.data);
+    return waitForCallResult(parsed.data, body.joinWaitMs!, this.timeout, this.getSignal(signal), async (waitMs, stop) => {
+      try { return await this.request<CallResult>("/api/call/follow", { method: "POST", joinHeader: header, body: { ...follow, joinWaitMs: waitMs }, signal: stop }); }
+      catch (error) {
+        if (error instanceof DaemonRequestError && error.status === 404 && error.message === "Unknown API route or method") {
+          throw new DaemonRequestError(501, "The running daemon does not support following this call receipt");
+        }
+        throw error;
+      }
+    }, retryableReceiptRead);
   }
 
   ingest(body: IngestRequest, signal?: AbortSignal) {

@@ -8,17 +8,19 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { DaemonClient, EverythingConnectControlMcpServer, EverythingConnectDaemon, ReceiptStore } from "../dist/index.js";
 
 const key = { packageId: "reports", capabilityId: "save", idempotencyKey: "one" };
-async function setup(ctx: TestContext, handle: RequestListener, readOnly = false) {
+async function setup(ctx: TestContext, handle: RequestListener, readOnly = false, startDaemon = true) {
   const stateDir = await mkdtemp(join(tmpdir(), "ec-join-call-")), daemon = new EverythingConnectDaemon({ stateDir, port: 0 }), client = new DaemonClient({ stateDir, fallback: false });
   let requests = 0;
   const service = createServer((req, res) => { requests++; handle(req, res); });
   ctx.onTestFinished(async () => { service.closeAllConnections(); await client.close(); await daemon.close(); await new Promise<void>(r => service.close(() => r())); await rm(stateDir, { recursive: true, force: true }); });
   await new Promise<void>(r => service.listen(0, "127.0.0.1", r)); const a = service.address(); if (!a || typeof a === "string") throw new Error("Missing report service");
-  await daemon.start();
-  const pkg = await client.register({ irVersion: "2.0", id: "reports", name: "Reports", version: "1", description: "", sourceType: "custom", sessionStrategy: "stateless",
+  if (startDaemon) await daemon.start();
+  const direct = new DaemonClient({ stateDir });
+  ctx.onTestFinished(() => direct.close());
+  const pkg = await (startDaemon ? client : direct).register({ irVersion: "2.0", id: "reports", name: "Reports", version: "1", description: "", sourceType: "custom", sessionStrategy: "stateless",
     exposedProtocols: { cli: true, mcp: true, acp: false }, capabilities: [{ id: "save", name: "Save", description: "", inputSchema: { type: "object" },
       safetyLevel: readOnly ? "read-only" : "mutating", evidence: [], binding: { type: "http", method: readOnly ? "GET" : "POST", urlTemplate: "http://127.0.0.1:" + a.port + "/report" } }] });
-  return { client, daemon, pkg, stateDir, requests: () => requests };
+  return { client, direct, daemon, pkg, stateDir, requests: () => requests };
 }
 
 it("shares the original result and audit ID with matching callers while cancellation and timeout affect one observer", async ctx => {
@@ -57,6 +59,46 @@ it("pins a failed attempt across a reviewed retry and does not implicitly rerun 
   expect(await following).toMatchObject({ status: 409, receiptId: r.id, receiptState: "failed" });
   expect(await client.call({ ...key, retryOf: r.id, joinWaitMs: 1000 })).toMatchObject({ receiptId: retry.receiptId, deduplicated: true });
   expect(requests()).toBe(2);
+});
+
+it("reconnects to a restarted observer across short transport waits without reserving or writing twice", async ctx => {
+  let received!: () => void, finish!: () => void;
+  const entered = new Promise<void>(r => { received = r; });
+  const { direct, daemon, stateDir, requests } = await setup(ctx, (_req, res) => { finish = () => res.end('{"pages":3}'); received(); }, false, false);
+  const reader = new DaemonClient({ stateDir, fallback: false, requestTimeoutMs: 240 }), next = new EverythingConnectDaemon({ stateDir, port: 0 });
+  ctx.onTestFinished(async () => { await reader.close(); await next.close(); });
+  const original = direct.call(key); await entered; await daemon.start();
+  const selection = vi.spyOn(daemon.receiptStore, "reserveExecution"), subscriptions = vi.spyOn(daemon.receiptStore, "waitForExecution");
+  const joined = reader.call({ ...key, joinWaitMs: 4000 });
+  void joined.catch(() => {});
+  await expect.poll(() => subscriptions.mock.calls.length).toBeGreaterThanOrEqual(2);
+  await daemon.close();
+  const admissions = vi.spyOn(next.receiptStore, "reserveExecution");
+  await next.start(); finish();
+  const saved = await original;
+  expect(await joined).toMatchObject({ ok: true, receiptId: saved.receiptId, auditId: saved.auditId, joined: true, output: { pages: 3 } });
+  expect(selection).toHaveBeenCalledTimes(1); expect(admissions).not.toHaveBeenCalled(); expect(requests()).toBe(1);
+});
+
+it("reports the selected receipt when a remote-only observer remains offline until its deadline", async ctx => {
+  let received!: () => void, finish!: () => void;
+  const entered = new Promise<void>(r => { received = r; });
+  const { direct, client, daemon, requests } = await setup(ctx, (_req, res) => { finish = () => res.end("report"); received(); }, false, false);
+  const original = direct.call(key); await entered; await daemon.start();
+  const id = (await client.getReceipt(key))!.id, watch = vi.spyOn(daemon.receiptStore, "waitForExecution");
+  const joined = client.call({ ...key, joinWaitMs: 500 }).catch(error => error);
+  await expect.poll(() => watch.mock.calls.length).toBe(1); await daemon.close(); finish(); await original;
+  expect(await joined).toMatchObject({ status: 503, receiptId: id, receiptState: "dispatched" }); expect(requests()).toBe(1);
+});
+
+it("does not resubmit a new call after its connection closes before any join receipt acknowledgement", async ctx => {
+  let received!: () => void;
+  const entered = new Promise<void>(r => { received = r; });
+  const { direct, daemon, requests } = await setup(ctx, () => received());
+  const first = direct.call({ ...key, joinWaitMs: 2000 }).catch(error => error);
+  await entered; await daemon.close();
+  expect(await first).toBeInstanceOf(Error); expect(requests()).toBe(1);
+  expect((await direct.getReceipt(key))?.state).toBe("unknown");
 });
 
 it("keeps uncertain results reserved and rejects legacy or unkeyed joins that cannot establish request identity", async ctx => {
