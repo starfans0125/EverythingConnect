@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { expect, it } from "vitest";
-import { EverythingConnectControlMcpServer, ReceiptStore } from "../dist/index.js";
+import { EverythingConnectControlMcpServer, receiptReference, ReceiptStore, type ReceiptReference } from "../dist/index.js";
 
 async function control(stateDir: string, readOnly = true) {
   const server = new EverythingConnectControlMcpServer({ stateDir, readOnly });
@@ -14,7 +14,7 @@ async function control(stateDir: string, readOnly = true) {
   await server.connect(b);
   await client.connect(a);
   return {
-    recover: (receiptId: string) => client.callTool({ name: "ec_recover_task_receipt", arguments: { receiptId } }),
+    recover: (target: string | ReceiptReference) => client.callTool({ name: "ec_recover_task_receipt", arguments: typeof target === "string" ? { receiptId: target } : { reference: target } }),
     async query(args: Record<string, unknown>) {
       const result = await client.callTool({ name: "ec_get_receipt", arguments: args });
       const block = Array.isArray(result.content) && result.content.find(b => b.type === "text");
@@ -36,6 +36,13 @@ it("reads retained results only for an explicitly selected receipt, including fr
   const key = { packageId: "demo", capabilityId: "read", idempotencyKey: "one" };
   writer.open(join(dir, "receipts.sqlite")); const r = writer.claim({ ...key, protocol: "mcp" }).receipt;
   writer.finish(r.id, { state: "completed", cachedResult: false });
+  const ref = receiptReference(r);
+  expect(await observer.query({ reference: ref, includeResult: true })).toMatchObject({ id: r.id, resultEvidence: "verified", cachedResult: false });
+  await expect(observer.query({ reference: { ...ref, receipt: { ...ref.receipt, createdAt: "different" } }, includeResult: true })).rejects.toThrow(/does not match/);
+  expect((await observer.recover(ref)).isError).toBe(true);
+  const writable = await control(dir, false); ctx.onTestFinished(() => writable.close());
+  expect((await writable.recover({ ...ref, receipt: { ...ref.receipt, protocol: "cli" } })).isError).toBe(true);
+  expect((await writable.recover(ref)).isError).not.toBe(true);
   expect(await observer.query({ receiptId: r.id })).not.toHaveProperty("cachedResult");
   expect(await observer.query({ byKey: key, waitMs: 1000, includeResult: true })).toMatchObject({ id: r.id, resultAvailable: true, resultEvidence: "verified", cachedResult: false });
 });

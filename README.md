@@ -136,6 +136,8 @@ OpenAPI 监听地址和规范 URL 由启动命令输出；`GET /openapi.json` �
 
 等待已选回执时，若截止时仍无法连接回执库，SDK 会返回 503 并带上已知的回执 ID。能够持续核对在途状态、但操作尚未结束时，等待超时返回 408。离线读取遇到 SQLite 临时占锁时会让出事件循环，并继续核对最初选中的文件。
 
+如需将选中的写入方记录补记到主库，可执行 `ec recover-receipt --reference ref.json --json`，或在 SDK 中调用 `recoverReceipt(reference)`。写入事务会再次核对原尝试。引用与当前记录不匹配时返回 412。Control MCP 的 `ec_get_receipt` 和可写端的 `ec_recover_task_receipt` 也接受 `reference`。
+
 Studio 的「等待已有同键调用」也会显示已确认的原回执 ID。可以在调用完成前复制 ID、打开回执详情，或停止当前页面的等待。连接短暂中断时，页面会在原来的等待期限内按该回执继续读取。
 
 确认加入后，Studio 会把回执 ID 写入当前页的地址片段。刷新页面或在同一已登录的 Studio 地址打开「复制回执链接」，即可直接查看原回执。结果正文需要在详情里点击「读取原调用结果」。

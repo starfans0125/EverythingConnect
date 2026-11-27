@@ -1123,6 +1123,11 @@ function printReceipt(receipt: TaskReceipt, asJson?: boolean): void {
 }
 
 type ReceiptOptions = { wait?: number; json?: boolean; availableJobs?: boolean; result?: boolean; reference?: boolean };
+async function readReceiptReference(file: string, signal: AbortSignal) {
+  const parsed = receiptReferenceSchema.safeParse(await readCliJsonStream(file === "-" ? process.stdin : createReadStream(file), signal, "receipt reference"));
+  if (!parsed.success) throw new Error("Invalid receipt reference");
+  return parsed.data;
+}
 async function inspectReceipt(client: DaemonClient, input: ReceiptSelector | ((signal: AbortSignal) => Promise<ReceiptSelector>), options: ReceiptOptions): Promise<void> {
   const code = await withCliSignals(async signal => {
     const selector = typeof input === "function" ? await input(signal) : input;
@@ -1266,10 +1271,18 @@ program.command("observe-job <receiptId> [monitorId]").description("Observe one 
     if ((!options.untilAccepted && (seen.state === "failed" || seen.state === "unavailable")) || seen.waitExpired || seen.pollLimitReached || seen.saveError) process.exitCode = 1;
   })));
 
-program.command("recover-receipt <receiptId>").description("Settle one task receipt in the primary database")
+program.command("recover-receipt [receiptId]").description("Settle one task receipt in the primary database")
+  .option("--reference <file>", "Require the exact attempt in a JSON reference (use - for stdin)")
   .option("--json", "Print the stored receipt")
-  .action((id: string, options: { json?: boolean }) => withInterrupts(signal => useClient(async client => {
-    const receipt = await client.recoverReceipt(id, signal);
+  .action((id: string | undefined, options: { json?: boolean; reference?: string }) => withInterrupts(signal => useClient(async client => {
+    const reference = options.reference !== undefined ? await readReceiptReference(options.reference, signal) : undefined;
+    if (reference && id && reference.receipt.id !== id) throw new Error("The receipt ID differs from the supplied reference");
+    const selected = reference ?? id;
+    if (!selected) throw new Error("Provide a receipt ID or --reference <file>");
+    const receipt = await client.recoverReceipt(selected, signal).catch(error => {
+      if (reference && options.json && error instanceof DaemonRequestError) json({ ok: false, status: error.status, receiptId: reference.receipt.id, error: error.message });
+      throw error;
+    });
     if (!options.json) output("Recorded in primary receipt storage");
     printReceipt(receipt, options.json);
   })));
@@ -1288,11 +1301,7 @@ program.command("receipt-ref <file>").description("Read the exact task receipt s
   .option("--available-jobs", "Show readable job entries and identify damaged records")
   .option("--wait <ms>", "Wait for this attempt to reach a terminal state", integer("Wait", 1, 2_147_483_647))
   .option("--json", "Print JSON")
-  .action((file: string, options: ReceiptOptions) => useClient(client => inspectReceipt(client, async signal => {
-    const parsed = receiptReferenceSchema.safeParse(await readCliJsonStream(file === "-" ? process.stdin : createReadStream(file), signal, "receipt reference"));
-    if (!parsed.success) throw new Error("Invalid receipt reference");
-    return parsed.data;
-  }, options)));
+  .action((file: string, options: ReceiptOptions) => useClient(client => inspectReceipt(client, signal => readReceiptReference(file, signal), options)));
 
 program.command("receipt [receiptId]").description("Inspect a Task Receipt by ID or list recent Task Receipts")
   .addOption(new Option("--reference", "Print a JSON reference to this exact attempt").conflicts(["result", "availableJobs"]))

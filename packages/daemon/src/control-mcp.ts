@@ -32,6 +32,7 @@ import { generateClientConfigs, type ClientConfigOptions } from "./client-config
 import { convertSchema, convertSoftware } from "./convert.js";
 import { readReceiptHistoryWhenAvailable, ReceiptStore, sqliteBusy, taskReceiptStates, type ReceiptKey } from "./receipt-store.js";
 import { TaskReceiptError } from "./request-error.js";
+import { receiptReferenceSchema } from "./receipt-identity.js";
 import { observeJobSchema, observeRecordedJob } from "./observe-job.js";
 import { jobHistoryStates } from "./receipt-job-history.js";
 import { readAuditSummaries } from "./audit-store.js";
@@ -172,16 +173,19 @@ const searchCapabilitiesInput = z.strictObject({
 
 const receiptQueryInput = z.strictObject({
   receiptId: z.string().min(1).max(128).optional(),
+  reference: receiptReferenceSchema.optional(),
   availableJobs: z.boolean().optional(),
   includeResult: z.boolean().optional(),
   byKey: receiptKeySchema.optional(),
   waitMs: z.number().int().min(1).max(2_147_483_647).optional(),
   state: receiptStateSchema.optional(),
   limit: z.number().int().min(1).max(200).optional(),
-}).refine(q => !q.availableJobs || !!(q.receiptId || q.byKey), "availableJobs requires a receipt selector")
-  .refine(q => !q.includeResult || !!(q.receiptId || q.byKey), "includeResult requires a receipt selector")
+}).refine(q => !q.availableJobs || !!(q.receiptId || q.byKey || q.reference), "availableJobs requires a receipt selector")
+  .refine(q => !q.includeResult || !!(q.receiptId || q.byKey || q.reference), "includeResult requires a receipt selector")
+  .refine(q => !q.reference || !(q.receiptId || q.byKey || q.state || q.limit !== undefined), "Use the reference as the only selector")
   .refine(q => !q.byKey || !(q.receiptId || q.state || q.limit !== undefined), "Use byKey as the only selector")
-  .refine(q => q.waitMs === undefined || (!!(q.receiptId || q.byKey) && !q.state && q.limit === undefined), "Waiting requires one receipt selector");
+  .refine(q => q.waitMs === undefined || (!!(q.receiptId || q.byKey || q.reference) && !q.state && q.limit === undefined), "Waiting requires one receipt selector");
+const receiptReferenceInput = z.toJSONSchema(receiptReferenceSchema);
 
 const callCapInput = z.strictObject({
   packageId: z.string().min(1).max(128),
@@ -341,7 +345,8 @@ const controlTools: Tool[] = [
     name: "ec_recover_task_receipt",
     title: "Recover a task receipt",
     description: "Settle one task receipt in the primary database using its writer's recorded outcome. Returns its stored state and job references.",
-    inputSchema: { type: "object", properties: { receiptId: { type: "string" } }, required: ["receiptId"], additionalProperties: false },
+    inputSchema: { type: "object", properties: { receiptId: { type: "string" }, reference: receiptReferenceInput },
+      oneOf: [{ required: ["receiptId"] }, { required: ["reference"] }], additionalProperties: false },
     annotations: mutatingAnn,
   },
   {
@@ -352,6 +357,7 @@ const controlTools: Tool[] = [
       type: "object",
       properties: {
         receiptId: { type: "string", description: "Specific receipt ID returned by ec_call_capability. Omit to list recent receipts." },
+        reference: receiptReferenceInput,
         availableJobs: { type: "boolean", description: "Return independently readable job records and identify damaged entries in jobEvidenceIssues." },
         includeResult: { type: "boolean", description: "Read the retained result of this exact receipt. The operation is not repeated." },
         byKey: { type: "object", description: "Look up the current receipt for a call-once key.",
@@ -1220,23 +1226,26 @@ export class EverythingConnectControlMcpServer {
       }
       case "ec_recover_task_receipt": {
         this.assertWritable(name);
-        const { receiptId } = parseRequest(z.strictObject({ receiptId: z.string().min(1).max(128) }), args);
-        return jsonResult(this.receiptStore.recoverReceipt(receiptId, join(this.registry.stateDir, "receipts.sqlite")));
+        const selection = parseRequest(z.union([z.strictObject({ receiptId: z.string().min(1).max(128) }), z.strictObject({ reference: receiptReferenceSchema })]), args);
+        const expected = "reference" in selection ? selection.reference.receipt : undefined;
+        const id = "receiptId" in selection ? selection.receiptId : selection.reference.receipt.id;
+        return jsonResult(this.receiptStore.recoverReceipt(id, join(this.registry.stateDir, "receipts.sqlite"), expected));
       }
       case "ec_get_receipt": {
         const req = parseRequest(receiptQueryInput, args);
         const dbPath = join(this.registry.stateDir, "receipts.sqlite");
-        const inspectDisk = this.ownsReceiptStore && (this.readOnly || req.includeResult);
-        if (this.ownsReceiptStore && !this.readOnly && !req.includeResult) {
+        const inspectDisk = this.ownsReceiptStore && (this.readOnly || req.includeResult || !!req.reference);
+        if (this.ownsReceiptStore && !this.readOnly && !req.includeResult && !req.reference) {
           await this.receiptStore.openWhenAvailable(dbPath, { signal: AbortSignal.any([signal, this.storeLifetime.signal]) });
         }
-        const selector = req.receiptId ?? req.byKey;
+        const expected = req.reference?.receipt, selector = expected?.id ?? req.receiptId ?? req.byKey;
         if (selector) {
-          const read = async (target: string | ReceiptKey) => (req.includeResult ? this.receiptStore.get(target, req.availableJobs, true, true) :
+          const read = async (target: string | ReceiptKey) => (expected ? this.receiptStore.get(target, req.availableJobs, req.includeResult, true, expected) :
+            req.includeResult ? this.receiptStore.get(target, req.availableJobs, true, true) :
             req.availableJobs ? this.receiptStore.get(target, true) : this.receiptStore.get(target)) ?? (inspectDisk
-            ? (await readReceiptHistoryWhenAvailable(dbPath, { ...(typeof target === "string" ? { receiptId: target } : { byKey: target }), availableJobs: req.availableJobs, includeResult: req.includeResult, limit: 1 }, signal))[0] : undefined);
+            ? (await readReceiptHistoryWhenAvailable(dbPath, { ...(typeof target === "string" ? { receiptId: target } : { byKey: target }), availableJobs: req.availableJobs, includeResult: req.includeResult, expected, limit: 1 }, signal))[0] : undefined);
           const receipt = req.waitMs === undefined ? await read(selector) : await this.receiptStore.waitForHistory(selector, req.waitMs, signal,
-            { availableJobs: req.availableJobs, includeResult: req.includeResult, pathIfClosed: inspectDisk ? dbPath : undefined });
+            { availableJobs: req.availableJobs, includeResult: req.includeResult, expected, pathIfClosed: inspectDisk ? dbPath : undefined });
           if (!receipt) throw new Error(req.receiptId ? "Unknown receipt ID: " + req.receiptId : "Unknown receipt for this idempotency key");
           return jsonResult(receipt);
         }

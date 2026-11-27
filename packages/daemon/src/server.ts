@@ -387,6 +387,11 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       if (!receipt) throw new DaemonRequestError(404, "Unknown task receipt");
       sendHistoryReceipt(res, receipt); return;
     }
+    if (method === "POST" && path === "/api/receipts/recover/if-current") {
+      const { reference } = parseRequest(z.strictObject({ reference: receiptReferenceSchema }), await requestJson(req));
+      context.signal?.throwIfAborted();
+      respond(res, 200, this.receiptStore.recoverReceipt(reference.receipt.id, undefined, reference.receipt)); return;
+    }
     if (method === "POST" && path === "/api/receipts/recover") {
       const { receiptId } = parseRequest(z.strictObject({ receiptId: z.string().min(1).max(128) }), await requestJson(req));
       context.signal?.throwIfAborted();

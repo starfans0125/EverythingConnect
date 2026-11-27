@@ -395,6 +395,15 @@ function enableReceiptWal(db: DatabaseSync, immediate: boolean): void {
   }
 }
 
+function verifySelectedRow(db: DatabaseSync, original: ReceiptRow, expected: ReceiptIdentity): void {
+  const key = expected.idempotencyKey;
+  if (!sameReceipt(expected, rowToReceipt(original, false)) || (key && !original.idempotency_key && (!hasRetries(db) ||
+      !receiptStatement(db, "SELECT 1 FROM receipt_retries WHERE previous_id=? AND scope=?").get(expected.id,
+        receiptKeyScope(expected.packageId, expected.capabilityId, key))))) {
+    throw new TaskReceiptError(412, "The receipt does not match the selected attempt", expected.id);
+  }
+}
+
 function selectHistory(db: DatabaseSync, query: ReceiptHistoryQuery, projection: string, path?: string, hasJobs?: () => boolean, canHaveOwners = true, hasResult = true): TaskReceipt[] {
   if (query.expected) {
     const expected = query.expected;
@@ -403,12 +412,7 @@ function selectHistory(db: DatabaseSync, query: ReceiptHistoryQuery, projection:
     const params = key ? [key.packageId, key.capabilityId, key.idempotencyKey] : [expected.id];
     const original = receiptStatement(db, `SELECT ${projection} FROM task_receipts WHERE ${key ? keyMatch : "id=?"}`).get(...params) as unknown as ReceiptRow | undefined;
     if (!original) { checkResultProof(db, undefined, key ?? expected.id); return []; }
-    const releasedKey = expected.idempotencyKey && !original.idempotency_key;
-    if (!sameReceipt(expected, rowToReceipt(original, false)) || (releasedKey && (!hasRetries(db) ||
-        !receiptStatement(db, "SELECT 1 FROM receipt_retries WHERE previous_id=? AND scope=?").get(expected.id,
-          receiptKeyScope(expected.packageId, expected.capabilityId, expected.idempotencyKey!))))) {
-      throw new TaskReceiptError(412, "The receipt does not match the selected attempt", expected.id);
-    }
+    verifySelectedRow(db, original, expected);
   }
   const select = `SELECT ${projection}${query.includeResult && hasResult ? ", " + savedResultColumns : ""} FROM task_receipts`;
   let sql = select;
@@ -491,19 +495,22 @@ function selectHistory(db: DatabaseSync, query: ReceiptHistoryQuery, projection:
 const savedResultColumns = "CASE WHEN state='completed' AND octet_length(result_json)<=" + maxResultBytes +
   " THEN result_json END AS result_json, (state='completed' AND octet_length(result_json)>" + maxResultBytes + ") AS result_oversized";
 
+function historyLayout(db: DatabaseSync) {
+  const columns = new Set(db.prepare("PRAGMA table_info(task_receipts)").all().map(col => String(col.name)));
+  if (!columns.size) throw new Error("Receipt database has no task_receipts table");
+  const fields = metadataColumns.map(name => !columns.has(name) && (name === "idempotency_key" || name === "request_fingerprint") ? "NULL AS " + name : name);
+  fields.push(columns.has("owner_pid") ? "owner_pid" : "NULL AS owner_pid", columns.has("owner_id") ? "owner_id" : "NULL AS owner_id");
+  return { columns, projection: fields.join(", ") };
+}
+
 /** Read a consistent WAL snapshot, including older schemas, without running write-side recovery. */
 export function readReceiptHistory(path: string, query: ReceiptHistoryQuery, busyTimeoutMs = 3000, expectedFile?: ReceiptFileId): TaskReceipt[] {
   const db = openReceiptReader(path, busyTimeoutMs, expectedFile);
   if (!db) return [];
   try { return readSnapshot(db, () => {
-    const columns = new Set(db.prepare("PRAGMA table_info(task_receipts)").all().map(col => String(col.name)));
-    if (!columns.size) throw new Error("Receipt database has no task_receipts table");
-    const projection = metadataColumns.map(name =>
-      !columns.has(name) && (name === "idempotency_key" || name === "request_fingerprint") ? "NULL AS " + name : name);
-    projection.push(columns.has("owner_pid") ? "owner_pid" : "NULL AS owner_pid");
-    projection.push(columns.has("owner_id") ? "owner_id" : "NULL AS owner_id");
+    const { columns, projection } = historyLayout(db);
     if (query.byKey && !columns.has("idempotency_key")) return [];
-    return selectHistory(db, query, projection.join(", "), path, () =>
+    return selectHistory(db, query, projection, path, () =>
       !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='receipt_jobs'").get(), columns.has("owner_id") && columns.has("owner_pid"), columns.has("result_json"));
   }); } finally { db.close(); }
 }
@@ -1523,7 +1530,7 @@ export class ReceiptStore {
   }
 
   /** Commit one receipt to the primary database. This path never dispatches a capability or transfers its key. */
-  recoverReceipt(id: string, pathIfClosed?: string): TaskReceipt {
+  recoverReceipt(id: string, pathIfClosed?: string, expected?: ReceiptIdentity): TaskReceipt {
     if (typeof id !== "string" || !id.length || id.length > 128) throw new DaemonRequestError(400, "Invalid task receipt ID");
     const unknown = () => new DaemonRequestError(404, "Unknown receipt: " + id);
     let found = false;
@@ -1532,7 +1539,14 @@ export class ReceiptStore {
         const reader = pathIfClosed && openReceiptReader(pathIfClosed);
         if (!reader) throw unknown();
         const original = receiptConnection(reader)!;
-        try { if (!readSnapshot(reader, () => reader.prepare("SELECT 1 FROM task_receipts WHERE id=?").get(id))) throw unknown(); }
+        try {
+          readSnapshot(reader, () => {
+            const projection = expected ? historyLayout(reader).projection : "1";
+            const row = reader.prepare("SELECT " + projection + " FROM task_receipts WHERE id=?").get(id) as unknown as ReceiptRow | undefined;
+            if (!row) throw unknown();
+            if (expected) verifySelectedRow(reader, row, expected);
+          });
+        }
         finally { reader.close(); }
         this.open(original.path, { recoverRetired: false, expected: original.id });
       }
@@ -1544,12 +1558,14 @@ export class ReceiptStore {
         const first = select.get(id) as unknown as OwnedReceiptRow | undefined;
         if (!first) throw unknown();
         found = true;
-        if (first.state !== "accepted" && first.state !== "dispatched") return this.get(id)!;
+        if (expected) verifySelectedRow(db, first, expected);
+        if (first.state !== "accepted" && first.state !== "dispatched") return this.get(id, false, false, true, expected)!;
         const pending = this.pendingRepairs.get(id);
         this.setWriteDurability(true);
         const usedPending = writeTransaction(db, () => {
           const row = select.get(id) as unknown as OwnedReceiptRow | undefined;
           if (!row) throw unknown();
+          if (expected) verifySelectedRow(db, row, expected);
           if (row.state !== "accepted" && row.state !== "dispatched") return false;
           const own = !!pending && row.owner_id === this.ownerId && row.state === pending.phase;
           if (!own && !stoppedReceipt(row, receiptOwnerObserver(this.filePath, true))) {
@@ -1561,11 +1577,16 @@ export class ReceiptStore {
             const written = value && row.owner_id ? writeOutcome(db, id, row.owner_id, value, row.state, own ? pending!.receipt : rowToReceipt(row)) :
               receiptStatement(db, interruptReceipt + " AND id=? AND owner_pid IS ? AND owner_id IS ?").run(new Date().toISOString(), id, row.owner_pid, row.owner_id).changes;
             if (!written) throw new Error("The primary receipt update was not confirmed");
+            if (expected) {
+              const updated = select.get(id) as unknown as OwnedReceiptRow | undefined;
+              if (!updated) throw unknown();
+              verifySelectedRow(db, updated, expected);
+            }
           } finally { proofs.close(); }
           return own;
         }, () => this.verifyLocation());
         if (usedPending && pending) { this.pendingRepairs.delete(id); this.settlePending(id, pending, true); }
-        const receipt = this.get(id);
+        const receipt = this.get(id, false, false, true, expected);
         if (!receipt || receipt.outcomeSource || receipt.state === "accepted" || receipt.state === "dispatched") throw new Error("Primary receipt is not settled");
         return receipt;
       } finally { db.exec("PRAGMA busy_timeout=3000"); }

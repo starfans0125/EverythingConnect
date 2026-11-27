@@ -329,9 +329,23 @@ export class DaemonClient {
     return this.lookupReceipt(selector, options && "aborted" in options ? { signal: options } : options ?? {}, 3000);
   }
 
-  recoverReceipt(id: string, signal?: AbortSignal): Promise<TaskReceipt> {
-    return this.apply("/api/receipts/recover", { method: "POST", body: { receiptId: id }, signal },
-      () => this.receiptStore.recoverReceipt(id, join(this.stateDir, "receipts.sqlite")), false);
+  async recoverReceipt(selected: string | ReceiptReference, signal?: AbortSignal): Promise<TaskReceipt> {
+    const reference = typeof selected === "string" ? undefined : parseRequest(receiptReferenceSchema, selected);
+    const id = typeof selected === "string" ? selected : reference!.receipt.id;
+    const path = "/api/receipts/recover" + (reference ? "/if-current" : "");
+    try {
+      const row = await this.apply<TaskReceipt>(path, { method: "POST", body: reference ? { reference } : { receiptId: id }, signal },
+        () => this.receiptStore.recoverReceipt(id, join(this.stateDir, "receipts.sqlite"), reference?.receipt), false);
+      if (reference && (!matchesReceiptView(id, row, false, reference.receipt) || row.outcomeSource || row.state === "accepted" || row.state === "dispatched")) {
+        throw new TaskReceiptError(502, "Recovery did not confirm the selected primary receipt", id);
+      }
+      return row;
+    } catch (error) {
+      if (reference && error instanceof DaemonRequestError && error.status === 404 && error.message === "Unknown API route or method") {
+        throw new TaskReceiptError(501, "The running daemon does not support recovery by receipt reference", id);
+      }
+      throw error;
+    }
   }
 
   async observeJob(body: ObserveJobRequest, signal?: AbortSignal): Promise<ObservedJob> {
