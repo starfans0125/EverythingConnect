@@ -139,7 +139,9 @@ async function existing(client: DaemonClient): Promise<DaemonHealth | null> {
 
 async function launch(): Promise<void> {
   // The daemon and its workspace dependencies publish ESM; keep this import native in the CJS bundle.
-  const { DaemonClient, EverythingConnectDaemon, resolveStateDir } = await import("@everything-connect/daemon");
+  const { DaemonClient, EverythingConnectDaemon, resolveStateDir, studioReceiptFragment, isStudioView } = await import("@everything-connect/daemon");
+  const receiptId = app.commandLine.hasSwitch("receipt") ? app.commandLine.getSwitchValue("receipt") : undefined;
+  if (receiptId !== undefined) studioReceiptFragment(receiptId);
   const appRoot = app.getAppPath();
   const workspace = join(appRoot, "../..");
   const resources = app.isPackaged ? process.resourcesPath : undefined;
@@ -170,7 +172,7 @@ async function launch(): Promise<void> {
     }
   }
   if (quitting) return;
-  const url = ownedDaemon?.createStudioLaunchUrl() ?? await client.createStudioLaunchUrl();
+  const url = ownedDaemon?.createStudioLaunchUrl(receiptId) ?? await client.createStudioLaunchUrl(receiptId);
   const launchUrl = new URL(url);
   if (launchUrl.protocol !== "http:" || launchUrl.hostname !== "127.0.0.1" || launchUrl.pathname !== "/api/studio/connect") {
     throw new Error("守护进程返回了无效的本地 Studio 地址");
@@ -192,10 +194,10 @@ async function launch(): Promise<void> {
   });
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   window.webContents.on("will-frame-navigate", event => {
-    if (!event.isMainFrame || event.url !== studioOrigin + "/") event.preventDefault();
+    if (!event.isMainFrame || !isStudioView(event.url, launchUrl.origin)) event.preventDefault();
   });
   window.webContents.on("will-redirect", event => {
-    if (event.url !== studioOrigin + "/") event.preventDefault();
+    if (!isStudioView(event.url, launchUrl.origin)) event.preventDefault();
   });
   window.on("close", event => { if (!quitting) { event.preventDefault(); window?.hide(); } });
   window.on("closed", () => { window = undefined; });

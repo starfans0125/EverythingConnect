@@ -1,5 +1,6 @@
 export { DaemonClient, DaemonUnavailableError, type DaemonClientOptions, type JoinedCallReceipt } from "./client.js";
 export { TaskReceiptError } from "./request-error.js";
+export { studioReceiptFragment, isStudioView } from "./studio-receipt.js";
 export { summarizeAudit } from "./audit-history.js";
 export type { InstallationPage, InstallationPageQuery, ToolkitInstallation } from "./toolkit-installations.js";
 export type { JobMonitorSummary, JobObservationSummary, SavedJobObservation } from "./receipt-job-monitors.js";

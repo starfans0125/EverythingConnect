@@ -1,17 +1,8 @@
-const prefix = "#receipt=";
-const validId = (id: string) => id.length > 0 && id.length <= 128 && !!id.trim() && !/[\x00-\x1f\x7f]/.test(id);
-
-export function receiptInFragment(hash: string): string | undefined {
-  if (!hash.startsWith(prefix) || hash.length > prefix.length + 128 * 12) return;
-  try {
-    const id = decodeURIComponent(hash.slice(prefix.length));
-    if (validId(id)) return id;
-  } catch { /* A malformed fragment is not a receipt address. */ }
-}
+import { receiptInFragment, studioReceiptFragment } from "@everything-connect/daemon/studio-receipt";
+export { receiptInFragment };
 
 export function receiptLink(id: string): string | undefined {
-  if (!validId(id)) return;
-  try { return new URL("/" + prefix + encodeURIComponent(id), window.location.origin).href; }
+  try { return new URL("/" + studioReceiptFragment(id), window.location.origin).href; }
   catch { return; }
 }
 

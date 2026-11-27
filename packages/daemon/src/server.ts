@@ -21,6 +21,7 @@ import { closeServer, listen, requestJson, resolveStudioRoot, respond, serveStat
 import { callJoinHeader, decodeCallJoin } from "./call-join.js";
 import { ReceiptStore, sqliteBusy, type TaskReceipt } from "./receipt-store.js";
 import { receiptWaitHeader } from "./receipt-wait.js";
+import { studioReceiptFragment } from "./studio-receipt.js";
 import type { JobWaitLoad } from "./receipt-job-watch.js";
 import type { ReceiptWriteLoad } from "./receipt-write-wait.js";
 import { TaskReceiptError } from "./request-error.js";
@@ -216,14 +217,15 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
   get unixSocketPath(): string | undefined { return this.unix?.listening ? socketPath(this.stateDir) : undefined; }
 
   /** Returns a short-lived, single-use URL; do not log it. */
-  createStudioLaunchUrl(): string | undefined {
+  createStudioLaunchUrl(receiptId?: string): string | undefined {
     if (!this.studioUrl) return;
+    const fragment = receiptId === undefined ? "" : studioReceiptFragment(receiptId);
     const now = Date.now();
     for (const [ticket, expires] of this.studioTickets) if (expires <= now) this.studioTickets.delete(ticket);
     if (this.studioTickets.size >= 32) this.studioTickets.delete(this.studioTickets.keys().next().value!);
     const ticket = newToken();
     this.studioTickets.set(ticket, now + 120_000);
-    return this.url + "/api/studio/connect?ticket=" + ticket;
+    return this.url + "/api/studio/connect?ticket=" + ticket + fragment;
   }
 
   health(): DaemonHealth {

@@ -13,6 +13,7 @@ import { processExists, readDiscovery, socketPath, type DiscoveryRecord } from "
 import { maxRequestBytes } from "./http.js";
 import { boundedReceiptLimit, readReceiptHistory, ReceiptStore, sqliteBusy, type ReceiptHistoryQuery, type ReceiptKey, type TaskReceipt, type TaskReceiptState } from "./receipt-store.js";
 import { receiptIdentity, receiptWaitHeader, sameReceipt, waitForTerminalReceipt } from "./receipt-wait.js";
+import { studioReceiptFragment } from "./studio-receipt.js";
 import { acknowledgedCall, callJoinHeader, encodeCallJoin, observedCallRequest } from "./call-join.js";
 import { maxReceiptWaitSlice, waitForCallResult, waitForRecordedOutcome } from "./client-receipt-wait.js";
 import type { JobHistoryQuery, JobHistoryPage } from "./receipt-job-history.js";
@@ -76,7 +77,7 @@ interface RemoteRequest {
   signal?: AbortSignal;
   text?: boolean;
   joinHeader?: string;
-  onStatus?: (status: number, headers: IncomingHttpHeaders) => void;
+  onStatus?: (status: number, headers: IncomingHttpHeaders, port: number) => void;
 }
 const idPath = (section: string, id: string) => "/api/" + section + "/" + encodeURIComponent(id);
 const revisionQuery = ({ expectedRevision }: UpdateOptions) => expectedRevision === undefined ? "" : "?expectedRevision=" + encodeURIComponent(expectedRevision);
@@ -192,7 +193,7 @@ export class DaemonClient {
               reject(receipt ? new TaskReceiptError(status, message, receipt, receiptState, auditId) : new DaemonRequestError(status, message, affected));
             } else {
               const value = options.text ? text : JSON.parse(text);
-              options.onStatus?.(status, response.headers); done(value as T);
+              options.onStatus?.(status, response.headers, record.port); done(value as T);
             }
           } catch (error) { reject(error); }
         });
@@ -230,9 +231,16 @@ export class DaemonClient {
     }
   }
 
-  async createStudioLaunchUrl(): Promise<string> {
-    const { url } = await this.request<{ url: string }>("/api/studio/launch", { method: "POST" });
-    return url;
+  async createStudioLaunchUrl(receiptId?: string): Promise<string> {
+    const fragment = receiptId === undefined ? "" : studioReceiptFragment(receiptId);
+    let port = 0;
+    const result = await this.request<{ url: string }>("/api/studio/launch", { method: "POST",
+      onStatus: (_status, _headers, activePort) => { port = activePort; } });
+    const prefix = "http://127.0.0.1:" + port + "/api/studio/connect?ticket=";
+    if (typeof result?.url !== "string" || !result.url.startsWith(prefix) || !/^[0-9a-f]{64}$/.test(result.url.slice(prefix.length))) {
+      throw new DaemonRequestError(502, "Invalid Studio launch address");
+    }
+    return result.url + fragment;
   }
 
   kernelStatus(signal?: AbortSignal): Promise<KernelStatus> {

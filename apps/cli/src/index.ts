@@ -6,7 +6,7 @@ import { Argument, Command, InvalidArgumentError, Option } from "commander";
 import { generateToolkitClientConfig, recoverStandaloneToolkit, verifyStandaloneToolkit, type ToolkitClientProtocol } from "@everything-connect/codegen";
 import {
   conversionProfiles, DaemonClient, DaemonRequestError, TaskReceiptError, EverythingConnectControlMcpServer, EverythingConnectDaemon, fingerprintCapability, isPackageId, packageRevision,
-  hostLinkTargets, type ControlToolMode, type DestructivePolicy, type ExportRequest, type HostLinksRequest, type IngestRequest,
+  hostLinkTargets, studioReceiptFragment, type ControlToolMode, type DestructivePolicy, type ExportRequest, type HostLinksRequest, type IngestRequest,
   jobHistoryStates, parseJobObservationContext, summarizeAudit, taskReceiptStates, type AuditFilter, type JobHistoryQuery, type NativeControlRequest, type ProtocolExposure, type ReceiptKey, type TaskReceipt, type TaskReceiptState,
 } from "@everything-connect/daemon";
 import { startSelfHostMcpServer } from "@everything-connect/deconstructor/self-host-mcp";
@@ -656,7 +656,7 @@ async function holdServer(start: (stop: () => void) => void | Promise<void>, clo
 const serve = program.command("serve").description("Run an EverythingConnect service");
 interface ServeOptions {
   port: number; stateDir?: string; unixSocket?: boolean; mcpPort?: number; openapiPort?: number; destructivePolicy?: DestructivePolicy;
-  studioDist?: string; open?: boolean; maxConcurrentPerPackage?: number; maxQueuedPerPackage?: number;
+  studioDist?: string; open?: boolean; receipt?: string; maxConcurrentPerPackage?: number; maxQueuedPerPackage?: number;
 }
 
 function daemonOptions(command: Command): Command {
@@ -688,6 +688,7 @@ function openBrowser(url: string): void {
 }
 
 function runDaemon(options: ServeOptions, studio = false) {
+  const fragment = options.receipt === undefined ? "" : studioReceiptFragment(options.receipt);
   const daemon = new EverythingConnectDaemon({
     port: options.port, stateDir: options.stateDir, unixSocket: options.unixSocket,
     driverLimits: { maxConcurrentPerPackage: options.maxConcurrentPerPackage, maxQueuedPerPackage: options.maxQueuedPerPackage },
@@ -699,9 +700,9 @@ function runDaemon(options: ServeOptions, studio = false) {
     await daemon.start();
     if (studio) {
       if (!daemon.studioUrl) throw new Error("Studio build not found. Build apps/desktop/dist or use --studio-dist <dir>.");
-      output("Studio: " + daemon.studioUrl);
+      output("Studio: " + daemon.studioUrl + fragment);
       if (options.open !== false) {
-        const url = daemon.createStudioLaunchUrl();
+        const url = daemon.createStudioLaunchUrl(options.receipt);
         if (url) openBrowser(url);
       }
     } else output("Daemon: " + daemon.url);
@@ -714,6 +715,7 @@ daemonOptions(serve.command("daemon").description("Run the local loopback contro
   .action((options: ServeOptions) => runDaemon(options));
 daemonOptions(serve.command("studio").description("Run the daemon and open the built Studio UI"))
   .option("--studio-dist <dir>", "Directory containing the built Studio UI")
+  .option("--receipt <id>", "Open the selected receipt in this state directory")
   .option("--no-open", "Do not launch a browser")
   .action((options: ServeOptions) => runDaemon(options, true));
 

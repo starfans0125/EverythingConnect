@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
+import { isStudioView, studioReceiptFragment } from "@everything-connect/daemon/studio-receipt";
 import { clearReceiptAddress, receiptInFragment, receiptLink, rememberReceipt } from "./receipt-location.js";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -16,4 +17,14 @@ it("creates an ID-only link and restores a legacy ID containing Unicode and rese
 
 it.for(["#other=one", "#receipt=", "#receipt=%", "#receipt=a%0Db", "#receipt=" + "a".repeat(129)])("ignores an invalid receipt fragment", hash => {
   expect(receiptInFragment(hash)).toBeUndefined();
+});
+
+it("admits only the current Studio root and valid receipt fragments for native navigation", () => {
+  const origin = "http://127.0.0.1:31415";
+  expect(isStudioView(origin + "/", origin)).toBe(true);
+  expect(isStudioView(origin + "/" + studioReceiptFragment("月报 #3"), origin)).toBe(true);
+  for (const target of [origin + "/api/health", origin + "/?id=1#receipt=one", origin + "/#receipt=%", "http://127.0.0.1:31416/#receipt=one"]) {
+    expect(isStudioView(target, origin)).toBe(false);
+  }
+  expect(() => studioReceiptFragment("\n")).toThrow("Invalid Studio receipt ID");
 });
