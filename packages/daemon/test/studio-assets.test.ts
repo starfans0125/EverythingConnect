@@ -13,16 +13,23 @@ it("keeps an in-flight Studio body on the file whose headers were sent", async c
   await writeFile(join(studio, "notes.txt"), "original"); await writeFile(join(studio, "incoming.txt"), "replaced");
   const script = `
     import {ServerResponse} from 'node:http';import {renameSync} from 'node:fs';import {join} from 'node:path';
+    import {setTimeout as delay} from 'node:timers/promises';
     const [dir,studio,lib]=process.argv.slice(1);const {EverythingConnectDaemon}=await import(lib);
     const daemon=new EverythingConnectDaemon({stateDir:join(dir,'state'),port:0,studioDistDir:studio});
-    const head=ServerResponse.prototype.writeHead;let swapped=false;
+    const swap=()=>renameSync(join(studio,'incoming.txt'),join(studio,'notes.txt'));
+    const held=e=>process.platform==='win32' && ['EPERM','EACCES','EBUSY'].includes(e.code);
+    const head=ServerResponse.prototype.writeHead;let attempted=false,deferred=false;
     ServerResponse.prototype.writeHead=function(...args){
       const res=head.apply(this,args);
-      if(!swapped && this.req.url==='/notes.txt'){swapped=true;renameSync(join(studio,'incoming.txt'),join(studio,'notes.txt'))}
+      if(!attempted && this.req.url==='/notes.txt'){
+        attempted=true;try{swap()}catch(e){if(!held(e))throw e;deferred=true}
+      }
       return res;
     };
     try{await daemon.start();const get=async()=>(await fetch(daemon.url+'/notes.txt')).text();
-      console.log(JSON.stringify([await get(),await get()]));}finally{await daemon.close()}
+      const first=await get();
+      if(deferred)for(let i=0;;i++){try{swap();break}catch(e){if(!held(e)||i===20)throw e;await delay(25)}}
+      console.log(JSON.stringify([first,await get()]));}finally{await daemon.close()}
   `;
   const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", script, dir, studio, new URL("../dist/index.js", import.meta.url).href]);
   expect(JSON.parse(stdout)).toEqual(["original", "replaced"]);

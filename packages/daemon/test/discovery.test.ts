@@ -27,14 +27,16 @@ it("reopens discovery if the name is replaced after opening the old record", asy
   const script = `
     import fs from 'node:fs/promises'; import {syncBuiltinESMExports} from 'node:module';
     import {join} from 'node:path'; import {randomBytes} from 'node:crypto';
-    const dir=process.argv[1], path=join(dir,'daemon.json'), next=join(dir,'next.json');
+    const root=process.argv[1], dir=join(root,'current'), old=join(root,'old'), next=join(root,'next');
+    await fs.mkdir(old);await fs.mkdir(next);await fs.symlink(old,dir,'junction');
+    const path=join(dir,'daemon.json');
     const token=randomBytes(32).toString('hex');
     await fs.writeFile(path,JSON.stringify({pid:process.pid,token,port:1}),{mode:0o600});
-    await fs.writeFile(next,JSON.stringify({pid:process.pid,token}),{mode:0o600});
+    await fs.writeFile(join(next,'daemon.json'),JSON.stringify({pid:process.pid,token}),{mode:0o600});
     const open=fs.open;let count=0;
     fs.open=async function(name,...options) {
       const f=await open(name,...options);
-      if(name===path && ++count===1) await fs.rename(next,path);
+      if(name===path && ++count===1){await fs.unlink(dir);await fs.symlink(next,dir,'junction')}
       return f;
     };
     syncBuiltinESMExports();
