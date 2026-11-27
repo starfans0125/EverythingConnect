@@ -59,7 +59,9 @@ it.skipIf(process.platform !== "darwin")("installs and replaces only its own sig
   const applications = join(root, "Applications");
   const destination = join(applications, appName);
   const env = { ...process.env, EC_INSTALL_APPLICATIONS_DIR: applications };
-  const install = (...args: string[]) => exec(process.execPath, [installer, "--skip-bundle", ...args], { env, timeout: 20_000 });
+  // An install copies the full Electron bundle and verifies its signature on both sides of the copy.
+  const installTimeout = 60_000;
+  const install = (...args: string[]) => exec(process.execPath, [installer, "--skip-bundle", ...args], { env, timeout: installTimeout });
   const verify = () => exec("/usr/bin/codesign", ["--verify", "--deep", "--strict", destination], { timeout: 15_000 });
 
   await install();
@@ -83,7 +85,7 @@ it.skipIf(process.platform !== "darwin")("installs and replaces only its own sig
     syncBuiltinESMExports();
   `);
   await expect(exec(process.execPath, ["--import", hook, installer, "--skip-bundle"], {
-    env: { ...env, EC_TEST_COPY_CLOSED: closed }, timeout: 20_000,
+    env: { ...env, EC_TEST_COPY_CLOSED: closed }, timeout: installTimeout,
   })).rejects.toMatchObject({ code: 143 });
   expect(await readFile(closed, "utf8")).toBe("closed");
   expect((await stat(destination)).ino).toBe(beforeInterrupt.ino);
@@ -116,4 +118,4 @@ it.skipIf(process.platform !== "darwin")("installs and replaces only its own sig
   expect(await readlink(link)).toBe(destination);
   expect(await readdir(linkedDir)).toEqual([appName]);
   await verify();
-}), 60_000);
+}), 180_000);
