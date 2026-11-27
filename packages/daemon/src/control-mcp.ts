@@ -71,6 +71,10 @@ export interface ControlMcpOptions extends StateOptions {
   receiptStore?: ReceiptStore;
 }
 
+const overviewResource: Resource = {
+  uri: "econnect://control/overview", name: "everything-connect/overview",
+  title: "EverythingConnect Control Overview", mimeType: "application/json",
+};
 const serverInfo = { name: "everything-connect-control", version: manifest.version };
 const textBlock = (text: string) => ({ type: "text" as const, text });
 const jsonResult = (value: unknown): CallToolResult => ({ content: [textBlock(JSON.stringify(value, null, 2))] });
@@ -1041,37 +1045,25 @@ export class EverythingConnectControlMcpServer {
     if (this.readOnly) throw new Error("Control MCP server is running in read-only mode; '" + action + "' is disabled");
   }
 
-  private overviewResource(): { resource: Resource; content: string } {
-    const packages = this.registry.list();
-    const available = !this.registry.needsRefresh;
-    return {
-      resource: {
-        uri: "econnect://control/overview",
-        name: "everything-connect/overview",
-        title: "EverythingConnect Control Overview",
-        mimeType: "application/json",
-      },
-      content: JSON.stringify({
-        name: serverInfo.name,
-        version: serverInfo.version,
-        stateDir: this.registry.stateDir,
-        readOnly: this.readOnly,
-        allowDestructive: this.options.allowDestructive === true,
-        exposeConvertedTools: this.exposeConverted,
-        toolMode: this.toolMode,
-        maxFlatTools: this.maxFlatTools,
-        routerActive: this.converted.routerActive,
-        visibleConvertedToolCount: this.converted.visibleTools.size,
-        collapsedConvertedToolCount: this.converted.collapsedCount,
-        registryObservation: this.registry.observation,
-        packageCount: available ? packages.length : null,
-        quarantinedPackages: available ? this.registry.listQuarantined() : null,
-        packages: available ? packages.map(pkg => ({
-          id: pkg.id, name: pkg.name, irVersion: pkg.irVersion, sourceType: pkg.sourceType, pinned: pkg.pinned === true,
-          capabilities: pkg.capabilities.length, exposedProtocols: pkg.exposedProtocols,
-        })) : null,
-      }, null, 2),
-    };
+  private overviewContent(): string {
+    const packages = this.registry.needsRefresh ? null : this.registry.listPackageSummaries();
+    return JSON.stringify({
+      name: serverInfo.name,
+      version: serverInfo.version,
+      stateDir: this.registry.stateDir,
+      readOnly: this.readOnly,
+      allowDestructive: this.options.allowDestructive === true,
+      exposeConvertedTools: this.exposeConverted,
+      toolMode: this.toolMode,
+      maxFlatTools: this.maxFlatTools,
+      routerActive: this.converted.routerActive,
+      visibleConvertedToolCount: this.converted.visibleTools.size,
+      collapsedConvertedToolCount: this.converted.collapsedCount,
+      registryObservation: this.registry.observation,
+      packageCount: packages?.length ?? null,
+      quarantinedPackages: packages ? this.registry.listQuarantined() : null,
+      packages,
+    }, null, 2);
   }
 
   private controlPrompt(): { prompt: Prompt; guidance: string } {
@@ -1496,15 +1488,14 @@ export class EverythingConnectControlMcpServer {
     server.setRequestHandler(ListResourcesRequestSchema, async () => {
       await this.ensureLoaded(false, true);
       return {
-        resources: [this.overviewResource().resource, ...[...this.converted.resources.values()].map(entry => entry.resource)],
+        resources: [overviewResource, ...[...this.converted.resources.values()].map(entry => entry.resource)],
       };
     });
 
     server.setRequestHandler(ReadResourceRequestSchema, async ({ params: { uri } }) => {
-      await this.ensureLoaded(false, uri === "econnect://control/overview");
-      if (uri === "econnect://control/overview") {
-        const overview = this.overviewResource();
-        return { contents: [{ uri, mimeType: overview.resource.mimeType, text: overview.content }] };
+      await this.ensureLoaded(false, uri === overviewResource.uri);
+      if (uri === overviewResource.uri) {
+        return { contents: [{ uri, mimeType: overviewResource.mimeType, text: this.overviewContent() }] };
       }
       const entry = this.converted.resources.get(uri);
       if (!entry) throw new McpError(ErrorCode.InvalidParams, "Unknown resource URI");

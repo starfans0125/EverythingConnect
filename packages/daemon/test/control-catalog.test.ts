@@ -106,3 +106,19 @@ it("reuses the validated catalog across searches and inspections while files are
   await f.tools();
   expect(f.validations()).toBe(baseline + 1);
 });
+
+it("lists resource descriptors without materializing the overview or copying full definitions", async ctx => {
+  const f = await fixture(ctx);
+  await writeFile(f.path("notes"), document("notes"));
+  await f.start(); await f.tools();
+  const full = vi.spyOn(f.registry, "list"), summaries = vi.spyOn(f.registry, "listPackageSummaries");
+  const uri = "econnect://control/overview";
+  expect((await f.client.listResources()).resources.some(row => row.uri === uri)).toBe(true);
+  expect(summaries).not.toHaveBeenCalled();
+  const overview = await f.client.readResource({ uri });
+  expect(JSON.parse(String(overview.contents[0].text))).toMatchObject({ packageCount: 1, packages: [{ id: "notes", capabilities: 1 }] });
+  expect(summaries).toHaveBeenCalledTimes(1);
+  expect(full).not.toHaveBeenCalled();
+  f.registry.listPackageSummaries()[0].exposedProtocols.mcp = false;
+  expect(f.registry.get("notes")?.exposedProtocols.mcp).toBe(true);
+});

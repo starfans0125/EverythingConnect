@@ -603,6 +603,14 @@ export class PackageRegistry extends EventEmitter<{ change: [RegistryChange, inv
 
   list(): ConnectPackage[] { return this.copyPackages(this.packages); }
 
+  listPackageSummaries() {
+    return [...this.packages.keys()].sort().map(id => {
+      const pkg = this.packages.get(id)!;
+      return { id, name: pkg.name, irVersion: pkg.irVersion, sourceType: pkg.sourceType, pinned: pkg.pinned === true,
+        capabilities: pkg.capabilities.length, exposedProtocols: { ...pkg.exposedProtocols } };
+    });
+  }
+
   listQuarantined(): QuarantinedPackage[] {
     return [...this.quarantined.values()].sort((a, b) => a.filename.localeCompare(b.filename)).map(item => ({ ...item }));
   }

@@ -163,8 +163,9 @@ export interface KernelStatus {
 }
 
 export async function getKernelStatus(registry: PackageRegistry, context: DriverExecutionContext = {}): Promise<KernelStatus> {
-  await registry.loadAll();
-  const packages = registry.list();
+  await registry.refresh(true);
+  const packages = registry.listPackageSummaries();
+  const quarantined = registry.listQuarantined();
   const safeResolve = (fn: () => string) => {
     try { return fn(); } catch { return ""; }
   };
@@ -180,7 +181,6 @@ export async function getKernelStatus(registry: PackageRegistry, context: Driver
     } catch { return false; }
   };
   const [axOk, ocrOk] = await Promise.all([checkExec(axPath), checkExec(ocrPath)]);
-  const quarantined = registry.listQuarantined();
   return {
     ok: quarantined.length === 0 && (process.platform !== "darwin" || axOk) && (process.platform !== "win32" || axOk),
     nodeVersion: process.version,
