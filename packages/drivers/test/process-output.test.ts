@@ -23,3 +23,12 @@ it("keeps ordinary non-JSON diagnostics and rejects damaged structured output", 
   expect(await emit(damaged, { stdoutEncoding: "utf-8" })).toMatchObject({ ok: false, errorKind: "malformed_output" });
   expect(await emit(Buffer.concat([Buffer.from("RESULT:"), damaged]), { jsonOutputPrefix: "RESULT:" })).toMatchObject({ ok: false, errorKind: "malformed_output" });
 });
+
+
+it("reads the last matching complete line and reports a malformed final report", async () => {
+  const options = { jsonOutputPrefix: "REPORT:" };
+  expect(await emit(Buffer.from("REPORT:true\r\nlog REPORT:false\nREPORT:0\r\nclosed\n"), options))
+    .toMatchObject({ ok: true, output: 0 });
+  expect(await emit(Buffer.from("REPORT:true\nREPORT:broken\n"), options)).toMatchObject({ ok: false, errorKind: "malformed_output" });
+  expect(await emit(Buffer.from("REPORT\n:1\n"), options)).toMatchObject({ ok: false, errorKind: "malformed_output" });
+});

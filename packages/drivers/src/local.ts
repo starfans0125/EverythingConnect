@@ -10,6 +10,18 @@ import { protectBatchInvocation } from "./batch-script.js";
 import { javascriptWithInputs } from "./network.js";
 import { MachOInspectorDriverPlugin, PeInspectorDriverPlugin } from "./l4-plugins.js";
 
+function lastPrefixedPayload(text: string, prefix: string): string | undefined {
+  for (let end = text.length; end > 0;) {
+    const newline = text.lastIndexOf("\n", end - 1);
+    const start = newline === -1 && text.charCodeAt(0) === 0xfeff ? 1 : newline + 1;
+    const lineEnd = end < text.length && text.charCodeAt(end - 1) === 13 ? end - 1 : end;
+    if (prefix.length <= lineEnd - start && text.startsWith(prefix, start)) return text.slice(start + prefix.length, lineEnd);
+    if (newline === -1) break;
+    end = newline;
+  }
+  return undefined;
+}
+
 export class ExecDriver {
   async execute(binding: Binding<"exec">, input: Inputs, ctx: DriverExecutionContext, schema?: JsonSchema): Promise<DriverOutcome> {
     const tempParam = binding.tempDirUrlParam;
@@ -41,9 +53,9 @@ export class ExecDriver {
         { ...ctx, cwd, stdin, stdoutEncoding: binding.stdoutEncoding, strictStdout: !!binding.jsonOutputPrefix, env: binding.env ? { ...process.env, ...binding.env } : undefined });
       if (!result.ok || !binding.jsonOutputPrefix) return result;
       const prefix = binding.jsonOutputPrefix;
-      const line = result.rawText?.replace(/^\uFEFF/, "").split(/\r?\n/).reverse().find(entry => entry.startsWith(prefix));
+      const payload = lastPrefixedPayload(result.rawText ?? "", prefix);
       try {
-        if (line !== undefined) return { ...result, output: JSON.parse(line.slice(prefix.length)) };
+        if (payload !== undefined) return { ...result, output: JSON.parse(payload) };
       } catch { /* Report malformed structured output as a driver failure. */ }
       return { ...result, ok: false, output: null, errorKind: "malformed_output", error: "Subprocess did not return valid JSON with prefix " + prefix };
     } finally {
