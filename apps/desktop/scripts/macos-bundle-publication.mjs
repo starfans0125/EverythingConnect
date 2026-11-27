@@ -1,9 +1,11 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { bundleGeneration, fileIdentity as inode, inspectPath as inspect, sameGeneration } from "./macos-bundle-generation.mjs";
+import { lockStage, recordPublication } from "./macos-publication-record.mjs";
 
 const exec = promisify(execFile);
 const codegen = fileURLToPath(new URL("../../../packages/codegen/", import.meta.url));
@@ -48,9 +50,11 @@ async function commit(candidate, destination, selected, previous, signal, toolBu
   }
   if (await tryTool(join(codegen, "dist/native", tool))) return;
   if (await tryTool(join(toolBundle, "Contents/Resources/app/node_modules/@everything-connect/codegen/dist/native", tool))) return;
-  // A previously built app can carry an older publisher. Build the current helper inside our private stage.
-  await exec(process.execPath, [join(codegen, "scripts/build-publisher.mjs"), stage]);
-  if (!await tryTool(join(stage, tool))) throw new Error("The native app directory publisher is unavailable");
+  const scratch = await mkdtemp(join(tmpdir(), "ec-app-publisher-"));
+  try {
+    await exec(process.execPath, [join(codegen, "scripts/build-publisher.mjs"), scratch]);
+    if (!await tryTool(join(scratch, tool))) throw new Error("The native app directory publisher is unavailable");
+  } finally { await rm(scratch, { recursive: true, force: true }); }
 }
 
 /** Prepare privately, then publish at the final name in one filesystem operation. */
@@ -60,12 +64,19 @@ export async function withMacBundleStage(destination, prefix, prepare, signal) {
   const stage = await mkdtemp(join(dirname(destination), prefix));
   const candidate = join(stage, basename(destination));
   let disposable = true;
+  let lease;
   try {
-    await prepare(candidate, stage);
+    lease = await lockStage(stage, true);
+    if (!lease) throw new Error("New app stage is already in use");
+    const scratch = join(stage, "work");
+    await mkdir(scratch, { mode: 0o700 });
+    await prepare(candidate, scratch);
+    await rm(scratch, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
     signal?.throwIfAborted();
     const selected = await snapshot(candidate, "Expected a prepared EverythingConnect bundle at ", signal);
     if (!selected) throw new Error("Prepared app bundle is missing: " + candidate);
     if (!sameGeneration(await snapshot(destination, undefined, signal), previous)) throw new Error("App destination changed during preparation: " + destination);
+    await recordPublication(stage, destination, selected, previous);
     disposable = false;
     let failure;
     try { await commit(candidate, destination, selected.identity, previous?.identity, signal); } catch (error) { failure = error; }
@@ -95,6 +106,7 @@ export async function withMacBundleStage(destination, prefix, prepare, signal) {
     }
     disposable = true;
   } finally {
-    if (disposable) await rm(stage, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    try { if (disposable) await rm(stage, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); }
+    finally { lease?.close(); }
   }
 }

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
 import { withMacBundleStage } from "../scripts/macos-bundle-publication.mjs";
+import { listMacBundleStages } from "../scripts/macos-publication-record.mjs";
 
 const exec = promisify(execFile);
 const publication = new URL("../scripts/macos-bundle-publication.mjs", import.meta.url).href;
@@ -56,6 +57,32 @@ describe.skipIf(process.platform !== "darwin")("macOS directory publication", ()
     const stages = (await readdir(apps)).filter(item => item.startsWith(prefix));
     expect(stages).toHaveLength(1);
     expect(await readFile(join(apps, stages[0], name, "version"), "utf8")).toBe(cut === "before" ? "new" : "old");
+    const describe = () => listMacBundleStages(destination, prefix);
+    const stage = join(apps, stages[0]), lease = join(stage, ".ec-app-lock");
+    const files = await readdir(stage), leaseTime = (await stat(lease, { bigint: true })).mtimeNs;
+    expect((await describe()).stages).toEqual([{ name: stages[0], state: cut === "before" ? "ready" : "published", preparedAt: expect.any(String) }]);
+    expect(await readdir(stage)).toEqual(files);
+    expect((await stat(lease, { bigint: true })).mtimeNs).toBe(leaseTime);
+    await writeFile(join(apps, stages[0], "note"), "keep this");
+    expect((await describe()).stages[0]).toMatchObject({ state: "changed" });
+    expect(await readFile(join(apps, stages[0], "note"), "utf8")).toBe("keep this");
+  });
+
+  it("distinguishes a live reservation from an unrecorded older stage and leaves an absent target directory absent", async ctx => {
+    const { root, apps, destination } = await fixture(ctx);
+    const absent = join(root, "absent");
+    expect((await listMacBundleStages(join(absent, name), prefix)).stages).toEqual([]);
+    await expect(stat(absent)).rejects.toMatchObject({ code: "ENOENT" });
+    const legacy = prefix + "Old123";
+    await mkdir(join(apps, legacy), { mode: 0o700 });
+    await writeFile(join(apps, legacy, "note"), "untouched");
+    await withMacBundleStage(destination, prefix, async candidate => {
+      const { stages } = await listMacBundleStages(destination, prefix);
+      expect(stages.map(item => item.state).sort()).toEqual(["active", "unverified"]);
+      await app(candidate, "current");
+    });
+    expect((await listMacBundleStages(destination, prefix)).stages).toMatchObject([{ name: legacy, state: "unverified" }]);
+    expect(await readFile(join(apps, legacy, "note"), "utf8")).toBe("untouched");
   });
 
   it("preserves a different app generation installed during preparation", async ctx => {

@@ -4,7 +4,9 @@ import { access, chmod, cp, lstat, mkdir, readFile, realpath, rename, rm, symlin
 import { createRequire } from "node:module";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 import { withMacBundleStage } from "./macos-bundle-publication.mjs";
+import { listMacBundleStages } from "./macos-publication-record.mjs";
 
 const workspace = await realpath(fileURLToPath(new URL("../../../", import.meta.url)));
 const desktop = join(workspace, "apps/desktop");
@@ -97,6 +99,13 @@ const launcher = [
 
 async function build() {
   if (process.platform !== "darwin") throw new Error("desktop:bundle requires macOS");
+  const { values } = parseArgs({ options: { "list-stages": { type: "boolean" } } });
+  if (values["list-stages"]) {
+    const target = await realpath(release).catch(error => { if (error.code !== "ENOENT") throw error; });
+    if (target && !withinWorkspace(target)) throw new Error("Release directory is outside the workspace");
+    process.stdout.write(JSON.stringify(await listMacBundleStages(bundle, ".bundle-"), null, 2) + "\n");
+    return;
+  }
   const desktopPackage = await manifest(desktop);
   const electron = join(desktop, "node_modules/electron");
   const template = join(electron, "dist/Electron.app");
