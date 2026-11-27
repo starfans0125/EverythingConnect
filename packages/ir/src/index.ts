@@ -412,15 +412,27 @@ export function fingerprintResolvedCapability(capability: Capability, pkg?: Conn
 }
 
 const options = { strict: false, allErrors: true, ownProperties: true, addUsedSchema: false };
-const ajv7 = new Ajv7(options);
 const Ajv2020 = Ajv2020Import as unknown as typeof import("ajv/dist/2020.js").Ajv2020;
-const ajv2020 = new Ajv2020(options);
 const addFormats = addFormatsImport as unknown as typeof import("ajv-formats").default;
-addFormats(ajv7);
-addFormats(ajv2020);
 const validators = new WeakMap<JsonSchema, ValidateFunction>();
 const validatorHashCache = new Map<string, ValidateFunction>();
 const MAX_SCHEMA_HASH_CACHE = 512;
+// Ajv retains compiled environments and generated code independently of our result LRU.
+function schemaCompiler(makeEngine: () => Ajv7 | InstanceType<typeof Ajv2020>) {
+  let engine: ReturnType<typeof makeEngine> | undefined, attempts = 0;
+  return (schema: AnySchema) => {
+    if (!engine || attempts >= MAX_SCHEMA_HASH_CACHE) {
+      engine = makeEngine();
+      addFormats(engine);
+      attempts = 0;
+    }
+    attempts++;
+    return engine.compile(schema);
+  };
+}
+const compileDraft7 = schemaCompiler(() => new Ajv7(options));
+const compileDraft2020 = schemaCompiler(() => new Ajv2020(options));
+
 let schemaL1Hits = 0;
 let schemaL2Hits = 0;
 let schemaCompiles = 0;
@@ -464,8 +476,8 @@ function validator(schema: JsonSchema): ValidateFunction {
       return byHash;
     }
   } catch { /* Fall through to direct Ajv compilation so malformed schema errors match Ajv diagnostics. */ }
-  const engine = isDraft7 ? ajv7 : ajv2020;
-  const compiled = engine.compile(schema as AnySchema);
+  const compile = isDraft7 ? compileDraft7 : compileDraft2020;
+  const compiled = compile(schema as AnySchema);
   if ("$async" in compiled && compiled.$async) throw new Error("Asynchronous JSON Schema validators are not supported");
   schemaCompiles++;
   validators.set(schema, compiled);
