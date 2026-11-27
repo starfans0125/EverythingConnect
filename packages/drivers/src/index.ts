@@ -353,6 +353,7 @@ export class DriverDispatcher {
   private async dispatch(pkg: ConnectPackage, cap: Capability, args: unknown, context: DriverExecutionContext,
     unresolved: readonly string[] = [], jobSteps: string[] = []): Promise<DriverOutcome & { evidenceUsed?: Evidence[]; cacheHit?: boolean }> {
     const binding = cap.binding;
+    let mayHaveWritten = false;
     try {
       const input = unresolved.length ? args as Inputs : validateCapabilityInput(cap, args);
       const canCache = this.maxCacheEntries > 0 && this.maxCacheBytes > 0 && !context.dryRun && !context.bypassCache && !context.signal?.aborted;
@@ -396,6 +397,7 @@ export class DriverDispatcher {
             sessionContext = { ...context, sessionAdmission: admit };
           } else await admit(undefined, false, context.signal ?? deadline(context));
         }
+        mayHaveWritten = !context.dryRun && cap.safetyLevel !== "read-only";
         switch (binding.type) {
           case "exec": return this.exec.execute(binding, input, context, cap.inputSchema);
           case "http": return this.net.execute(binding, input, context, cap.inputSchema,
@@ -446,6 +448,10 @@ export class DriverDispatcher {
       }
       if (error instanceof DriverSessionCapacityError) return { ok: false, output: null, errorKind: "queue_full", error: error.message };
       return { ok: false, output: null, errorKind: "validation_error", error: errorMessage(error), evidenceUsed: undefined };
+    } finally {
+      // Separate packages can share a database, service or working directory. A failed driver can
+      // also have changed its target. Drop earlier and in-flight reads once a write settles.
+      if (mayHaveWritten) this.clearResultCache();
     }
   }
 

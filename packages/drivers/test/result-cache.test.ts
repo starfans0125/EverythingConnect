@@ -130,3 +130,21 @@ it("bounds cached result bytes, evicts least-recently used reads and keeps overs
     expect(driver.getResultCacheStats()).toMatchObject({ entries: 0, bytes: 0 });
   } finally { await driver.close(); }
 });
+
+it("invalidates cached reads across packages that share the target of a write", async ctx => {
+  const root = await mkdtemp(join(tmpdir(), "ec-cache-write-")), dbPath = join(root, "metrics.db");
+  const driver = new DriverDispatcher();
+  ctx.onTestFinished(async () => { await driver.close(); await rm(root, { recursive: true, force: true }); });
+  const query = reader("summary", { type: "sqlite", dbPath, sql: "SELECT count(*) AS count FROM metrics" });
+  const writer = (sql: string) => validateConnectPackage({ ...query, id: "ingest", capabilities: [{
+    ...query.capabilities[0], id: "write", cacheTtlMs: undefined, safetyLevel: "mutating",
+    binding: { type: "sqlite", dbPath, sql, mode: "read-write" },
+  }] });
+  const write = writer("INSERT INTO metrics VALUES (1)");
+  expect((await driver.executeCapability(writer("CREATE TABLE metrics(id INTEGER)"), "write")).ok).toBe(true);
+  expect((await driver.executeCapability(query, "read")).output).toEqual([{ count: 0 }]);
+  expect((await driver.executeCapability(write, "write", {}, { dryRun: true })).ok).toBe(true);
+  expect((await driver.executeCapability(query, "read")).cacheHit).toBe(true);
+  expect((await driver.executeCapability(write, "write")).ok).toBe(true);
+  expect((await driver.executeCapability(query, "read")).output).toEqual([{ count: 1 }]);
+});
