@@ -4,10 +4,10 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WebSocketServer } from "ws";
-import { expect, it } from "vitest";
+import { expect, it, type TestContext } from "vitest";
 import { DaemonClient } from "../dist/index.js";
 
-it("isolates malformed event frames and failed subscribers from other event streams", async ctx => {
+async function fixture(ctx: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), "ec-event-stream-")), client = new DaemonClient({ stateDir: dir, fallback: false });
   const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
   ctx.onTestFinished(async () => {
@@ -21,6 +21,11 @@ it("isolates malformed event frames and failed subscribers from other event stre
   if (!address || typeof address === "string") throw new Error("Missing WebSocket port");
   await writeFile(join(dir, "daemon.json"), JSON.stringify({ pid: process.pid, token: randomBytes(32).toString("hex"), port: address.port }), { mode: 0o600 });
 
+  return { client, server };
+}
+
+it("isolates malformed event frames and failed subscribers from other event streams", async ctx => {
+  const { client, server } = await fixture(ctx);
   const message = JSON.stringify({ type: "package:updated", action: "registered", packageId: "notes", timestamp: new Date().toISOString() });
   const seen: string[] = [];
   const healthy = await client.connectEvents(event => { seen.push(event.type); });
@@ -40,4 +45,30 @@ it("isolates malformed event frames and failed subscribers from other event stre
   peer.send(message);
   await expect.poll(() => seen).toEqual(["package:updated"]);
   healthy.close();
+});
+
+
+it("reads ordered bursts, releases an interrupted iterator and reports a lost connection", async ctx => {
+  const { client, server } = await fixture(ctx);
+  const ready = once(server, "connection"), stream = client.events(), first = stream.next();
+  const [peer] = await ready;
+  for (let i = 0; i < 64; i++) peer.send(JSON.stringify({ type: "package:updated", action: "registered", packageId: String(i), timestamp: new Date().toISOString() }));
+  peer.close(1000);
+  const firstResult = await first;
+  if (firstResult.done) throw new Error("Stream closed before the burst");
+  const received = [firstResult.value];
+  for await (const event of stream) received.push(event);
+  expect(received.map(event => event.type === "package:updated" ? event.packageId : undefined)).toEqual(Array.from({ length: 64 }, (_, i) => String(i)));
+
+  const controller = new AbortController();
+  const nextConnection = once(server, "connection"), interrupted = client.events(controller.signal).next();
+  const [nextPeer] = await nextConnection, closed = once(nextPeer, "close");
+  controller.abort(new Error("consumer cancelled"));
+  await expect(interrupted).rejects.toThrow("consumer cancelled");
+  await closed;
+  const lastConnection = once(server, "connection"), lastStream = client.events(), last = lastStream.next();
+  const [lastPeer] = await lastConnection;
+  lastPeer.send(JSON.stringify(received[0])); expect((await last).value).toEqual(received[0]);
+  const lost = lastStream.next(); lastPeer.terminate();
+  await expect(lost).rejects.toMatchObject({ status: 503 });
 });

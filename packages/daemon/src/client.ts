@@ -1,7 +1,8 @@
 import { request as httpRequest, type IncomingHttpHeaders } from "node:http";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { WebSocket } from "ws";
+import { on } from "node:events";
+import { WebSocket, type RawData } from "ws";
 import { synthesizeCapabilityInput, type PackageHealthReport, type PackageVerificationReport } from "@everything-connect/deconstructor";
 import { DriverDispatcher, type DriverExecutionContext } from "@everything-connect/drivers";
 import { canonicalJson, errorMessage, sha256Hex, type ConnectPackage } from "@everything-connect/ir";
@@ -66,6 +67,14 @@ export interface JoinedCallReceipt { receiptId: string; receiptState: "accepted"
 export interface ReceiptLookupOptions { signal?: AbortSignal; availableJobs?: boolean; includeResult?: boolean; expected?: ReceiptIdentity }
 export type ReceiptSelector = string | ReceiptKey | ReceiptReference;
 const isReference = (selector: ReceiptSelector): selector is ReceiptReference => typeof selector === "object" && selector !== null && "format" in selector;
+
+function daemonEvent(data: RawData): DaemonEvent {
+  const bytes = Array.isArray(data) ? Buffer.concat(data) : data instanceof ArrayBuffer ? new Uint8Array(data) : data;
+  const value = parseJsonBytes(bytes);
+  if (!value || typeof value !== "object" || !("type" in value) || typeof value.type !== "string" || !value.type ||
+      !("timestamp" in value) || typeof value.timestamp !== "string") throw new Error("Invalid event envelope");
+  return value as DaemonEvent;
+}
 
 export class DaemonUnavailableError extends Error {
   constructor(cause?: unknown) { super("EverythingConnect daemon is not running", { cause }); }
@@ -860,27 +869,27 @@ export class DaemonClient {
     return this.request(idPath("approvals", id), { method: "POST", body: { approve } });
   }
 
-  async connectEvents(onEvent: (event: DaemonEvent) => void): Promise<WebSocket> {
-    this.stop.signal.throwIfAborted();
-    const record = await this.connection();
-    this.stop.signal.throwIfAborted();
+  private createEventSocket(record: DiscoveryRecord & { port: number }): WebSocket {
     const socket = new WebSocket("ws://127.0.0.1:" + record.port + "/ws", {
       headers: { Authorization: "Bearer " + record.token }, handshakeTimeout: 3_000, maxPayload: 512 * 1024,
     });
     this.sockets.add(socket);
     socket.once("close", () => { this.sockets.delete(socket); });
+    return socket;
+  }
+
+  async connectEvents(onEvent: (event: DaemonEvent) => void): Promise<WebSocket> {
+    this.stop.signal.throwIfAborted();
+    const record = await this.connection();
+    this.stop.signal.throwIfAborted();
+    const socket = this.createEventSocket(record);
     const listenerFailed = () => socket.close(1011, "Event listener failed");
     socket.on("message", (data, binary) => {
       if (socket.readyState !== WebSocket.OPEN) return;
       if (binary) { socket.close(1003, "Expected a text event"); return; }
       let event: DaemonEvent;
-      try {
-        const bytes = Array.isArray(data) ? Buffer.concat(data) : data instanceof ArrayBuffer ? new Uint8Array(data) : data;
-        const value = parseJsonBytes(bytes);
-        if (!value || typeof value !== "object" || !("type" in value) || typeof value.type !== "string" || !value.type ||
-            !("timestamp" in value) || typeof value.timestamp !== "string") throw new Error("Invalid event envelope");
-        event = value as DaemonEvent;
-      } catch { socket.close(1007, "Invalid daemon event"); return; }
+      try { event = daemonEvent(data); }
+      catch { socket.close(1007, "Invalid daemon event"); return; }
       try { void Promise.resolve(onEvent(event)).catch(listenerFailed); }
       catch { listenerFailed(); }
     });
@@ -890,6 +899,37 @@ export class DaemonClient {
       socket.once("close", () => reject(new DaemonUnavailableError()));
     });
     return socket;
+  }
+
+  /** Live, ordered events. Breaking the loop closes its socket; a disconnection is never replayed. */
+  async *events(caller?: AbortSignal): AsyncGenerator<DaemonEvent> {
+    const signal = this.getSignal(caller);
+    signal.throwIfAborted();
+    const record = await this.connection();
+    signal.throwIfAborted();
+    const socket = this.createEventSocket(record);
+    let closeCode = 1006;
+    socket.once("close", code => { closeCode = code; });
+    const stop = () => {
+      // A cancelled handshake emits an error even if the iterator has already removed its listeners.
+      if (socket.readyState === WebSocket.CONNECTING) socket.once("error", () => {});
+      socket.terminate();
+    };
+    signal.addEventListener("abort", stop, { once: true });
+    try {
+      // events.on pauses the underlying ws transport until the consumer catches up.
+      for await (const [data, binary] of on(socket, "message", { signal, close: ["close"], highWaterMark: 16, lowWaterMark: 4 })) {
+        signal.throwIfAborted();
+        if (binary) throw new DaemonRequestError(502, "Expected a text event");
+        let event: DaemonEvent;
+        try { event = daemonEvent(data); }
+        catch { throw new DaemonRequestError(502, "Invalid daemon event"); }
+        yield event;
+      }
+      signal.throwIfAborted();
+      if (closeCode !== 1000 && closeCode !== 1001) throw new DaemonRequestError(503, "Daemon event stream disconnected");
+    } catch (error) { signal.throwIfAborted(); throw error; }
+    finally { signal.removeEventListener("abort", stop); stop(); }
   }
 
   async close(): Promise<void> {
