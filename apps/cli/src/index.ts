@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
+import { createReadStream } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { delimiter, isAbsolute, resolve } from "node:path";
 import { Argument, Command, InvalidArgumentError, Option } from "commander";
@@ -7,11 +8,12 @@ import { generateToolkitClientConfig, recoverStandaloneToolkit, verifyStandalone
 import {
   conversionProfiles, DaemonClient, DaemonRequestError, TaskReceiptError, EverythingConnectControlMcpServer, EverythingConnectDaemon, fingerprintCapability, isPackageId, packageRevision,
   hostLinkTargets, studioReceiptFragment, type ControlToolMode, type DestructivePolicy, type ExportRequest, type HostLinksRequest, type IngestRequest,
-  jobHistoryStates, parseJobObservationContext, taskReceiptStates, type AuditFilter, type JobHistoryQuery, type NativeControlRequest, type ProtocolExposure, type ReceiptKey, type TaskReceipt, type TaskReceiptState,
+  jobHistoryStates, parseJobObservationContext, receiptReference, receiptReferenceSchema, taskReceiptStates, type ReceiptSelector,
+  type AuditFilter, type JobHistoryQuery, type NativeControlRequest, type ProtocolExposure, type TaskReceipt, type TaskReceiptState,
 } from "@everything-connect/daemon";
 import { startSelfHostMcpServer } from "@everything-connect/deconstructor/self-host-mcp";
 import { compileConnectPackage, errorMessage, parseConnectPackage, serializeConnectPackage, type ConnectPackage } from "@everything-connect/ir";
-import { AcpGatewayAgent, McpGatewayServer, OpenApiGatewayServer, parseFlagArguments, readCliJsonObject, startMcpStdioBridge, withCliSignals } from "@everything-connect/transpilers";
+import { AcpGatewayAgent, McpGatewayServer, OpenApiGatewayServer, parseFlagArguments, readCliJsonObject, readCliJsonStream, startMcpStdioBridge, withCliSignals } from "@everything-connect/transpilers";
 import { completionScript, completionShells, type CompletionShell } from "./completion.js";
 
 const program = new Command().name("ec").description("Discover, inspect and connect local capabilities across CLI, MCP, ACP and OpenAPI.")
@@ -1114,20 +1116,24 @@ function printReceipt(receipt: TaskReceipt, asJson?: boolean): void {
   else if (receipt.resultAvailable === false) output(receipt.resultOmitted === "size-limit" ? "  The saved body exceeds the receipt result limit" : "  No result body is available for this receipt");
 }
 
-async function inspectReceipt(client: DaemonClient, selector: string | ReceiptKey, options: { wait?: number; json?: boolean; availableJobs?: boolean; result?: boolean }): Promise<void> {
+type ReceiptOptions = { wait?: number; json?: boolean; availableJobs?: boolean; result?: boolean; reference?: boolean };
+async function inspectReceipt(client: DaemonClient, input: ReceiptSelector | ((signal: AbortSignal) => Promise<ReceiptSelector>), options: ReceiptOptions): Promise<void> {
   const code = await withCliSignals(async signal => {
+    const selector = typeof input === "function" ? await input(signal) : input;
     const query = { signal, availableJobs: options.availableJobs, includeResult: options.result };
     const lookup = options.wait === undefined ? client.getReceipt(selector, query) : client.waitForReceipt(selector, { ...query, timeoutMs: options.wait });
     const receipt = await lookup.catch(error => {
-      if (options.result && options.json && error instanceof DaemonRequestError) json({ ok: false, status: error.status, error: error.message,
+      if ((options.result || typeof input === "function") && options.json && error instanceof DaemonRequestError) json({ ok: false, status: error.status, error: error.message,
         ...(error instanceof TaskReceiptError && { receiptId: error.receiptId, receiptState: error.receiptState }) });
       throw error;
     });
     if (!receipt) {
-      const message = typeof selector === "string" ? "Unknown receipt ID: " + selector : "Unknown receipt for this idempotency key";
-      if (options.result && options.json) json({ ok: false, status: 404, error: message });
+      const message = typeof selector === "string" ? "Unknown receipt ID: " + selector :
+        "format" in selector ? "Unknown selected receipt: " + selector.receipt.id : "Unknown receipt for this idempotency key";
+      if ((options.result || typeof input === "function") && options.json) json({ ok: false, status: 404, error: message });
       throw new Error(message);
     }
+    if (options.reference) { json(receiptReference(receipt)); return 0; }
     printReceipt(receipt, options.json);
     return receipt.jobEvidenceIssues?.length || (options.result && !receipt.resultAvailable) ? 1 : 0;
   });
@@ -1263,22 +1269,36 @@ program.command("recover-receipt <receiptId>").description("Settle one task rece
   })));
 
 program.command("receipt-key <key> <packageId> <capabilityId>").description("Find the current receipt for a call-once key")
+  .addOption(new Option("--reference", "Print a JSON reference to this exact attempt").conflicts(["result", "availableJobs"]))
   .option("--result", "Read the originally retained call result")
   .option("--available-jobs", "Show readable job entries and identify damaged records")
   .option("--wait <ms>", "Wait for a terminal receipt state", integer("Wait", 1, 2_147_483_647))
   .option("--json", "Print JSON")
-  .action((idempotencyKey: string, packageId: string, capabilityId: string, options: { json?: boolean; wait?: number }) =>
+  .action((idempotencyKey: string, packageId: string, capabilityId: string, options: ReceiptOptions) =>
     useClient(client => inspectReceipt(client, { packageId, capabilityId, idempotencyKey }, options)));
 
+program.command("receipt-ref <file>").description("Read the exact task receipt selected in a JSON reference (use - for stdin)")
+  .option("--result", "Read the retained result for this attempt")
+  .option("--available-jobs", "Show readable job entries and identify damaged records")
+  .option("--wait <ms>", "Wait for this attempt to reach a terminal state", integer("Wait", 1, 2_147_483_647))
+  .option("--json", "Print JSON")
+  .action((file: string, options: ReceiptOptions) => useClient(client => inspectReceipt(client, async signal => {
+    const parsed = receiptReferenceSchema.safeParse(await readCliJsonStream(file === "-" ? process.stdin : createReadStream(file), signal, "receipt reference"));
+    if (!parsed.success) throw new Error("Invalid receipt reference");
+    return parsed.data;
+  }, options)));
+
 program.command("receipt [receiptId]").description("Inspect a Task Receipt by ID or list recent Task Receipts")
+  .addOption(new Option("--reference", "Print a JSON reference to this exact attempt").conflicts(["result", "availableJobs"]))
   .option("--result", "Read the originally retained call result")
   .option("--available-jobs", "Show readable job entries and identify damaged records")
   .option("--limit <count>", "Max receipts to list", integer("Limit", 1, 200), 20)
   .addOption(new Option("--state <state>", "Filter the receipt list by execution state").choices([...taskReceiptStates]))
   .addOption(new Option("--wait <ms>", "Wait for a terminal receipt state").argParser(integer("Wait", 1, 2_147_483_647)).conflicts(["limit", "state"]))
   .option("--json", "Print JSON")
-  .action((receiptId: string | undefined, options: { limit: number; state?: TaskReceiptState; wait?: number; json?: boolean; availableJobs?: boolean; result?: boolean }) => useClient(async client => {
+  .action((receiptId: string | undefined, options: ReceiptOptions & { limit: number; state?: TaskReceiptState }) => useClient(async client => {
     if (receiptId) return inspectReceipt(client, receiptId, options);
+    if (options.reference) throw new Error("Pass a receipt ID to export a reference");
     if (options.availableJobs) throw new Error("Pass a receipt ID to use --available-jobs");
     if (options.result) throw new Error("Pass a receipt ID to use --result");
     if (options.wait !== undefined) throw new Error("Pass a receipt ID to use --wait");

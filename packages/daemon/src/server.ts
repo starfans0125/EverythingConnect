@@ -21,6 +21,7 @@ import { closeServer, listen, requestJson, resolveStudioRoot, respond, serveStat
 import { callJoinHeader, decodeCallJoin } from "./call-join.js";
 import { ReceiptStore, sqliteBusy, type TaskReceipt } from "./receipt-store.js";
 import { receiptWaitHeader } from "./receipt-wait.js";
+import { receiptIdentitySchema, receiptReferenceSchema } from "./receipt-identity.js";
 import { selectedAudit } from "./audit-history.js";
 import { auditCompactSelection } from "./audit-space.js";
 import { studioReceiptFragment } from "./studio-receipt.js";
@@ -91,8 +92,7 @@ export type DaemonEvent =
 const approvalSchema = z.strictObject({ approve: z.boolean() });
 const receiptWaitMs = z.number().int().min(1).max(2_147_483_647);
 const pinnedHistoryQuery = z.strictObject({
-  expected: z.strictObject({ id: z.string().min(1).max(128), createdAt: z.string(), packageId: z.string(), capabilityId: z.string(),
-    protocol: z.string(), dryRun: z.boolean(), idempotencyKey: z.string().optional(), requestFingerprint: z.string().optional() }),
+  expected: receiptIdentitySchema,
   waitMs: receiptWaitMs, includeResult: z.boolean().optional(), availableJobs: z.boolean().optional(),
 });
 const receiptResultQuery = z.strictObject({ receiptId: z.string().min(1).max(128).optional(), byKey: receiptKeySchema.optional(),
@@ -351,6 +351,16 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
     if (method === "POST" && path === "/api/audit/detail") {
       const selection = parseRequest(auditSelectionSchema, await requestJson(req));
       respond(res, 200, selectedAudit(this.safetyGuard.listAudit({ ...selection, limit: 1 })[0], selection)); return;
+    }
+    if (method === "POST" && path === "/api/receipts/selected") {
+      const { reference, includeResult, availableJobs } = parseRequest(z.strictObject({
+        reference: receiptReferenceSchema, includeResult: z.boolean().optional(), availableJobs: z.boolean().optional(),
+      }), await requestJson(req));
+      let receipt: TaskReceipt | undefined;
+      try { receipt = this.receiptStore.get(reference.receipt.id, availableJobs, includeResult, true, reference.receipt); }
+      catch (error) { if (sqliteBusy(error)) throw new DaemonRequestError(503, "Receipt storage is busy"); throw error; }
+      if (!receipt) throw new DaemonRequestError(404, "Unknown selected receipt");
+      sendHistoryReceipt(res, receipt); return;
     }
     if (method === "POST" && path === "/api/receipt-wait") {
       const { waitMs, ...query } = parseRequest(pinnedHistoryQuery, await requestJson(req));

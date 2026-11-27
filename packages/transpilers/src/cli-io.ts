@@ -1,4 +1,5 @@
 import type { Inputs } from "@everything-connect/ir";
+import type { Readable } from "node:stream";
 import { parseJsonObject } from "./commands.js";
 
 export const MAX_JSON_INPUT_BYTES = 8 * 1024 * 1024;
@@ -7,7 +8,11 @@ export const MAX_JSON_INPUT_BYTES = 8 * 1024 * 1024;
 export async function readCliJsonObject(source: string, signal?: AbortSignal): Promise<Inputs> {
   signal?.throwIfAborted();
   if (source !== "-") return parseJsonObject(source);
-  const input = process.stdin;
+  return readCliJsonStream(process.stdin, signal);
+}
+
+export async function readCliJsonStream(input: Readable, signal?: AbortSignal, label = "standard input"): Promise<Inputs> {
+  if (signal?.aborted) { input.destroy(); signal.throwIfAborted(); }
   const stop = () => { input.destroy(); };
   signal?.addEventListener("abort", stop, { once: true });
   const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -17,13 +22,13 @@ export async function readCliJsonObject(source: string, signal?: AbortSignal): P
     for await (const value of input) {
       const chunk = typeof value === "string" ? Buffer.from(value) : value as Buffer;
       bytes += chunk.byteLength;
-      if (bytes > MAX_JSON_INPUT_BYTES) throw new Error("JSON standard input exceeds 8 MiB");
+      if (bytes > MAX_JSON_INPUT_BYTES) throw new Error("JSON " + label + " exceeds 8 MiB");
       try { parts.push(decoder.decode(chunk, { stream: true })); }
-      catch { throw new Error("JSON standard input must contain valid UTF-8"); }
+      catch { throw new Error("JSON " + label + " must contain valid UTF-8"); }
     }
     signal?.throwIfAborted();
     try { parts.push(decoder.decode()); }
-    catch { throw new Error("JSON standard input ends with incomplete UTF-8"); }
+    catch { throw new Error("JSON " + label + " ends with incomplete UTF-8"); }
     return parseJsonObject(parts.join(""));
   } finally { signal?.removeEventListener("abort", stop); }
 }

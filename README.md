@@ -128,6 +128,8 @@ OpenAPI 监听地址和规范 URL 由启动命令输出；`GET /openapi.json` �
 
 需要在等候期间交接时，在 `call-once --join` 命令加上 `--print-join-receipt`。匹配到正在运行的调用后，标准错误会立即输出一行含 `receiptId` 和 `receiptState` 的 JSON，最终结果仍由标准输出返回。另一个终端可以用 `ec receipt <回执ID> --wait 30000 --result --json` 继续读取同一次尝试。
 
+用 `ec receipt <回执ID> --reference` 或 `ec receipt-key <键> <包ID> <能力ID> --reference` 导出一次调用的 JSON 引用。它包含回执 ID、创建时间、协议和已记录的请求指纹等身份字段。另一进程可用 `ec receipt-ref ref.json --wait 30000 --result --json` 查询原尝试，也可传入 `-` 从标准输入读取。SDK 的 `getReceipt` 和 `waitForReceipt` 接受 `receiptReference(receipt)`。服务在读取正文前核对身份，初次查询出现同 ID 的不同记录时返回 412。
+
 Studio 的「等待已有同键调用」也会显示已确认的原回执 ID。可以在调用完成前复制 ID、打开回执详情，或停止当前页面的等待。连接短暂中断时，页面会在原来的等待期限内按该回执继续读取。
 
 确认加入后，Studio 会把回执 ID 写入当前页的地址片段。刷新页面或在同一已登录的 Studio 地址打开「复制回执链接」，即可直接查看原回执。结果正文需要在详情里点击「读取原调用结果」。

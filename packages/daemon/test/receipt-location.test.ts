@@ -3,7 +3,7 @@ import { mkdtemp, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, type TestContext } from "vitest";
-import { callCapability, DaemonClient, ReceiptStore, SafetyGuard } from "../dist/index.js";
+import { callCapability, DaemonClient, receiptReference, ReceiptStore, SafetyGuard } from "../dist/index.js";
 import { DriverDispatcher } from "@everything-connect/drivers";
 
 const target = { packageId: "reports", capabilityId: "save" };
@@ -103,4 +103,18 @@ it("fences held history reads, pending waits and targeted recovery to their open
     expect(await open(archive).getReceipt(done.receiptId!, { includeResult: true })).toMatchObject({ cachedResult: { output: "saved" } });
     expect(writes()).toBe(2);
   } finally { receipts.close(); }
+});
+
+it("follows the previous failed attempt through a reviewed retry only for its actual released key", async ctx => {
+  const { state, open } = await fixture(ctx), store = new ReceiptStore(), client = open(state);
+  store.open(join(state, "receipts.sqlite"));
+  try {
+    const input = { ...target, protocol: "cli", idempotencyKey: "retry-example", requestFingerprint: "one" };
+    const original = store.claim(input).receipt, reference = receiptReference(original);
+    store.finish(original.id, { state: "failed", error: "report unavailable" });
+    const next = store.claim(input, false, original.id).receipt; store.finish(next.id, { state: "completed", cachedResult: "later" });
+    expect(await client.getReceipt(reference, { includeResult: true })).toMatchObject({ id: original.id, state: "failed", resultAvailable: false, retriedBy: next.id });
+    await expect(client.getReceipt({ ...reference, receipt: { ...reference.receipt, idempotencyKey: "other" } }, { includeResult: true }))
+      .rejects.toMatchObject({ status: 412, receiptId: original.id });
+  } finally { store.close(); }
 });

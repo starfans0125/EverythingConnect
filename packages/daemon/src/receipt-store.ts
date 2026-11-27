@@ -328,7 +328,7 @@ export function boundedReceiptLimit(limit: number): number {
 }
 
 export type ReceiptKey = Required<Pick<TaskReceipt, "packageId" | "capabilityId" | "idempotencyKey">>;
-export interface ReceiptHistoryQuery { receiptId?: string; byKey?: ReceiptKey; state?: TaskReceiptState; limit: number; availableJobs?: boolean; includeResult?: boolean }
+export interface ReceiptHistoryQuery { receiptId?: string; byKey?: ReceiptKey; state?: TaskReceiptState; limit: number; availableJobs?: boolean; includeResult?: boolean; expected?: ReceiptIdentity }
 const keyMatch = "package_id = ? AND capability_id = ? AND idempotency_key = ?";
 const memoryKey = (packageId: string, capabilityId: string, key: string) => JSON.stringify([packageId, capabilityId, key]);
 interface RetryLink { receiptId: string; scope: string }
@@ -394,8 +394,22 @@ function enableReceiptWal(db: DatabaseSync, immediate: boolean): void {
   }
 }
 
-function selectHistory(db: DatabaseSync, query: ReceiptHistoryQuery, projection: string, path?: string, hasJobs?: () => boolean, canHaveOwners = true): TaskReceipt[] {
-  const select = `SELECT ${projection} FROM task_receipts`;
+function selectHistory(db: DatabaseSync, query: ReceiptHistoryQuery, projection: string, path?: string, hasJobs?: () => boolean, canHaveOwners = true, hasResult = true): TaskReceipt[] {
+  if (query.expected) {
+    const expected = query.expected;
+    const key = query.byKey;
+    if (!key && query.receiptId !== expected.id) throw new DaemonRequestError(400, "The reference requires its original receipt ID");
+    const params = key ? [key.packageId, key.capabilityId, key.idempotencyKey] : [expected.id];
+    const original = receiptStatement(db, `SELECT ${projection} FROM task_receipts WHERE ${key ? keyMatch : "id=?"}`).get(...params) as unknown as ReceiptRow | undefined;
+    if (!original) { checkResultProof(db, undefined, key ?? expected.id); return []; }
+    const releasedKey = expected.idempotencyKey && !original.idempotency_key;
+    if (!sameReceipt(expected, rowToReceipt(original, false)) || (releasedKey && (!hasRetries(db) ||
+        !receiptStatement(db, "SELECT 1 FROM receipt_retries WHERE previous_id=? AND scope=?").get(expected.id,
+          receiptKeyScope(expected.packageId, expected.capabilityId, expected.idempotencyKey!))))) {
+      throw new TaskReceiptError(412, "The receipt does not match the selected attempt", expected.id);
+    }
+  }
+  const select = `SELECT ${projection}${query.includeResult && hasResult ? ", " + savedResultColumns : ""} FROM task_receipts`;
   let sql = select;
   const params: string[] = [];
   if (query.receiptId !== undefined) {
@@ -487,10 +501,9 @@ export function readReceiptHistory(path: string, query: ReceiptHistoryQuery, bus
       !columns.has(name) && (name === "idempotency_key" || name === "request_fingerprint") ? "NULL AS " + name : name);
     projection.push(columns.has("owner_pid") ? "owner_pid" : "NULL AS owner_pid");
     projection.push(columns.has("owner_id") ? "owner_id" : "NULL AS owner_id");
-    if (query.includeResult && columns.has("result_json")) projection.push(savedResultColumns);
     if (query.byKey && !columns.has("idempotency_key")) return [];
     return selectHistory(db, query, projection.join(", "), path, () =>
-      !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='receipt_jobs'").get(), columns.has("owner_id") && columns.has("owner_pid"));
+      !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='receipt_jobs'").get(), columns.has("owner_id") && columns.has("owner_pid"), columns.has("result_json"));
   }); } finally { db.close(); }
 }
 
@@ -1054,9 +1067,9 @@ export class ReceiptStore {
       availableJobs?: boolean; includeResult?: boolean; pathIfClosed?: string; expected?: ReceiptIdentity;
     } = {}): Promise<TaskReceipt> {
     const read = (target: string | ReceiptKey) => {
-      let current = this.get(target, availableJobs, includeResult, true);
+      let current = this.get(target, availableJobs, includeResult, true, expected);
       if (!current && pathIfClosed && this.filePath !== pathIfClosed) {
-        current = readReceiptHistory(pathIfClosed, { ...(typeof target === "string" ? { receiptId: target } : { byKey: target }), availableJobs, includeResult, limit: 1 }, 0)[0];
+        current = readReceiptHistory(pathIfClosed, { ...(typeof target === "string" ? { receiptId: target } : { byKey: target }), availableJobs, includeResult, expected, limit: 1 }, 0)[0];
       }
       if (expected && (!current || !sameReceipt(expected, current))) throw new TaskReceiptError(503, "Cannot verify the selected task receipt", expected.id);
       return current;
@@ -1550,18 +1563,22 @@ export class ReceiptStore {
     }
   }
 
-  get(selector: string | ReceiptKey, availableJobs = false, includeResult = false, immediate = false): TaskReceipt | undefined {
+  get(selector: string | ReceiptKey, availableJobs = false, includeResult = false, immediate = false, expected?: ReceiptIdentity): TaskReceipt | undefined {
     if (this.db) {
       const query = typeof selector === "string" ? { receiptId: selector } : { byKey: selector };
       const db = this.db;
-      const read = () => readSnapshot(db, () => selectHistory(db, { ...query, availableJobs, includeResult, limit: 1 },
-        receiptColumns + ", owner_pid, owner_id" + (includeResult ? ", " + savedResultColumns : ""), this.filePath)[0]);
+      const read = () => readSnapshot(db, () => selectHistory(db, { ...query, availableJobs, includeResult, expected, limit: 1 },
+        receiptColumns + ", owner_pid, owner_id", this.filePath)[0]);
       const receipt = immediate ? withoutBusyWait(db, read) : read();
       if (receipt && this.sessionOnly) receipt.receiptStorage = "session";
       return receipt;
     }
     const mem = typeof selector === "string" ? this.memory.get(selector) : this.memoryByKey(selector);
     if (!mem) return;
+    if (expected && (!sameReceipt(expected, mem) || (expected.idempotencyKey && !mem.idempotencyKey &&
+        this.memoryRetries.get(mem.id)?.scope !== receiptKeyScope(expected.packageId, expected.capabilityId, expected.idempotencyKey)))) {
+      throw new TaskReceiptError(412, "The receipt does not match the selected attempt", expected.id);
+    }
     const retryOf = this.memoryParents.get(mem.id), retriedBy = this.memoryRetries.get(mem.id)?.receiptId;
     const receipt = { ...receiptMetadata(mem), ...(retryOf && { retryOf }), ...(retriedBy && { retriedBy }) };
     receipt.receiptStorage = "session";
