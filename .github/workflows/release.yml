@@ -112,8 +112,9 @@ jobs:
           pnpm exec vitest run
           packages/ir/test/template-rendering.test.ts packages/ir/test/structured-document.test.ts
           packages/drivers/test/sqlite-write.test.ts packages/drivers/test/execution-deadline.test.ts
+          packages/drivers/test/batch-script.test.ts packages/drivers/test/process-output.test.ts
           packages/daemon/test/http-json.test.ts packages/daemon/test/client-events.test.ts
-          packages/daemon/test/sqlite-deadline.test.ts packages/daemon/test/archive-conversion.test.ts
+          packages/daemon/test/sqlite-deadline.test.ts packages/daemon/test/archive-conversion.test.ts apps/cli/test/events.test.ts
           packages/codegen/test/zero-install-toolkit.test.ts packages/transpilers/test/protocol-mesh.test.ts
 
       - name: Package macOS installers (.dmg, .zip)

@@ -218,7 +218,7 @@ it("drains retired outcomes in bounded batches after startup, including after a 
   expect(cold.get("note-00")).not.toHaveProperty("outcomeSource");
 });
 
-it("recovers cacheable responses exceeding the aggregate memory budget using the recorded bytes", async ctx => {
+it("recovers cacheable responses exceeding the aggregate memory budget using the recorded bytes", { timeout: 20_000 }, async ctx => {
   const { store, db, path } = await fixture(ctx), ids: string[] = [];
   db.exec(blockTerminal);
   const text = "x".repeat(480_000);

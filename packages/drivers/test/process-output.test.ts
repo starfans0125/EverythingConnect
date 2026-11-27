@@ -20,6 +20,7 @@ it("reads BOM-marked and explicitly encoded native JSON without losing raw text"
 it("keeps ordinary non-JSON diagnostics and rejects damaged structured output", async () => {
   const damaged = Buffer.concat([Buffer.from('{"name":"'), Buffer.from([0xff]), Buffer.from('"}')]);
   expect(await emit(damaged)).toMatchObject({ ok: true, output: '{"name":"�"}' });
+  expect(await emit(Buffer.from("\ufeff{}", "utf16le"), { stdoutEncoding: "utf-16be" })).toMatchObject({ ok: false, errorKind: "malformed_output" });
   expect(await emit(damaged, { stdoutEncoding: "utf-8" })).toMatchObject({ ok: false, errorKind: "malformed_output" });
   expect(await emit(Buffer.concat([Buffer.from("RESULT:"), damaged]), { jsonOutputPrefix: "RESULT:" })).toMatchObject({ ok: false, errorKind: "malformed_output" });
 });

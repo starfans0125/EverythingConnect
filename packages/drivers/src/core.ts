@@ -182,14 +182,15 @@ type ProcessEncoding = "utf-8" | "utf-16le" | "utf-16be";
 
 function decodeProcessOutput(chunks: Buffer[], size: number, selected?: ProcessEncoding) {
   const bytes = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, size);
-  let encoding: ProcessEncoding = selected ?? "utf-8";
-  if (!selected && bytes.length >= 2) {
-    const mark = bytes.readUInt16BE(0);
-    if (mark === 0xfffe) encoding = "utf-16le";
-    else if (mark === 0xfeff) encoding = "utf-16be";
-  }
-  // Preserve a leading BOM in rawText; JSON parsing treats it as an encoding marker.
-  try { return { text: new TextDecoder(encoding, { fatal: true, ignoreBOM: true }).decode(bytes), valid: true }; }
+  const mark = bytes.length >= 2 ? bytes.readUInt16BE(0) : 0;
+  let indicated: ProcessEncoding | undefined;
+  if (mark === 0xfffe) indicated = "utf-16le";
+  else if (mark === 0xfeff) indicated = "utf-16be";
+  else if (mark === 0xefbb && bytes[2] === 0xbf) indicated = "utf-8";
+  const encoding = indicated ?? selected ?? "utf-8";
+  // Preserve the marker in rawText. A declared encoding must agree with the one on the wire.
+  try { return { text: new TextDecoder(encoding, { fatal: true, ignoreBOM: true }).decode(bytes),
+    valid: !selected || !indicated || selected === indicated }; }
   catch { return { text: new TextDecoder(encoding, { ignoreBOM: true }).decode(bytes), valid: false }; }
 }
 

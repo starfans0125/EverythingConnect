@@ -40,6 +40,10 @@ try {
     exposedProtocols: { cli: true, mcp: false, acp: false }, capabilities: [{
       id: "rows", name: "Rows", description: "", safetyLevel: "read-only", evidence: [],
       inputSchema: { type: "object" }, binding: { type: "sqlite", dbPath: ":memory:", sql: "SELECT 42 AS value" },
+    }, {
+      id: "encoded", name: "Encoded report", description: "", safetyLevel: "read-only", evidence: [],
+      inputSchema: { type: "object" }, binding: { type: "exec", binary: process.execPath, stdoutEncoding: "utf-16le", jsonOutputPrefix: "REPORT:",
+        argsTemplate: ["-e", "process.stdout.write(Buffer.from('REPORT:' + JSON.stringify({title:'报表'}), 'utf16le'))"] },
     }] }));
   const result = JSON.parse(run(["compile", "smoke.json", "--json"]));
   assert.equal(result.migratedFrom, "1.0");
@@ -54,6 +58,9 @@ try {
   assert.equal(receipt.id, call.receiptId);
   assert.equal(receipt.state, "completed");
   assert.deepEqual(receipt.cachedResult.output, call.output);
+  const encoded = JSON.parse(run(["call", "smoke", "encoded", "--json"]));
+  assert.equal(encoded.ok, true);
+  assert.deepEqual(encoded.output, { title: "报表" });
   const entry = "smoke-report.mjs";
   await writeFile(join(bundle, entry), [
     'const [flag, value] = process.argv.slice(2);',
@@ -63,7 +70,7 @@ try {
   const script = JSON.parse(run(["ingest", "cli", process.execPath, "--entry-file", entry, "--id", "report", "--no-subcommands", "--save"]));
   assert.equal(script.capabilities[0].safetyLevel, "destructive");
   assert.deepEqual(JSON.parse(run(["call", "report", "run", "--name", "weekly", "--yes", "--json"])).output, { name: "weekly" });
-  console.log(`Verified archived CLI, script entry and SQLite receipt ${version} on ${process.platform} ${process.arch}`);
+  console.log(`Verified archived CLI, native output decoding, script entry and SQLite receipt ${version} on ${process.platform} ${process.arch}`);
 } finally {
   // The Windows loader can briefly retain the executable after the launcher exits.
   try {

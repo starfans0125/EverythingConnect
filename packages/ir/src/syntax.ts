@@ -140,25 +140,29 @@ export function selectPointer(root: unknown, pointer: string): unknown {
   return current;
 }
 
-/** Recursively sort object keys for key-order-independent deterministic hashing. */
-export function canonicalize<T>(value: T): T {
+function sortJsonKeys<T>(value: T): T {
   if (Array.isArray(value)) {
     const result = [];
-    for (let i = 0; i < value.length; i++) result.push(canonicalize(value[i]));
+    for (let i = 0; i < value.length; i++) result.push(sortJsonKeys(value[i]));
     return result as unknown as T;
   }
   if (value !== null && typeof value === "object") {
     const entries = Object.entries(value as Record<string, unknown>)
       .filter(([, v]) => v !== undefined)
       .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-      .map(([k, v]) => [k, canonicalize(v)]);
+      .map(([k, v]) => [k, sortJsonKeys(v)]);
     return Object.fromEntries(entries) as T;
   }
   return value;
 }
 
-export function canonicalJson(value: unknown): string {
+/** Return a validated JSON value with deterministic object-key ordering. */
+export function canonicalize<T>(value: T): T {
   validateJsonStructure(value);
+  return sortJsonKeys(value);
+}
+
+export function canonicalJson(value: unknown): string {
   return JSON.stringify(canonicalize(value));
 }
 

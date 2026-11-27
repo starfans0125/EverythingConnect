@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { canonicalJson, resolveInputPath, selectPointer, parseJsonValue, SYNTAX_LIMITS, validateJsonStructure } from "../dist/index.js";
+import { canonicalize, canonicalJson, resolveInputPath, selectPointer, parseJsonValue, SYNTAX_LIMITS, validateJsonStructure } from "../dist/index.js";
 
 it("applies identical structural limits to wire JSON and in-memory values", () => {
   const inputs = ['{"标签":["🙂",false,null,3.5]}', '[["a"],["b"]]', '1e999', '9007199254740993', '{"nested":{"constructor":"reserved"}}'];
@@ -25,6 +25,7 @@ it("rejects holes disguised by numeric custom properties and projects only own a
   Object.defineProperty(sparse, "4294967295", { value: 7, enumerable: true });
   expect(() => validateJsonStructure(sparse)).toThrow();
   expect(() => canonicalJson(sparse)).toThrow();
+  expect(() => canonicalize(sparse)).toThrow();
 
   let reads = 0;
   const items = Array(2);
