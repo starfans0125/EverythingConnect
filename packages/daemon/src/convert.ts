@@ -1,3 +1,4 @@
+import { readSpecFile, specLimit } from "./spec-file.js";
 import { constants } from "node:fs";
 import { access, lstat, mkdtemp, readdir, readFile, realpath, rm, stat } from "node:fs/promises";
 import { createServer as createTcpServer } from "node:net";
@@ -100,7 +101,6 @@ export interface ConvertResult {
   warnings: string[];
 }
 
-const specLimit = 8 * 1024 * 1024;
 const sqliteExt = /\.(?:sqlite|sqlite3|db)$/i;
 const docExt = /\.(?:json|ya?ml)$/i;
 const gqlExt = /\.(?:graphql|gql)$/i;
@@ -448,22 +448,19 @@ export async function convertSoftware(
         } else if (localStat.isFile() && ext === ".plist") {
           detectedKind = "plist";
         } else if (localStat.isFile() && gqlExt.test(canonical)) {
-          const textContent = await readFile(canonical, { encoding: "utf8", signal });
-          if (Buffer.byteLength(textContent) > specLimit) throw new Error("GraphQL schema exceeds 8 MiB");
+          const textContent = await readSpecFile(canonical, signal, "GraphQL schema");
           detectedKind = "graphql";
           strategies.push("graphql-compiler");
           basePkg = ingestGraphql(textContent, { endpoint: request.baseUrl, id: request.id, name: request.name });
           rawCapabilities = basePkg.capabilities;
         } else if (localStat.isFile() && ext === ".proto") {
-          const textContent = await readFile(canonical, { encoding: "utf8", signal });
-          if (Buffer.byteLength(textContent) > specLimit) throw new Error("Protobuf file exceeds 8 MiB");
+          const textContent = await readSpecFile(canonical, signal, "Protobuf");
           detectedKind = "protobuf";
           strategies.push("protobuf-compiler");
           basePkg = ingestProtobuf(textContent, { baseUrl: request.baseUrl, id: request.id, name: request.name });
           rawCapabilities = basePkg.capabilities;
         } else if (localStat.isFile() && ext === ".har") {
-          const textContent = await readFile(canonical, { encoding: "utf8", signal });
-          if (Buffer.byteLength(textContent) > specLimit * 4) throw new Error("HAR file exceeds 32 MiB");
+          const textContent = await readSpecFile(canonical, signal, "HAR", specLimit * 4);
           detectedKind = "har";
           strategies.push("har-compiler");
           basePkg = ingestHar(textContent, { id: request.id, name: request.name });
@@ -475,8 +472,7 @@ export async function convertSoftware(
           basePkg = ingestCurl(textContent, { id: request.id, name: request.name });
           rawCapabilities = basePkg.capabilities;
         } else if (localStat.isFile() && docExt.test(canonical)) {
-          const textContent = await readFile(canonical, { encoding: "utf8", signal });
-          if (Buffer.byteLength(textContent) > specLimit) throw new Error("Specification file exceeds 8 MiB");
+          const textContent = await readSpecFile(canonical, signal, "Specification");
           const parsed = parseStructuredDocument(textContent);
           if (looksLikeConnectIr(parsed)) {
             detectedKind = "connect-ir";

@@ -1,6 +1,7 @@
+import { readSpecFile, specLimit } from "./spec-file.js";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { access, readFile, stat } from "node:fs/promises";
+import { access, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { z } from "zod";
 import { exportStandalonePackage, readVerifiedToolkitCatalog, recoverStandaloneToolkit } from "@everything-connect/codegen";
@@ -534,7 +535,6 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
   }
 }
 
-const specLimit = 8 * 1024 * 1024;
 async function openApiSource(fileOrUrl: string, cwd: string | undefined, signal: AbortSignal): Promise<string> {
   if (/^https?:\/\//i.test(fileOrUrl)) {
     const res = await fetch(fileOrUrl, { signal, headers: { accept: "application/json, application/yaml, text/yaml" } });
@@ -544,12 +544,7 @@ async function openApiSource(fileOrUrl: string, cwd: string | undefined, signal:
     }
     return responseText(res, specLimit);
   }
-  const file = resolve(cwd ?? process.cwd(), fileOrUrl);
-  const info = await stat(file);
-  if (!info.isFile() || info.size > specLimit) throw new Error("Expected an OpenAPI file of at most 8 MiB");
-  const source = await readFile(file, { signal, encoding: "utf8" });
-  if (Buffer.byteLength(source) > specLimit) throw new Error("OpenAPI file exceeds 8 MiB");
-  return source;
+  return readSpecFile(resolve(cwd ?? process.cwd(), fileOrUrl), signal, "OpenAPI");
 }
 
 export async function ingestPackage(registry: PackageRegistry, value: IngestRequest, context: DriverExecutionContext = {}): Promise<ConnectPackage> {
