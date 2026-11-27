@@ -1,9 +1,10 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rename, rm } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it } from "vitest";
-import { ReceiptStore } from "../dist/index.js";
+import { DaemonClient, ReceiptStore } from "../dist/index.js";
 
 const input = { packageId: "report", capabilityId: "read", protocol: "cli" };
 it.for(["disk", "memory"])("returns the exact retained JSON only when explicitly requested in %s", async (kind, ctx) => {
@@ -42,4 +43,25 @@ it("distinguishes absent, oversized, unsealed and damaged bodies", async ctx => 
     db.prepare("UPDATE task_receipts SET result_json='null' WHERE id=?").run(sealed.id);
     expect(store.get(sealed.id)?.state).toBe("completed"); expect(() => store.get(sealed.id, false, true)).toThrow(/verify/);
   } finally { db.close(); }
+});
+
+it("marks volatile calls, finds their receipts in the same client and adopts them when persistence returns", async ctx => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-session-result-")), path = join(dir, "receipts.sqlite");
+  const local = new DaemonClient({ stateDir: dir }), cold = new DaemonClient({ stateDir: dir }); let calls = 0;
+  const service = createServer((_req, res) => { calls++; res.end("saved"); });
+  ctx.onTestFinished(async () => { await local.close(); await cold.close(); service.closeAllConnections(); await new Promise<void>(r => service.close(() => r())); await rm(dir, { recursive: true, force: true }); });
+  await new Promise<void>(r => service.listen(0, "127.0.0.1", r)); const a = service.address(); if (!a || typeof a === "string") throw new Error("Missing service");
+  await local.register({ irVersion: "2.0", id: "report", name: "Report", version: "1", description: "", sourceType: "custom", sessionStrategy: "stateless",
+    exposedProtocols: { cli: true, mcp: false, acp: false }, capabilities: [{ id: "save", name: "Save", description: "", inputSchema: { type: "object" },
+      safetyLevel: "mutating", evidence: [], binding: { type: "http", method: "POST", urlTemplate: "http://127.0.0.1:" + a.port + "/save" } }] });
+  await mkdir(path);
+  const body = { packageId: "report", capabilityId: "save" }, result = await local.call(body), id = result.receiptId!;
+  expect(result).toMatchObject({ ok: true, receiptStorage: "session", receiptState: "completed" });
+  expect(await local.getReceipt(id)).toMatchObject({ id, state: "completed", receiptStorage: "session" });
+  await expect(local.call({ ...body, idempotencyKey: "durable" })).rejects.toMatchObject({ status: 503 }); expect(calls).toBe(1);
+  await rename(path, join(dir, "unavailable-directory"));
+  expect(await local.listReceipts()).toMatchObject([{ id, receiptStorage: "session" }]); expect(await cold.getReceipt(id)).toBeUndefined();
+  const persisted = await local.call({ ...body, idempotencyKey: "durable" }); expect(persisted.ok).toBe(true); expect(persisted.receiptStorage).toBeUndefined();
+  const adopted = await cold.getReceipt(id); expect(adopted).toMatchObject({ state: "completed" }); expect(adopted).not.toHaveProperty("receiptStorage");
+  expect(calls).toBe(2);
 });

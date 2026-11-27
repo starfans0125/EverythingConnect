@@ -87,6 +87,7 @@ function ReceiptDetail({ target, select, review }: { target: ReceiptTarget; sele
       <button className="button compact" onClick={() => setReload(n => n + 1)}><RefreshCw size={14} />重新查询</button></div>}
     {!receipt && !problem && <p role="status" className="muted">正在读取回执…</p>}
     {receipt?.outcomeSource && <p role="status" className="muted">已从原执行进程的记录核对结果，回执主库待补记。</p>}
+    {receipt?.receiptStorage === "session" && <p className="muted">回执保存在本次会话中。</p>}
     {recoveryId && <button type="button" className="button compact" disabled={recovering} onClick={() => void recover()}>{recovering ? "正在补记…" : "补记到回执主库"}</button>}
     {recoveryProblem && <p role="alert" className="error">{recoveryProblem}</p>}
     {primaryConfirmed && <p role="status" className="muted">回执主库已保存当前状态。</p>}

@@ -245,7 +245,12 @@ export class DaemonClient {
   async listReceipts(limit = 50, state?: TaskReceiptState): Promise<TaskReceipt[]> {
     const query = new URLSearchParams({ limit: String(boundedReceiptLimit(limit)) });
     if (state !== undefined) query.set("state", parseRequest(receiptStateSchema, state));
-    return this.apply("/api/receipts?" + query, {}, () => this.readLocalReceipts({ limit, state }), false);
+    return this.apply("/api/receipts?" + query, {}, () => {
+      const saved = this.readLocalReceipts({ limit, state }), session = this.receiptStore.sessionOnly ? this.receiptStore.list(limit, state) : [];
+      if (!session.length) return saved;
+      const merged = new Map([...saved, ...session].map(r => [r.id, r]));
+      return [...merged.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id)).slice(0, boundedReceiptLimit(limit));
+    }, false);
   }
 
   listJobs(query: JobHistoryQuery = {}, signal?: AbortSignal): Promise<JobHistoryPage> {
@@ -307,7 +312,7 @@ export class DaemonClient {
     const body = { receiptId: typeof selector === "string" ? selector : undefined, byKey, availableJobs };
     try {
       return await this.apply<TaskReceipt | undefined>(path, includeResult ? { method: "POST", body, signal } : { signal }, () => {
-        const local = includeResult ? this.receiptStore.get(selector, availableJobs, true, true) : undefined;
+        const local = this.receiptStore.sessionOnly ? this.receiptStore.get(selector, availableJobs, includeResult, true) : undefined;
         return local ?? this.readLocalReceipts({ ...body, includeResult, limit: 1 }, busyTimeoutMs)[0];
       }, false);
     } catch (error) {

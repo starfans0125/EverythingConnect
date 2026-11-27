@@ -616,6 +616,7 @@ const runCall = async (id: string, capabilityId: string, flags: string[], option
     else json(result.output);
     if (!options.json && result.jobMonitorWarning) process.stderr.write(result.jobMonitorWarning + "\n");
     if (!options.json && result.joined) process.stderr.write("Joined original task receipt " + result.receiptId + "\n");
+    if (!options.json && result.receiptStorage === "session") process.stderr.write("Task receipt " + result.receiptId + " is held in this session only\n");
     return result.ok ? 0 : 1;
   }));
   if (status) process.exitCode = status;
@@ -1083,6 +1084,7 @@ function printReceipt(receipt: TaskReceipt, asJson?: boolean): void {
   if (receipt.retryOf) output("  Previous attempt " + receipt.retryOf);
   if (receipt.retriedBy) output("  Next attempt " + receipt.retriedBy);
   if (receipt.outcomeSource) output("  Source  retired writer checkpoint (pending primary storage)");
+  if (receipt.receiptStorage === "session") output("  Storage  current session only");
   for (const job of receipt.jobs ?? []) {
     output(`  ${job.packageId}:${job.capabilityId}  handle=${JSON.stringify(job.handle)}${job.steps.length ? "  steps=" + job.steps.join("/") : ""}`);
   }

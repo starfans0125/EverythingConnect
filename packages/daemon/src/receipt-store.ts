@@ -55,6 +55,7 @@ export interface TaskReceipt {
   resultAvailable?: boolean;
   resultEvidence?: "verified" | "unsealed" | "writer-checkpoint" | "session";
   resultOmitted?: "size-limit";
+  receiptStorage?: "session";
   jobs?: DriverJobReference[];
   jobMonitors?: JobMonitorSummary[];
   jobEvidenceIssues?: ({ kind: "monitor"; monitorId?: string } | { kind: "handle"; ordinal: number })[];
@@ -273,7 +274,7 @@ function observeClaim(row: OwnedReceiptRow, path: string | undefined, includeRes
   try { return projectStopped(row, proofs, includeResult)!; } finally { proofs.close(); }
 }
 
-function receiptMetadata({ cachedResult: _, resultAvailable: _available, resultEvidence: _evidence, resultOmitted: _omitted,
+function receiptMetadata({ cachedResult: _, resultAvailable: _available, resultEvidence: _evidence, resultOmitted: _omitted, receiptStorage: _storage,
   jobs: _jobs, jobMonitors: _monitors, jobEvidenceIssues: _issues, ...metadata }: TaskReceipt): TaskReceipt {
   return metadata;
 }
@@ -497,6 +498,8 @@ export class ReceiptStore {
   private repairDue = 0;
   private retiredTimer?: NodeJS.Timeout;
   private readonly retiredScan: RecoveryScan = { cursors: new Map() };
+
+  get sessionOnly(): boolean { return this.filePath === undefined; }
 
   open(dbPath: string, { recoverRetired = true, immediate = false }: { recoverRetired?: boolean; immediate?: boolean } = {}): void {
     if (this.db) return;
@@ -1442,12 +1445,15 @@ export class ReceiptStore {
       const db = this.db;
       const read = () => readSnapshot(db, () => selectHistory(db, { ...query, availableJobs, includeResult, limit: 1 },
         receiptColumns + ", owner_pid, owner_id" + (includeResult ? ", " + savedResultColumns : ""), this.filePath)[0]);
-      return immediate ? withoutBusyWait(db, read) : read();
+      const receipt = immediate ? withoutBusyWait(db, read) : read();
+      if (receipt && this.sessionOnly) receipt.receiptStorage = "session";
+      return receipt;
     }
     const mem = typeof selector === "string" ? this.memory.get(selector) : this.memoryByKey(selector);
     if (!mem) return;
     const retryOf = this.memoryParents.get(mem.id), retriedBy = this.memoryRetries.get(mem.id)?.receiptId;
     const receipt = { ...receiptMetadata(mem), ...(retryOf && { retryOf }), ...(retriedBy && { retriedBy }) };
+    receipt.receiptStorage = "session";
     if (includeResult) {
       receipt.resultAvailable = mem.state === "completed" && Object.hasOwn(mem, "cachedResult");
       if (receipt.resultAvailable) { receipt.resultEvidence = "session"; receipt.cachedResult = structuredClone(mem.cachedResult); }
@@ -1464,13 +1470,15 @@ export class ReceiptStore {
   list(limit = 50, state?: TaskReceiptState): TaskReceipt[] {
     const bounded = boundedReceiptLimit(limit);
     if (this.db) {
-      return selectHistory(this.db, { limit: bounded, state }, receiptColumns + ", owner_pid, owner_id", this.filePath);
+      const rows = selectHistory(this.db, { limit: bounded, state }, receiptColumns + ", owner_pid, owner_id", this.filePath);
+      if (this.sessionOnly) for (const r of rows) r.receiptStorage = "session";
+      return rows;
     }
     return [...this.memory.values()]
       .filter(receipt => state === undefined || receipt.state === state)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       .slice(0, bounded)
-      .map(receiptMetadata);
+      .map(r => ({ ...receiptMetadata(r), receiptStorage: "session" }));
   }
 
   close(): void {

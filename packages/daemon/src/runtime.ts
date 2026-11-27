@@ -118,7 +118,7 @@ export interface CdpTrafficPreview {
   operations: { method: string; pathTemplate: string; count: number }[];
 }
 export type CallRequest = Omit<z.input<typeof callSchema>, "args"> & { args?: Inputs };
-export type CallResult = DriverExecutionResult & { auditId?: string; auditSource?: "writer-checkpoint"; receiptId?: string; receiptState?: ReceiptOutcome["state"]; deduplicated?: boolean; joined?: true };
+export type CallResult = DriverExecutionResult & { auditId?: string; auditSource?: "writer-checkpoint"; receiptId?: string; receiptState?: ReceiptOutcome["state"]; receiptStorage?: "session"; deduplicated?: boolean; joined?: true };
 export type ExportRequest = z.input<typeof exportSchema>;
 export type DeconstructProgress = {
   id: string; appPath: string;
@@ -365,7 +365,8 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
     if (!currentPackage()) throw new TaskReceiptError(409, "Capability changed before the existing result could be returned", prior.id, prior.state);
     if (prior.state === "completed") {
       const cached = prior.cachedResult as DriverExecutionResult | undefined;
-      if (cached?.ok === true) return { ...cached, receiptId: prior.id, receiptState: "completed", deduplicated: true, ...(joined && { joined: true }) };
+      if (cached?.ok === true) return { ...cached, receiptId: prior.id, receiptState: "completed", deduplicated: true,
+        ...(receiptStore?.sessionOnly && { receiptStorage: "session" }), ...(joined && { joined: true }) };
       throw new TaskReceiptError(409, "Call already completed (receipt " + prior.id + "); its result is unavailable for replay", prior.id, prior.state);
     }
     if (prior.state === "unknown") {
@@ -438,7 +439,7 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
         } : undefined,
       });
     });
-    return receipt ? { ...result, receiptId: receipt.id, receiptState: state } : result;
+    return receipt ? { ...result, receiptId: receipt.id, receiptState: state, ...(receiptStore?.sessionOnly && { receiptStorage: "session" }) } : result;
   } catch (error) {
     if (state !== undefined) {
       if (receipt && error instanceof AuditPersistenceError) throw new TaskReceiptError(error.status, error.message, receipt.id, state, error.auditId);
