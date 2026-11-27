@@ -3,7 +3,8 @@ import { lstatSync, type BigIntStats } from "node:fs";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { AuditEntry, AuditFilter } from "./safety-guard.js";
 import { auditTransaction, openAuditFile, prepareAuditFile, verifyAuditFile } from "./audit-database.js";
-import { auditFileSpace, type AuditStorage } from "./audit-space.js";
+import { auditFileSpace, configureNewAuditFile, reclaimAuditPages, type AuditStorage } from "./audit-space.js";
+import { sqliteBusy } from "./receipt-files.js";
 import { retrySqliteBusy } from "./sqlite-retry.js";
 import { AuditCheckpoints, verifyAuditCheckpoint, type AuditCheckpoint, type AuditCheckpointView } from "./audit-checkpoint.js";
 import { auditHistoryView, compactAudit, fullAudit, primaryEntries, type AuditProjection } from "./audit-history.js";
@@ -120,6 +121,7 @@ export class AuditStore {
   private volatileBytes = 0;
   private lastCapacity: number;
   private timer?: NodeJS.Timeout;
+  private spaceTimer?: NodeJS.Timeout;
   private after = "";
 
   static async openWhenAvailable(path: string, capacity: number | undefined, updated?: () => void, signal?: AbortSignal): Promise<AuditStore> {
@@ -133,6 +135,7 @@ export class AuditStore {
     const { db, info } = openAuditFile(path, "create", options.timeout ?? 3000, options.expected)!;
     try {
       let meta = inspectAuditStore(db);
+      if (!meta) configureNewAuditFile(db);
       if (db.prepare("PRAGMA journal_mode").get()?.journal_mode !== "wal" &&
           db.prepare("PRAGMA journal_mode=WAL").get()?.journal_mode !== "wal") throw new Error("Could not enable audit WAL mode");
       db.exec("PRAGMA journal_size_limit=4194304; PRAGMA synchronous=FULL");
@@ -173,13 +176,15 @@ export class AuditStore {
       this.checkpoints = new AuditCheckpoints(path + ".pending", this.storeId, () => {
         try { this.lastCapacity = configuredCapacity(db); return { limit: this.lastCapacity, confirmed: true }; }
         catch { return { limit: this.lastCapacity, confirmed: false }; }
-      });
+      }, () => this.scheduleSpaceCheck());
       try {
         const newest = this.checkpoints.snapshot(view => view?.heads(1)[0]);
         if (newest) { if (newest.order > this.order) this.order = newest.order; this.schedule(25); }
       }
       catch { this.schedule(1000); }
+      this.scheduleSpaceCheck();
     } catch (error) {
+      clearTimeout(this.spaceTimer);
       db.close();
       throw error;
     }
@@ -198,6 +203,29 @@ export class AuditStore {
     if (this.db.prepare("UPDATE audit_meta SET pruned_through=max(pruned_through,?) WHERE singleton=1").run(cutoff).changes !== 1) {
       throw new Error("Audit retention boundary is unavailable");
     }
+    this.scheduleSpaceCheck();
+  }
+
+  private reclaimSpace() {
+    let more = false, busy = false;
+    const verifyPrimary = () => {
+      verifyAuditFile(this.path, this.info);
+      if (metadata(this.db).storeId !== this.storeId) throw new AuditConflict("Audit store identity has changed");
+    };
+    for (const reclaim of [() => reclaimAuditPages(this.db, verifyPrimary), () => this.checkpoints.reclaimPages(verifyPrimary)]) {
+      try { if (reclaim()) more = true; }
+      catch (error) { if (sqliteBusy(error)) busy = true; }
+    }
+    return { more, busy };
+  }
+
+  private scheduleSpaceCheck(delay = 250): void {
+    if (this.spaceTimer) return;
+    this.spaceTimer = setTimeout(() => {
+      this.spaceTimer = undefined;
+      const { more, busy } = this.reclaimSpace();
+      if (more || busy) this.scheduleSpaceCheck(more ? 25 : Math.min(5000, delay * 2));
+    }, delay).unref();
   }
 
   history(filter: AuditFilter = {}): AuditEntry[] {
@@ -385,6 +413,9 @@ export class AuditStore {
           " could not be persisted at shutdown: " + detail(failure), { cause: failure });
       }
       this.volatile.clear(); this.volatileBytes = 0;
-    } finally { this.db.close(); }
+    } finally {
+      if (this.spaceTimer) { clearTimeout(this.spaceTimer); this.spaceTimer = undefined; this.reclaimSpace(); }
+      this.db.close();
+    }
   }
 }

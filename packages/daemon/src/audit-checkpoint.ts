@@ -3,7 +3,7 @@ import { lstatSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { auditTransaction, openAuditFile, verifyAuditFile } from "./audit-database.js";
-import { auditFileSpace } from "./audit-space.js";
+import { auditFileSpace, auditReclaimBatch, configureNewAuditFile, reclaimAuditPages } from "./audit-space.js";
 import type { PreparedAudit } from "./audit-store.js";
 import type { AuditEntry } from "./safety-guard.js";
 import { auditListItem } from "./audit-primary-proof.js";
@@ -42,7 +42,7 @@ export function verifyAuditCheckpoint(row: AuditCheckpoint): AuditEntry {
 export class AuditCheckpoints {
   readonly path: string;
   constructor(private readonly directory: string, private readonly storeId: string,
-    private readonly retention?: () => { limit: number; confirmed: boolean }) {
+    private readonly retention?: () => { limit: number; confirmed: boolean }, private readonly onPrune?: () => void) {
     this.path = join(directory, storeId + ".sqlite");
   }
 
@@ -82,13 +82,14 @@ export class AuditCheckpoints {
     this.available(true);
     const { db, info } = openAuditFile(this.path, "create")!;
     try {
-      this.inspect(db);
+      if (!this.inspect(db)) configureNewAuditFile(db);
       if (db.prepare("PRAGMA journal_mode").get()?.journal_mode !== "wal" &&
           db.prepare("PRAGMA journal_mode=WAL").get()?.journal_mode !== "wal") throw new Error("Could not enable checkpoint WAL mode");
       db.exec("PRAGMA synchronous=FULL; PRAGMA journal_size_limit=0");
       if (process.platform === "darwin") db.exec("PRAGMA fullfsync=ON");
       if (db.prepare("PRAGMA synchronous").get()?.synchronous !== 2 ||
           (process.platform === "darwin" && db.prepare("PRAGMA fullfsync").get()?.fullfsync !== 1)) throw new Error("Could not sync audit checkpoints");
+      let pruned = false;
       const retained = auditTransaction(db, () => {
         if (!this.inspect(db)) {
           db.exec(`CREATE TABLE pending_meta(singleton INTEGER PRIMARY KEY CHECK(singleton=1),store_id TEXT NOT NULL) STRICT;
@@ -130,11 +131,13 @@ export class AuditCheckpoints {
           if (!confirmed) throw new Error("Cannot verify retention before pruning audit checkpoints");
           db.prepare("DELETE FROM pending_audits WHERE (ordering,id)<=(?,?)").run(cutoff.ordering, cutoff.id);
           if (older.get(limit)) throw new Error("Pending audit retention was not confirmed");
+          pruned = true;
         }
         verifyAuditFile(this.path, info);
         return retainedId === undefined || !!db.prepare("SELECT 1 FROM pending_audits WHERE id=?").get(retainedId);
       });
       verifyAuditFile(this.path, info);
+      if (pruned) this.onPrune?.();
       return retained;
     } finally { db.close(); }
   }
@@ -157,6 +160,24 @@ export class AuditCheckpoints {
   }
 
   storage() { return this.read(db => db ? auditFileSpace(db, this.path) : null); }
+
+  reclaimPages(verifyPrimary: () => void): boolean {
+    if (!this.available()) return false;
+    const candidate = openAuditFile(this.path, "read");
+    if (!candidate) return false;
+    try { if (!this.inspect(candidate.db) || !auditReclaimBatch(candidate.db)) return false; }
+    finally { candidate.db.close(); }
+    verifyPrimary();
+    const file = openAuditFile(this.path, "write", 0, candidate.info);
+    if (!file) return false;
+    try {
+      return reclaimAuditPages(file.db, () => {
+        verifyPrimary();
+        verifyAuditFile(this.path, file.info);
+        if (!this.inspect(file.db)) throw new Error("Missing audit checkpoint store");
+      });
+    } finally { file.db.close(); }
+  }
 
   snapshot<T>(read: (view?: AuditCheckpointView) => T): T {
     return this.read(db => read(db && this.view(db)));
@@ -198,7 +219,7 @@ export class AuditCheckpoints {
     if (!opened) return 0;
     const { db, info } = opened;
     try {
-      return auditTransaction(db, () => {
+      const count = auditTransaction(db, () => {
         if (!this.inspect(db)) throw new Error("Missing audit checkpoint store");
         const lookup = db.prepare("SELECT id,ordering AS 'order',entry AS encoded,seal FROM pending_audits WHERE id=?");
         lookup.setReadBigInts(true);
@@ -218,6 +239,8 @@ export class AuditCheckpoints {
         verifyAuditFile(this.path, info); verifyPrimary();
         return released;
       });
+      if (count) this.onPrune?.();
+      return count;
     } finally { db.close(); }
   }
 }

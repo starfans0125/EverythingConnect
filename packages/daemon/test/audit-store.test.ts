@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it, vi, type TestContext } from "vitest";
-import { AuditStore, readAuditHistory, readAuditSummaries } from "../src/audit-store.js";
+import { AuditStore, readAuditHistory, readAuditStorage, readAuditSummaries } from "../src/audit-store.js";
 import type { AuditEntry } from "../dist/index.js";
 import { SafetyGuard } from "../src/safety-guard.js";
 
@@ -15,6 +15,22 @@ async function temporary(ctx: TestContext) {
   return dir;
 }
 
+it.for(["primary", "checkpoint"] as const)("returns excess free pages in idle batches for a new %s database", async (kind, ctx) => {
+  const path = join(await temporary(ctx), "audit.sqlite"), store = new AuditStore(path, 4), db = new DatabaseSync(path);
+  try {
+    if (kind === "checkpoint") db.exec("CREATE TRIGGER hold BEFORE INSERT ON audit_entries BEGIN SELECT RAISE(IGNORE); END");
+    for (let i = 0; i < 4; i++) store.append({ ...entry("large-" + i), args: { body: "a".repeat(600_000) } });
+    for (let i = 0; i < 4; i++) store.append(entry("small-" + i));
+    const before = store.storage()[kind]!;
+    expect(before.autoVacuum).toBe("incremental"); expect(before.reusableBytes).toBeGreaterThan(1024 * 1024);
+    const observations = store.summaries().map(row => [row.id, row.entryRevision]);
+    await expect.poll(() => store.storage()[kind]!.reusableBytes).toBeLessThan(1024 * 1024);
+    expect(store.summaries().map(row => [row.id, row.entryRevision])).toEqual(observations);
+    expect(store.history({ auditId: "large-3" })).toEqual([]);
+  } finally { db.close(); store.close(); }
+  expect(readAuditStorage(path)[kind]!.databaseBytes).toBeLessThan(1_300_000);
+});
+
 it("upgrades original histories in place and preserves entries across old and new writers", async ctx => {
   const dir = await temporary(ctx), path = join(dir, "audit.sqlite");
   const legacy = new DatabaseSync(path); await chmod(path, 0o600);
@@ -22,6 +38,7 @@ it("upgrades original histories in place and preserves entries across old and ne
   legacy.prepare("INSERT INTO audit_entries(entry) VALUES (?)").run(JSON.stringify(entry("old")));
   const store = new AuditStore(path, 3);
   try {
+    expect(store.storage().primary?.autoVacuum).toBe("none");
     expect(store.load().map(a => a.id)).toEqual(["old"]);
     store.append(entry("new"));
     legacy.prepare("INSERT INTO audit_entries(entry) VALUES (?)").run(JSON.stringify(entry("older-binary")));
