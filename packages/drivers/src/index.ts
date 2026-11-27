@@ -131,6 +131,7 @@ export class DriverDispatcher {
   private readonly maxCacheEntries: number;
   private readonly maxCacheBytes: number;
   private cacheBytes = 0;
+  private readonly cacheCounts = { hits: 0, misses: 0, capacityEvictions: 0, expirations: 0, skippedOversized: 0 };
   private expiry?: { at: number; timer: NodeJS.Timeout };
   private readonly stop = new AbortController();
   private executing = 0;
@@ -159,7 +160,8 @@ export class DriverDispatcher {
 
   getResultCacheStats() {
     this.expireCachedOutcomes();
-    return { entries: this.resultCache.size, bytes: this.cacheBytes, maxEntries: this.maxCacheEntries, maxBytes: this.maxCacheBytes };
+    return { entries: this.resultCache.size, bytes: this.cacheBytes, maxEntries: this.maxCacheEntries, maxBytes: this.maxCacheBytes,
+      pendingKeys: this.cacheFills.size, ...this.cacheCounts };
   }
 
   getLoad(): DriverLoad { return this.bulkhead.load(); }
@@ -272,7 +274,7 @@ export class DriverDispatcher {
     this.cancelExpiry();
     let next = Infinity;
     for (const [key, entry] of this.resultCache) {
-      if (entry.expiresAt <= now) this.dropCachedOutcome(key);
+      if (entry.expiresAt <= now) { this.dropCachedOutcome(key); this.cacheCounts.expirations++; }
       else next = Math.min(next, entry.expiresAt);
     }
     if (Number.isFinite(next)) this.scheduleExpiry(next);
@@ -290,7 +292,8 @@ export class DriverDispatcher {
   private lookupCachedOutcome(key: string): (DriverOutcome & { evidenceUsed?: Evidence[]; cacheHit: true }) | undefined {
     this.expireCachedOutcomes();
     const hit = this.resultCache.get(key);
-    if (!hit) return undefined;
+    if (!hit) { this.cacheCounts.misses++; return undefined; }
+    this.cacheCounts.hits++;
     this.resultCache.delete(key);
     this.resultCache.set(key, hit);
     // V8 can deserialize typed arrays as views into the retained bytes. Isolate every caller.
@@ -305,9 +308,10 @@ export class DriverDispatcher {
       const bytes = payload.byteLength + Buffer.byteLength(key);
       this.expireCachedOutcomes();
       this.dropCachedOutcome(key);
-      if (bytes > this.maxCacheBytes) return;
+      if (bytes > this.maxCacheBytes) { this.cacheCounts.skippedOversized++; return; }
       while (this.resultCache.size >= this.maxCacheEntries || this.cacheBytes + bytes > this.maxCacheBytes) {
         this.dropCachedOutcome(this.resultCache.keys().next().value!);
+        this.cacheCounts.capacityEvictions++;
       }
       const expiresAt = performance.now() + ttlMs;
       this.resultCache.set(key, { expiresAt, payload, bytes });

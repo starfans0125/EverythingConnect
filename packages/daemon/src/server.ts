@@ -348,6 +348,15 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
     const auth = this.authority(req, unix);
     if (!auth) throw new DaemonRequestError(401, "Daemon credentials are required");
     if (auth === "studio" && method !== "GET" && req.headers.origin !== this.url) throw new DaemonRequestError(403, "Studio requests require a matching Origin");
+    if (method === "GET" && path === "/api/drivers/cache") { respond(res, 200, this.dispatcher.getResultCacheStats()); return; }
+    if (method === "POST" && path === "/api/drivers/cache/clear") {
+      parseRequest(z.strictObject({}), await requestJson(req, true));
+      context.signal?.throwIfAborted();
+      const previous = this.dispatcher.getResultCacheStats();
+      this.dispatcher.clearResultCache();
+      respond(res, 200, { releasedEntries: previous.entries, releasedBytes: previous.bytes,
+        invalidatedPendingKeys: previous.pendingKeys, cache: this.dispatcher.getResultCacheStats() }); return;
+    }
     if (method === "GET" && path === "/api/drivers/load") {
       const query = parseRequest(z.strictObject({ packageId: z.string().min(1).max(128).optional(),
         limit: z.coerce.number().int().min(1).max(100).default(20) }), Object.fromEntries(url.searchParams));

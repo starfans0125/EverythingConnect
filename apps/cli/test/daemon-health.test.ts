@@ -42,3 +42,26 @@ it("keeps a single deadline for a silent peer and honors cancellation", async ct
   await request; stop.abort(new Error("probe cancelled"));
   await expect(pending).rejects.toThrow("probe cancelled");
 });
+
+it("reports cache activity and reads externally updated data after a CLI clear", async ctx => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-cache-cli-")), daemon = new EverythingConnectDaemon({ stateDir: dir, port: 0 });
+  const client = new DaemonClient({ stateDir: dir, fallback: false });
+  let revision = 1, reads = 0;
+  const server = createServer((_req, res) => { reads++; res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ revision })); });
+  ctx.onTestFinished(async () => { await client.close(); await daemon.close(); server.closeAllConnections(); await new Promise<void>(done => server.close(() => done())); await rm(dir, { recursive: true, force: true }); });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  const addr = server.address(); if (!addr || typeof addr === "string") throw new Error("Missing port");
+  await daemon.start();
+  await client.register({ irVersion: "2.0", id: "reports", name: "Reports", version: "1", description: "", sourceType: "custom",
+    sessionStrategy: "stateless", exposedProtocols: { cli: true, acp: false, mcp: false }, capabilities: [{ id: "read", name: "Read",
+      description: "", safetyLevel: "read-only", cacheTtlMs: 60_000, inputSchema: { type: "object" }, evidence: [],
+      binding: { type: "http", method: "GET", urlTemplate: "http://127.0.0.1:" + addr.port } }] });
+  const read = () => client.call({ packageId: "reports", capabilityId: "read" });
+  const cache = async (action: string) => JSON.parse((await promisify(execFile)(process.execPath, [cli, "cache", action, "--state-dir", dir, "--json"])).stdout);
+  expect(await read()).toMatchObject({ ok: true, output: { revision: 1 } }); revision = 2;
+  expect(await read()).toMatchObject({ cacheHit: true, output: { revision: 1 } });
+  expect(await cache("status")).toMatchObject({ entries: 1, hits: 1, misses: 1 });
+  expect((await fetch(daemon.url + "/api/drivers/cache/clear", { method: "POST" })).status).toBe(401);
+  expect(await cache("clear")).toMatchObject({ releasedEntries: 1, cache: { entries: 0, bytes: 0, hits: 1 } });
+  expect(await read()).toMatchObject({ ok: true, output: { revision: 2 } }); expect(reads).toBe(2);
+}, 20_000);

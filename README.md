@@ -193,6 +193,7 @@ Möbius 2.0 Studio 提供连接拓扑、协议开关矩阵、能力试调、高�
 | 查找与观测异步 HTTP 任务 | `pnpm ec jobs --json` / `pnpm ec observe-job <receiptId> --wait 30000 --json` |
 | 体检与契约验证 | `pnpm ec doctor [id] --json` / `pnpm ec verify [id] [--live-read-only] --json` |
 | 一键装配宿主项目配置 | `pnpm ec link --dir <project> [--targets mcp-json cursor zed skills] --apply` |
+| 查看或清空只读结果缓存 | `pnpm ec cache status --json` / `pnpm ec cache clear --json`，适用于数据经外部程序更新后需要立即刷新读取的情况 |
 | 查看驱动负载 | `pnpm ec load --limit 10 --json`，按等候数和执行数列出包；可用 `ec serve daemon --max-concurrent-total 64 --max-queued-total 1024` 配置总上限 |
 | 等待本地守护进程上线 | `pnpm ec health --wait-ms 5000 --json`，上线返回 0，未上线返回 1 |
 | 启动协议网关或 Studio | `pnpm ec serve mcp\|acp\|openapi\|daemon\|studio ...` |

@@ -1126,6 +1126,23 @@ program.command("check-package <dir>").description("Verify SHA-256 integrity, ex
     else output(`OK ${result.packageId} (irVersion=${result.irVersion}, files=${result.filesChecked}, sha256=${result.configFingerprint})`);
   }));
 
+program.command("cache").description("Inspect or clear the running daemon's read-result cache")
+  .addArgument(new Argument("[action]").choices(["status", "clear"]).default("status"))
+  .option("--state-dir <dir>", "Daemon state directory (defaults to ECONNECT_HOME)")
+  .option("--json", "Print cache counts, capacity and usage as JSON")
+  .action((action: string, options: { stateDir?: string; json?: boolean }) => withInterrupts(signal => useClient(async client => {
+    if (action === "clear") {
+      const cleared = await client.clearResultCache(signal);
+      if (options.json) json(cleared);
+      else output("Cleared " + cleared.releasedEntries + " entries (" + cleared.releasedBytes + " bytes); invalidated " + cleared.invalidatedPendingKeys + " pending keys");
+      return;
+    }
+    const cache = await client.resultCache(signal);
+    if (options.json) json(cache);
+    else output("Entries " + cache.entries + "/" + cache.maxEntries + "  bytes " + cache.bytes + "/" + cache.maxBytes +
+      "  hits " + cache.hits + "  misses " + cache.misses);
+  }, { stateDir: options.stateDir })));
+
 program.command("load [packageId]").description("Inspect active and queued daemon drivers by package")
   .option("--state-dir <dir>", "Daemon state directory (defaults to ECONNECT_HOME)")
   .option("--limit <n>", "Maximum package rows", integer("Limit", 1, 100), 20)

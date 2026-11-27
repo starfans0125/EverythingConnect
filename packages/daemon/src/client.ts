@@ -271,6 +271,15 @@ export class DaemonClient {
     }
   }
 
+  resultCache(signal?: AbortSignal) {
+    return this.request<ReturnType<DriverDispatcher["getResultCacheStats"]>>("/api/drivers/cache", { signal });
+  }
+
+  clearResultCache(signal?: AbortSignal) {
+    return this.request<{ releasedEntries: number; releasedBytes: number; invalidatedPendingKeys: number;
+      cache: ReturnType<DriverDispatcher["getResultCacheStats"]> }>("/api/drivers/cache/clear", { method: "POST", body: {}, signal });
+  }
+
   driverLoad(options: { packageId?: string; limit?: number } = {}, signal?: AbortSignal): Promise<DriverLoadReport> {
     const query = new URLSearchParams();
     if (options.packageId !== undefined) query.set("packageId", options.packageId);
