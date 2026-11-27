@@ -42,7 +42,7 @@ it.for(["primary", "checkpoint"] as const)("returns excess free pages in idle ba
 });
 
 it("refuses to checkpoint a different database placed at the recorded path", async ctx => {
-  const dir = await temporary(ctx), path = join(dir, "reports % ? #.sqlite"), store = new AuditStore(path, 4);
+  const dir = await temporary(ctx), path = join(dir, process.platform === "win32" ? "reports %23 #.sqlite" : "reports % ? #.sqlite"), store = new AuditStore(path, 4);
   const request = { path, storeId: store.storeId, primary: auditFileId(auditFileIdentity(path)!) };
   store.close(); await rename(path, path + ".original");
   const other = new DatabaseSync(path); other.exec("CREATE TABLE notes(title TEXT); INSERT INTO notes VALUES ('preserved')"); other.close();

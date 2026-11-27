@@ -110,9 +110,9 @@ it("reuses unchanged file decodes, revalidates dependency admission and rereads 
   const root = await mkdtemp(join(tmpdir(), "ec-catalog-incremental-"));
   try {
     const code = `
-      import fs from 'node:fs/promises';import {join,basename} from 'node:path';import {syncBuiltinESMExports} from 'node:module';
+      import fs from 'node:fs/promises';import {join,dirname,basename} from 'node:path';import {syncBuiltinESMExports} from 'node:module';
       const root=process.argv[2],dir=join(root,'packages'),open=fs.open, reads=[];
-      fs.open=async(path,...args)=>{if(typeof path==='string' && path.startsWith(dir+'/') && path.endsWith('.json'))reads.push(basename(path));return open(path,...args);};
+      fs.open=async(path,...args)=>{if(typeof path==='string' && dirname(path)===dir && path.endsWith('.json'))reads.push(basename(path));return open(path,...args);};
       syncBuiltinESMExports();const {PackageRegistry}=await import(process.argv[1]),registry=new PackageRegistry({stateDir:root});
       await fs.mkdir(dir,{mode:0o700});
       const cap={id:'read',name:'Read',description:'',safetyLevel:'read-only',inputSchema:{type:'object'},evidence:[],binding:{type:'exec',binary:process.execPath,argsTemplate:['--version']}};
