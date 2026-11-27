@@ -15,7 +15,7 @@ export function openSqlite(dbPath: string, readOnly: boolean, timeout = 1000): D
   return connectSqlite(dbPath, readOnly, timeout, !readOnly);
 }
 
-function connectSqlite(dbPath: string, readOnly: boolean, timeout: number, authorizeWrites: boolean): DatabaseSync {
+function connectSqlite(dbPath: string, readOnly: boolean, timeout: number, authorizeWrites: boolean, onWrite?: () => void): DatabaseSync {
   // Keep non-SQLite packages importable on older Node 22 runtimes.
   let sqlite: typeof import("node:sqlite");
   try { sqlite = require("node:sqlite"); }
@@ -31,6 +31,7 @@ function connectSqlite(dbPath: string, readOnly: boolean, timeout: number, autho
     db.exec("PRAGMA trusted_schema = OFF" + (readOnly ? "; PRAGMA query_only = ON" : ""));
     const reads = new Set([c.SQLITE_SELECT, c.SQLITE_READ, c.SQLITE_FUNCTION, c.SQLITE_RECURSIVE]);
     db.setAuthorizer!((action, first, second) => {
+      if (action === c.SQLITE_INSERT || action === c.SQLITE_UPDATE || action === c.SQLITE_DELETE) onWrite?.();
       if (action === c.SQLITE_ATTACH || action === c.SQLITE_DETACH ||
           (action === c.SQLITE_FUNCTION && second?.toLowerCase() === "load_extension")) return c.SQLITE_DENY;
       if (action === c.SQLITE_PRAGMA) {
@@ -125,27 +126,35 @@ export class SqliteDriver {
     const readOnly = binding.mode !== "read-write";
     const { display: boundParams, positional, named } = bindings(sql, binding.params, input, schema);
     if (ctx.dryRun) return { ok: true, output: { dbPath, sql, boundParams, readOnly } };
-    const db = openSqlite(dbPath, readOnly, Math.min(1000, ctx.timeoutMs ?? 1000));
+    let writes = false;
+    const db = connectSqlite(dbPath, readOnly, Math.min(1000, ctx.timeoutMs ?? 1000), !readOnly, () => { writes = true; });
     try {
       signal.throwIfAborted();
       const statement = prepareBindingStatement(db, sql);
       statement.setReadBigInts(true);
+      // SQLite can retain earlier row changes after OR FAIL or when a RETURNING cursor is abandoned.
+      // Keep them provisional until the result has been fully consumed and checked.
+      if (writes) db.exec("BEGIN");
+      let output: unknown;
       if (statement.columns().length) {
         const rows = [];
-        let bytes = 0;
+        let bytes = 2; // JSON array brackets
         const cursor = named ? statement.iterate(named) : statement.iterate(...positional);
         for (const row of cursor) {
           signal.throwIfAborted();
           const clean = Object.fromEntries(Object.entries(row).map(([key, value]) => [key, jsonValue(value)]));
-          bytes += Buffer.byteLength(JSON.stringify(clean));
+          bytes += Buffer.byteLength(JSON.stringify(clean)) + (rows.length ? 1 : 0);
           if (rows.length >= 10_000 || bytes > MAX_OUTPUT_BYTES) throw new Error("SQLite result exceeds the output budget");
           rows.push(clean);
         }
-        return { ok: true, output: rows };
+        output = rows;
+      } else {
+        if (readOnly) throw new Error("A read-only SQLite binding must return rows");
+        const result = named ? statement.run(named) : statement.run(...positional);
+        output = { changes: jsonValue(result.changes), lastInsertRowid: jsonValue(result.lastInsertRowid) };
       }
-      if (readOnly) throw new Error("A read-only SQLite binding must return rows");
-      const result = named ? statement.run(named) : statement.run(...positional);
-      return { ok: true, output: { changes: jsonValue(result.changes), lastInsertRowid: jsonValue(result.lastInsertRowid) } };
+      if (writes) db.exec("COMMIT");
+      return { ok: true, output };
     } finally { db.close(); }
   }
 }
