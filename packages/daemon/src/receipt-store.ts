@@ -1202,10 +1202,29 @@ export class ReceiptStore {
     }
   }
 
-  retainJobObservation(receiptId: string, monitorId: string, observation: JobObservation, cache = false,
+  async retainJobObservation(receiptId: string, monitorId: string, observation: JobObservation, cache = false,
     pathIfClosed?: string, signal?: AbortSignal): Promise<SavedJobObservation | undefined> {
-    signal?.throwIfAborted(); this.openJobForSave(receiptId, monitorId, pathIfClosed);
-    return this.waitForReceiptWrite("jobRecords", () => this.saveJobObservation(receiptId, monitorId, observation, cache), signal);
+    const record = () => this.saveJobObservation(receiptId, monitorId, observation, cache);
+    if (this.db || this.memory.has(receiptId) || !pathIfClosed) return this.waitForReceiptWrite("jobRecords", record, signal);
+    const timer = AbortSignal.timeout(3000), stop = signal ? AbortSignal.any([signal, timer]) : timer;
+    stop.throwIfAborted();
+    const original = inspectReceiptFiles(pathIfClosed);
+    if (!original) throw new TaskReceiptError(404, "Unknown receipt for this job observation", receiptId);
+    try {
+      try { this.getJobMonitor(receiptId, monitorId, pathIfClosed, false, true); }
+      catch (error) {
+        if (!sqliteBusy(error)) throw error;
+        await this.waitForJobRegistration(receiptId, monitorId, pathIfClosed, stop);
+      }
+      const current = inspectReceiptFiles(pathIfClosed);
+      if (!current || current.dev !== original.dev || current.ino !== original.ino) throw new TaskReceiptError(503, "Receipt database changed before recording the observation", receiptId);
+      await this.openWhenAvailable(pathIfClosed, { recoverRetired: false, signal: stop });
+      return await this.waitForReceiptWrite("jobRecords", record, stop);
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (timer.aborted) throw new TaskReceiptError(503, "Receipt storage remained busy while recording the job observation", receiptId);
+      throw error;
+    }
   }
 
   saveJobObservation(receiptId: string, monitorId: string, observation: JobObservation, cache = false, pathIfClosed?: string): SavedJobObservation | undefined {

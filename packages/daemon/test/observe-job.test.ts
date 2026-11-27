@@ -82,6 +82,31 @@ it("reads an absent monitor without initializing a new state directory", async c
   await expect(readdir(stateDir)).rejects.toMatchObject({ code: "ENOENT" });
 });
 
+it.for(["released", "deadline"])("keeps the live response while a cold observation archive is exclusively locked (%s)", async (mode, ctx) => {
+  const root = await mkdtemp(join(tmpdir(), "ec-cold-job-archive-")), initial = new DaemonClient({ stateDir: root }), observer = new DaemonClient({ stateDir: root });
+  let blocker: DatabaseSync | undefined, unlock: NodeJS.Timeout | undefined, submits = 0, reads = 0;
+  ctx.onTestFinished(async () => { clearTimeout(unlock); if (blocker?.isTransaction) blocker.exec("ROLLBACK"); blocker?.close();
+    await initial.close(); await observer.close(); await rm(root, { recursive: true, force: true }); });
+  const origin = await service(ctx, (req, res) => {
+    if (req.method === "POST") { submits++; res.writeHead(202).end('{"id":7}'); }
+    else if (++reads === 1) res.end('{"phase":"pending"}');
+    else {
+      blocker!.exec("BEGIN EXCLUSIVE");
+      if (mode === "released") unlock = setTimeout(() => blocker!.exec("COMMIT"), 80);
+      res.end('{"phase":"done","data":{"pages":0}}');
+    }
+  });
+  await initial.register({ ...base, capabilities: [{ ...cap, id: "report", binding: { type: "http", method: "POST", urlTemplate: origin + "/new",
+    job: { handlePointer: "/id", statusUrlTemplate: origin + "/jobs/{{handle}}", statePointer: "/phase", terminalStates: ["done"], resultPointer: "/data", maxPolls: 1, pollIntervalMs: 20 } } }] });
+  const original = await initial.call(receiptKey); await initial.close();
+  blocker = new DatabaseSync(join(root, "receipts.sqlite")); blocker.exec("PRAGMA journal_mode=DELETE");
+  const receiptId = original.receiptId!, live = await observer.observeJob({ receiptId, refresh: true, save: true, waitMs: mode === "released" ? 1500 : 190 });
+  expect(live).toMatchObject({ state: "completed", source: "service", output: { pages: 0 }, saved: mode === "released" });
+  if (mode === "deadline") { expect(live).toMatchObject({ waitExpired: true, saveStatus: 503 }); blocker.exec("COMMIT"); }
+  expect(await observer.observeJob({ receiptId, recordedOnly: true })).toMatchObject({ state: mode === "released" ? "completed" : "pending" });
+  expect((await observer.getReceipt(receiptId))?.state).toBe("unknown"); expect([submits, reads]).toEqual([1,2]);
+});
+
 it.for(["held", "retry-after"])("returns another writer's verified result while the live status GET is %s", async (mode, ctx) => {
   const root = await mkdtemp(join(tmpdir(), "ec-wait-other-writer-")), writer = new DaemonClient({ stateDir: root }), reader = new DaemonClient({ stateDir: root });
   ctx.onTestFinished(async () => { await reader.close(); await writer.close(); await rm(root, { recursive: true, force: true }); });
