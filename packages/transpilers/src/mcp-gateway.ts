@@ -10,7 +10,7 @@ import { CallToolRequestSchema, ErrorCode, GetPromptRequestSchema, ListPromptsRe
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { DriverDispatcher, DriverSessionManager, type DriverExecutionContext, type DriverExecutionResult } from "@everything-connect/drivers";
 import { errorMessage, serializeConnectPackage, validateCapabilityInput, validateConnectPackage, type ConnectPackage, type Inputs } from "@everything-connect/ir";
-import { gatewayCommands, type GatewayCommand } from "./commands.js";
+import { indexGatewayCatalog, type GatewayCommand } from "./gateway-catalog.js";
 import { exportSkillMarkdown } from "./exporters.js";
 
 export type CapabilityExecutor = (pkg: ConnectPackage, capabilityId: string, args: Inputs,
@@ -24,9 +24,8 @@ const text = (text: string) => ({ type: "text" as const, text });
 const toolError = (message: string): CallToolResult => ({ isError: true, content: [text(message)] });
 
 function catalog(packages: ConnectPackage | readonly ConnectPackage[], qualifyNames?: boolean) {
-  const selected = (Array.isArray(packages) ? packages : [packages]).map(validateConnectPackage)
-    .filter(pkg => pkg.exposedProtocols.mcp);
-  const commands = gatewayCommands(selected, "mcp", qualifyNames);
+  const checked = (Array.isArray(packages) ? packages : [packages]).map(validateConnectPackage);
+  const { selected, commands } = indexGatewayCatalog(checked, "mcp", qualifyNames);
   const resources = new Map<string, { resource: Resource; content: string }>();
   const prompts = new Map<string, { prompt: Prompt; guidance: string }>();
   for (const pkg of selected) {

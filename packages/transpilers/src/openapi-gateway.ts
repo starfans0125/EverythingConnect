@@ -2,7 +2,8 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { DriverDispatcher, type DriverExecutionResult } from "@everything-connect/drivers";
 import { errorMessage, validateCapabilityInput, validateCapabilityOutput, validateConnectPackage, type ConnectPackage } from "@everything-connect/ir";
-import { gatewayCommands, parseJsonObject } from "./commands.js";
+import { parseJsonObject } from "./commands.js";
+import { indexGatewayCatalog } from "./gateway-catalog.js";
 import { openApiDocument } from "./exporters.js";
 import type { GatewayOptions } from "./mcp-gateway.js";
 
@@ -39,9 +40,9 @@ function buildCatalog(packages: ConnectPackage | readonly ConnectPackage[], qual
   const list = (Array.isArray(packages) ? packages : [packages]).map(validateConnectPackage);
   const byId = new Map(list.map(pkg => [pkg.id, pkg]));
   if (list.length !== byId.size) throw new Error("Duplicate package ID in OpenAPI catalog");
-  const commands = gatewayCommands(list, "openapi", qualifyNames);
+  const { selected: exposed, commands } = indexGatewayCatalog(list, "openapi", qualifyNames);
   if (commands.has(".") || commands.has("..")) throw new Error("OpenAPI operation name cannot be a dot segment");
-  return { byId, commands, exposed: list.filter(pkg => pkg.exposedProtocols.openapi) };
+  return { byId, commands, exposed };
 }
 
 function failureStatus(result: DriverExecutionResult): 403 | 502 {

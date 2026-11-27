@@ -1,23 +1,20 @@
 import { validateConnectPackage, type Capability, type ConnectPackage, type Inputs, type JsonSchema } from "@everything-connect/ir";
 
-export interface GatewayCommand { name: string; pkg: ConnectPackage; capability: Capability }
+import { indexGatewayCatalog, type GatewayCommand, type GatewayProtocol } from "./gateway-catalog.js";
+export type { GatewayCommand } from "./gateway-catalog.js";
 export const ACP_INPUT_SCHEMA_META = "io.everythingconnect/inputSchema";
 export const ACP_SAFETY_META = "io.everythingconnect/safetyLevel";
-export function gatewayCommands(packages: ConnectPackage | readonly ConnectPackage[], protocol: "mcp" | "acp" | "openapi",
-  qualifyNames = false):
-  Map<string, GatewayCommand> {
-  const selected = (Array.isArray(packages) ? packages : [packages]).map(validateConnectPackage)
-    .filter(pkg => Boolean(pkg.exposedProtocols[protocol]));
-  if (new Set(selected.map(pkg => pkg.id)).size !== selected.length) throw new Error("Duplicate package ID in gateway");
-  const commands = new Map<string, GatewayCommand>();
-  for (const pkg of selected) for (const capability of pkg.capabilities) {
-    const qualified = pkg.id + "." + capability.id;
-    const name = qualifyNames || selected.length > 1 || (protocol === "acp" && ["help", "schema"].includes(capability.id)) ? qualified : capability.id;
-    if (commands.has(name)) throw new Error("Duplicate gateway command: " + name);
-    if (protocol === "mcp" && name.length > 128) throw new Error("MCP tool name exceeds 128 characters: " + name);
-    commands.set(name, { name, pkg, capability });
-  }
-  return commands;
+export function gatewayCommands(packages: ConnectPackage | readonly ConnectPackage[], protocol: GatewayProtocol,
+  qualifyNames = false): Map<string, GatewayCommand> {
+  const checked = (Array.isArray(packages) ? packages : [packages]).map(validateConnectPackage);
+  return indexGatewayCatalog(checked, protocol, qualifyNames).commands;
+}
+
+export function validateGatewayExposures(packages: readonly ConnectPackage[]): void {
+  const checked = packages.map(validateConnectPackage);
+  indexGatewayCatalog(checked, "mcp", true);
+  indexGatewayCatalog(checked, "acp");
+  indexGatewayCatalog(checked, "openapi", true);
 }
 
 function isObject(value: unknown): value is Inputs {

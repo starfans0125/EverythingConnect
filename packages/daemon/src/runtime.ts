@@ -14,7 +14,7 @@ import {
   canonicalJson, errorMessage, fingerprintResolvedCapability, getSchemaCacheStats, resolvePipelinePackages, sha256Hex,
   type Capability, type ConnectPackage, type EvidenceLayer, type Inputs, type SchemaCacheStats,
 } from "@everything-connect/ir";
-import { applyHostProjectLinks, gatewayCommands, getHubTemplate, ingestAcp, ingestCli, ingestMcp, ingestOpenApi,
+import { applyHostProjectLinks, validateGatewayExposures, getHubTemplate, ingestAcp, ingestCli, ingestMcp, ingestOpenApi,
   materializeHubTemplate, planHostProjectLinks, type HostProjectLinkPlan } from "@everything-connect/transpilers";
 import type { ClientConfigOptions } from "./client-configs.js";
 import { callProtocol, type CallJoinSelection } from "./call-join.js";
@@ -218,9 +218,7 @@ export function requirePackage(registry: PackageRegistry, id: string): ConnectPa
 }
 
 export function validateExposures(packages: readonly ConnectPackage[]): void {
-  gatewayCommands(packages, "mcp", true);
-  gatewayCommands(packages, "acp");
-  gatewayCommands(packages, "openapi", true);
+  validateGatewayExposures(packages);
 }
 
 export async function doctorPackages(registry: PackageRegistry, options?: PackageHealthOptions, signal?: AbortSignal): Promise<DoctorReport> {

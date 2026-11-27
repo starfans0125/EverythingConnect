@@ -1,6 +1,6 @@
 import { stringify } from "yaml";
 import { capabilityId, validateConnectPackage, type Capability, type ConnectPackage, type Inputs, type JsonSchema } from "@everything-connect/ir";
-import { gatewayCommands, type GatewayCommand } from "./commands.js";
+import { indexGatewayCatalog, type GatewayCommand } from "./gateway-catalog.js";
 
 function inline(value: string): string { return value.replace(/[\r\n]+/g, " ").replace(/\x60/g, "'"); }
 export function exportSkillMarkdown(value: ConnectPackage, options?: { usage?: readonly string[] }): string {
@@ -335,8 +335,8 @@ export function exportOpenApiSpec(values: ConnectPackage | readonly ConnectPacka
     return openApiDocument(pkg.capabilities.map(capability => ({ name: capability.id, capability, pkg })), [pkg]);
   }
   const packages = (Array.isArray(values) ? values : [values]).map(validateConnectPackage);
-  const commands = gatewayCommands(packages, "openapi", options?.qualifyOperationNames);
-  return openApiDocument([...commands.values()], packages.filter(pkg => pkg.exposedProtocols.openapi), options ?? {});
+  const { selected, commands } = indexGatewayCatalog(packages, "openapi", options?.qualifyOperationNames);
+  return openApiDocument([...commands.values()], selected, options ?? {});
 }
 
 function documentSchema(schema: JsonSchema, location: string): JsonSchema {
