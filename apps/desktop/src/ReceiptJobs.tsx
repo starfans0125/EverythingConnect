@@ -85,6 +85,7 @@ export function RemoteJob({ receiptId, monitor, back, openReceipt }: { receiptId
         {report.observedAt && <><dt>观测时间</dt><dd>{new Date(report.observedAt).toLocaleString()}</dd></>}
         {report.nextCheckAt !== undefined && <><dt>下次可查</dt><dd>{new Date(report.nextCheckAt).toLocaleString()}</dd></>}</dl>
       {report.saved && <span className="muted">本次观测已保存。</span>}
+      {report.receiptStorage === "session" && <span className="muted">任务记录位于当前会话中。</span>}
       {report.saveError && <p className="error" role="alert">本次观测未能保存（{report.saveStatus}）。{report.saveError}</p>}
       {report.waitExpired && <span className="muted">本次等待已到期。</span>}
       {report.pollLimitReached && <span className="muted">已达到此任务的轮询次数上限。</span>}

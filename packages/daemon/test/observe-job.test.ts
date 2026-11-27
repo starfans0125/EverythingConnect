@@ -1,5 +1,5 @@
 import { createServer, type RequestListener } from "node:http";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -80,6 +80,33 @@ it("reads an absent monitor without initializing a new state directory", async c
   ctx.onTestFinished(async () => { await reader.close(); await rm(root, { recursive: true, force: true }); });
   await expect(reader.observeJob({ receiptId: "absent", recordedOnly: true })).rejects.toMatchObject({ status: 404 });
   await expect(readdir(stateDir)).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it("keeps an unarchived live result in its session and saves the same bytes when storage returns", async ctx => {
+  const root = await mkdtemp(join(tmpdir(), "ec-session-job-archive-")), path = join(root, "receipts.sqlite");
+  const client = new DaemonClient({ stateDir: root }), cold = new DaemonClient({ stateDir: root });
+  ctx.onTestFinished(async () => { await client.close(); await cold.close(); await rm(root, { recursive: true, force: true }); });
+  let submissions = 0, reads = 0;
+  const origin = await service(ctx, (req, res) => {
+    if (req.method === "POST") { submissions++; res.writeHead(202).end('{"id":7}'); }
+    else res.end(++reads === 1 ? '{"phase":"pending"}' : '{"phase":"done","data":false}');
+  });
+  await client.register({ ...base, capabilities: [{ ...cap, id: "report", binding: { type: "http", method: "POST", urlTemplate: origin + "/submit",
+    job: { handlePointer: "/id", statusUrlTemplate: origin + "/status/{{handle}}", statePointer: "/phase", terminalStates: ["done"], resultPointer: "/data", maxPolls: 1, pollIntervalMs: 20 } } }] });
+  await mkdir(path);
+  const first = await client.call({ packageId: base.id, capabilityId: "report" }), receiptId = first.receiptId!;
+  expect(first).toMatchObject({ receiptStorage: "session", receiptState: "unknown" });
+  const live = await client.observeJob({ receiptId, save: true, refresh: true, waitMs: 1000 });
+  expect(live).toMatchObject({ state: "completed", source: "service", saved: false, saveStatus: 503, output: false, receiptStorage: "session" });
+  expect(await client.observeJob({ receiptId, recordedOnly: true })).toMatchObject({ source: "recorded", receiptStorage: "session", output: false });
+  expect(await client.observeJob({ receiptId, save: true })).toMatchObject({ source: "recorded", saved: false, output: false });
+  await rename(path, join(root, "unavailable-directory"));
+  const archived = await client.observeJob({ receiptId, save: true, includeOutput: false });
+  expect(archived).toMatchObject({ source: "recorded", state: "completed", saved: true, outputAvailable: true });
+  expect(archived).not.toHaveProperty("output"); expect(archived).not.toHaveProperty("receiptStorage");
+  await client.close();
+  expect(await cold.observeJob({ receiptId, recordedOnly: true })).toMatchObject({ state: "completed", output: false });
+  expect((await cold.getReceipt(receiptId))?.state).toBe("unknown"); expect([submissions, reads]).toEqual([1,2]);
 });
 
 it.for(["released", "deadline"])("keeps the live response while a cold observation archive is exclusively locked (%s)", async (mode, ctx) => {

@@ -500,6 +500,7 @@ export class ReceiptStore {
   private readonly retiredScan: RecoveryScan = { cursors: new Map() };
 
   get sessionOnly(): boolean { return this.filePath === undefined; }
+  hasSessionReceipt(id: string): boolean { return this.sessionOnly && (!!this.db || this.memory.has(id)); }
 
   open(dbPath: string, { recoverRetired = true, immediate = false }: { recoverRetired?: boolean; immediate?: boolean } = {}): void {
     if (this.db) return;
@@ -1202,12 +1203,33 @@ export class ReceiptStore {
     }
   }
 
+  async archiveSessionJob(receiptId: string, monitorId: string, path: string, revision: string | undefined, signal?: AbortSignal): Promise<BoundJobMonitor> {
+    signal?.throwIfAborted();
+    if (this.db && this.filePath !== resolve(path)) throw new TaskReceiptError(503, "This receipt store cannot confirm an archive at the requested path", receiptId);
+    if (this.memory.has(receiptId)) {
+      this.getJobMonitor(receiptId, monitorId, undefined, true);
+      await this.openWhenAvailable(path, { signal, recoverRetired: false });
+    }
+    signal?.throwIfAborted();
+    const stored = this.getJobMonitor(receiptId, monitorId, path, true, true);
+    if (stored.observationRevision !== revision) throw new TaskReceiptError(409, "The archived job observation differs from the selected record", receiptId);
+    return stored;
+  }
+
   async retainJobObservation(receiptId: string, monitorId: string, observation: JobObservation, cache = false,
     pathIfClosed?: string, signal?: AbortSignal): Promise<SavedJobObservation | undefined> {
     const record = () => this.saveJobObservation(receiptId, monitorId, observation, cache);
-    if (this.db || this.memory.has(receiptId) || !pathIfClosed) return this.waitForReceiptWrite("jobRecords", record, signal);
+    if (!pathIfClosed || (this.db && !this.sessionOnly)) return this.waitForReceiptWrite("jobRecords", record, signal);
     const timer = AbortSignal.timeout(3000), stop = signal ? AbortSignal.any([signal, timer]) : timer;
     stop.throwIfAborted();
+    if (this.hasSessionReceipt(receiptId)) {
+      // Keep the actual observation available to this client even if migration fails.
+      const revision = await this.waitForReceiptWrite("jobRecords", () => {
+        record(); return this.getJobMonitor(receiptId, monitorId, undefined, false, true).observationRevision;
+      }, stop);
+      const durable = await this.archiveSessionJob(receiptId, monitorId, pathIfClosed, revision, stop);
+      return durable.observation;
+    }
     const original = inspectReceiptFiles(pathIfClosed);
     if (!original) throw new TaskReceiptError(404, "Unknown receipt for this job observation", receiptId);
     try {

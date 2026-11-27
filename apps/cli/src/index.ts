@@ -1192,6 +1192,7 @@ program.command("observe-job <receiptId> [monitorId]").description("Observe one 
       if (seen.observedAt) output("  Observed " + seen.observedAt);
       if (seen.nextCheckAt !== undefined) output("  Next check " + new Date(seen.nextCheckAt).toISOString());
       if (seen.error) process.stderr.write(seen.error + "\n");
+      if (seen.receiptStorage === "session") output("  Receipt storage is limited to this session");
       if (seen.waitExpired) process.stderr.write("Wait expired before a terminal job observation\n");
       if (seen.waitError) process.stderr.write(seen.waitError + "\n");
       if (seen.pollLimitReached) process.stderr.write("Job polling limit reached\n");

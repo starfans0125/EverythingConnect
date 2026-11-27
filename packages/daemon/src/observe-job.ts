@@ -22,6 +22,7 @@ export interface ObservedJob {
   state: "accepted" | JobObservation["state"]; source: "recorded" | "service" | "schedule" | "observer"; observedAt?: string;
   output?: unknown; outputAvailable?: boolean; error?: string; httpStatus?: number; nextCheckAt?: number; waitExpired?: true; pollLimitReached?: true; saved?: boolean;
   saveStatus?: number; saveError?: string; waitError?: string;
+  receiptStorage?: "session";
 }
 
 function currentLeaf(registry: PackageRegistry, bound: BoundJobMonitor): ConnectPackage {
@@ -101,15 +102,33 @@ export async function observeRecordedJob(registry: PackageRegistry, dispatcher: 
   const bound = await selectRecordedJob(store, path, request, include, timer, context.signal);
   context.signal?.throwIfAborted();
   const { monitor } = bound;
+  const stop = new AbortController();
+  const signal = AbortSignal.any([stop.signal, ...(context.signal ? [context.signal] : []), ...(timer ? [timer] : [])]);
   const metadata = (prior: BoundJobMonitor) => read(false, bound.id, prior);
   const ready = (snapshot: BoundJobMonitor) => isTerminal(snapshot.observation?.state) &&
     !(request.save && monitor.proof.method === "GET" && snapshot.observation?.state === "completed" && !snapshot.observation.outputAvailable);
-  const fromReceipt = (snapshot: BoundJobMonitor) => {
+  const archiveSession = async (report: ObservedJob, snapshot: BoundJobMonitor): Promise<ObservedJob> => {
+    try {
+      const stored = await store.archiveSessionJob(bound.receiptId, bound.id, path, snapshot.observationRevision, signal);
+      return { ...recordedReport(stored, include), saved: true };
+    } catch (error) {
+      context.signal?.throwIfAborted();
+      return { ...report, saved: false, ...(timer?.aborted && { waitExpired: true }), saveStatus: error instanceof DaemonRequestError ? error.status : 503,
+        saveError: error instanceof DaemonRequestError ? error.message : "Could not confirm the job observation in persistent receipt storage" };
+    }
+  };
+  const fromReceipt = (snapshot: BoundJobMonitor): ObservedJob | Promise<ObservedJob> => {
     // A shared metadata read does not include the body. Verify it on demand before returning a saved result.
     if ((include || request.save) && snapshot.observation?.outputAvailable && !Object.hasOwn(snapshot.observation, "output")) {
       snapshot = read(true, bound.id);
     }
-    return { ...recordedReport(snapshot, include), ...(request.save && { saved: true }) };
+    const report = recordedReport(snapshot, include);
+    if (store.hasSessionReceipt(bound.receiptId)) {
+      report.receiptStorage = "session";
+      if (request.save) return archiveSession(report, snapshot);
+    }
+    if (request.save) report.saved = true;
+    return report;
   };
   if (!request.refresh && ready(bound)) return fromReceipt(bound);
   if (request.until === "accepted" || (request.recordedOnly && !request.waitMs)) return fromReceipt(bound);
@@ -117,8 +136,6 @@ export async function observeRecordedJob(registry: PackageRegistry, dispatcher: 
     throw new TaskReceiptError(409, "Live observation requires the accepted job to have a GET monitor", bound.receiptId);
   }
 
-  const stop = new AbortController();
-  const signal = AbortSignal.any([stop.signal, ...(context.signal ? [context.signal] : []), ...(timer ? [timer] : [])]);
   const base = { receiptId: bound.receiptId, monitorId: bound.id, packageId: monitor.packageId, capabilityId: monitor.capabilityId,
     steps: monitor.steps, ...(monitor.handle !== undefined && { handle: monitor.handle }) };
   let last: ObservedJob = { ...base, source: "observer", state: "unavailable", error: "No job status response was received" };
@@ -142,6 +159,7 @@ export async function observeRecordedJob(registry: PackageRegistry, dispatcher: 
         last = { ...base, source, ...observation };
         if (last.state === "failed" && !include) delete last.error;
       }
+      if (store.hasSessionReceipt(bound.receiptId)) last.receiptStorage = "session";
       if (request.save && observation.state !== "deferred") {
         try {
           const stored = await store.retainJobObservation(bound.receiptId, bound.id, observation, true, path, signal);
@@ -153,6 +171,7 @@ export async function observeRecordedJob(registry: PackageRegistry, dispatcher: 
             return { ...last, saved: false, saveStatus: 409, saveError: "A newer or terminal job observation is already recorded" };
           }
           last.saved = true;
+          if (!store.hasSessionReceipt(bound.receiptId)) delete last.receiptStorage;
           if (observation.state === "completed") last.outputAvailable = stored.outputAvailable;
         } catch (error) {
           context.signal?.throwIfAborted();
@@ -186,7 +205,7 @@ export async function observeRecordedJob(registry: PackageRegistry, dispatcher: 
       if (!request.refresh) {
         const latest = metadata(bound);
         if (ready(latest)) return fromReceipt(latest);
-        if (request.recordedOnly) last = fromReceipt(latest);
+        if (request.recordedOnly) last = await fromReceipt(latest);
       }
       return { ...last, waitExpired: true };
     }
