@@ -18,7 +18,8 @@ import {
 import { generateClientConfigs, type ClientConfigOptions } from "./client-configs.js";
 import { claimDiscovery, newToken, socketPath } from "./discovery.js";
 import { closeServer, listen, requestJson, resolveStudioRoot, respond, serveStatic } from "./http.js";
-import { ReceiptStore } from "./receipt-store.js";
+import { ReceiptStore, sqliteBusy } from "./receipt-store.js";
+import { waitForTerminalReceipt } from "./receipt-wait.js";
 import type { JobWaitLoad } from "./receipt-job-watch.js";
 import type { ReceiptWriteLoad } from "./receipt-write-wait.js";
 import { TaskReceiptError } from "./request-error.js";
@@ -82,6 +83,9 @@ export type DaemonEvent =
   { [K in keyof SafetyEvents]: { type: K; timestamp: string } & SafetyEvents[K][0] }[keyof SafetyEvents];
 
 const approvalSchema = z.strictObject({ approve: z.boolean() });
+const receiptResultQuery = z.strictObject({ receiptId: z.string().min(1).max(128).optional(), byKey: receiptKeySchema.optional(),
+  availableJobs: z.boolean().optional(), waitMs: z.number().int().min(1).max(2_147_483_647).optional() })
+  .refine(query => (query.receiptId !== undefined) !== (query.byKey !== undefined), "Choose a receipt ID or a scoped idempotency key");
 
 function availableJobEvidence(value?: string | null): boolean {
   if (value != null && value !== "false" && value !== "true") throw new DaemonRequestError(400, "availableJobs must be true or false");
@@ -317,6 +321,20 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
     }
     const cancellation = method === "DELETE" && /^\/api\/toolkits\/operations\/([0-9a-f-]{36})$/.exec(path);
     if (cancellation) { respond(res, 200, this.toolkitOperations.cancel(cancellation[1], auth)); return; }
+    if (method === "POST" && path === "/api/receipts/result") {
+      const query = parseRequest(receiptResultQuery, await requestJson(req)), target = query.receiptId ?? query.byKey!;
+      const read = (selector: typeof target) => {
+        try { return this.receiptStore.get(selector, query.availableJobs, true, true); }
+        catch (error) {
+          if (query.waitMs === undefined && sqliteBusy(error)) throw new DaemonRequestError(503, "Receipt storage is busy");
+          throw error;
+        }
+      };
+      context.signal?.throwIfAborted();
+      const receipt = query.waitMs === undefined ? read(target) : await waitForTerminalReceipt(target, query.waitMs, context.signal ?? this.stop.signal, read);
+      if (!receipt) throw new DaemonRequestError(404, "Unknown task receipt");
+      respond(res, 200, receipt); return;
+    }
     if (method === "POST" && path === "/api/receipts/recover") {
       const { receiptId } = parseRequest(z.strictObject({ receiptId: z.string().min(1).max(128) }), await requestJson(req));
       context.signal?.throwIfAborted();

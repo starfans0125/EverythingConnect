@@ -1,6 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { untilAborted } from "@everything-connect/drivers";
 import { DaemonRequestError } from "./registry.js";
+import { TaskReceiptError } from "./request-error.js";
 import { sqliteBusy, type ReceiptKey, type TaskReceipt } from "./receipt-store.js";
 
 export async function waitForTerminalReceipt(
@@ -32,7 +33,9 @@ export async function waitForTerminalReceipt(
     if (timer.aborted && stop.reason === timer.reason) {
       const detail = last ? last.id + " (last observed state " + last.state + ")"
         : typeof selector === "string" ? selector : "for " + selector.packageId + "/" + selector.capabilityId;
-      throw new DaemonRequestError(408, "Timed out waiting for task receipt " + detail);
+      const message = "Timed out waiting for task receipt " + detail;
+      if (last) throw new TaskReceiptError(408, message, last.id, last.state);
+      throw new DaemonRequestError(408, message);
     }
     stop.throwIfAborted();
     throw error;

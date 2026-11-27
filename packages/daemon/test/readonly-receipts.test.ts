@@ -27,6 +27,19 @@ async function control(stateDir: string, readOnly = true) {
 }
 const input = { packageId: "demo", capabilityId: "read", protocol: "mcp" };
 
+it("reads retained results only for an explicitly selected receipt, including from a read-only MCP session", async ctx => {
+  const root = await mkdtemp(join(tmpdir(), "ec-mcp-retained-result-")), dir = join(root, "state");
+  const observer = await control(dir), writer = new ReceiptStore();
+  ctx.onTestFinished(async () => { await observer.close(); writer.close(); await rm(root, { recursive: true, force: true }); });
+  await expect(observer.query({ includeResult: true })).rejects.toThrow(/selector/);
+  await expect(observer.query({ receiptId: "absent", includeResult: true })).rejects.toThrow(); await expect(access(dir)).rejects.toMatchObject({ code: "ENOENT" });
+  const key = { packageId: "demo", capabilityId: "read", idempotencyKey: "one" };
+  writer.open(join(dir, "receipts.sqlite")); const r = writer.claim({ ...key, protocol: "mcp" }).receipt;
+  writer.finish(r.id, { state: "completed", cachedResult: false });
+  expect(await observer.query({ receiptId: r.id })).not.toHaveProperty("cachedResult");
+  expect(await observer.query({ byKey: key, waitMs: 1000, includeResult: true })).toMatchObject({ id: r.id, resultAvailable: true, resultEvidence: "verified", cachedResult: false });
+});
+
 it("returns the readable part of a selected receipt only when requested", async ctx => {
   const dir = await mkdtemp(join(tmpdir(), "ec-mcp-available-jobs-")), path = join(dir, "receipts.sqlite");
   const observer = await control(dir), writer = new ReceiptStore();

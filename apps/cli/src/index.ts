@@ -1086,15 +1086,26 @@ function printReceipt(receipt: TaskReceipt, asJson?: boolean): void {
   }
   for (const job of receipt.jobMonitors ?? []) output("  Monitor " + job.id + "  " + job.method + "  " + (job.observation?.state ?? "accepted"));
   for (const issue of receipt.jobEvidenceIssues ?? []) process.stderr.write("Unreadable " + (issue.kind === "handle" ? "handle record " + issue.ordinal : "monitor " + (issue.monitorId ?? "(unknown ID)")) + "\n");
+  if (receipt.resultAvailable === true) { output("  Saved result (" + receipt.resultEvidence + ")"); json(receipt.cachedResult); }
+  else if (receipt.resultAvailable === false) output(receipt.resultOmitted === "size-limit" ? "  The saved body exceeds the receipt result limit" : "  No result body is available for this receipt");
 }
 
-async function inspectReceipt(client: DaemonClient, selector: string | ReceiptKey, options: { wait?: number; json?: boolean; availableJobs?: boolean }): Promise<void> {
+async function inspectReceipt(client: DaemonClient, selector: string | ReceiptKey, options: { wait?: number; json?: boolean; availableJobs?: boolean; result?: boolean }): Promise<void> {
   const code = await withCliSignals(async signal => {
-    const receipt = options.wait === undefined ? await client.getReceipt(selector, { signal, availableJobs: options.availableJobs })
-      : await client.waitForReceipt(selector, { timeoutMs: options.wait, signal, availableJobs: options.availableJobs });
-    if (!receipt) throw new Error(typeof selector === "string" ? "Unknown receipt ID: " + selector : "Unknown receipt for this idempotency key");
+    const query = { signal, availableJobs: options.availableJobs, includeResult: options.result };
+    const lookup = options.wait === undefined ? client.getReceipt(selector, query) : client.waitForReceipt(selector, { ...query, timeoutMs: options.wait });
+    const receipt = await lookup.catch(error => {
+      if (options.result && options.json && error instanceof DaemonRequestError) json({ ok: false, status: error.status, error: error.message,
+        ...(error instanceof TaskReceiptError && { receiptId: error.receiptId, receiptState: error.receiptState }) });
+      throw error;
+    });
+    if (!receipt) {
+      const message = typeof selector === "string" ? "Unknown receipt ID: " + selector : "Unknown receipt for this idempotency key";
+      if (options.result && options.json) json({ ok: false, status: 404, error: message });
+      throw new Error(message);
+    }
     printReceipt(receipt, options.json);
-    return receipt.jobEvidenceIssues?.length ? 1 : 0;
+    return receipt.jobEvidenceIssues?.length || (options.result && !receipt.resultAvailable) ? 1 : 0;
   });
   if (code) process.exitCode = code;
 }
@@ -1192,6 +1203,7 @@ program.command("recover-receipt <receiptId>").description("Settle one task rece
   })));
 
 program.command("receipt-key <key> <packageId> <capabilityId>").description("Find the current receipt for a call-once key")
+  .option("--result", "Read the originally retained call result")
   .option("--available-jobs", "Show readable job entries and identify damaged records")
   .option("--wait <ms>", "Wait for a terminal receipt state", integer("Wait", 1, 2_147_483_647))
   .option("--json", "Print JSON")
@@ -1199,14 +1211,16 @@ program.command("receipt-key <key> <packageId> <capabilityId>").description("Fin
     useClient(client => inspectReceipt(client, { packageId, capabilityId, idempotencyKey }, options)));
 
 program.command("receipt [receiptId]").description("Inspect a Task Receipt by ID or list recent Task Receipts")
+  .option("--result", "Read the originally retained call result")
   .option("--available-jobs", "Show readable job entries and identify damaged records")
   .option("--limit <count>", "Max receipts to list", integer("Limit", 1, 200), 20)
   .addOption(new Option("--state <state>", "Filter the receipt list by execution state").choices([...taskReceiptStates]))
   .addOption(new Option("--wait <ms>", "Wait for a terminal receipt state").argParser(integer("Wait", 1, 2_147_483_647)).conflicts(["limit", "state"]))
   .option("--json", "Print JSON")
-  .action((receiptId: string | undefined, options: { limit: number; state?: TaskReceiptState; wait?: number; json?: boolean; availableJobs?: boolean }) => useClient(async client => {
+  .action((receiptId: string | undefined, options: { limit: number; state?: TaskReceiptState; wait?: number; json?: boolean; availableJobs?: boolean; result?: boolean }) => useClient(async client => {
     if (receiptId) return inspectReceipt(client, receiptId, options);
     if (options.availableJobs) throw new Error("Pass a receipt ID to use --available-jobs");
+    if (options.result) throw new Error("Pass a receipt ID to use --result");
     if (options.wait !== undefined) throw new Error("Pass a receipt ID to use --wait");
     const list = await client.listReceipts(options.limit, options.state);
     if (options.json) { json(list); return; }

@@ -269,9 +269,9 @@ export class DaemonClient {
     return { ...read(new ReceiptStore(), path, witness), source: "local-receipts" };
   }
 
-  getReceipt(selector: string | ReceiptKey, options?: AbortSignal | { signal?: AbortSignal; availableJobs?: boolean }): Promise<TaskReceipt | undefined> {
+  getReceipt(selector: string | ReceiptKey, options?: AbortSignal | { signal?: AbortSignal; availableJobs?: boolean; includeResult?: boolean }): Promise<TaskReceipt | undefined> {
     if (!options || "aborted" in options) return this.lookupReceipt(selector, options, 3000);
-    return this.lookupReceipt(selector, options.signal, 3000, options.availableJobs);
+    return this.lookupReceipt(selector, options.signal, 3000, options.availableJobs, options.includeResult);
   }
 
   recoverReceipt(id: string, signal?: AbortSignal): Promise<TaskReceipt> {
@@ -294,25 +294,32 @@ export class DaemonClient {
       observeRecordedJob(this.registry, this.dispatcher, this.receiptStore, body, { ...this.options.driverContext, signal: this.getSignal(signal) }), false);
   }
 
-  private async lookupReceipt(selector: string | ReceiptKey, signal: AbortSignal | undefined, busyTimeoutMs: number, availableJobs = false): Promise<TaskReceipt | undefined> {
+  private async lookupReceipt(selector: string | ReceiptKey, signal: AbortSignal | undefined, busyTimeoutMs: number, availableJobs = false, includeResult = false): Promise<TaskReceipt | undefined> {
     const byKey = typeof selector !== "string" ? parseRequest(receiptKeySchema, selector) : undefined;
     const params = new URLSearchParams(byKey);
     if (availableJobs) params.set("availableJobs", "true");
-    const path = (typeof selector === "string" ? idPath("receipts", selector) : "/api/receipt-lookup") + (params.size ? "?" + params : "");
+    const path = includeResult ? "/api/receipts/result" : (typeof selector === "string" ? idPath("receipts", selector) : "/api/receipt-lookup") + (params.size ? "?" + params : "");
+    const body = { receiptId: typeof selector === "string" ? selector : undefined, byKey, availableJobs };
     try {
-      return await this.apply<TaskReceipt | undefined>(path, { signal }, () =>
-        this.readLocalReceipts({ receiptId: typeof selector === "string" ? selector : undefined, byKey, availableJobs, limit: 1 }, busyTimeoutMs)[0], false);
+      return await this.apply<TaskReceipt | undefined>(path, includeResult ? { method: "POST", body, signal } : { signal }, () => {
+        const local = includeResult ? this.receiptStore.get(selector, availableJobs, true, true) : undefined;
+        return local ?? this.readLocalReceipts({ ...body, includeResult, limit: 1 }, busyTimeoutMs)[0];
+      }, false);
     } catch (error) {
+      if (includeResult && error instanceof DaemonRequestError && error.status === 404 && error.message === "Unknown API route or method") {
+        throw new DaemonRequestError(501, "The running daemon does not support explicit receipt result reads");
+      }
       if (error instanceof DaemonRequestError && error.status === 404) return undefined;
       throw error;
     }
   }
 
-  waitForReceipt(selector: string | ReceiptKey, options: { timeoutMs?: number; signal?: AbortSignal; availableJobs?: boolean } = {}): Promise<TaskReceipt> {
+  waitForReceipt(selector: string | ReceiptKey, options: { timeoutMs?: number; signal?: AbortSignal; availableJobs?: boolean; includeResult?: boolean } = {}): Promise<TaskReceipt> {
     return waitForTerminalReceipt(selector, options.timeoutMs ?? 30_000, this.getSignal(options.signal), async (target, signal) => {
-      try { return await this.lookupReceipt(target, signal, 0, options.availableJobs); }
+      try { return await this.lookupReceipt(target, signal, 0, options.availableJobs, options.includeResult); }
       catch (error) {
-        if (error instanceof DaemonStartingError || error instanceof DaemonUnavailableError || hasCode(error, "ECONNRESET", "EPIPE")) return undefined;
+        if (error instanceof DaemonStartingError || error instanceof DaemonUnavailableError || hasCode(error, "ECONNRESET", "EPIPE") ||
+            (options.includeResult && error instanceof DaemonRequestError && error.status === 503 && error.message === "Receipt storage is busy")) return undefined;
         throw error;
       }
     });

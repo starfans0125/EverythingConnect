@@ -82,6 +82,7 @@ pnpm ec export macos-version --out ./exports/macos-version --target all
 | 查找异步任务 | `ec jobs --json` 查找尚无已记录终态的监视器。`ec jobs --state all --handle T-17 --json` 也包含已结束的任务。返回的回执和监视器 ID 可直接用于 `ec observe-job`。 |
 | 用原调用的幂等键找回回执 | `pnpm ec receipt-key <key> <id> <capability> --json`，适用于调用方在收到回执 ID 前断开连接的情况 |
 | 等待回执结束 | `pnpm ec receipt <receiptId> --wait 30000 --json`。也可以在 `receipt-key` 上使用 `--wait`，或向 Control MCP 的 `ec_get_receipt` 传入 `waitMs`。 |
+| 取回原调用结果 | `ec receipt <回执ID> --result --json` 可读取当时留存的结果。只有幂等键时，用 `ec receipt-key <键> <包ID> <能力ID> --wait 30000 --result --json` 等待同一次调用。 |
 | 导出独立连接包 | `pnpm ec export <id> --out <empty-dir> --target cli\|mcp\|acp\|openapi\|all`（`all` 导出该包已启用的协议） |
 | 从独立工具包恢复注册 | `ec import-toolkit <目录> --json` 预览新增和复用的包，加 `--apply` 一次写入主包和所需依赖。 |
 | 从文件直接生成工具包 | `pnpm ec toolkit ./source.json --out ./toolkit --no-save --json` 会导出并校验本次转换结果。省略 `--no-save` 时，成功导出后还会注册该包 |
@@ -96,6 +97,8 @@ OpenAPI 监听地址和规范 URL 由启动命令输出；`GET /openapi.json` �
 持久回执库使用 SQLite WAL。带幂等键的状态变更和异步任务编号会在返回前按 `synchronous=FULL` 同步，macOS 同时启用 `fullfsync`。普通调用的历史记录使用 `NORMAL`，降低连续调用的写盘开销。
 
 新写入的带幂等键成功回执，会在提交结果的同一事务中记录请求身份、完成状态和结果正文的摘要。重放前会核对这些记录。已保存的正文、键或校验记录不一致时返回带原回执 ID 的 503，原操作不会因这次读取而再次执行。
+
+向 `POST /api/receipts/result` 提供 `receiptId` 或 `byKey` 可读取一张回执的留存正文，`waitMs` 可选。SDK 的 `getReceipt`、`waitForReceipt` 和只读 Control MCP 的 `ec_get_receipt` 支持 `includeResult: true`。结果在 `cachedResult` 中，`resultAvailable` 标明是否可读，`resultEvidence` 区分主库摘要、写入方独立记录、旧式未加摘要的正文和会话内结果。CLI 显式请求正文但没有可用正文时退出码为 1。
 
 其他进程持有回执写锁时，预留和首次派发会在原有的三秒等待期限内重试，同时继续处理健康检查和回执查询。预留前取消会撤出等待。派发前会重新核对原能力及协议设置，确认回执已进入派发状态后才访问目标服务。并行步骤共享同一次回执状态变更。
 
