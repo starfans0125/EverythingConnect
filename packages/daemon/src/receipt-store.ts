@@ -1,5 +1,5 @@
 import { chmodSync, closeSync, constants, mkdirSync, openSync } from "node:fs";
-import { bindReceiptConnection, inspectReceiptFiles, openReceiptReader, receiptConnection, ReceiptDatabaseChanged, receiptFile, sqliteBusy,
+import { bindReceiptConnection, inspectReceiptFiles, openReceiptReader, physicalReceiptPath, receiptConnection, ReceiptDatabaseChanged, receiptFile, sqliteBusy,
   sqliteSuffixes, verifyReceiptConnection, verifyReceiptFile, type ReceiptFileId } from "./receipt-files.js";
 export { sqliteBusy } from "./receipt-files.js";
 import { createRequire } from "node:module";
@@ -581,11 +581,12 @@ export class ReceiptStore {
     const verify = () => { if (path && selected) verifyReceiptFile(path, selected); };
     verify();
     const { DatabaseSync: SqliteDatabase } = require("node:sqlite") as typeof import("node:sqlite");
-    const url = path && pathToFileURL(path);
+    const physical = path && selected ? physicalReceiptPath(path, selected) : undefined;
+    const url = physical && pathToFileURL(physical);
     if (url) url.searchParams.set("mode", "rw");
     const db = new SqliteDatabase(url ? url.href : dbPath, { timeout: immediate ? 0 : 3000 });
     try {
-      if (path && selected) bindReceiptConnection(db, path, selected);
+      if (path && selected && physical) bindReceiptConnection(db, path, physical, selected);
       if (dbPath !== ":memory:") {
         const schema = db.prepare(`SELECT
           EXISTS (SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*') AS occupied,

@@ -1,6 +1,6 @@
 import { createServer, type RequestListener } from "node:http";
 import { renameSync } from "node:fs";
-import { access, mkdtemp, rename, rm } from "node:fs/promises";
+import { access, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";

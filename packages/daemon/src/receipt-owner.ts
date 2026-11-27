@@ -3,6 +3,7 @@ import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, opendi
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { openReceiptReader, receiptConnection } from "./receipt-files.js";
 import { processExists } from "./discovery.js";
 import { DaemonRequestError, TaskReceiptError } from "./request-error.js";
 import type { TaskReceipt } from "./receipt-store.js";
@@ -194,9 +195,8 @@ function reclaimUnused(dir: string, main: DatabaseSync, mainPath: string): void 
       if (!remaining) {
         // The caller is inside a write transaction. Its own uncommitted recovery cannot authorize deletion.
         try {
-          const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
-          committed ??= new DatabaseSync(mainPath, { readOnly: true, timeout: 0 });
-          if (!committed.prepare("SELECT 1 FROM task_receipts WHERE owner_id=? AND state IN ('accepted','dispatched') LIMIT 1").get(tag(name, info))) {
+          committed ??= openReceiptReader(mainPath, 0, receiptConnection(main)?.id);
+          if (committed && !committed.prepare("SELECT 1 FROM task_receipts WHERE owner_id=? AND state IN ('accepted','dispatched') LIMIT 1").get(tag(name, info))) {
             removeIfSame(path, info);
           }
         } catch { /* Recheck on a later writer reservation. */ }

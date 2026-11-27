@@ -1,4 +1,4 @@
-import { lstatSync, type BigIntStats } from "node:fs";
+import { lstatSync, realpathSync, type BigIntStats } from "node:fs";
 import { createRequire } from "node:module";
 import type { DatabaseSync } from "node:sqlite";
 import { DaemonRequestError } from "./request-error.js";
@@ -26,7 +26,16 @@ export function verifyReceiptFile(path: string, expected: ReceiptFileId): void {
   if (!current || current.dev !== expected.dev || current.ino !== expected.ino || current.birthtimeNs !== expected.birthtimeNs) throw new ReceiptDatabaseChanged();
 }
 
-export function bindReceiptConnection(db: DatabaseSync, path: string, id: ReceiptFileId): void {
+// SQLite names its WAL and shared-memory resources from the path it opens. A directory
+// junction can be redirected while a previous connection still owns those resources.
+export function physicalReceiptPath(path: string, id: ReceiptFileId): string {
+  const physical = realpathSync.native(path);
+  verifyReceiptFile(physical, id);
+  return physical;
+}
+
+export function bindReceiptConnection(db: DatabaseSync, path: string, physical: string, id: ReceiptFileId): void {
+  if (physical !== path) verifyReceiptFile(physical, id);
   verifyReceiptFile(path, id);
   connections.set(db, { path, id });
 }
@@ -42,8 +51,10 @@ export function openReceiptReader(path: string, timeout = 0, expected?: ReceiptF
   const selected = inspectReceiptFiles(path);
   if (!selected) { if (expected) throw new ReceiptDatabaseChanged(); return; }
   const { DatabaseSync: Sqlite } = require("node:sqlite") as typeof import("node:sqlite");
-  const db = new Sqlite(path, { readOnly: true, timeout });
-  try { bindReceiptConnection(db, path, expected ?? selected); return db; }
+  const id = expected ?? selected;
+  const physical = physicalReceiptPath(path, id);
+  const db = new Sqlite(physical, { readOnly: true, timeout });
+  try { bindReceiptConnection(db, path, physical, id); return db; }
   catch (error) { db.close(); throw error; }
 }
 
