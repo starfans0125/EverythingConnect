@@ -1,9 +1,10 @@
 import { execFileSync } from "node:child_process";
 import { constants } from "node:fs";
-import { access, chmod, cp, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { access, chmod, cp, lstat, mkdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import { withMacBundleStage } from "./macos-bundle-publication.mjs";
 
 const workspace = await realpath(fileURLToPath(new URL("../../../", import.meta.url)));
 const desktop = join(workspace, "apps/desktop");
@@ -108,12 +109,9 @@ async function build() {
   }
   run("/usr/bin/lipo", ["-verify_arch", process.arch, templateBinary]);
   await mkdir(release, { recursive: true });
-  if (!withinWorkspace(await realpath(release))) throw new Error("Release directory is outside the workspace");
-  const stage = await mkdtemp(join(release, ".bundle-"));
-  const candidate = join(stage, appName + ".app");
-  const backup = join(stage, "previous.app");
-  let keepStage = false;
-  try {
+  const releaseRoot = await realpath(release);
+  if (!withinWorkspace(releaseRoot)) throw new Error("Release directory is outside the workspace");
+  await withMacBundleStage(join(releaseRoot, appName + ".app"), ".bundle-", async (candidate, stage) => {
     run("pnpm", ["run", "build"], {
       // Use a relative temporary path only for Swift: its frontend rejects non-ASCII TMPDIR paths.
       env: { ...process.env, TMPDIR: stage, ECONNECT_SWIFT_TMPDIR: relative(workspace, stage) + "/", NODE_DISABLE_COMPILE_CACHE: "1",
@@ -166,25 +164,7 @@ async function build() {
     run("/usr/bin/codesign", ["--force", "--sign", "-", visionOcr]);
     run("/usr/bin/codesign", ["--force", "--deep", "--sign", "-", candidate]);
     run("/usr/bin/codesign", ["--verify", "--deep", "--strict", candidate]);
-    if (await statIfPresent(bundle)) {
-      const previous = await lstat(bundle);
-      if (!previous.isDirectory() || run("/usr/bin/plutil", ["-extract", "CFBundleIdentifier", "raw", "-o", "-", join(bundle, "Contents/Info.plist")],
-        { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] }).trim() !== bundleId) {
-        throw new Error("Refusing to replace an existing path that is not an EverythingConnect bundle: " + bundle);
-      }
-      await rename(bundle, backup);
-    }
-    try { await rename(candidate, bundle); }
-    catch (error) {
-      if (await statIfPresent(backup)) {
-        try { await rename(backup, bundle); }
-        catch (restore) { keepStage = true; throw new AggregateError([error, restore], "Previous bundle retained at " + backup); }
-      }
-      throw error;
-    }
-  } finally {
-    if (!keepStage) await rm(stage, { recursive: true, force: true });
-  }
+  });
   process.stdout.write("Bundled " + bundle + "\n");
 }
 
