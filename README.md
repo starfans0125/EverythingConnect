@@ -39,6 +39,8 @@ pnpm run desktop:start
 
 `pnpm run desktop:install` 重新打包并验证签名，然后安装到 `/Applications/EverythingConnect.app`，刷新 macOS 的应用注册与图标。安装器只会替换相同 Bundle ID 的既有应用。
 
+macOS 安装器先在目标卷准备并验证完整应用，再一次性发布到安装路径。替换已有版本时使用目录交换，准备期间若目标已被其他进程替换，会保留新到达的版本并报告冲突。
+
 Möbius 2.0 Studio 用 `⌘K` 打开命令面板，并可在外观菜单中选择浅色、深色或跟随系统。
 
 ## 命令行

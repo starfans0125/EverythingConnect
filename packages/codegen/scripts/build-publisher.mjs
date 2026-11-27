@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 if (["darwin", "linux", "win32"].includes(process.platform)) {
   const windows = process.platform === "win32";
-  const dir = fileURLToPath(new URL("../dist/native/", import.meta.url));
+  const dir = process.argv[2] ?? fileURLToPath(new URL("../dist/native/", import.meta.url));
   const source = fileURLToPath(new URL("../native/publish-directory.c", import.meta.url));
   mkdirSync(dir, { recursive: true });
   const binary = join(dir, `ec-publish-directory-${process.platform}-${process.arch}${windows ? ".exe" : ""}`);
