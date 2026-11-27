@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -39,6 +39,24 @@ it.for(["primary", "checkpoint"] as const)("returns excess free pages in idle ba
     await expect.poll(() => store.storage()[kind]!.databaseBytes, { timeout: 8000 }).toBeLessThan(1_300_000);
   } finally { reader?.close(); db.close(); await store.closeWhenIdle(); }
   expect(readAuditStorage(path)[kind]!.databaseBytes).toBeLessThan(1_300_000);
+});
+
+it("opens a redirected audit directory independently while the original store remains open", async ctx => {
+  const root = await temporary(ctx), original = join(root, "original"), replacement = join(root, "replacement"), current = join(root, "current");
+  await mkdir(original); await mkdir(replacement); await symlink(original, current, "junction");
+  const path = join(current, "audit.sqlite"), first = new AuditStore(path);
+  try {
+    first.append(entry("first"));
+    const prepared = new AuditStore(join(replacement, "audit.sqlite"));
+    try { prepared.append(entry("second")); } finally { await prepared.closeWhenIdle(); }
+    await unlink(current); await symlink(replacement, current, "junction");
+    expect(() => first.append(entry("stale"))).toThrow(/replaced/);
+    expect(readAuditHistory(path).map(row => row.id)).toEqual(["second"]);
+    const next = new AuditStore(path);
+    try { next.append(entry("third")); } finally { await next.closeWhenIdle(); }
+  } finally { await first.closeWhenIdle(); }
+  expect(readAuditHistory(join(original, "audit.sqlite")).map(row => row.id)).toEqual(["first"]);
+  expect(readAuditHistory(path).map(row => row.id)).toEqual(["third", "second"]);
 });
 
 it("refuses to checkpoint a different database placed at the recorded path", async ctx => {

@@ -1,4 +1,4 @@
-import { closeSync, constants, lstatSync, mkdirSync, openSync, type BigIntStats } from "node:fs";
+import { closeSync, constants, lstatSync, mkdirSync, openSync, realpathSync, type BigIntStats } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -41,11 +41,16 @@ export function openAuditFile(path: string, mode: "create" | "write" | "read", t
   const info = prepareAuditFile(path, mode, expected);
   if (!info) return;
   const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
-  const url = pathToFileURL(path);
-  if (mode === "write") url.searchParams.set("mode", "rw");
-  const db = new DatabaseSync(mode === "write" ? url.href : path, { readOnly: mode === "read", timeout });
+  // SQLite derives the WAL and shared-memory names from the opened path. A retargeted
+  // parent junction must not reuse the previous database's live WAL mapping.
+  const physical = realpathSync.native(path);
+  verifyAuditFile(physical, info);
+  const url = pathToFileURL(physical);
+  url.searchParams.set("mode", "rw"); // prepareAuditFile already created the file when needed.
+  const db = new DatabaseSync(mode === "read" ? physical : url.href, { readOnly: mode === "read", timeout });
   try {
     db.exec("PRAGMA trusted_schema=OFF");
+    if (physical !== path) verifyAuditFile(physical, info);
     verifyAuditFile(path, info);
     return { db, info };
   } catch (error) { db.close(); throw error; }
