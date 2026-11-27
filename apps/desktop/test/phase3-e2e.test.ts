@@ -1,8 +1,9 @@
+import { echoBinding } from "./echo-binding.js";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { constants, existsSync } from "node:fs";
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
@@ -21,7 +22,7 @@ const cli = join(workspace, "apps", "cli", "dist", "index.js");
 const echo: Capability = {
   id: "echo", name: "Echo", description: "", safetyLevel: "read-only", evidence: [],
   inputSchema: { type: "object", required: ["value"], properties: { value: { type: "string" } }, additionalProperties: false },
-  binding: { type: "exec", binary: "/usr/bin/printf", argsTemplate: ["%s", "{{value}}"] },
+  binding: echoBinding("{{value}}"),
 };
 const flow: Capability = {
   ...echo, id: "flow", name: "Flow",
@@ -152,8 +153,8 @@ it("hot-updates the live MCP catalog, cancels stale approvals, and runs a two-st
 }), 20_000);
 
 it("reports real executable drift in Studio and exits nonzero through ec doctor", async () => scratch(async root => {
-  const path = join(root, "health-fixture");
-  await writeFile(path, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  const path = join(root, process.platform === "win32" ? "health-fixture.exe" : "health-fixture");
+  await copyFile(process.execPath, path, constants.COPYFILE_FICLONE);
   const { client, api, ec, close } = await start(root);
   try {
     await client.register(pkg([{ ...echo, binding: { type: "exec", binary: path, argsTemplate: [] } }]));

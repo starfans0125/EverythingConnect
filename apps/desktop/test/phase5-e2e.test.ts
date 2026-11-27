@@ -1,3 +1,4 @@
+import { echoBinding } from "./echo-binding.js";
 import manifest from "../package.json" with { type: "json" };
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -18,7 +19,7 @@ const emptyInput = { type: "object", additionalProperties: false, properties: {}
 const version: Capability = {
   id: "version", name: "Version", description: "", evidence: [], safetyLevel: "read-only", inputSchema: emptyInput,
   outputSchema: { type: "object", properties: { version: { type: "integer" } }, required: ["version"] },
-  binding: { type: "exec", binary: "/usr/bin/printf", argsTemplate: ["%s", 'RESULT:{"version":5}'], jsonOutputPrefix: "RESULT:" },
+  binding: { ...echoBinding('RESULT:{"version":5}'), jsonOutputPrefix: "RESULT:" },
 };
 const pkg = (id: string, capabilities: Capability[], openapi?: boolean): ConnectPackage => ({
   irVersion: "1.0", id, name: id, version: "1.0.0", description: "", sourceType: "custom", sessionStrategy: "stateless",
@@ -128,7 +129,7 @@ it.skipIf(process.platform !== "darwin")("deconstructs a real binary plist and v
     const valid = pkg("valid", [{ ...read, outputSchema: {
       type: "object", properties: { value: { type: "boolean" } }, required: ["value"],
     } }]);
-    const broken = pkg("broken", [{ ...version, binding: { type: "exec", binary: "/usr/bin/printf", argsTemplate: ["{{missing}}"] } }]);
+    const broken = pkg("broken", [{ ...version, binding: echoBinding("{{missing}}") }]);
     for (const definition of [valid, broken]) await api("packages", "POST", definition, 201);
     const report = await api<PackageVerificationReport>("verify/valid", "POST", { liveReadOnly: true });
     expect(report).toMatchObject({ mode: "live-read-only", status: "passed", summary: { verified: 1, skipped: 0, failed: 0 },

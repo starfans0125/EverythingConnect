@@ -1,3 +1,4 @@
+import { echoBinding } from "./echo-binding.js";
 import { execFile } from "node:child_process";
 import { once } from "node:events";
 import { constants, existsSync } from "node:fs";
@@ -121,7 +122,7 @@ it("invalidates pending and one-shot approvals when a transitive dependency chan
   try {
     const leaf: Capability = {
       id: "leaf", name: "leaf", description: "", inputSchema: emptyInput, safetyLevel: "destructive",
-      binding: { type: "exec", binary: "/usr/bin/printf", argsTemplate: ["%s", "before"] }, evidence: [],
+      binding: echoBinding("before"), evidence: [],
     };
     const source = pkg("source", leaf);
     const middle = pkg("middle", pipeline("inner", [{ id: "leaf", packageId: source.id, capabilityId: leaf.id }], "destructive"));
@@ -134,7 +135,7 @@ it("invalidates pending and one-shot approvals when a transitive dependency chan
     const pending = api("call", "POST", call);
     try {
       const [{ id }] = await approval;
-      const updated = pkg(source.id, { ...leaf, binding: { type: "exec", binary: "/usr/bin/printf", argsTemplate: ["%s", "after"] } });
+      const updated = pkg(source.id, { ...leaf, binding: echoBinding("after") });
       await api("packages", "POST", updated, 201);
       await api("approvals/" + id, "POST", { approve: true }, 404);
       expect(await pending).toMatchObject({ ok: false, error: expect.stringContaining("changed while the call was pending") });
