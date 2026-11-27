@@ -2,6 +2,7 @@
   "name": "@everything-connect/desktop",
   "version": "0.5.0",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
   "main": "./dist-electron/main.cjs",
   "scripts": {
@@ -11,6 +12,10 @@
     "build": "pnpm run build:renderer && pnpm run build:electron",
     "desktop:bundle": "node scripts/bundle-macos-app.mjs",
     "desktop:bundle:win": "node scripts/bundle-windows-app.mjs",
+    "desktop:bundle:linux": "node scripts/bundle-linux-app.mjs",
+    "desktop:package:macos": "node scripts/package-macos-dmg.mjs",
+    "desktop:package:win": "node scripts/package-windows-installer.mjs",
+    "desktop:package:linux": "node scripts/package-linux-packages.mjs",
     "install:macos": "node scripts/install-macos-app.mjs",
     "start": "pnpm run build && electron .",
     "typecheck": "tsc --noEmit"

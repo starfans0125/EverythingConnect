@@ -90,7 +90,9 @@ function showStudio(): void { window?.show(); window?.focus(); }
 function toggleStudio(): void { if (window?.isVisible()) window.hide(); else showStudio(); }
 
 function trayIcon() {
-  // Crisp 36x36 (@2x = 18pt) Tangent-Merged Center-Piercing E-C template icon for macOS menu bar.
+  // Crisp 36x36 (@2x = 18pt) Tangent-Merged Center-Piercing E-C icon.
+  // macOS uses an alpha-only template image; Windows/Linux use a high-contrast rounded tile.
+  const isMac = process.platform === "darwin";
   const size = 36;
   const pixels = Buffer.alloc(size * size * 4);
   const cy = 18, r = 9.4, halfStroke = 1.45;
@@ -105,13 +107,41 @@ function trayIcon() {
     const ac = Math.atan2(py - cy, px - cx);
     const inArc = Math.abs(dc - r) <= halfStroke && Math.abs(ac) > 0.68;
     const inGap = px < cx && Math.abs(py - cy) < 3.0;
-    if (onSpine || onTop || onBot || onMid || (inArc && !inGap)) {
-      pixels[(y * size + x) * 4 + 3] = 255;
+    const inMark = onSpine || onTop || onBot || onMid || (inArc && !inGap);
+    const idx = (y * size + x) * 4;
+    if (isMac) {
+      if (inMark) pixels[idx + 3] = 255;
+    } else {
+      const qx = Math.abs(px - 18) - 10, qy = Math.abs(py - 18) - 10;
+      const inTile = Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) <= 7;
+      if (!inTile) continue;
+      if (inMark) {
+        // Electron nativeImage.createFromBitmap expects BGRA on Windows/Linux? No, RGBA across platforms,
+        // and light #EFEFEF on #132220 works regardless of R/B channel order for near-neutral gray!
+        pixels[idx] = 239; pixels[idx + 1] = 239; pixels[idx + 2] = 239; pixels[idx + 3] = 255;
+      } else {
+        pixels[idx] = 24; pixels[idx + 1] = 36; pixels[idx + 2] = 34; pixels[idx + 3] = 255;
+      }
     }
   }
-  const icon = nativeImage.createFromBitmap(pixels, { width: size, height: size, scaleFactor: 2 });
-  icon.setTemplateImage(true);
+  const icon = nativeImage.createFromBitmap(pixels, { width: size, height: size, scaleFactor: isMac ? 2 : 1 });
+  if (isMac) icon.setTemplateImage(true);
   return icon;
+}
+
+function windowIcon(appRoot: string, resources?: string): Electron.NativeImage | undefined {
+  if (process.platform === "darwin") return undefined;
+  const candidates = [
+    resources ? join(resources, "app", "icon.png") : "",
+    join(appRoot, "assets", "EverythingConnect.png"),
+  ].filter(Boolean);
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      const img = nativeImage.createFromPath(candidate);
+      if (!img.isEmpty()) return img;
+    }
+  }
+  return trayIcon();
 }
 
 function setTray(health: DaemonHealth | null): void {
@@ -184,10 +214,12 @@ async function launch(): Promise<void> {
     const saved = readFileSync(appearanceFile, "utf8");
     if (saved === "light" || saved === "dark" || saved === "system") nativeTheme.themeSource = saved;
   } catch { /* No preference yet, or storage is unavailable. */ }
+  const icon = windowIcon(appRoot, resources);
   window = new BrowserWindow({
     title: "EverythingConnect", width: 1440, height: 960, minWidth: 720, minHeight: 600,
-    titleBarStyle: "hiddenInset",
-    ...(process.platform === "darwin" ? { trafficLightPosition: { x: 16, y: 18 } } : {}),
+    ...(process.platform === "darwin"
+      ? { titleBarStyle: "hiddenInset", trafficLightPosition: { x: 16, y: 18 } }
+      : { autoHideMenuBar: true, ...(icon ? { icon } : {}) }),
     backgroundColor: windowGround(), show: false,
     webPreferences: { preload: join(__dirname, "preload.cjs"), contextIsolation: true, sandbox: true, nodeIntegration: false,
       additionalArguments: [`--ec-theme=${nativeTheme.themeSource}`] },

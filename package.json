@@ -2,6 +2,7 @@
   "name": "everything-connect-monorepo",
   "version": "0.5.0",
   "private": true,
+  "license": "Apache-2.0",
   "description": "Universal deterministic protocol mesh (CLI <-> MCP <-> ACP) and progressive closed-source software deconstructor",
   "type": "module",
   "packageManager": "pnpm@10.0.0",
@@ -15,6 +16,10 @@
     "desktop:start": "pnpm --filter @everything-connect/desktop run start",
     "desktop:bundle": "pnpm --filter @everything-connect/desktop run desktop:bundle",
     "desktop:bundle:win": "pnpm --filter @everything-connect/desktop run desktop:bundle:win",
+    "desktop:bundle:linux": "pnpm --filter @everything-connect/desktop run desktop:bundle:linux",
+    "desktop:package:macos": "pnpm --filter @everything-connect/desktop run desktop:package:macos",
+    "desktop:package:win": "pnpm --filter @everything-connect/desktop run desktop:package:win",
+    "desktop:package:linux": "pnpm --filter @everything-connect/desktop run desktop:package:linux",
     "desktop:install": "node apps/desktop/scripts/install-macos-app.mjs",
     "ec": "node apps/cli/dist/index.js"
   },

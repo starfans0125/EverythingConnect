@@ -19,6 +19,20 @@ ConnectIR 以 JSON 或 YAML 表示，记录能力 ID、输入和输出模式、�
 
 应用拆解按四层采集证据：`L1-SYSTEM` 读取 macOS 包元数据、AppleScript 字典以及明确指定的 SQLite 和 Plist 文件；`L2-ELECTRON` 用 JavaScript AST 关联 preload 桥接方法、参数与 `ipcMain.handle/on` 通道，可另行连接已开启的本机 CDP；`L3-UI-AX` 在目标运行且已获得辅助功能授权时读取 AX 树，支持 `[@title='标题']` 选择器以及 `AXReadValue`、`AXSetValue`；`L4-BINARY` 收集 Mach-O 依赖和导出符号等元数据。证据不等于实际调用已经成功。拆解草案默认不开放 MCP、ACP 或 OpenAPI，审核后再启用。
 
+## 下载安装包（Releases）
+
+可以在 GitHub Releases 页面直接下载由 GitHub Actions 自动构建的桌面端与内置 CLI 安装包（无需单独安装 Node.js）：
+
+- **macOS (Apple Silicon `arm64` / Intel `x64`)**：`EverythingConnect-<version>-macOS-<arch>.dmg`（挂载后将 `EverythingConnect.app` 拖入「应用程序」）与 `.zip`
+- **Windows (`x64`)**：`EverythingConnect-<version>-win-x64-setup.exe`（安装向导）与 `-portable.zip`（免安装便携包）
+- **Linux (`x64`)**：`EverythingConnect-<version>-linux-x64.AppImage`、`.deb` 与 `.tar.gz`
+
+各平台打包命令：
+
+- macOS：`pnpm run desktop:package:macos`（输出 `.dmg` 与 `.zip` 到 `release/`）
+- Windows：`pnpm run desktop:package:win`（需要 Inno Setup 6，输出 `-setup.exe` 与 `-portable.zip` 到 `release/`）
+- Linux：`pnpm run desktop:package:linux`（需要 `dpkg-deb` 与 `appimagetool`，输出 `.AppImage`、`.deb` 与 `.tar.gz` 到 `release/`）
+
 ## 构建与启动
 
 完整构建与测试使用 macOS（Apple Notes 用于真实 L1 测试）、Node.js 24.10 或更新版本、pnpm 10，以及包含 Swift 的 Xcode Command Line Tools。请在仓库根目录运行：
@@ -387,3 +401,7 @@ Control MCP 的 `ec_recover_toolkit` 和本地守护进程的 `POST /api/toolkit
 - `verifyPackageHealth(pkg, { cwd, packages })` 检查本机绑定和可验证的证据坐标，`packages` 可提供跨包依赖。绑定不可用会标为 `broken`，证据漂移或无可静态检查的坐标会标为 `degraded`。自托管 MCP 工具 `verify_package_health` 接收 `ir` 和可选的 `cwd`，仍受配置的读取范围限制。健康不代表目标服务已启动或能力已实际执行。
 - Electron 探测最多读取资源目录中的八个 ASAR 文件，并检查解包的 `Resources/app`。L4 的辅助程序和静态自动化标志只来自文件，不能证明目标程序实际支持这些标志。
 - `planHostProjectLinks(packages, { targetDir, targets, cliCommand, ... })` 预览现有工作区的 MCP、Cursor、Zed 和技能文件，不创建目录。将同一计划对象传入 `applyHostProjectLinks(plan)` 后才会写入。JSON 合并保留无关项；覆盖已有内容须显式传入 `{ overwrite: true }`。计划过期或目标经过符号链接时拒绝写入。提供 `mcpHttpUrl` 时，MCP 项连接到该共享端点，不会新建服务或替用户注册连接包。
+
+## 开源协议
+
+本项目基于 [Apache License 2.0](LICENSE) 开源；界面字体授权说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 [`licenses/`](licenses/)。

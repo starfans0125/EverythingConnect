@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS (arm64)
+            os: macos-15
+          - name: Linux (x64)
+            os: ubuntu-24.04
+          - name: Windows (x64)
+            os: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm run typecheck
+
+      - name: Build
+        run: pnpm run build
+
+      - name: Bundle macOS app for desktop tests
+        if: runner.os == 'macOS'
+        run: |
+          pnpm run desktop:bundle
+          /usr/bin/codesign --verify --deep --strict release/EverythingConnect.app
+
+      - name: Run tests (POSIX)
+        if: runner.os != 'Windows'
+        run: |
+          test_home="$(mktemp -d)"
+          trap 'rm -rf -- "$test_home"' EXIT
+          ECONNECT_HOME="$test_home" pnpm test
+
+      - name: Run tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $testHome = Join-Path $env:RUNNER_TEMP ("ec-test-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $testHome -Force | Out-Null
+          try {
+            $env:ECONNECT_HOME = $testHome
+            pnpm test
+          } finally {
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $testHome
+          }
