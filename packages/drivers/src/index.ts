@@ -200,6 +200,7 @@ export class DriverDispatcher {
   private readonly maxCacheEntries: number;
   private readonly maxCacheBytes: number;
   private cacheBytes = 0;
+  private expiry?: { at: number; timer: NodeJS.Timeout };
   private readonly stop = new AbortController();
   private executing = 0;
   private onIdle?: () => void;
@@ -219,12 +220,14 @@ export class DriverDispatcher {
   }
 
   clearResultCache(): void {
+    this.cancelExpiry();
     this.resultCache.clear();
     this.cacheBytes = 0;
     this.cacheGeneration++;
   }
 
   getResultCacheStats() {
+    this.expireCachedOutcomes();
     return { entries: this.resultCache.size, bytes: this.cacheBytes, maxEntries: this.maxCacheEntries, maxBytes: this.maxCacheBytes };
   }
 
@@ -316,21 +319,46 @@ export class DriverDispatcher {
     ]);
   }
 
+  private cancelExpiry(): void {
+    if (this.expiry) clearTimeout(this.expiry.timer);
+    this.expiry = undefined;
+  }
+
+  private scheduleExpiry(at: number): void {
+    if (this.expiry && this.expiry.at <= at) return;
+    this.cancelExpiry();
+    const timer = setTimeout(() => {
+      this.expiry = undefined;
+      this.expireCachedOutcomes();
+    }, Math.min(2_147_483_647, Math.max(1, Math.ceil(at - performance.now())))).unref();
+    this.expiry = { at, timer };
+  }
+
+  private expireCachedOutcomes(): void {
+    const now = performance.now();
+    if (this.expiry && this.expiry.at > now) return;
+    this.cancelExpiry();
+    let next = Infinity;
+    for (const [key, entry] of this.resultCache) {
+      if (entry.expiresAt <= now) this.dropCachedOutcome(key);
+      else next = Math.min(next, entry.expiresAt);
+    }
+    if (Number.isFinite(next)) this.scheduleExpiry(next);
+  }
+
   private dropCachedOutcome(key: string): void {
     const entry = this.resultCache.get(key);
     if (entry) {
       this.cacheBytes -= entry.bytes;
       this.resultCache.delete(key);
+      if (!this.resultCache.size) this.cancelExpiry();
     }
   }
 
   private lookupCachedOutcome(key: string): (DriverOutcome & { evidenceUsed?: Evidence[]; cacheHit: true }) | undefined {
+    this.expireCachedOutcomes();
     const hit = this.resultCache.get(key);
     if (!hit) return undefined;
-    if (performance.now() >= hit.expiresAt) {
-      this.dropCachedOutcome(key);
-      return undefined;
-    }
     this.resultCache.delete(key);
     this.resultCache.set(key, hit);
     // V8 can deserialize typed arrays as views into the retained bytes. Isolate every caller.
@@ -342,13 +370,16 @@ export class DriverDispatcher {
     try {
       const payload = serialize(outcome);
       const bytes = payload.byteLength + Buffer.byteLength(key);
+      this.expireCachedOutcomes();
       this.dropCachedOutcome(key);
       if (bytes > this.maxCacheBytes) return;
       while (this.resultCache.size >= this.maxCacheEntries || this.cacheBytes + bytes > this.maxCacheBytes) {
         this.dropCachedOutcome(this.resultCache.keys().next().value!);
       }
-      this.resultCache.set(key, { expiresAt: performance.now() + ttlMs, payload, bytes });
+      const expiresAt = performance.now() + ttlMs;
+      this.resultCache.set(key, { expiresAt, payload, bytes });
       this.cacheBytes += bytes;
+      this.scheduleExpiry(expiresAt);
     } catch { /* Non-cloneable output is skipped safely. */ }
   }
 

@@ -148,3 +148,23 @@ it("invalidates cached reads across packages that share the target of a write", 
   expect((await driver.executeCapability(write, "write")).ok).toBe(true);
   expect((await driver.executeCapability(query, "read")).output).toEqual([{ count: 1 }]);
 });
+
+it("reclaims expired entries without displacing older live results", async () => {
+  const driver = new DriverDispatcher(undefined, { maxResultCacheEntries: 2 });
+  const query = (id: string, ttl: number) => {
+    const pkg = reader(id, { type: "sqlite", dbPath: ":memory:", sql: "SELECT 42 AS value" });
+    pkg.capabilities[0].cacheTtlMs = ttl;
+    return pkg;
+  };
+  try {
+    const live = query("live", 60_000), short = query("short", 20);
+    await driver.executeCapability(live, "read"); await driver.executeCapability(short, "read");
+    await new Promise(done => setTimeout(done, 45));
+    const stats = driver.getResultCacheStats();
+    expect(stats.entries).toBe(1); expect(stats.bytes).toBeGreaterThan(0);
+    await driver.executeCapability(query("later", 60_000), "read");
+    expect((await driver.executeCapability(live, "read")).cacheHit).toBe(true);
+    expect(driver.getResultCacheStats().entries).toBe(2);
+    driver.clearResultCache(); expect(driver.getResultCacheStats()).toMatchObject({ entries: 0, bytes: 0 });
+  } finally { await driver.close(); }
+});
