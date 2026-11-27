@@ -279,9 +279,11 @@ it("exposes the health doctor over MCP without allowing checks outside configure
   const root = await scratch(onTestFinished);
   const allowed = join(root, "allowed");
   await mkdir(allowed);
-  for (const path of [join(allowed, "inside"), join(root, "outside")]) await writeFile(path, "not executed", { mode: 0o700 });
-  const pkg = draft([cap("inside", { type: "exec", binary: "./inside", argsTemplate: [] }),
-    cap("outside", { type: "exec", binary: "../outside", argsTemplate: [] })]);
+  const suffix = process.platform === "win32" ? ".cmd" : ".sh";
+  const body = process.platform === "win32" ? "@exit /b 0\r\n" : "#!/bin/sh\nexit 0\n";
+  for (const path of [join(allowed, "inside" + suffix), join(root, "outside" + suffix)]) await writeFile(path, body, { mode: 0o700 });
+  const pkg = draft([cap("inside", { type: "exec", binary: "./inside" + suffix, argsTemplate: [] }),
+    cap("outside", { type: "exec", binary: "../outside" + suffix, argsTemplate: [] })]);
   const server = await createSelfHostMcpServer({ allowedReadRoots: [allowed] });
   const client = new Client({ name: "wave6-test", version: "1.0.0" });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -363,7 +365,7 @@ it("rejects symlink escapes, stale plans, unsafe package IDs and incomplete stag
   expect(() => planHostProjectLinks([pkg], options)).toThrow(/regular file/);
   expect(await readFile(leaf, "utf8")).toBe("unchanged");
   await rm(mcp);
-  if (process.getuid?.() !== 0) {
+  if (process.getuid && process.getuid() !== 0) {
     await mkdir(cursor);
     await writeFile(mcp, "{}");
     const stage = planHostProjectLinks([pkg], options);
@@ -376,31 +378,35 @@ it("rejects symlink escapes, stale plans, unsafe package IDs and incomplete stag
   }
 });
 
-it("rolls back a committed merge if a later atomic replacement fails", async ({ onTestFinished }) => {
+it.for(["stage", "publish"])("preserves existing host files after a later %s failure", async (phase, { onTestFinished }) => {
   const root = await scratch(onTestFinished);
   const transpilerUrl = new URL("../../transpilers/dist/index.js", import.meta.url).href;
   const script = [
     'import assert from "node:assert/strict";',
     'import fs from "node:fs";',
     'import { syncBuiltinESMExports } from "node:module";',
-    'import { join } from "node:path";',
-    'const [root, moduleUrl, rawPackage] = process.argv.slice(1);',
+    'import { dirname, join } from "node:path";',
+    'const [root, moduleUrl, rawPackage, phase] = process.argv.slice(1);',
     'const mcp = join(root, ".mcp.json"), zedDir = join(root, ".zed"), zed = join(zedDir, "settings.json");',
     'const oldMcp = \'{"mcpServers":{"unrelated":{"command":"old"}}}\\n\';',
     'const oldZed = \'{"theme":"Light"}\\n\';',
     'fs.mkdirSync(zedDir); fs.writeFileSync(mcp, oldMcp); fs.writeFileSync(zed, oldZed);',
-    'const rename = fs.renameSync;',
+    'const open = fs.openSync, rename = fs.renameSync;',
+    'fs.openSync = (path, flags, ...rest) => {',
+    '  if (phase === "stage" && typeof path === "string" && dirname(path) === zedDir && (flags & fs.constants.O_CREAT)) throw Object.assign(new Error("fixture stage failed"), {code:"EACCES"});',
+    '  return open(path, flags, ...rest);',
+    '};',
     'fs.renameSync = (source, destination) => {',
-    '  if (destination === zed) { assert.notEqual(fs.readFileSync(mcp, "utf8"), oldMcp); throw new Error("fixture rename failed"); }',
+    '  if (phase === "publish" && destination === zed) { assert.notEqual(fs.readFileSync(mcp, "utf8"), oldMcp); throw new Error("fixture rename failed"); }',
     '  return rename(source, destination);',
     '};',
     'syncBuiltinESMExports();',
     'const { planHostProjectLinks, applyHostProjectLinks } = await import(moduleUrl);',
     'const plan = planHostProjectLinks([JSON.parse(rawPackage)], { targetDir: root, targets: ["mcp-json", "zed"], cliCommand: "ec" });',
-    'assert.throws(() => applyHostProjectLinks(plan), /^Error: fixture rename failed$/);',
+    'assert.throws(() => applyHostProjectLinks(plan), phase === "stage" ? /^Error: fixture stage failed$/ : /^Error: fixture rename failed$/);',
     'assert.equal(fs.readFileSync(mcp, "utf8"), oldMcp); assert.equal(fs.readFileSync(zed, "utf8"), oldZed);',
     'assert.deepEqual(fs.readdirSync(root).sort(), [".mcp.json", ".zed"]);',
     'assert.deepEqual(fs.readdirSync(zedDir), ["settings.json"]);',
   ].join("\n");
-  await run(process.execPath, ["--input-type=module", "-e", script, root, transpilerUrl, JSON.stringify(draft([]))], { timeout: 4000 });
+  await run(process.execPath, ["--input-type=module", "-e", script, root, transpilerUrl, JSON.stringify(draft([])), phase], { timeout: 4000 });
 });
