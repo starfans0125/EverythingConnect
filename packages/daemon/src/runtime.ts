@@ -18,7 +18,8 @@ import { applyHostProjectLinks, gatewayCommands, getHubTemplate, ingestAcp, inge
   materializeHubTemplate, planHostProjectLinks, type HostProjectLinkPlan } from "@everything-connect/transpilers";
 import type { ClientConfigOptions } from "./client-configs.js";
 import { callProtocol, type CallJoinSelection } from "./call-join.js";
-import { taskReceiptStates, type ReceiptOutcome, type ReceiptStore, type TaskReceipt } from "./receipt-store.js";
+import { taskReceiptStates, type ReceiptStore, type TaskReceipt } from "./receipt-store.js";
+import type { ReceiptOutcome } from "./receipt-outcome.js";
 import { TaskReceiptError } from "./request-error.js";
 import { jobRootRevision } from "./receipt-job-monitors.js";
 import { assertPackageId, checkPackage, DaemonRequestError, PackageRegistry, type QuarantinedPackage } from "./registry.js";
@@ -94,6 +95,9 @@ export const auditFilterSchema = z.strictObject({
   status: z.enum(["completed", "failed", "blocked", "pending-approval"]).optional(),
   limit: z.preprocess(value => typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value,
     z.number().int().min(1).max(10_256)).optional(),
+});
+export const auditSelectionSchema = auditFilterSchema.omit({ limit: true }).extend({
+  auditId: text.max(128), entryRevision: z.string().regex(/^[a-f0-9]{64}$/).optional(),
 });
 export const hostLinkTargets = [
   "mcp-json", "cursor", "zed", "skills",

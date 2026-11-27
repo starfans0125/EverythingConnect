@@ -29,7 +29,8 @@ it("queries verified audit metadata and exact details through the daemon and aft
     const rows = await read("--receipt", result.receiptId!, "--package", "sample", "--capability", "version", "--limit", "1");
     expect(rows).toMatchObject([{ id: result.auditId, receiptId: result.receiptId, auditSource: "writer-checkpoint" }]);
     expect(rows[0]).not.toHaveProperty("args"); expect(rows[0]).not.toHaveProperty("evidenceUsed");
-    expect(await read(result.auditId!)).toMatchObject({ receiptId: result.receiptId, args: { note: "private fixture value" } });
+    expect(await read(result.auditId!, "--if-revision", rows[0].entryRevision)).toMatchObject({ receiptId: result.receiptId, args: { note: "private fixture value" } });
+    await expect(invoke(result.auditId!, "--if-revision", "0".repeat(64))).rejects.toMatchObject({ stderr: expect.stringContaining("observation has changed") });
     await expect(invoke(result.auditId!, "--receipt", "different")).rejects.toMatchObject({ stderr: expect.stringContaining("No retained audit") });
     expect(db.prepare("SELECT count(*) AS n FROM audit_entries").get()?.n).toBe(0);
   }

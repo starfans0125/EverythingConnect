@@ -3,7 +3,8 @@ import { verifyAuditCheckpoint, type AuditCheckpointView } from "./audit-checkpo
 import type { PreparedAudit } from "./audit-store.js";
 import type { AuditEntry, AuditFilter, AuditSnapshot } from "./safety-guard.js";
 
-import { approvalHeader, auditFields as fields, matchesAudit, type AuditListItem, type AuditOverview } from "./audit-view.js";
+import { approvalHeader, auditFields as fields, isAuditEntry, matchesAudit, type AuditDetail, type AuditListItem, type AuditOverview, type AuditSelection } from "./audit-view.js";
+import { DaemonRequestError } from "./request-error.js";
 import { auditListItem, auditProofLayout, readPrimaryObservation, readPrimarySummary, type AuditProofLayout, type PrimaryObservation } from "./audit-primary-proof.js";
 export { matchesAudit, summarizeAudit } from "./audit-view.js";
 
@@ -19,8 +20,17 @@ export const compactAudit: AuditProjection<AuditListItem> = { compact: true, pri
 export function summarizeAuditSnapshot(snapshot: AuditSnapshot, filter: AuditFilter): AuditOverview {
   const receipts = new Map(snapshot.entries.map(entry => [entry.id, entry.receiptId]));
   return { format: "ec-audit-overview/1", entries: snapshot.entries.map(auditListItem),
-    pendingApprovals: snapshot.pendingApprovals.filter(p => !filter.receiptId || receipts.get(p.id) === filter.receiptId).map(p => approvalHeader(p, receipts.get(p.id))),
+    pendingApprovals: snapshot.pendingApprovals.filter(p => !filter.receiptId || (p.receiptId ?? receipts.get(p.id)) === filter.receiptId)
+      .map(p => approvalHeader(p, p.receiptId ?? receipts.get(p.id))),
     ...(snapshot.notificationIssue && { notificationIssue: snapshot.notificationIssue }) };
+}
+
+export function selectedAudit(entry: AuditEntry | undefined, selection: AuditSelection): AuditDetail {
+  if (!entry) throw new DaemonRequestError(404, "No retained audit matches " + selection.auditId);
+  if (!isAuditEntry(entry) || !matchesAudit(entry, selection)) throw new DaemonRequestError(502, "Received a different audit observation");
+  const { entryRevision } = auditListItem(entry);
+  if (selection.entryRevision !== undefined && selection.entryRevision !== entryRevision) throw new DaemonRequestError(412, "The selected audit observation has changed");
+  return { format: "ec-audit-detail/1", entryRevision, entry };
 }
 
 type Item<T> = { order: bigint; id: string; item: T };

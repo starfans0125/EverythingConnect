@@ -322,6 +322,7 @@ Control MCP 的 `ec_recover_toolkit` 和本地守护进程的 `POST /api/toolkit
 - 新写入的主库审计会同时保存原始归属、摘要和正文校验值。按原审计 ID、原回执或错误归属读取错配记录时会报告 503，其他完整记录仍可单独查询。历史格式的记录继续按原格式读取，正常淘汰时同步移除对应校验记录。
 - `ec audit --receipt <回执ID> --json` 列出关联的审计元数据，`ec audit <审计ID> --json` 返回含参数和证据的单条记录。守护进程退出后，CLI 仍可只读查询主库和已提交的独立记录。HTTP 使用 `GET /api/audit?receiptId=<回执ID>` 或 `auditId` 查询。只读 Control MCP 的 `ec_get_call_audit` 按已知审计或回执 ID 返回状态、时间和证据数量。
 - 审计列表使用 `GET /api/audit/summary`，响应仅含调用和待审批项的元数据。SDK 的 `getAuditOverview(filter)` 默认要求服务端提供摘要。CLI 连接旧守护进程时继续使用原接口并在本地提取摘要。
+- 选中列表项后，`ec audit <审计ID> --if-revision <entryRevision> --json` 可读取当时看到的那份审计。SDK 的 `getAuditEntry({ auditId, receiptId, entryRevision })` 和 HTTP 的 `POST /api/audit/detail` 支持相同条件。版本已变化时返回 412，补记到主库时保持同一观察版本。
 - 在 Studio 的「任务回执」里点「查看调用审计」，可核对同一次调用的参数、证据和审计保存位置。审计流的「查看关联回执」可回到原任务。已派发写操作的外部结果无法确认时，审计详情会提示核对目标软件。
 
 ## 自托管反构建 MCP

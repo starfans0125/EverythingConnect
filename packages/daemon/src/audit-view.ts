@@ -3,6 +3,8 @@ import type { ApprovalSummary, AuditEntry, AuditFilter, AuditSnapshot } from "./
 export type AuditSummary = Pick<AuditEntry, "id" | "receiptId" | "packageId" | "capabilityId" | "protocol" | "safetyLevel" |
   "dryRun" | "status" | "observedOutcome" | "timestamp" | "completedAt" | "durationMs" | "auditSource"> & { evidenceCount: number };
 export interface AuditListItem extends AuditSummary { entryRevision: string }
+export type AuditSelection = Omit<AuditFilter, "limit" | "auditId"> & { auditId: string; entryRevision?: string };
+export interface AuditDetail { format: "ec-audit-detail/1"; entry: AuditEntry; entryRevision: string }
 type ApprovalHeader = Omit<ApprovalSummary, "args"> & { receiptId?: string };
 export interface AuditOverview {
   format: "ec-audit-overview/1";
@@ -34,6 +36,40 @@ const object = (value: unknown) => value !== null && typeof value === "object" &
 const text = (value: unknown) => typeof value === "string" && value.length > 0;
 const keys = new Set(["id", "receiptId", "packageId", "capabilityId", "protocol", "safetyLevel", "dryRun", "status", "observedOutcome", "timestamp",
   "completedAt", "durationMs", "evidenceCount", "auditSource", "entryRevision"]);
+function validAuditHeader(item: Omit<AuditSummary, "evidenceCount">): boolean {
+  return text(item.id) && text(item.packageId) && text(item.capabilityId) && text(item.timestamp) && (item.receiptId === undefined || text(item.receiptId)) &&
+    (item.completedAt === undefined || text(item.completedAt)) && (item.auditSource === undefined || ["writer-checkpoint", "session"].includes(item.auditSource)) &&
+    (item.observedOutcome === undefined || ["completed", "failed", "cancelled", "unknown"].includes(item.observedOutcome)) &&
+    ["cli", "mcp", "acp", "openapi", "http", "studio"].includes(item.protocol) && ["read-only", "mutating", "destructive"].includes(item.safetyLevel) &&
+    ["completed", "failed", "blocked", "pending-approval"].includes(item.status) && typeof item.dryRun === "boolean" &&
+    Number.isFinite(item.durationMs) && item.durationMs >= 0;
+}
+
+export function isAuditEntry(value: unknown): value is AuditEntry {
+  if (!object(value)) return false;
+  const entry = value as AuditEntry;
+  return validAuditHeader(entry) && object(entry.args) && typeof entry.resultSummary === "string" && Array.isArray(entry.evidenceUsed) &&
+    entry.evidenceUsed.every(e => object(e) && text(e.layer) && text(e.source) && text(e.locator) && Number.isFinite(e.confidence));
+}
+
+export function matchesAuditSnapshot(value: unknown, filter: AuditFilter): value is AuditSnapshot {
+  if (!object(value)) return false;
+  const view = value as AuditSnapshot;
+  return Array.isArray(view.entries) && view.entries.length <= (filter.limit ?? 10_256) &&
+    view.entries.every(e => isAuditEntry(e) && matchesAudit(e, filter)) && Array.isArray(view.pendingApprovals) &&
+    view.pendingApprovals.every(p => object(p) && text(p.id) && text(p.packageId) && text(p.capabilityId) && text(p.createdAt) && object(p.args) &&
+      (!filter.auditId || p.id === filter.auditId) && (!filter.receiptId || p.receiptId === filter.receiptId ||
+        (p.receiptId === undefined && view.entries.some(entry => entry.id === p.id && entry.receiptId === filter.receiptId))));
+}
+
+export function matchesAuditDetail(value: unknown, selection: AuditSelection): value is AuditDetail {
+  if (!object(value)) return false;
+  const view = value as AuditDetail;
+  return view.format === "ec-audit-detail/1" && isAuditEntry(view.entry) && matchesAudit(view.entry, selection) &&
+    typeof view.entryRevision === "string" && /^[a-f0-9]{64}$/.test(view.entryRevision) &&
+    (selection.entryRevision === undefined || selection.entryRevision === view.entryRevision);
+}
+
 export function matchesAuditOverview(value: unknown, filter: AuditFilter): value is AuditOverview {
   if (!object(value)) return false;
   const view = value as AuditOverview;
@@ -43,12 +79,7 @@ export function matchesAuditOverview(value: unknown, filter: AuditFilter): value
   if (issue !== undefined && (!object(issue) || Object.keys(issue).some(k => !["event", "count", "lastAt"].includes(k)) ||
       !["call:finished", "audit:updated"].includes(issue.event) || !Number.isSafeInteger(issue.count) || issue.count < 1 || !text(issue.lastAt))) return false;
   return view.entries.every(item => object(item) && Object.keys(item).every(k => keys.has(k)) &&
-    text(item.id) && text(item.packageId) && text(item.capabilityId) && text(item.timestamp) && (item.receiptId === undefined || text(item.receiptId)) &&
-    (item.completedAt === undefined || text(item.completedAt)) && (item.auditSource === undefined || ["writer-checkpoint", "session"].includes(item.auditSource)) &&
-    (item.observedOutcome === undefined || ["completed", "failed", "cancelled", "unknown"].includes(item.observedOutcome)) &&
-    ["cli", "mcp", "acp", "openapi", "http", "studio"].includes(item.protocol) && ["read-only", "mutating", "destructive"].includes(item.safetyLevel) &&
-    ["completed", "failed", "blocked", "pending-approval"].includes(item.status) && typeof item.dryRun === "boolean" &&
-    Number.isFinite(item.durationMs) && item.durationMs >= 0 && Number.isSafeInteger(item.evidenceCount) && item.evidenceCount >= 0 &&
+    validAuditHeader(item) && Number.isSafeInteger(item.evidenceCount) && item.evidenceCount >= 0 &&
     typeof item.entryRevision === "string" && /^[a-f0-9]{64}$/.test(item.entryRevision) && matchesAudit(item, filter)) &&
     view.pendingApprovals.every(p => object(p) && Object.keys(p).every(k => ["id", "receiptId", "packageId", "capabilityId", "createdAt"].includes(k)) &&
       text(p.id) && text(p.packageId) && text(p.capabilityId) && text(p.createdAt) && (p.receiptId === undefined || text(p.receiptId)) && (!filter.auditId || p.id === filter.auditId) &&

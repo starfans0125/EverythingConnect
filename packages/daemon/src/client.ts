@@ -23,12 +23,12 @@ import { readHistoryWitness, type JobHistoryWitness } from "./job-history-page.j
 import { TaskReceiptError } from "./request-error.js";
 import { observeJobSchema, observeRecordedJob, type ObservedJob, type ObserveJobRequest } from "./observe-job.js";
 import { readAuditHistory, readAuditSummaries } from "./audit-store.js";
-import { mergeAuditOverview, mergeAuditSnapshot, summarizeAuditSnapshot } from "./audit-history.js";
-import { matchesAuditOverview, type AuditOverview } from "./audit-view.js";
+import { auditListItem, mergeAuditOverview, mergeAuditSnapshot, selectedAudit, summarizeAuditSnapshot } from "./audit-history.js";
+import { matchesAuditDetail, matchesAuditOverview, matchesAuditSnapshot, type AuditDetail, type AuditOverview, type AuditSelection } from "./audit-view.js";
 import { installationIdPattern, type InstallationPageQuery } from "./toolkit-installations.js";
 import { catalogRevision, DaemonRequestError, hasCode, PackageRegistry, type CatalogSyncResult, type ProtocolExposure, type QuarantinedPackage, type StateOptions, type UpdateOptions } from "./registry.js";
 import {
-  applyHostLinks, auditFilterSchema, callCapability, callSchema, deconstructPackage, doctorPackage, doctorPackages, exportPackage, followCall,
+  applyHostLinks, auditFilterSchema, auditSelectionSchema, callCapability, callSchema, deconstructPackage, doctorPackage, doctorPackages, exportPackage, followCall,
   getKernelStatus, getRunningApps, importToolkit, ingestPackage, parseRequest, planHostLinks, receiptKeySchema, receiptStateSchema, recoverToolkit, requirePackage, rollbackToolkit, uninstallToolkit, upgradeToolkit, validateExposures, verifyPackage, verifyPackages,
   backupInstallation, verifyInstallation, type MembershipBackupRequest, type InstallationVerificationRequest, type ApplyHostLinksRequest, type DoctorReport, type HostLinksRequest, type KernelStatus,
   type CallRequest, type CallResult, type CdpPreviewRequest, type CdpTrafficPreview, type DeconstructRequest, type ExportRequest,
@@ -689,7 +689,9 @@ export class DaemonClient {
 
   async getAudit(filter: AuditFilter = {}, signal?: AbortSignal): Promise<AuditSnapshot> {
     const checked = parseRequest(auditFilterSchema, filter);
-    return this.apply(this.auditPath("/api/audit", checked), { signal }, () => this.localAudit(checked), false);
+    const snapshot = await this.apply(this.auditPath("/api/audit", checked), { signal }, () => this.localAudit(checked), false);
+    if (!matchesAuditSnapshot(snapshot, checked)) throw new DaemonRequestError(502, "Received an inconsistent audit snapshot");
+    return snapshot;
   }
 
   async getAuditOverview(filter: AuditFilter = {}, options: { signal?: AbortSignal; allowLegacyPayloads?: boolean } = {}): Promise<AuditOverview> {
@@ -709,6 +711,23 @@ export class DaemonClient {
     }
     if (!matchesAuditOverview(view, checked)) throw new DaemonRequestError(502, "Received an inconsistent audit overview");
     return view;
+  }
+
+  async getAuditEntry(selector: string | AuditSelection, signal?: AbortSignal) {
+    const selection = parseRequest(auditSelectionSchema, typeof selector === "string" ? { auditId: selector } : selector);
+    const { entryRevision: _expected, ...filters } = selection, query = { ...filters, limit: 1 };
+    let detail: AuditDetail;
+    try {
+      detail = await this.apply("/api/audit/detail", { method: "POST", body: selection, signal },
+        () => selectedAudit(this.localAudit(query).entries[0], selection), false);
+    } catch (error) {
+      if (!(error instanceof DaemonRequestError && error.status === 404 && error.message === "Unknown API route or method")) throw error;
+      detail = selectedAudit((await this.getAudit(query, signal)).entries[0], selection);
+    }
+    if (!matchesAuditDetail(detail, selection) || auditListItem(detail.entry).entryRevision !== detail.entryRevision) {
+      throw new DaemonRequestError(502, "Received inconsistent details for the selected audit");
+    }
+    return detail.entry;
   }
 
   audit(filter?: AuditFilter): Promise<AuditSnapshot> { return this.getAudit(filter); }

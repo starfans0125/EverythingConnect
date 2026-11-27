@@ -1129,17 +1129,19 @@ async function inspectReceipt(client: DaemonClient, selector: string | ReceiptKe
 
 program.command("audit [auditId]").description("List audit metadata or retrieve a retained audit entry by ID")
   .option("--receipt <id>", "Find entries linked to this task receipt")
+  .option("--if-revision <sha256>", "Read the exact observation selected from the audit list")
   .option("--package <id>", "Filter by package").option("--capability <id>", "Filter by capability")
   .addOption(new Option("--protocol <name>", "Filter by protocol").choices(["cli","mcp","acp","openapi","http","studio"]))
   .addOption(new Option("--status <state>", "Filter by audit status").choices(["completed","failed","blocked","pending-approval"]))
   .option("--limit <n>", "Maximum list length", integer("Limit", 1, 200), 20)
   .option("--json", "Print structured metadata, or the full entry when an audit ID is supplied")
   .action((id: string | undefined, options: { receipt?: string; package?: string; capability?: string; protocol?: AuditFilter["protocol"];
-    status?: AuditFilter["status"]; limit: number; json?: boolean }) => withInterrupts(signal => useClient(async client => {
+    status?: AuditFilter["status"]; limit: number; json?: boolean; ifRevision?: string }) => withInterrupts(signal => useClient(async client => {
+    if (options.ifRevision !== undefined && !id) throw new Error("--if-revision requires an audit ID");
     const filter = { auditId: id, receiptId: options.receipt, packageId: options.package,
-      capabilityId: options.capability, protocol: options.protocol, status: options.status, limit: id ? 1 : options.limit };
-    const { entries } = id ? await client.getAudit(filter, signal) : await client.getAuditOverview(filter, { signal, allowLegacyPayloads: true });
-    if (id && !entries.length) throw new Error("No retained audit matches " + id);
+      capabilityId: options.capability, protocol: options.protocol, status: options.status };
+    const entries = id ? [await client.getAuditEntry({ ...filter, auditId: id, entryRevision: options.ifRevision }, signal)]
+      : (await client.getAuditOverview({ ...filter, limit: options.limit }, { signal, allowLegacyPayloads: true })).entries;
     if (options.json) { json(id ? entries[0] : entries); return; }
     for (const item of entries) {
       output(item.id + "  " + item.status + "  " + item.packageId + ":" + item.capabilityId + "  " + item.protocol.toUpperCase() +

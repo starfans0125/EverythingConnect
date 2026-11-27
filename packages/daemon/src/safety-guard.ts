@@ -50,7 +50,7 @@ export interface PendingApproval {
   resolve(approved: boolean): void;
 }
 
-export type ApprovalSummary = Omit<PendingApproval, "resolve">;
+export type ApprovalSummary = Omit<PendingApproval, "resolve"> & { receiptId?: string };
 interface AuditNotificationIssue { event: "call:finished" | "audit:updated"; count: number; lastAt: string }
 export interface AuditSnapshot { entries: AuditEntry[]; pendingApprovals: ApprovalSummary[]; notificationIssue?: AuditNotificationIssue }
 type CallSummary = Pick<AuditEntry, "id" | "receiptId" | "timestamp" | "packageId" | "capabilityId" | "protocol" | "safetyLevel" | "dryRun">;
@@ -168,7 +168,9 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
   }
 
   auditSnapshot(filter?: AuditFilter): AuditSnapshot {
-    return { entries: this.listAudit(filter), pendingApprovals: this.approvalsFor(filter).map(({ summary }) => structuredClone(summary)),
+    return { entries: this.listAudit(filter), pendingApprovals: this.approvalsFor(filter).map(({ summary, audit }) => ({
+      ...structuredClone(summary), ...(audit.receiptId && { receiptId: audit.receiptId }),
+    })),
       ...(this.notificationIssue && { notificationIssue: { ...this.notificationIssue } }) };
   }
 

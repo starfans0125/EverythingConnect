@@ -167,6 +167,20 @@ it("serves summaries over authenticated HTTP and rejects a misfiled or overbroad
   await expect(client.getAuditOverview(query, { allowLegacyPayloads: true })).rejects.toMatchObject({ status: 502 });
 });
 
+it("binds an explicit audit read to its receipt and selected revision, including the legacy snapshot surface", async ctx => {
+  const { client, daemon, writes } = await fixture(ctx);
+  const one = await client.call({ ...key, args: { note: "first" } }), two = await client.call({ ...key, idempotencyKey: "second", args: { note: "second" } });
+  const { entries: [header] } = await client.getAuditOverview({ receiptId: one.receiptId });
+  const chosen = { auditId: one.auditId!, receiptId: one.receiptId, entryRevision: header.entryRevision };
+  expect(await client.getAuditEntry(chosen)).toMatchObject({ id: one.auditId, args: { note: "first" } });
+  await expect(client.getAuditEntry({ ...chosen, entryRevision: "0".repeat(64) })).rejects.toMatchObject({ status: 412 });
+  await expect(client.getAuditEntry({ ...chosen, receiptId: two.receiptId })).rejects.toMatchObject({ status: 404 });
+  const different = await client.getAudit({ auditId: two.auditId });
+  vi.spyOn(daemon.safetyGuard, "auditSnapshot").mockReturnValueOnce(different);
+  await expect(client.getAudit({ auditId: one.auditId, receiptId: one.receiptId })).rejects.toMatchObject({ status: 502 });
+  expect(writes).toHaveLength(2);
+});
+
 it("isolates failed completion observers and still notifies later listeners of the actual result and audit recovery", async ctx => {
   const { db, client, daemon, writes } = await fixture(ctx), delivered: string[] = [];
   daemon.safetyGuard.once("call:finished", () => { throw new Error("fixture observer failed"); });

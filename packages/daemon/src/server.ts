@@ -21,6 +21,7 @@ import { closeServer, listen, requestJson, resolveStudioRoot, respond, serveStat
 import { callJoinHeader, decodeCallJoin } from "./call-join.js";
 import { ReceiptStore, sqliteBusy, type TaskReceipt } from "./receipt-store.js";
 import { receiptWaitHeader } from "./receipt-wait.js";
+import { selectedAudit } from "./audit-history.js";
 import { studioReceiptFragment } from "./studio-receipt.js";
 import type { JobWaitLoad } from "./receipt-job-watch.js";
 import type { ReceiptWriteLoad } from "./receipt-write-wait.js";
@@ -30,7 +31,7 @@ import { ToolkitOperations } from "./toolkit-operations.js";
 import { DaemonRequestError, hasCode, PackageRegistry, packageRevision, type RegistryChange, type StateOptions } from "./registry.js";
 import { watchPackageRegistry } from "./registry-watcher.js";
 import {
-  applyHostLinks, applyHostLinksSchema, auditFilterSchema, callCapability, callSchema, cdpPreviewSchema, deconstructPackage,
+  applyHostLinks, applyHostLinksSchema, auditFilterSchema, auditSelectionSchema, callCapability, callSchema, cdpPreviewSchema, deconstructPackage,
   deconstructSchema, doctorPackage, doctorPackages, exportPackage, exportSchema, exposureSchema, getKernelStatus, hostLinksSchema, planHostLinks,
   fingerprintCapability, followCall, getRunningApps, hubInstallSchema, ingestPackage, ingestSchema, installHubTemplate, parseRequest,
   backupInstallation, verifyInstallation,
@@ -339,6 +340,10 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
     }
     const cancellation = method === "DELETE" && /^\/api\/toolkits\/operations\/([0-9a-f-]{36})$/.exec(path);
     if (cancellation) { respond(res, 200, this.toolkitOperations.cancel(cancellation[1], auth)); return; }
+    if (method === "POST" && path === "/api/audit/detail") {
+      const selection = parseRequest(auditSelectionSchema, await requestJson(req));
+      respond(res, 200, selectedAudit(this.safetyGuard.listAudit({ ...selection, limit: 1 })[0], selection)); return;
+    }
     if (method === "POST" && path === "/api/receipt-wait") {
       const { waitMs, ...query } = parseRequest(pinnedHistoryQuery, await requestJson(req));
       respond(res, 200, await this.receiptStore.waitForHistory(query.expected.id, waitMs, context.signal ?? this.stop.signal, query)); return;
