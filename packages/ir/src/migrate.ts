@@ -1,6 +1,6 @@
 import { parseStructuredDocument } from "./document.js";
 import { validateConnectPackage, type Capability, type ConnectPackage } from "./index.js";
-import { canonicalJson, GRAMMAR_VERSION, sha256Hex, validateJsonStructure } from "./syntax.js";
+import { canonicalJson, GRAMMAR_VERSION, sha256Hex } from "./syntax.js";
 
 export interface CompiledConnectPackage {
   readonly irVersion: "2.0";
@@ -17,27 +17,9 @@ export interface CompiledConnectPackage {
  */
 export function migrateConnectPackage(raw: unknown): { migratedFrom: "1.0" | "2.0"; package: ConnectPackage } {
   const parsed = typeof raw === "string" ? parseStructuredDocument(raw) : raw;
-  validateJsonStructure(parsed);
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("ConnectIR package must be a JSON object");
-  }
-  const obj = parsed as Record<string, unknown>;
-  const migratedFrom: "1.0" | "2.0" = obj.irVersion === "2.0" ? "2.0" : "1.0";
-  const exposed = obj.exposedProtocols && typeof obj.exposedProtocols === "object" && !Array.isArray(obj.exposedProtocols)
-    ? obj.exposedProtocols as Record<string, unknown>
-    : {};
-  const lifted = {
-    ...obj,
-    irVersion: "2.0" as const,
-    exposedProtocols: {
-      cli: Boolean(exposed.cli),
-      mcp: Boolean(exposed.mcp),
-      acp: Boolean(exposed.acp),
-      openapi: exposed.openapi === undefined ? false : Boolean(exposed.openapi),
-    },
-  };
-  const validated = validateConnectPackage(lifted);
-  return { migratedFrom, package: validated };
+  const pkg = validateConnectPackage(parsed);
+  return { migratedFrom: pkg.irVersion, package: { ...pkg, irVersion: "2.0",
+    exposedProtocols: { ...pkg.exposedProtocols, openapi: pkg.exposedProtocols.openapi ?? false } } };
 }
 
 function collectReferencedInputKeys(cap: Capability): string[] {

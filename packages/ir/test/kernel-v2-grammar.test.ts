@@ -76,6 +76,12 @@ describe("ConnectIR v2.0 formal grammar, bounds, migration, and runtime projecti
     });
     expect(v1.irVersion).toBe("1.0");
 
+    for (const invalid of [{ ...v1, irVersion: "3.0" },
+      { ...v1, exposedProtocols: { ...v1.exposedProtocols, mcp: "false" } },
+      { ...v1, exposedProtocols: { ...v1.exposedProtocols, unknown: true } }]) {
+      expect(() => migrateConnectPackage(invalid)).toThrow();
+      expect(() => compileConnectPackage(JSON.stringify(invalid))).toThrow();
+    }
     const migrated = migrateConnectPackage(v1);
     expect(migrated.migratedFrom).toBe("1.0");
     expect(migrated.package.irVersion).toBe("2.0");

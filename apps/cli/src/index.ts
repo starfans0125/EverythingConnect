@@ -909,7 +909,7 @@ program.command("compile <irFile>").description("Validate, migrate (1.0 -> 2.0),
   .option("--json", "Print compiler metadata and canonical package as JSON")
   .action(async (irFile: string, options: { out?: string; yaml?: boolean; json?: boolean }) => {
     const raw = await readFile(resolve(irFile), "utf8");
-    const compiled = compileConnectPackage(parseConnectPackage(raw));
+    const compiled = compileConnectPackage(raw);
     const serialized = serializeConnectPackage(compiled.package, options.yaml ? "yaml" : "json");
     if (options.out) {
       const { writeFile } = await import("node:fs/promises");
