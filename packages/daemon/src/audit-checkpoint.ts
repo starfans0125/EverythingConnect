@@ -68,13 +68,13 @@ export class AuditCheckpoints {
     return true;
   }
 
-  put(record: PreparedAudit): boolean {
-    return this.store([record], record.id);
+  put(record: PreparedAudit, orderNewEntry?: (latest: bigint) => void): boolean {
+    return this.store([record], record.id, orderNewEntry);
   }
 
   putAll(records: readonly PreparedAudit[]): void { if (records.length) this.store(records); }
 
-  private store(records: readonly PreparedAudit[], retainedId?: string): boolean {
+  private store(records: readonly PreparedAudit[], retainedId?: string, orderNewEntry?: (latest: bigint) => void): boolean {
     if (!this.retention) throw new Error("Audit checkpoint was opened for observation only");
     const retention = this.retention;
     if (records.some(record => record.storeId !== this.storeId)) throw new Error("Audit record belongs to another history");
@@ -100,6 +100,7 @@ export class AuditCheckpoints {
         db.exec("CREATE TABLE IF NOT EXISTS pending_summaries(id TEXT PRIMARY KEY REFERENCES pending_audits(id) ON DELETE CASCADE," +
           "summary TEXT NOT NULL,seal TEXT NOT NULL,version INTEGER NOT NULL) STRICT, WITHOUT ROWID");
         for (const trigger of [invalidate, invalidateRemoval]) db.exec(trigger.replace("CREATE TRIGGER", "CREATE TRIGGER IF NOT EXISTS"));
+        if (orderNewEntry) orderNewEntry(this.view(db).heads(1)[0]?.order ?? 0n);
         const version = summaryVersion(db) ?? -1;
         const add = db.prepare("INSERT INTO pending_audits VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING");
         const confirm = db.prepare("SELECT 1 FROM pending_audits WHERE id=? AND ordering=? AND seal=? AND entry=?");
@@ -155,36 +156,37 @@ export class AuditCheckpoints {
   }
 
   snapshot<T>(read: (view?: AuditCheckpointView) => T): T {
-    return this.read(db => {
-      if (!db) return read();
-      const hasHeaders = !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pending_headers'").get();
-      const heads = db.prepare("SELECT p.id,p.ordering AS 'order',p.seal," + (hasHeaders ? "h.seal" : "NULL") + " AS header FROM pending_audits p " +
-        (hasHeaders ? "LEFT JOIN pending_headers h ON h.id=p.id " : "") + "ORDER BY p.ordering DESC,p.id DESC LIMIT ?");
-      const one = db.prepare("SELECT id,ordering AS 'order',entry AS encoded,seal FROM pending_audits WHERE id=?");
-      const projection = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pending_summaries'").get()
-        ? db.prepare("SELECT summary,seal,version FROM pending_summaries WHERE id=?") : undefined;
-      const verifiedHeads = new Map<string, { order: bigint; seal: string }>();
-      projection?.setReadBigInts(true);
-      const version = projection && summaryVersion(db);
-      heads.setReadBigInts(true); one.setReadBigInts(true);
-      const get = (id: string) => {
-        const row = one.get(id);
-        return row && { ...row, storeId: this.storeId } as unknown as AuditCheckpoint;
-      };
-      return read({ get, summary: id => {
-        const row = projection?.get(id), head = verifiedHeads.get(id);
-        if (!row || !head) return;
-        if (row.seal !== summarySignature(this.storeId, id, head.order, head.seal, String(row.summary))) {
-          return { item: auditListItem(verifyAuditCheckpoint(get(id)!)), clean: true };
-        }
-        return { item: JSON.parse(String(row.summary)) as AuditListItem, clean: version !== undefined && row.version === BigInt(version) };
-      }, heads: limit => heads.all(limit).map(row => {
-        const id = String(row.id), order = row.order as bigint;
-        if (row.header === null) verifyAuditCheckpoint(get(id)!); // Older checkpoint records have only a full-payload seal.
-        else if (row.header !== headerSignature(this.storeId, id, order, String(row.seal))) throw new Error("Audit checkpoint header mismatch for " + id);
-        verifiedHeads.set(id, { order, seal: String(row.seal) }); return { id, order };
-      }) });
-    });
+    return this.read(db => read(db && this.view(db)));
+  }
+
+  private view(db: DatabaseSync): AuditCheckpointView {
+    const hasHeaders = !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pending_headers'").get();
+    const heads = db.prepare("SELECT p.id,p.ordering AS 'order',p.seal," + (hasHeaders ? "h.seal" : "NULL") + " AS header FROM pending_audits p " +
+      (hasHeaders ? "LEFT JOIN pending_headers h ON h.id=p.id " : "") + "ORDER BY p.ordering DESC,p.id DESC LIMIT ?");
+    const one = db.prepare("SELECT id,ordering AS 'order',entry AS encoded,seal FROM pending_audits WHERE id=?");
+    const projection = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pending_summaries'").get()
+      ? db.prepare("SELECT summary,seal,version FROM pending_summaries WHERE id=?") : undefined;
+    const verifiedHeads = new Map<string, { order: bigint; seal: string }>();
+    projection?.setReadBigInts(true);
+    const version = projection && summaryVersion(db);
+    heads.setReadBigInts(true); one.setReadBigInts(true);
+    const get = (id: string) => {
+      const row = one.get(id);
+      return row && { ...row, storeId: this.storeId } as unknown as AuditCheckpoint;
+    };
+    return { get, summary: id => {
+      const row = projection?.get(id), head = verifiedHeads.get(id);
+      if (!row || !head) return;
+      if (row.seal !== summarySignature(this.storeId, id, head.order, head.seal, String(row.summary))) {
+        return { item: auditListItem(verifyAuditCheckpoint(get(id)!)), clean: true };
+      }
+      return { item: JSON.parse(String(row.summary)) as AuditListItem, clean: version !== undefined && row.version === BigInt(version) };
+    }, heads: limit => heads.all(limit).map(row => {
+      const id = String(row.id), order = row.order as bigint;
+      if (row.header === null) verifyAuditCheckpoint(get(id)!); // Older checkpoint records have only a full-payload seal.
+      else if (row.header !== headerSignature(this.storeId, id, order, String(row.seal))) throw new Error("Audit checkpoint header mismatch for " + id);
+      verifiedHeads.set(id, { order, seal: String(row.seal) }); return { id, order };
+    }) };
   }
 
   release(tokens: Pick<AuditCheckpoint, "id" | "seal">[], confirmed: (record: PreparedAudit) => boolean, verifyPrimary: () => void): number {

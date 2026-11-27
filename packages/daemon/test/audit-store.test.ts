@@ -95,6 +95,38 @@ it("inherits the stored retention and follows later changes across concurrent pr
   } finally { db.close(); local.close(); original.close(); }
 });
 
+it.for([[false, false], [true, false], [false, true], [true, true]])(
+  "retains a fresh observation after another writer's clock moves ahead (peer and local checkpoint %j)", async ([peerPending, localPending], ctx) => {
+    const path = join(await temporary(ctx), "audit.sqlite"), local = new AuditStore(path, 2), peer = new AuditStore(path);
+    const db = new DatabaseSync(path), prepare = peer.prepare.bind(peer);
+    const expired = local.prepare(entry("expired"));
+    let future = expired.order + 86_400_000_000n;
+    peer.prepare = item => ({ ...prepare(item), order: future++ });
+    function write(pending: boolean, store: AuditStore, id: string) {
+      if (pending) db.exec("BEGIN IMMEDIATE");
+      try { expect(store.append({ ...entry(id), receiptId: id + "-receipt" })).toBe(pending ? "writer-checkpoint" : undefined); }
+      finally { if (pending) db.exec("ROLLBACK"); }
+    }
+    try {
+      local.commit(expired);
+      for (const id of ["first", "second", "third"]) write(peerPending, peer, id);
+      write(localPending, local, "fresh");
+      expect(readAuditHistory(path).map(row => row.id)).toEqual(["fresh", "third"]);
+      expect(local.summaries({ receiptId: "fresh-receipt" }).map(row => row.id)).toEqual(["fresh"]);
+      local.commit(expired);
+      expect(local.history().map(row => row.id)).toEqual(["fresh", "third"]);
+    } finally { db.close(); local.close(); peer.close(); }
+  });
+
+it("reports exhausted sequence space without wrapping a new original into expired history", async ctx => {
+  const path = join(await temporary(ctx), "audit.sqlite"), writer = new AuditStore(path, 2), local = new AuditStore(path);
+  try {
+    writer.commit({ ...writer.prepare(entry("last")), order: (1n << 63n) - 1n });
+    expect(() => local.append(entry("past-end"))).toThrow(/sequence range exhausted/);
+    expect(readAuditHistory(path).map(row => row.id)).toEqual(["last"]);
+  } finally { local.close(); writer.close(); }
+});
+
 it("reads old audit rows without upgrading them or creating a missing history", async ctx => {
   const dir = await temporary(ctx), path = join(dir, "audit.sqlite");
   expect(readAuditHistory(path)).toEqual([]); expect(await readdir(dir)).toEqual([]);

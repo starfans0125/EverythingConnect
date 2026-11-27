@@ -88,6 +88,7 @@ export class AuditStore {
   private readonly info: BigIntStats;
   readonly storeId: string;
   private order: bigint;
+  private readonly primaryTip: StatementSync;
   private readonly cutoff: StatementSync;
   private readonly existing: StatementSync;
   private readonly insert: StatementSync;
@@ -123,9 +124,10 @@ export class AuditStore {
         return metadata(db);
       });
       this.db = db; this.info = info; this.storeId = meta.storeId;
-      const largest = db.prepare("SELECT MAX(sequence) AS n FROM audit_entries"); largest.setReadBigInts(true);
-      const top = largest.get()?.n as bigint | null;
-      this.order = top !== null && top > meta.floor ? top : meta.floor;
+      this.primaryTip = db.prepare("SELECT max(pruned_through, coalesce((SELECT max(sequence) FROM audit_entries),0)) AS n " +
+        "FROM audit_meta WHERE singleton=1 AND store_id=?");
+      this.primaryTip.setReadBigInts(true);
+      this.order = this.latestPrimaryOrder();
       this.cutoff = db.prepare("SELECT sequence FROM audit_entries ORDER BY sequence DESC LIMIT 1 OFFSET ?");
       this.cutoff.setReadBigInts(true);
       this.existing = db.prepare("SELECT min(entry=?) AS identical FROM audit_entries WHERE " + keyMatch);
@@ -187,14 +189,31 @@ export class AuditStore {
 
   prepare(entry: AuditEntry): PreparedAudit {
     const clock = BigInt(Math.floor((performance.timeOrigin + performance.now()) * 1000));
-    this.order = clock > this.order ? clock : this.order + 1n;
+    this.order = this.nextOrder(clock, this.order);
     const { auditSource: _location, ...observed } = entry;
     return { storeId: this.storeId, id: entry.id, order: this.order, encoded: JSON.stringify(observed) };
   }
 
   commit(record: PreparedAudit): void { this.commitAll([record]); }
 
-  private commitAll(records: readonly PreparedAudit[]): void {
+  private latestPrimaryOrder(): bigint {
+    const latest = this.primaryTip.get(this.storeId)?.n;
+    if (typeof latest !== "bigint") throw new AuditConflict("Cannot verify the audit store identity");
+    return latest;
+  }
+
+  private nextOrder(proposed: bigint, latest: bigint): bigint {
+    const order = proposed > latest ? proposed : latest + 1n;
+    if (order > maxSequence) throw new AuditConflict("Audit sequence range exhausted");
+    return order;
+  }
+
+  // A new completion follows observations already committed by every writer. Replays keep their original rank.
+  private orderNewEntry(record: PreparedAudit, primary: bigint, pending: bigint): void {
+    this.order = record.order = this.nextOrder(record.order, primary > pending ? primary : pending);
+  }
+
+  private commitAll(records: readonly PreparedAudit[], newEntry?: PreparedAudit): void {
     verifyAuditFile(this.path, this.info);
     auditTransaction(this.db, () => {
       const meta = metadata(this.db);
@@ -212,6 +231,12 @@ export class AuditStore {
           continue;
         }
         if (owner.get(record.id, meta.floor)) throw new AuditConflict("Cannot verify the primary row for audit " + record.id);
+        if (record === newEntry) {
+          let pending = 0n;
+          try { pending = this.checkpoints.snapshot(view => view?.heads(1)[0]?.order ?? 0n); }
+          catch { /* An unavailable journal does not prevent committing to the original primary. */ }
+          this.orderNewEntry(record, this.latestPrimaryOrder(), pending);
+        }
         if (record.order <= meta.floor) continue;
         let slot = record.order;
         while (slot <= maxSequence && occupied.get(slot)) slot++;
@@ -229,14 +254,21 @@ export class AuditStore {
 
   append(entry: AuditEntry): "writer-checkpoint" | undefined {
     const record = this.prepare(entry);
-    try { this.commit(record); }
+    try { this.commitAll([record], record); }
     catch (error) {
       if (error instanceof AuditConflict) throw error;
       verifyAuditFile(this.path, this.info);
       try {
-        const retained = this.checkpoints.put(record);
-        this.schedule(25); return retained ? "writer-checkpoint" : undefined;
+        const retained = this.checkpoints.put(record, pending => {
+          let primary = 0n;
+          try { primary = this.latestPrimaryOrder(); }
+          catch (error) { if (error instanceof AuditConflict) throw error; /* The journal can still retain the observation. */ }
+          this.orderNewEntry(record, primary, pending);
+        });
+        if (!retained) throw new Error("New audit checkpoint was not retained");
+        this.schedule(25); return "writer-checkpoint";
       } catch (checkpointError) {
+        if (checkpointError instanceof AuditConflict) throw checkpointError;
         const bytes = Buffer.byteLength(record.encoded);
         if (!this.volatile.has(record.id) && this.volatile.size < this.lastCapacity && this.volatileBytes + bytes <= memoryBudget) {
           this.volatile.set(record.id, record); this.volatileBytes += bytes; this.schedule(50);
