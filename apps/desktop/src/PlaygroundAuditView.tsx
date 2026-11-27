@@ -55,11 +55,12 @@ function CapabilityForm({ pkg, cap, update }: { pkg: ConnectPackage; cap: Capabi
   const joinedLink = joined && receiptLink(joined.receiptId);
   useEffect(() => () => { observer.current?.abort(); observer.current = undefined; }, []);
   const [problem, setProblem] = useState("");
-  const [errorReceipt, setErrorReceipt] = useState<string>();
+  const [errorReceipt, setErrorReceipt] = useState<{ id: string; unavailable?: true }>();
   const [receiptTarget, inspect] = useState<ReceiptTarget>();
   const [retryId, setRetryId] = useState("");
   const keyOptions = useRef<HTMLDetailsElement>(null);
   const [outcome, setOutcome] = useState<CallResult>();
+  const originalReceipt = outcome?.receiptStoreUnavailable ? outcome.receiptId : errorReceipt?.unavailable ? errorReceipt.id : undefined;
   const [keyDraft, setKeyDraft] = useState("");
   const [join, setJoin] = useState(false);
   const idempotencyKey = keyDraft.trim();
@@ -108,7 +109,10 @@ function CapabilityForm({ pkg, cap, update }: { pkg: ConnectPackage; cap: Capabi
       });
       if (!active.signal.aborted) setOutcome(result);
     } catch (error) {
-      if (!active.signal.aborted) { setProblem(message(error)); if (error instanceof ApiError) setErrorReceipt(error.receiptId); }
+      if (!active.signal.aborted) {
+        setProblem(message(error));
+        if (error instanceof ApiError && error.receiptId) setErrorReceipt({ id: error.receiptId, unavailable: error.receiptStoreUnavailable });
+      }
     } finally {
       if (observer.current === active) { observer.current = undefined; setBusy(false); }
       void update();
@@ -148,12 +152,17 @@ function CapabilityForm({ pkg, cap, update }: { pkg: ConnectPackage; cap: Capabi
       <div className="call-controls row spread wrap"><label className="protocol-toggle"><input type="checkbox" className="switch" role="switch" aria-label="Dry-Run 安全预演" checked={dryRun} disabled={busy} onChange={event => setDryRun(event.target.checked)} />Dry-Run 安全预演</label><button className={`button ${!dryRun && cap.safetyLevel === "destructive" ? "danger" : "primary"}`} disabled={busy}>{busy ? <LoaderCircle size={16} className="spin" /> : dryRun ? <FlaskConical size={16} /> : <Play size={16} />}{busy ? "调用进行中" : retryId.trim() ? "按此回执重试" : "执行调用"}</button></div>
       {!dryRun && cap.safetyLevel === "destructive" && <p className="warning"><ShieldAlert size={16} />此能力会产生高危变更。是否进入审批队列由守护进程策略决定。</p>}
       {problem && <p className="error" role="alert">{problem}</p>}
-      {errorReceipt && errorReceipt !== joined?.receiptId && <button type="button" className="button compact" onClick={() => inspect(errorReceipt)}>查看关联回执</button>}
+      {errorReceipt && !originalReceipt && errorReceipt.id !== joined?.receiptId && <button type="button" className="button compact" onClick={() => inspect(errorReceipt.id)}>查看关联回执</button>}
     </form>
-    <section className="outcome" aria-live="polite"><h3>调用输出</h3>{outcome ? <div className="form">
+    <section className="outcome" aria-live="polite"><h3>调用输出</h3>
+      {originalReceipt && <div className="form" role="status">
+        <p className="warning">当前状态目录已无法核对原回执库，请在原状态目录按此 ID 查询。</p>
+        <div className="row wrap"><code className="break-text">{originalReceipt}</code><CopyButton value={originalReceipt} label="复制回执 ID" className="button compact" /></div>
+      </div>}
+      {outcome ? <div className="form">
       <div className="row wrap"><Badge tone={outcome.ok ? "mint" : outcome.receiptState === "unknown" ? "amber" : "red"}>
         {outcome.ok ? "调用成功" : outcome.receiptState === "unknown" ? "结果待核对" : "调用未完成"}</Badge>{outcome.dryRun && <Badge tone="cyan">安全预演</Badge>}<Badge><Clock3 size={13} />{Math.round(outcome.durationMs)} ms</Badge>
-        {outcome.deduplicated && <Badge>{outcome.joined ? "已等候并复用原结果" : "已复用原结果"}</Badge>}{outcome.receiptId && <button className="button compact" onClick={() => inspect(outcome.receiptId!)}>查看本次回执</button>}</div>
+        {outcome.deduplicated && <Badge>{outcome.joined ? "已等候并复用原结果" : "已复用原结果"}</Badge>}{outcome.receiptId && !originalReceipt && <button className="button compact" onClick={() => inspect(outcome.receiptId!)}>查看本次回执</button>}</div>
       {outcome.error && <p className="error">{outcome.error}</p>}
       {outcome.ok && outcome.resultRetained === true && <p className="muted">原调用结果已写入回执。</p>}
       {outcome.ok && outcome.resultRetained === false && <p className="warning">调用已完成，回执未能保留结果正文。当前输出仍可复制。</p>}
@@ -163,7 +172,7 @@ function CapabilityForm({ pkg, cap, update }: { pkg: ConnectPackage; cap: Capabi
         <><CopyButton value={json(outcome.output)} label="复制输出" /><pre>{json(outcome.output)}</pre></>}
       {outcome.rawText && outcome.rawText !== outcome.output && <details className="details"><summary>原始输出</summary><pre>{outcome.rawText}</pre></details>}
       <details className="details" open><summary>匹配证据（{outcome.evidenceUsed?.length ?? 0}）</summary><EvidenceList evidence={outcome.evidenceUsed ?? []} /></details>
-    </div> : joined ? <div className="form" role="region" aria-label="原调用回执">
+    </div> : originalReceipt ? null : joined ? <div className="form" role="region" aria-label="原调用回执">
       <span>{busy ? "正在等候原调用" : problem ? "原调用回执" : "已停止本次等待"}</span>
       <code className="break-text">{joined.receiptId}</code>
       <div className="row wrap"><button type="button" className="button compact" onClick={() => inspect(joined.receiptId)}>查看原回执</button>

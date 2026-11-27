@@ -5,5 +5,6 @@ export class DaemonRequestError extends Error {
 }
 
 export class TaskReceiptError extends DaemonRequestError {
-  constructor(status: number, message: string, readonly receiptId: string, readonly receiptState?: TaskReceiptState, readonly auditId?: string) { super(status, message); }
+  constructor(status: number, message: string, readonly receiptId: string, readonly receiptState?: TaskReceiptState,
+    readonly auditId?: string, readonly receiptStoreUnavailable?: true) { super(status, message); }
 }

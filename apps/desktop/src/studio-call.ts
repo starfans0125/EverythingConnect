@@ -19,13 +19,14 @@ export async function studioCall(body: CallRequest, observer: AbortSignal, annou
       try {
         return await api<CallResult>("call/follow", { method: "POST", body: { ...follow, joinWaitMs: waitMs }, joinHeader: header, signal });
       } catch (error) {
-        if (error instanceof ApiError) throw new TaskReceiptError(error.status, error.message, error.receiptId ?? selected.receiptId);
+        if (error instanceof ApiError) throw new TaskReceiptError(error.status, error.message, error.receiptId ?? selected.receiptId,
+          undefined, undefined, error.receiptStoreUnavailable);
         throw error;
       }
     }, error => error instanceof TypeError);
   } catch (error) {
     observer.throwIfAborted();
-    if (error instanceof TaskReceiptError) throw new ApiError(error.status, error.message, undefined, selected.receiptId);
+    if (error instanceof TaskReceiptError) throw new ApiError(error.status, error.message, undefined, selected.receiptId, undefined, error.receiptStoreUnavailable);
     throw error;
   }
 }

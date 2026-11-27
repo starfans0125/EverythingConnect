@@ -613,8 +613,10 @@ const runCall = async (id: string, capabilityId: string, flags: string[], option
     const result = await (attempt?.result ?? client.call(request, signal)).catch(error => {
       if (options.json && error instanceof DaemonRequestError && (options.join || options.retainResult || options.persistLocalAudit || error instanceof TaskReceiptError)) {
         json({ ok: false, status: error.status, error: error.message,
-          ...(error instanceof TaskReceiptError && { receiptId: error.receiptId, receiptState: error.receiptState, auditId: error.auditId }) });
+          ...(error instanceof TaskReceiptError && { receiptId: error.receiptId, receiptState: error.receiptState, auditId: error.auditId,
+            receiptStoreUnavailable: error.receiptStoreUnavailable }) });
       }
+      if (!options.json && error instanceof TaskReceiptError && error.receiptStoreUnavailable) process.stderr.write("Inspect receipt " + error.receiptId + " in its original state directory.\n");
       throw error;
     });
     if (options.json) json(result);
@@ -628,6 +630,7 @@ const runCall = async (id: string, capabilityId: string, flags: string[], option
     if (!options.json && result.jobMonitorWarning) process.stderr.write(result.jobMonitorWarning + "\n");
     if (!options.json && result.joined && !notice) process.stderr.write("Joined original task receipt " + result.receiptId + "\n");
     if (!options.json && result.receiptStorage === "session") process.stderr.write("Task receipt " + result.receiptId + " is held in this session only\n");
+    if (!options.json && result.receiptStoreUnavailable) process.stderr.write("Inspect receipt " + result.receiptId + " in its original state directory.\n");
     if (!options.json && result.ok && options.retainResult) process.stderr.write((result.resultRetained ? "Result saved in receipt " : "Call completed without a retained result in receipt ") + result.receiptId + "\n");
     return result.ok && (!options.retainResult || result.resultRetained === true) ? 0 : 1;
   }, { persistLocalAudit: options.persistLocalAudit }));

@@ -188,6 +188,7 @@ export class DaemonClient {
               let receipt: string | undefined;
               let auditId: string | undefined;
               let receiptState: TaskReceiptState | undefined;
+              let receiptStoreUnavailable: true | undefined;
               try {
                 const data = JSON.parse(text);
                 if (typeof data?.error === "string") message = data.error;
@@ -195,10 +196,11 @@ export class DaemonClient {
                 if (typeof data?.receiptId === "string" && data.receiptId.length > 0 && data.receiptId.length <= 128) {
                   receipt = data.receiptId;
                   receiptState = receiptStateSchema.safeParse(data.receiptState).data;
+                  if (data.receiptStoreUnavailable === true) receiptStoreUnavailable = true;
                   if (typeof data.auditId === "string" && data.auditId.length > 0 && data.auditId.length <= 128) auditId = data.auditId;
                 }
               } catch { /* No API error body. */ }
-              reject(receipt ? new TaskReceiptError(status, message, receipt, receiptState, auditId) : new DaemonRequestError(status, message, affected));
+              reject(receipt ? new TaskReceiptError(status, message, receipt, receiptState, auditId, receiptStoreUnavailable) : new DaemonRequestError(status, message, affected));
             } else {
               const value = options.text ? text : JSON.parse(text);
               options.onStatus?.(status, response.headers, record.port); done(value as T);

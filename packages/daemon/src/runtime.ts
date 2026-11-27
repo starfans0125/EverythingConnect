@@ -124,7 +124,8 @@ export interface CdpTrafficPreview {
   operations: { method: string; pathTemplate: string; count: number }[];
 }
 export type CallRequest = Omit<z.input<typeof callSchema>, "args"> & { args?: Inputs };
-export type CallResult = DriverExecutionResult & { auditId?: string; auditSource?: "writer-checkpoint"; receiptId?: string; receiptState?: ReceiptOutcome["state"]; receiptStorage?: "session"; resultRetained?: boolean; deduplicated?: boolean; joined?: true };
+export type CallResult = DriverExecutionResult & { auditId?: string; auditSource?: "writer-checkpoint"; receiptId?: string; receiptState?: ReceiptOutcome["state"];
+  receiptStorage?: "session"; receiptStoreUnavailable?: true; resultRetained?: boolean; deduplicated?: boolean; joined?: true };
 export type ExportRequest = z.input<typeof exportSchema>;
 export type DeconstructProgress = {
   id: string; appPath: string;
@@ -432,7 +433,7 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
       }
     }
     const result = await existingCallResult(registry, request, Boolean(receiptStore?.sessionOnly), prior, currentPackage, joined, context.signal);
-    receiptStore?.verifyLocation();
+    if (receiptStore?.locationUnavailable) throw new TaskReceiptError(503, "The selected receipt's original database is no longer at its opened path", prior.id, prior.state, undefined, true);
     return result;
   }
 
@@ -447,7 +448,8 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
       if (request.retainResult) resultRetained = await receiptStore.finishExecution(receipt, phase, outcome, { waitForWriter: true, reportRetention: true });
       else await receiptStore.finishExecution(receipt, phase, outcome, { waitForWriter: true });
     } catch (error) {
-      throw new TaskReceiptError(503, "Could not record " + outcome.state + " for task receipt " + receipt.id + ": " + errorMessage(error), receipt.id);
+      throw new TaskReceiptError(503, "Could not record " + outcome.state + " for task receipt " + receipt.id + ": " + errorMessage(error), receipt.id,
+        undefined, undefined, receiptStore.locationUnavailable || undefined);
     }
   };
   let state: ReceiptOutcome["state"] | undefined;
@@ -501,10 +503,12 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
       });
     });
     return receipt ? { ...result, receiptId: receipt.id, receiptState: state, ...(receiptStore?.sessionOnly && { receiptStorage: "session" }),
+      ...(receiptStore?.locationUnavailable && { receiptStoreUnavailable: true }),
       ...(resultRetained !== undefined && { resultRetained }) } : result;
   } catch (error) {
     if (state !== undefined) {
-      if (receipt && error instanceof AuditPersistenceError) throw new TaskReceiptError(error.status, error.message, receipt.id, state, error.auditId);
+      if (receipt && error instanceof AuditPersistenceError) throw new TaskReceiptError(error.status, error.message, receipt.id, state, error.auditId,
+        receiptStore?.locationUnavailable || undefined);
       throw error;
     }
     const cancelled = Boolean(context.signal?.aborted);
@@ -514,7 +518,8 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
       errorKind: cancelled ? "cancelled" : "execution_failed",
       error: errorMessage(error),
     });
-    if (receipt && error instanceof AuditAdmissionError) throw new TaskReceiptError(error.status, error.message, receipt.id, observed);
+    if (receipt && error instanceof AuditAdmissionError) throw new TaskReceiptError(error.status, error.message, receipt.id, observed, undefined,
+      receiptStore?.locationUnavailable || undefined);
     throw error;
   }
 }

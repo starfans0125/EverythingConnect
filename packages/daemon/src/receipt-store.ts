@@ -1,5 +1,5 @@
 import { chmodSync, closeSync, constants, mkdirSync, openSync } from "node:fs";
-import { inspectReceiptFiles, receiptFile, sqliteBusy, sqliteSuffixes, verifyReceiptFile, type ReceiptFileId } from "./receipt-files.js";
+import { inspectReceiptFiles, ReceiptDatabaseChanged, receiptFile, sqliteBusy, sqliteSuffixes, verifyReceiptFile, type ReceiptFileId } from "./receipt-files.js";
 export { sqliteBusy } from "./receipt-files.js";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
@@ -535,6 +535,11 @@ export class ReceiptStore {
 
   verifyLocation(): void {
     if (this.filePath && this.fileIdentity) verifyReceiptFile(this.filePath, this.fileIdentity);
+  }
+
+  get locationUnavailable(): boolean {
+    try { this.verifyLocation(); return false; }
+    catch (error) { if (error instanceof ReceiptDatabaseChanged) return true; throw error; }
   }
 
   open(dbPath: string, { recoverRetired = true, immediate = false, expected }: { recoverRetired?: boolean; immediate?: boolean; expected?: ReceiptFileId } = {}): void {

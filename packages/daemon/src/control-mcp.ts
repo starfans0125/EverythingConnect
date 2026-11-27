@@ -1551,6 +1551,7 @@ export class EverythingConnectControlMcpServer {
       } catch (error) {
         if (error instanceof TaskReceiptError) return { ...toolError(error.message), structuredContent: {
           receiptId: error.receiptId, status: error.status, ...(error.receiptState && { receiptState: error.receiptState }), ...(error.auditId && { auditId: error.auditId }),
+          ...(error.receiptStoreUnavailable && { receiptStoreUnavailable: true }),
         } };
         if (error instanceof DaemonRequestError && error.affectedInstallationId) return {
           ...toolError(error.message), structuredContent: { affectedInstallationId: error.affectedInstallationId },

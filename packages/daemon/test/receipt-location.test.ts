@@ -7,11 +7,11 @@ import { DaemonClient } from "../dist/index.js";
 
 const target = { packageId: "reports", capabilityId: "save" };
 
-async function fixture(ctx: TestContext, handle: RequestListener = (_req, res) => res.end("saved")) {
+async function fixture(ctx: TestContext, handle: RequestListener = (_req, res) => res.end("saved"), persistLocalAudit = false) {
   const root = await mkdtemp(join(tmpdir(), "ec-receipt-location-"));
   const state = join(root, "current"), other = join(root, "ready"), archive = join(root, "previous");
   const clients: DaemonClient[] = [];
-  function open(stateDir: string) { const c = new DaemonClient({ stateDir }); clients.push(c); return c; }
+  function open(stateDir: string) { const c = new DaemonClient({ stateDir, persistLocalAudit }); clients.push(c); return c; }
   let writes = 0;
   const service = createServer((req, res) => { writes++; handle(req, res); });
   await new Promise<void>(r => service.listen(0, "127.0.0.1", r));
@@ -45,4 +45,24 @@ it("refuses stale replay and new dispatch after replacing a direct client's rece
   await writer.close();
   expect(await now.getReceipt(saved.receiptId!)).toMatchObject({ state: "completed" });
   expect(await old.getReceipt(saved.receiptId!)).toBeUndefined(); expect(writes()).toBe(3);
+});
+
+it.for([false, true])("reports the original receipt when the directory moves after dispatch (persistent audit %s)", async (audit, ctx) => {
+  let hold = false, entered!: () => void, finish!: () => void;
+  const dispatched = new Promise<void>(resolve => { entered = resolve; });
+  const { writer, state, archive, open, swap, writes } = await fixture(ctx, (_req, res) => {
+    if (hold) { finish = () => res.end("original report"); entered(); } else res.end("prepared");
+  }, audit);
+  hold = true;
+  const completion = writer.call({ ...target, idempotencyKey: "in-flight" }).catch(error => error);
+  await dispatched; await swap(); finish();
+  const result = await completion;
+  expect(result).toMatchObject({ receiptState: "completed", receiptStoreUnavailable: true });
+  if (audit) expect(result).toMatchObject({ status: 503, auditId: expect.any(String) });
+  else expect(result).toMatchObject({ ok: true, output: "original report" });
+  expect(await open(state).getReceipt(result.receiptId)).toBeUndefined();
+  expect(await open(archive).getReceipt(result.receiptId, { includeResult: true })).toMatchObject({
+    state: "completed", resultEvidence: "verified", cachedResult: { ok: true, output: "original report", auditId: result.auditId },
+  });
+  expect(writes()).toBe(2);
 });
