@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [main]
 
+# New commits replace the verification of the same branch or pull request.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   verify:
     name: ${{ matrix.name }}
