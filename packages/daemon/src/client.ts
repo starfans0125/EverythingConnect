@@ -13,7 +13,7 @@ import { processExists, readDiscovery, socketPath, type DiscoveryRecord } from "
 import { maxRequestBytes } from "./http.js";
 import { boundedReceiptLimit, readReceiptHistory, ReceiptStore, sqliteBusy, type ReceiptHistoryQuery, type ReceiptKey, type TaskReceipt, type TaskReceiptState } from "./receipt-store.js";
 import { waitForTerminalReceipt } from "./receipt-wait.js";
-import { callJoinHeader, callJoinSelection, encodeCallJoin } from "./call-join.js";
+import { acknowledgedCall, callJoinHeader, encodeCallJoin, observedCallRequest } from "./call-join.js";
 import { waitForCallResult, waitForRecordedOutcome } from "./client-receipt-wait.js";
 import type { JobHistoryQuery, JobHistoryPage } from "./receipt-job-history.js";
 import type { JobHandleQuery, JobHandlePage } from "./receipt-handle-history.js";
@@ -455,10 +455,9 @@ export class DaemonClient {
     });
     if (!response || typeof response !== "object") throw new DaemonRequestError(502, "Invalid call response");
     if (!selected && "ok" in response && typeof response.ok === "boolean") return response;
-    const parsed = callJoinSelection.safeParse(selected && "joinReceipt" in response && response.joinReceipt);
-    if (!parsed.success || parsed.data.protocol !== (body.protocol ?? "http")) throw new DaemonRequestError(502, "Invalid call join acknowledgement");
-    const { approveDestructive: _approval, forceRetryUnknown: _force, retryOf: _retry, ...follow } = body;
-    const selection = parsed.data;
+    const selection = acknowledgedCall(selected ? response : undefined, body.protocol ?? "http");
+    if (!selection) throw new DaemonRequestError(502, "Invalid call join acknowledgement");
+    const follow = observedCallRequest(body);
     announce?.({ receiptId: selection.receiptId, receiptState: selection.state });
     if (localStore) return followCall(this.registry, localStore, selection, follow, this.getSignal(signal));
     const header = encodeCallJoin(selection);

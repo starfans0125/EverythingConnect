@@ -1,4 +1,3 @@
-import { setTimeout as delay } from "node:timers/promises";
 import type { CallJoinSelection } from "./call-join.js";
 import type { ObservedJob, ObserveJobRequest } from "./observe-job.js";
 import { DaemonRequestError, TaskReceiptError } from "./request-error.js";
@@ -13,7 +12,13 @@ function waitWindow(duration: number, transportTimeout: number, caller: AbortSig
 }
 
 async function backOff(ms: number, remaining: number, caller: AbortSignal): Promise<void> {
-  if (remaining > 0) await delay(Math.min(ms, remaining), undefined, { signal: caller }).catch(error => { caller.throwIfAborted(); throw error; });
+  if (remaining <= 0) return;
+  await new Promise<void>((resolve, reject) => {
+    caller.throwIfAborted();
+    const timer = setTimeout(() => { caller.removeEventListener("abort", abort); resolve(); }, Math.min(ms, remaining));
+    function abort() { clearTimeout(timer); reject(caller.reason); }
+    caller.addEventListener("abort", abort, { once: true });
+  });
 }
 
 /** Repeat only passive reads. The first acknowledged monitor ID is carried across connections and time slices. */

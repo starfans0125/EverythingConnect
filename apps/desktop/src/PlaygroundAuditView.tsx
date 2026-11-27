@@ -1,10 +1,11 @@
-import { useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Activity, CircleSlash2, Clock3, Code2, FlaskConical, ListFilter, LoaderCircle, Play, ShieldAlert, ShieldCheck } from "lucide-react";
-import type { CallRequest } from "@everything-connect/daemon";
+import type { CallRequest, JoinedCallReceipt } from "@everything-connect/daemon";
 import type { Capability, ConnectPackage, JsonSchema } from "@everything-connect/ir";
-import { api, ApiError, json, message, type AuditFilter, type CallResult } from "./api.js";
+import { ApiError, json, message, type AuditFilter, type CallResult } from "./api.js";
 import { PipelineOutput } from "./Phase3PackageTools.js";
 import { ReceiptInspector, type ReceiptTarget } from "./ReceiptInspector.js";
+import { studioCall } from "./studio-call.js";
 import { auditLabels, CallAuditEntry } from "./CallAuditView.js";
 import { Badge, CopyButton, DriverBadge, Empty, EvidenceList, PageHead, safetyLabels, safetyTone, time } from "./ui.js";
 import type { Studio } from "./useStudio.js";
@@ -48,6 +49,9 @@ function CapabilityForm({ pkg, cap, update }: { pkg: ConnectPackage; cap: Capabi
   const [dryRun, setDryRun] = useState(true);
   const [retainResult, setRetainResult] = useState(false);
   const [busy, setBusy] = useState(false);
+  const observer = useRef<AbortController>(undefined);
+  const [joined, setJoined] = useState<JoinedCallReceipt>();
+  useEffect(() => () => { observer.current?.abort(); observer.current = undefined; }, []);
   const [problem, setProblem] = useState("");
   const [errorReceipt, setErrorReceipt] = useState<string>();
   const [receiptTarget, inspect] = useState<ReceiptTarget>();
@@ -83,18 +87,28 @@ function CapabilityForm({ pkg, cap, update }: { pkg: ConnectPackage; cap: Capabi
     } catch (error) { setProblem(message(error)); }
   }
   async function submit(event: FormEvent) {
-    event.preventDefault(); setProblem(""); setErrorReceipt(undefined);
+    event.preventDefault();
+    if (observer.current) return;
+    setProblem(""); setErrorReceipt(undefined);
     if (retryId.trim() && !validKey) { setProblem("按回执重试需要填写原幂等键。"); return; }
     if (idempotencyKey && !validKey) { setProblem("幂等键仅支持英文字母、数字、下划线、点、冒号和连字符，最多 256 个字符。"); return; }
     let data: Fields;
     try { data = mode === "json" ? parseObject(raw) : values(); }
     catch (error) { setProblem(message(error)); return; }
-    setOutcome(undefined); setBusy(true);
+    const active = new AbortController();
+    observer.current = active;
+    setOutcome(undefined); setJoined(undefined); setBusy(true);
     const body: CallRequest = { packageId: pkg.id, capabilityId: cap.id, args: data, dryRun, idempotencyKey: idempotencyKey || undefined,
       retryOf: retryId.trim() || undefined, joinWaitMs: validKey && join ? 30000 : undefined, retainResult: retainResult || undefined };
-    try { setOutcome(await api<CallResult>("call", { method: "POST", body })); }
-    catch (error) { setProblem(message(error)); if (error instanceof ApiError) setErrorReceipt(error.receiptId); }
-    finally { setBusy(false); void update(); }
+    try {
+      const result = await studioCall(body, active.signal, setJoined);
+      if (!active.signal.aborted) setOutcome(result);
+    } catch (error) {
+      if (!active.signal.aborted) { setProblem(message(error)); if (error instanceof ApiError) setErrorReceipt(error.receiptId); }
+    } finally {
+      if (observer.current === active) { observer.current = undefined; setBusy(false); }
+      void update();
+    }
   }
 
   return <>
@@ -130,7 +144,7 @@ function CapabilityForm({ pkg, cap, update }: { pkg: ConnectPackage; cap: Capabi
       <div className="call-controls row spread wrap"><label className="protocol-toggle"><input type="checkbox" className="switch" role="switch" aria-label="Dry-Run 安全预演" checked={dryRun} disabled={busy} onChange={event => setDryRun(event.target.checked)} />Dry-Run 安全预演</label><button className={`button ${!dryRun && cap.safetyLevel === "destructive" ? "danger" : "primary"}`} disabled={busy}>{busy ? <LoaderCircle size={16} className="spin" /> : dryRun ? <FlaskConical size={16} /> : <Play size={16} />}{busy ? "调用进行中" : retryId.trim() ? "按此回执重试" : "执行调用"}</button></div>
       {!dryRun && cap.safetyLevel === "destructive" && <p className="warning"><ShieldAlert size={16} />此能力会产生高危变更。是否进入审批队列由守护进程策略决定。</p>}
       {problem && <p className="error" role="alert">{problem}</p>}
-      {errorReceipt && <button type="button" className="button compact" onClick={() => inspect(errorReceipt)}>查看关联回执</button>}
+      {errorReceipt && errorReceipt !== joined?.receiptId && <button type="button" className="button compact" onClick={() => inspect(errorReceipt)}>查看关联回执</button>}
     </form>
     <section className="outcome" aria-live="polite"><h3>调用输出</h3>{outcome ? <div className="form">
       <div className="row wrap"><Badge tone={outcome.ok ? "mint" : outcome.receiptState === "unknown" ? "amber" : "red"}>
@@ -145,6 +159,12 @@ function CapabilityForm({ pkg, cap, update }: { pkg: ConnectPackage; cap: Capabi
         <><CopyButton value={json(outcome.output)} label="复制输出" /><pre>{json(outcome.output)}</pre></>}
       {outcome.rawText && outcome.rawText !== outcome.output && <details className="details"><summary>原始输出</summary><pre>{outcome.rawText}</pre></details>}
       <details className="details" open><summary>匹配证据（{outcome.evidenceUsed?.length ?? 0}）</summary><EvidenceList evidence={outcome.evidenceUsed ?? []} /></details>
+    </div> : joined ? <div className="form" role="region" aria-label="原调用回执">
+      <span>{busy ? "正在等候原调用" : problem ? "原调用回执" : "已停止本次等待"}</span>
+      <code className="break-text">{joined.receiptId}</code>
+      <div className="row wrap"><button type="button" className="button compact" onClick={() => inspect(joined.receiptId)}>查看原回执</button>
+        <CopyButton value={joined.receiptId} label="复制回执 ID" className="button compact" />
+        {busy && <button type="button" className="button compact" onClick={() => observer.current?.abort()}>停止等待</button>}</div>
     </div> : <p className="muted">{busy ? "等待守护进程返回结果…" : "尚无调用输出。"}</p>}</section>
     {receiptTarget && <ReceiptInspector initial={receiptTarget} close={() => inspect(undefined)} review={!busy && validKey ? {
       scope: { packageId: pkg.id, capabilityId: cap.id, idempotencyKey }, choose(receipt) {

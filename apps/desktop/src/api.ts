@@ -16,13 +16,16 @@ export class ApiError extends Error {
   constructor(readonly status: number, message: string, readonly affectedInstallationId?: string, readonly receiptId?: string) { super(message); }
 }
 
-export async function api<T>(path: string, options: { method?: string; body?: unknown; text?: boolean; signal?: AbortSignal;
-  toolkitOperation?: string; keepalive?: boolean } = {}): Promise<T> {
+interface ApiOptions { method?: string; body?: unknown; text?: boolean; signal?: AbortSignal;
+  toolkitOperation?: string; keepalive?: boolean; joinHeader?: string }
+
+export async function apiResponse(path: string, options: ApiOptions = {}): Promise<Response> {
   const response = await fetch("/api/" + path, {
     method: options.method ?? "GET", signal: options.signal, credentials: "same-origin", cache: "no-store",
     keepalive: options.keepalive,
     headers: { ...(options.body !== undefined && { "Content-Type": "application/json" }),
-      ...(options.toolkitOperation && { "X-EC-Toolkit-Operation": options.toolkitOperation }) },
+      ...(options.toolkitOperation && { "X-EC-Toolkit-Operation": options.toolkitOperation }),
+      ...(options.joinHeader && { "X-EC-Call-Join": options.joinHeader }) },
     ...(options.body !== undefined && { body: JSON.stringify(options.body) }),
   });
   if (!response.ok) {
@@ -32,6 +35,11 @@ export async function api<T>(path: string, options: { method?: string; body?: un
       typeof problem?.affectedInstallationId === "string" ? problem.affectedInstallationId : undefined,
       typeof problem?.receiptId === "string" ? problem.receiptId : undefined);
   }
+  return response;
+}
+
+export async function api<T>(path: string, options: ApiOptions = {}): Promise<T> {
+  const response = await apiResponse(path, options);
   return (options.text ? await response.text() : await response.json()) as T;
 }
 export const route = (section: string, id: string) => `${section}/${encodeURIComponent(id)}`;
