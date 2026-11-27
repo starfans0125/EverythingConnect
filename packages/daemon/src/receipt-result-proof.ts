@@ -20,22 +20,23 @@ export function recordResultProof(db: DatabaseSync, receipt: TaskReceipt, json: 
   ) STRICT, WITHOUT ROWID`);
   const scope = receiptKeyScope(receipt.packageId, receipt.capabilityId, receipt.idempotencyKey), hash = digest(json), seal = sealOf(receipt, hash);
   db.prepare("INSERT INTO receipt_result_proofs(receipt_id,scope,body_hash,seal) VALUES(?,?,?,?) ON CONFLICT DO NOTHING").run(receipt.id, scope, hash, seal);
-  if (!db.prepare("SELECT 1 FROM receipt_result_proofs WHERE receipt_id=? AND scope=? AND body_hash IS ? AND seal=?").get(receipt.id, scope, hash, seal)) throw invalid(receipt.id);
   const marked = db.prepare("UPDATE task_receipts SET result_seal=? WHERE id=? AND (result_seal IS NULL OR result_seal=?)").run(seal, receipt.id, seal);
-  if (marked.changes !== 1 || !db.prepare("SELECT 1 FROM task_receipts WHERE id=? AND result_seal=?").get(receipt.id, seal)) throw invalid(receipt.id);
+  if (marked.changes !== 1 || !db.prepare("SELECT 1 FROM receipt_result_proofs p JOIN task_receipts r ON r.id=p.receipt_id " +
+      "WHERE p.receipt_id=? AND p.scope=? AND p.body_hash IS ? AND p.seal=? AND r.result_seal=p.seal").get(receipt.id, scope, hash, seal)) throw invalid(receipt.id);
 }
 
 /** An absent body argument checks only identity and metadata. Legacy rows are never upgraded during a read. */
-export function checkResultProof(db: DatabaseSync, receipt: TaskReceipt | undefined, key?: ReceiptKey, json?: string | null): "verified" | "legacy" | undefined {
+export function checkResultProof(db: DatabaseSync, receipt: TaskReceipt | undefined, selector?: string | ReceiptKey, json?: string | null): "verified" | "unsealed" | undefined {
   const table = hasProofs(db);
-  if (key && table) {
-    const original = db.prepare("SELECT receipt_id FROM receipt_result_proofs WHERE scope=?").get(receiptKeyScope(key.packageId, key.capabilityId, key.idempotencyKey));
+  if (selector && typeof selector !== "string" && table) {
+    const original = db.prepare("SELECT receipt_id FROM receipt_result_proofs WHERE scope=?").get(receiptKeyScope(selector.packageId, selector.capabilityId, selector.idempotencyKey));
     if (original && original.receipt_id !== receipt?.id) throw invalid(String(original.receipt_id));
   }
+  if (!receipt && table && typeof selector === "string" && db.prepare("SELECT 1 FROM receipt_result_proofs WHERE receipt_id=?").get(selector)) throw invalid(selector);
   if (!receipt) return;
   const marker = table || hasMarker(db) ? db.prepare("SELECT result_seal FROM task_receipts WHERE id=?").get(receipt.id)?.result_seal : null;
   const proof = table ? db.prepare("SELECT scope,body_hash,seal FROM receipt_result_proofs WHERE receipt_id=?").get(receipt.id) : undefined;
-  if (!proof && marker == null) return receipt.state === "completed" ? "legacy" : undefined;
+  if (!proof && marker == null) return receipt.state === "completed" ? "unsealed" : undefined;
   if (!proof || receipt.state !== "completed" || !receipt.idempotencyKey || marker !== proof.seal ||
       proof.scope !== receiptKeyScope(receipt.packageId, receipt.capabilityId, receipt.idempotencyKey) ||
       (proof.body_hash !== null && typeof proof.body_hash !== "string") || proof.seal !== sealOf(receipt, proof.body_hash) ||

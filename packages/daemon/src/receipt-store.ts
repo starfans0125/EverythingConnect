@@ -51,6 +51,9 @@ export interface TaskReceipt {
   retryOf?: string;
   retriedBy?: string;
   cachedResult?: unknown;
+  resultAvailable?: boolean;
+  resultEvidence?: "verified" | "unsealed" | "writer-checkpoint" | "session";
+  resultOmitted?: "size-limit";
   jobs?: DriverJobReference[];
   jobMonitors?: JobMonitorSummary[];
   jobEvidenceIssues?: ({ kind: "monitor"; monitorId?: string } | { kind: "handle"; ordinal: number })[];
@@ -74,6 +77,7 @@ interface ReceiptRow {
   idempotency_key: string | null;
   request_fingerprint: string | null;
   result_json?: string | null;
+  result_oversized?: number;
   error_kind: string | null;
   error: string | null;
   duration_ms: number | null;
@@ -258,7 +262,7 @@ function projectStopped(row: OwnedReceiptRow, proofs: RetiredReceiptOutcomes, in
   const saved = proofs.get(row.owner_id, rowToReceipt(row), row.state as DispatchPhase, includeResult);
   if (!saved) return rowToReceipt({ ...row, state: "unknown", error_kind: "daemon_restarted", error: interruptedMessage });
   if (!skipCheckpoint) return { ...rowToReceipt({ ...row, state: saved.state, error_kind: saved.errorKind, error: saved.error,
-    duration_ms: saved.durationMs, updated_at: saved.finishedAt, result_json: saved.resultJson }), outcomeSource: "writer-checkpoint" };
+    duration_ms: saved.durationMs, updated_at: saved.finishedAt, result_json: saved.state === "completed" ? saved.resultJson : null }), outcomeSource: "writer-checkpoint" };
 }
 
 function observeClaim(row: OwnedReceiptRow, path: string | undefined, includeResult: boolean, allowRollback = false): TaskReceipt {
@@ -267,7 +271,8 @@ function observeClaim(row: OwnedReceiptRow, path: string | undefined, includeRes
   try { return projectStopped(row, proofs, includeResult)!; } finally { proofs.close(); }
 }
 
-function receiptMetadata({ cachedResult: _, jobs: _jobs, jobMonitors: _monitors, jobEvidenceIssues: _issues, ...metadata }: TaskReceipt): TaskReceipt {
+function receiptMetadata({ cachedResult: _, resultAvailable: _available, resultEvidence: _evidence, resultOmitted: _omitted,
+  jobs: _jobs, jobMonitors: _monitors, jobEvidenceIssues: _issues, ...metadata }: TaskReceipt): TaskReceipt {
   return metadata;
 }
 
@@ -291,7 +296,7 @@ export function boundedReceiptLimit(limit: number): number {
 }
 
 export type ReceiptKey = Required<Pick<TaskReceipt, "packageId" | "capabilityId" | "idempotencyKey">>;
-export interface ReceiptHistoryQuery { receiptId?: string; byKey?: ReceiptKey; state?: TaskReceiptState; limit: number; availableJobs?: boolean }
+export interface ReceiptHistoryQuery { receiptId?: string; byKey?: ReceiptKey; state?: TaskReceiptState; limit: number; availableJobs?: boolean; includeResult?: boolean }
 const keyMatch = "package_id = ? AND capability_id = ? AND idempotency_key = ?";
 const memoryKey = (packageId: string, capabilityId: string, key: string) => JSON.stringify([packageId, capabilityId, key]);
 interface RetryLink { receiptId: string; scope: string }
@@ -382,12 +387,24 @@ function selectHistory(db: DatabaseSync, query: ReceiptHistoryQuery, projection:
   const receipts: TaskReceipt[] = [];
   const limit = boundedReceiptLimit(query.limit);
   const listing = query.receiptId === undefined && !query.byKey;
+  if (listing && query.includeResult) throw new DaemonRequestError(400, "Reading a saved result requires one receipt selector");
+  const include = !listing && query.includeResult === true;
   const proofs = new RetiredReceiptOutcomes(path);
   try {
     for (const raw of rows.iterate(...params)) {
       const row = raw as unknown as OwnedReceiptRow;
-      const receipt = stoppedReceipt(row, alive) ? projectStopped(row, proofs, false, listing) : rowToReceipt(row);
+      const evidence = !listing ? checkResultProof(db, rowToReceipt(row, false), query.byKey ?? query.receiptId, include && row.state === "completed" ? row.result_json ?? null : undefined) : undefined;
+      const receipt = stoppedReceipt(row, alive) ? projectStopped(row, proofs, include, listing) : rowToReceipt(row, include);
       if (!receipt || (listing && query.state !== undefined && receipt.state !== query.state)) continue;
+      if (include) {
+        receipt.resultAvailable = receipt.state === "completed" && Object.hasOwn(receipt, "cachedResult");
+        if (receipt.state === "completed") {
+          if (row.result_json != null && !receipt.resultAvailable) throw new TaskReceiptError(503, "Cannot read the retained result for this receipt", receipt.id);
+          if (receipt.outcomeSource) receipt.resultEvidence = "writer-checkpoint";
+          else if (evidence === "verified" || receipt.resultAvailable) receipt.resultEvidence = evidence;
+          if (row.result_oversized) receipt.resultOmitted = "size-limit";
+        }
+      }
       receipts.push(receipt);
       if (receipts.length === limit) break;
     }
@@ -413,6 +430,7 @@ function selectHistory(db: DatabaseSync, query: ReceiptHistoryQuery, projection:
       }
     }
   } finally { proofs.close(); }
+  if (!listing && !receipts.length) checkResultProof(db, undefined, query.byKey ?? query.receiptId);
   if ((query.receiptId !== undefined || query.byKey) && receipts.length) {
     if (!hasJobs || hasJobs()) withJobDetails(db, receipts[0], query.availableJobs);
     readRetryNeighbors(db, receipts[0]);
@@ -421,6 +439,9 @@ function selectHistory(db: DatabaseSync, query: ReceiptHistoryQuery, projection:
   }
   return receipts;
 }
+
+const savedResultColumns = "CASE WHEN state='completed' AND octet_length(result_json)<=" + maxResultBytes +
+  " THEN result_json END AS result_json, (state='completed' AND octet_length(result_json)>" + maxResultBytes + ") AS result_oversized";
 
 /** Read a consistent WAL snapshot, including older schemas, without running write-side recovery. */
 export function readReceiptHistory(path: string, query: ReceiptHistoryQuery, busyTimeoutMs = 3000): TaskReceipt[] {
@@ -435,6 +456,7 @@ export function readReceiptHistory(path: string, query: ReceiptHistoryQuery, bus
       !columns.has(name) && (name === "idempotency_key" || name === "request_fingerprint") ? "NULL AS " + name : name);
     projection.push(columns.has("owner_pid") ? "owner_pid" : "NULL AS owner_pid");
     projection.push(columns.has("owner_id") ? "owner_id" : "NULL AS owner_id");
+    if (query.includeResult && columns.has("result_json")) projection.push(savedResultColumns);
     if (query.byKey && !columns.has("idempotency_key")) return [];
     return selectHistory(db, query, projection.join(", "), path, () =>
       !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='receipt_jobs'").get(), columns.has("owner_id") && columns.has("owner_pid"));
@@ -732,7 +754,7 @@ export class ReceiptStore {
           CASE WHEN state='completed' AND (NULLIF(request_fingerprint,'') IS NULL OR request_fingerprint=?) AND octet_length(result_json)<=${maxResultBytes} THEN result_json END AS result_json
           FROM task_receipts WHERE ${byId ? "id=?" : keyMatch}`).get(fingerprint ?? null, ...values) as OwnedReceiptRow | undefined;
         const include = !row?.request_fingerprint || row.request_fingerprint === fingerprint;
-        checkResultProof(db, row && rowToReceipt(row, false), typeof selector === "string" ? undefined : selector, include ? row?.result_json : undefined);
+        checkResultProof(db, row && rowToReceipt(row, false), selector, include ? row?.result_json : undefined);
         return row && observeClaim(row, this.filePath, include, true);
       };
       return db.isTransaction ? read() : readSnapshot(db, read);
@@ -1368,16 +1390,22 @@ export class ReceiptStore {
     }
   }
 
-  get(selector: string | ReceiptKey, availableJobs = false): TaskReceipt | undefined {
+  get(selector: string | ReceiptKey, availableJobs = false, includeResult = false, immediate = false): TaskReceipt | undefined {
     if (this.db) {
       const query = typeof selector === "string" ? { receiptId: selector } : { byKey: selector };
       const db = this.db;
-      return readSnapshot(db, () => selectHistory(db, { ...query, availableJobs, limit: 1 }, receiptColumns + ", owner_pid, owner_id", this.filePath)[0]);
+      const read = () => readSnapshot(db, () => selectHistory(db, { ...query, availableJobs, includeResult, limit: 1 },
+        receiptColumns + ", owner_pid, owner_id" + (includeResult ? ", " + savedResultColumns : ""), this.filePath)[0]);
+      return immediate ? withoutBusyWait(db, read) : read();
     }
     const mem = typeof selector === "string" ? this.memory.get(selector) : this.memoryByKey(selector);
     if (!mem) return;
     const retryOf = this.memoryParents.get(mem.id), retriedBy = this.memoryRetries.get(mem.id)?.receiptId;
     const receipt = { ...receiptMetadata(mem), ...(retryOf && { retryOf }), ...(retriedBy && { retriedBy }) };
+    if (includeResult) {
+      receipt.resultAvailable = mem.state === "completed" && Object.hasOwn(mem, "cachedResult");
+      if (receipt.resultAvailable) { receipt.resultEvidence = "session"; receipt.cachedResult = structuredClone(mem.cachedResult); }
+    }
     for (const [i, job] of (mem.jobs ?? []).entries()) {
       const raw = JSON.stringify(job);
       includeHandle(receipt, availableJobs && Buffer.byteLength(raw) > maxResultBytes ? null : raw, i + 1, availableJobs);
