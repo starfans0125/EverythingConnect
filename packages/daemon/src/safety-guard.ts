@@ -5,7 +5,8 @@ import type { DriverExecutionResult } from "@everything-connect/drivers";
 import { errorMessage, validateCapabilityInput, type Capability, type Evidence, type Inputs, type SafetyLevel } from "@everything-connect/ir";
 import { AuditStore } from "./audit-store.js";
 import { DaemonRequestError } from "./request-error.js";
-import { matchesAudit } from "./audit-history.js";
+import { auditListItem, matchesAudit } from "./audit-history.js";
+import { approvalHeader, type AuditOverview } from "./audit-view.js";
 import type { ReceiptOutcome } from "./receipt-outcome.js";
 
 export type CallProtocol = "cli" | "mcp" | "acp" | "openapi" | "http" | "studio";
@@ -153,10 +154,19 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
     }));
   }
 
-  auditSnapshot(filter?: AuditFilter): AuditSnapshot {
+  private approvalsFor(filter?: AuditFilter) {
     const pending = [...this.pending.values()];
-    const approvals = filter && (filter.auditId || filter.receiptId) ? pending.filter(p => matchesAudit(p.audit, filter)) : pending;
-    return { entries: this.listAudit(filter), pendingApprovals: approvals.map(({ summary }) => structuredClone(summary)),
+    return filter && (filter.auditId || filter.receiptId) ? pending.filter(p => matchesAudit(p.audit, filter)) : pending;
+  }
+
+  auditSnapshot(filter?: AuditFilter): AuditSnapshot {
+    return { entries: this.listAudit(filter), pendingApprovals: this.approvalsFor(filter).map(({ summary }) => structuredClone(summary)),
+      ...(this.notificationIssue && { notificationIssue: { ...this.notificationIssue } }) };
+  }
+
+  auditOverview(filter?: AuditFilter): AuditOverview {
+    return { format: "ec-audit-overview/1", entries: this.listAudit(filter).map(auditListItem),
+      pendingApprovals: this.approvalsFor(filter).map(({ summary, audit }) => approvalHeader(summary, audit.receiptId)),
       ...(this.notificationIssue && { notificationIssue: { ...this.notificationIssue } }) };
   }
 

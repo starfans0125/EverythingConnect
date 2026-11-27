@@ -7,7 +7,7 @@ import { generateToolkitClientConfig, recoverStandaloneToolkit, verifyStandalone
 import {
   conversionProfiles, DaemonClient, DaemonRequestError, TaskReceiptError, EverythingConnectControlMcpServer, EverythingConnectDaemon, fingerprintCapability, isPackageId, packageRevision,
   hostLinkTargets, studioReceiptFragment, type ControlToolMode, type DestructivePolicy, type ExportRequest, type HostLinksRequest, type IngestRequest,
-  jobHistoryStates, parseJobObservationContext, summarizeAudit, taskReceiptStates, type AuditFilter, type JobHistoryQuery, type NativeControlRequest, type ProtocolExposure, type ReceiptKey, type TaskReceipt, type TaskReceiptState,
+  jobHistoryStates, parseJobObservationContext, taskReceiptStates, type AuditFilter, type JobHistoryQuery, type NativeControlRequest, type ProtocolExposure, type ReceiptKey, type TaskReceipt, type TaskReceiptState,
 } from "@everything-connect/daemon";
 import { startSelfHostMcpServer } from "@everything-connect/deconstructor/self-host-mcp";
 import { compileConnectPackage, errorMessage, parseConnectPackage, serializeConnectPackage, type ConnectPackage } from "@everything-connect/ir";
@@ -1136,14 +1136,15 @@ program.command("audit [auditId]").description("List audit metadata or retrieve 
   .option("--json", "Print structured metadata, or the full entry when an audit ID is supplied")
   .action((id: string | undefined, options: { receipt?: string; package?: string; capability?: string; protocol?: AuditFilter["protocol"];
     status?: AuditFilter["status"]; limit: number; json?: boolean }) => withInterrupts(signal => useClient(async client => {
-    const { entries } = await client.getAudit({ auditId: id, receiptId: options.receipt, packageId: options.package,
-      capabilityId: options.capability, protocol: options.protocol, status: options.status, limit: id ? 1 : options.limit }, signal);
+    const filter = { auditId: id, receiptId: options.receipt, packageId: options.package,
+      capabilityId: options.capability, protocol: options.protocol, status: options.status, limit: id ? 1 : options.limit };
+    const { entries } = id ? await client.getAudit(filter, signal) : await client.getAuditOverview(filter, { signal, allowLegacyPayloads: true });
     if (id && !entries.length) throw new Error("No retained audit matches " + id);
-    if (options.json) { json(id ? entries[0] : entries.map(summarizeAudit)); return; }
+    if (options.json) { json(id ? entries[0] : entries); return; }
     for (const item of entries) {
       output(item.id + "  " + item.status + "  " + item.packageId + ":" + item.capabilityId + "  " + item.protocol.toUpperCase() +
         (item.auditSource ? "  " + item.auditSource : "") + (item.receiptId ? "  receipt=" + item.receiptId : ""));
-      if (id) { output(item.resultSummary); json({ args: item.args, evidenceUsed: item.evidenceUsed }); }
+      if (id && "args" in item) { output(item.resultSummary); json({ args: item.args, evidenceUsed: item.evidenceUsed }); }
     }
   })));
 

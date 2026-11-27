@@ -23,7 +23,8 @@ import { readHistoryWitness, type JobHistoryWitness } from "./job-history-page.j
 import { TaskReceiptError } from "./request-error.js";
 import { observeJobSchema, observeRecordedJob, type ObservedJob, type ObserveJobRequest } from "./observe-job.js";
 import { readAuditHistory } from "./audit-store.js";
-import { mergeAuditSnapshot } from "./audit-history.js";
+import { mergeAuditSnapshot, summarizeAuditSnapshot } from "./audit-history.js";
+import { matchesAuditOverview, type AuditOverview } from "./audit-view.js";
 import { installationIdPattern, type InstallationPageQuery } from "./toolkit-installations.js";
 import { catalogRevision, DaemonRequestError, hasCode, PackageRegistry, type CatalogSyncResult, type ProtocolExposure, type QuarantinedPackage, type StateOptions, type UpdateOptions } from "./registry.js";
 import {
@@ -671,18 +672,39 @@ export class DaemonClient {
     }));
   }
 
-  async getAudit(filter: AuditFilter = {}, signal?: AbortSignal): Promise<AuditSnapshot> {
+  private auditPath(path: string, filter: AuditFilter): string {
     const query = new URLSearchParams();
-    const checked = parseRequest(auditFilterSchema, filter);
-    for (const [key, value] of Object.entries(checked)) {
+    for (const [key, value] of Object.entries(filter)) {
       if (value !== undefined) query.set(key, String(value));
     }
-    return this.apply("/api/audit" + (query.size ? "?" + query : ""), { signal }, () => {
-      try {
-        const saved = readAuditHistory(this.options.auditDbPath ?? join(this.stateDir, "audit.sqlite"), checked);
-        return mergeAuditSnapshot(this.guard.auditSnapshot(checked), saved, checked.limit);
-      } catch (error) { throw new DaemonRequestError(503, "Cannot read audit history: " + errorMessage(error)); }
-    }, false);
+    return path + (query.size ? "?" + query : "");
+  }
+
+  private localAudit(filter: AuditFilter): AuditSnapshot {
+    try {
+      const saved = readAuditHistory(this.options.auditDbPath ?? join(this.stateDir, "audit.sqlite"), filter);
+      return mergeAuditSnapshot(this.guard.auditSnapshot(filter), saved, filter.limit);
+    } catch (error) { throw new DaemonRequestError(503, "Cannot read audit history: " + errorMessage(error)); }
+  }
+
+  async getAudit(filter: AuditFilter = {}, signal?: AbortSignal): Promise<AuditSnapshot> {
+    const checked = parseRequest(auditFilterSchema, filter);
+    return this.apply(this.auditPath("/api/audit", checked), { signal }, () => this.localAudit(checked), false);
+  }
+
+  async getAuditOverview(filter: AuditFilter = {}, options: { signal?: AbortSignal; allowLegacyPayloads?: boolean } = {}): Promise<AuditOverview> {
+    const checked = parseRequest(auditFilterSchema, filter);
+    let view: AuditOverview;
+    try {
+      view = await this.apply(this.auditPath("/api/audit/summary", checked), { signal: options.signal },
+        () => summarizeAuditSnapshot(this.localAudit(checked), checked), false);
+    } catch (error) {
+      if (!(error instanceof DaemonRequestError && error.status === 404 && error.message === "Unknown API route or method")) throw error;
+      if (!options.allowLegacyPayloads) throw new DaemonRequestError(501, "The running daemon does not support audit summaries");
+      view = summarizeAuditSnapshot(await this.getAudit(checked, options.signal), checked);
+    }
+    if (!matchesAuditOverview(view, checked)) throw new DaemonRequestError(502, "Received an inconsistent audit overview");
+    return view;
   }
 
   audit(filter?: AuditFilter): Promise<AuditSnapshot> { return this.getAudit(filter); }

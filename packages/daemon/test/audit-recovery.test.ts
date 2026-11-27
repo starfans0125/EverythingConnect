@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
-import { expect, it, type TestContext } from "vitest";
+import { expect, it, vi, type TestContext } from "vitest";
 import { DaemonClient, EverythingConnectDaemon } from "../dist/index.js";
 
 const key = { packageId: "notes", capabilityId: "save", idempotencyKey: "note" };
@@ -143,9 +143,28 @@ it("keeps the approval queue scoped when looking up one receipt or audit ID", as
   try {
     const receipt = await client.getReceipt(request);
     expect((await client.getAudit({ receiptId: receipt!.id })).pendingApprovals).toMatchObject([{ id: approval.id }]);
+    const overview = await client.getAuditOverview({ receiptId: receipt!.id });
+    expect(overview.pendingApprovals).toMatchObject([{ id: approval.id, receiptId: receipt!.id }]);
+    expect(JSON.stringify(overview)).not.toContain("private approval");
     expect(await client.getAudit({ auditId: "different" })).toEqual({ entries: [], pendingApprovals: [] });
   } finally { await client.resolveApproval(approval.id, false); await call; }
   expect(writes).toEqual([]);
+});
+
+it("serves summaries over authenticated HTTP and rejects a misfiled or overbroad projection", async ctx => {
+  const { client, daemon } = await fixture(ctx);
+  const result = await client.call({ ...key, args: { body: "private report body" } });
+  const query = { receiptId: result.receiptId! };
+  const view = await client.getAuditOverview(query);
+  expect(view.entries).toMatchObject([{ id: result.auditId, receiptId: result.receiptId, evidenceCount: 0, entryRevision: expect.stringMatching(/^[a-f0-9]{64}$/) }]);
+  expect(JSON.stringify(view)).not.toContain("private report body");
+  const denied = await fetch(daemon.url + "/api/audit/summary");
+  expect(denied.status).toBe(401); await denied.text();
+  const method = vi.spyOn(daemon.safetyGuard, "auditOverview");
+  method.mockReturnValueOnce({ ...view, entries: view.entries.map(entry => ({ ...entry, receiptId: "other" })) });
+  await expect(client.getAuditOverview(query)).rejects.toMatchObject({ status: 502 });
+  method.mockReturnValueOnce({ ...view, entries: view.entries.map(entry => ({ ...entry, args: { body: "wrong projection" } })) });
+  await expect(client.getAuditOverview(query, { allowLegacyPayloads: true })).rejects.toMatchObject({ status: 502 });
 });
 
 it("isolates failed completion observers and still notifies later listeners of the actual result and audit recovery", async ctx => {

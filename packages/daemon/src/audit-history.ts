@@ -1,11 +1,22 @@
+import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { verifyAuditCheckpoint, type AuditCheckpointView } from "./audit-checkpoint.js";
 import type { PreparedAudit } from "./audit-store.js";
 import type { AuditEntry, AuditFilter, AuditSnapshot } from "./safety-guard.js";
 
-import { auditFields as fields, matchesAudit } from "./audit-view.js";
+import { approvalHeader, auditContentJson, auditFields as fields, matchesAudit, summarizeAudit, type AuditListItem, type AuditOverview } from "./audit-view.js";
 import { auditProofLayout, readPrimaryObservation, type AuditProofLayout, type PrimaryObservation } from "./audit-primary-proof.js";
 export { matchesAudit, summarizeAudit } from "./audit-view.js";
+
+export function auditListItem(entry: AuditEntry): AuditListItem {
+  return { ...summarizeAudit(entry), entryRevision: createHash("sha256").update(auditContentJson(entry)).digest("hex") };
+}
+export function summarizeAuditSnapshot(snapshot: AuditSnapshot, filter: AuditFilter): AuditOverview {
+  const receipts = new Map(snapshot.entries.map(entry => [entry.id, entry.receiptId]));
+  return { format: "ec-audit-overview/1", entries: snapshot.entries.map(auditListItem),
+    pendingApprovals: snapshot.pendingApprovals.filter(p => !filter.receiptId || receipts.get(p.id) === filter.receiptId).map(p => approvalHeader(p, receipts.get(p.id))),
+    ...(snapshot.notificationIssue && { notificationIssue: snapshot.notificationIssue }) };
+}
 
 type Item = { order: bigint; id: string; item: AuditEntry };
 const newest = (a: { order: bigint; id: string }, b: { order: bigint; id: string }) =>

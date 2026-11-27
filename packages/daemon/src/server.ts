@@ -468,6 +468,9 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
         respond(res, 200, await this.registry.getToolkitInstallation(path.slice("/api/toolkits/installations/".length), context.signal)); return;
       }
       if (path === "/api/kernel") { respond(res, 200, await getKernelStatus(this.registry, context)); return; }
+      if (path === "/api/audit/summary") {
+        respond(res, 200, this.safetyGuard.auditOverview(parseRequest(auditFilterSchema, Object.fromEntries(url.searchParams)))); return;
+      }
       if (path === "/api/quarantine") { respond(res, 200, this.registry.listQuarantined()); return; }
       if (path === "/api/receipt-lookup") {
         const { availableJobs, ...selector } = Object.fromEntries(url.searchParams);
