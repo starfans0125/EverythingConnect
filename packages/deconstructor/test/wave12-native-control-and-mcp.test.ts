@@ -132,11 +132,9 @@ it("unpacks large/minified Electron ASARs with lexical scope isolation, Object.e
   // editor:save is already correlated with Commands.saveDoc, so not duplicated as ipc-editor-save
   expect(ids).not.toContain("ipc-editor-save");
   expect(ids).toContain("launch-with-cdp");
-  expect(ids).toContain("ax-menu-click");
-  expect(ids).toContain("ax-read-window-text");
-  expect(ids).toContain("ax-click-element");
-  expect(ids).toContain("ax-type-text");
-  expect(ids).toContain("ax-key-combo");
+  for (const action of ["ax-menu-click", "ax-read-window-text", "ax-click-element", "ax-type-text", "ax-key-combo"]) {
+    expect(ids.includes(action)).toBe(process.platform === "darwin");
+  }
   expect(converted.verification?.summary.failed).toBe(0);
   expect(converted.verification?.summary.skipped).toBe(0);
 

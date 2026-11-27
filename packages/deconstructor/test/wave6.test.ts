@@ -206,7 +206,7 @@ async function fixtureBundle(root: string) {
   return { appPath, contents, resources, plist, definition, executablePath, helper };
 }
 
-it("scans both ASARs and unpacked Electron sources and fingerprints real Mach-O strings statically", async ({ onTestFinished }) => {
+it.runIf(process.platform === "darwin")("scans both ASARs and unpacked Electron sources and fingerprints real Mach-O strings statically", async ({ onTestFinished }) => {
   const root = await scratch(onTestFinished);
   const fixture = await fixtureBundle(root);
   const { report, draftPackage } = await deconstructTarget({ appPath: fixture.appPath,
@@ -225,7 +225,7 @@ it("scans both ASARs and unpacked Electron sources and fingerprints real Mach-O 
   }));
 }, 15_000);
 
-it("diagnoses replaced archive members, removed DB tables/binaries, and changed plist, SDEF and symbol evidence", async ({ onTestFinished }) => {
+it.runIf(process.platform === "darwin")("diagnoses replaced archive members, removed DB tables/binaries, and changed plist, SDEF and symbol evidence", async ({ onTestFinished }) => {
   const root = await scratch(onTestFinished);
   const fixture = await fixtureBundle(root);
   const dbPath = join(root, "notes.sqlite");

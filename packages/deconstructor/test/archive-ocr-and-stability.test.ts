@@ -36,10 +36,10 @@ describe("Safe archive unpacking, AppIntents/Vision OCR fallback, WebSocket corr
       }));
 
       const zipPath = join(root, "billing.zip");
-      await run("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", srcDir, zipPath]);
+      await run("python3", ["-m", "zipfile", "-c", zipPath, "openapi.json"], { cwd: srcDir });
 
       const tgzPath = join(root, "billing.tar.gz");
-      await run("/usr/bin/tar", ["-czf", tgzPath, "-C", srcDir, "openapi.json"]);
+      await run("python3", ["-m", "tarfile", "-c", tgzPath, "openapi.json"], { cwd: srcDir });
 
       const registry = new PackageRegistry({ stateDir: join(root, "state") });
       const zipConv = await convertSoftware(registry, { target: zipPath, register: true });
@@ -120,9 +120,8 @@ describe("Safe archive unpacking, AppIntents/Vision OCR fallback, WebSocket corr
       },
     }, "Notes");
 
-    expect(intentsCaps).toHaveLength(2);
-    expect(intentsCaps[0].binding).toMatchObject({ type: "exec", binary: "/usr/bin/shortcuts" });
-    expect(intentsCaps[1].binding).toMatchObject({ type: "exec", binary: "/usr/bin/shortcuts" });
+    expect(intentsCaps).toHaveLength(process.platform === "darwin" ? 2 : 0);
+    for (const cap of intentsCaps) expect(cap.binding).toMatchObject({ type: "exec", binary: "/usr/bin/shortcuts" });
 
     const axAndOcrCaps = genericAxCapabilities("com.example.canvasapp");
     const ids = axAndOcrCaps.map(c => c.id);

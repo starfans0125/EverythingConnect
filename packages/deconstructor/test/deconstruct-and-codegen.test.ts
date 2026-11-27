@@ -38,8 +38,7 @@ async function buildArchive(root: string) {
   return archive;
 }
 
-it("extracts the installed macOS Notes Info.plist and SDEF into valid L1 capabilities", async ({ onTestFinished }) => {
-  expect(process.platform).toBe("darwin");
+it.runIf(process.platform === "darwin")("extracts the installed macOS Notes Info.plist and SDEF into valid L1 capabilities", async ({ onTestFinished }) => {
   const appPath = "/System/Applications/Notes.app";
   const plist = join(appPath, "Contents", "Info.plist");
   const { stdout } = await runFile("/usr/bin/plutil", ["-convert", "json", "-o", "-", plist], { timeout: 4_000 });

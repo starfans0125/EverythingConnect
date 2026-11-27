@@ -96,8 +96,8 @@ it("runs zero-AI `ec unpack` CLI to unpack an Electron .app, extract ASAR source
   expect(unpacked.conversion.verification.summary.failed).toBe(0);
   expect(unpacked.unpackedAsars).toHaveLength(1);
   expect(unpacked.unpackedAsars[0].extracted.length).toBeGreaterThanOrEqual(3);
-  expect(unpacked.conversion.goalPlan.steps).toHaveLength(1);
-  expect(unpacked.conversion.goalPlan.steps[0].capabilityId).toBe("ax-read-window-text");
+  const nativeSteps = process.platform === "darwin" ? [expect.objectContaining({ capabilityId: "ax-read-window-text" })] : [];
+  expect(unpacked.conversion.goalPlan.steps).toEqual(nativeSteps);
 
   // Verify real artifacts written to disk without any AI Agent
   expect(existsSync(join(outDir, "manifest.json"))).toBe(true);
