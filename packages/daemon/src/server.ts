@@ -71,6 +71,7 @@ export interface DaemonHealth {
   driverLoad?: DriverLoad;
   jobWaitLoad?: JobWaitLoad;
   receiptWriteLoad?: ReceiptWriteLoad;
+  callJoinLoad?: ReturnType<ReceiptStore["getCallJoinLoad"]>;
   jobHistoryIndexIssue?: string;
   mcpEndpoint?: string;
   openapiEndpoint?: string;
@@ -220,6 +221,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       registryObservation: this.registry.observation,
       activeApprovals: this.safetyGuard.activeApprovals, driverLoad: this.dispatcher.getLoad(), jobWaitLoad: this.receiptStore.getJobWaitLoad(),
       receiptWriteLoad: this.receiptStore.getReceiptWriteLoad(),
+      callJoinLoad: this.receiptStore.getCallJoinLoad(),
       ...(this.jobHistoryIndexIssue && { jobHistoryIndexIssue: this.jobHistoryIndexIssue }),
       ...(this.endpoint ? { mcpEndpoint: this.endpoint } : {}),
       ...(this.openapiEndpoint ? { openapiEndpoint: this.openapiEndpoint } : {}),
@@ -272,6 +274,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       const job = this.handle(request, response, unix, this.context(active.signal)).catch(error => {
         request.resume();
         if (response.destroyed) return;
+        if (this.stop.signal.aborted && error === this.stop.signal.reason) { response.destroy(); return; }
         if (response.headersSent) { response.destroy(); return; }
         const status = error instanceof DaemonRequestError ? error.status : error instanceof URIError ? 400 : 500;
         respond(response, status, { error: errorMessage(error),

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { expect, it, vi, type TestContext } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { DaemonClient, EverythingConnectControlMcpServer, EverythingConnectDaemon } from "../dist/index.js";
+import { DaemonClient, EverythingConnectControlMcpServer, EverythingConnectDaemon, ReceiptStore } from "../dist/index.js";
 
 const key = { packageId: "reports", capabilityId: "save", idempotencyKey: "one" };
 async function setup(ctx: TestContext, handle: RequestListener, readOnly = false) {
@@ -29,7 +29,9 @@ it("shares the original result and audit ID with matching callers while cancella
   const observed = vi.spyOn(daemon.receiptStore, "waitForExecution");
   const observers = Array.from({ length: 12 }, () => client.call({ ...key, joinWaitMs: 3000 }));
   const stop = new AbortController(), cancelled = daemon.call({ ...key, joinWaitMs: 3000 }, stop.signal).catch(error => error);
-  await expect.poll(() => observed.mock.calls.length).toBe(13); stop.abort(new Error("left")); expect((await cancelled).message).toBe("left");
+  await expect.poll(() => observed.mock.calls.length).toBe(13);
+  expect((await client.health())?.callJoinLoad).toEqual({ subscribers: 13, receipts: 1, versionReaders: 1 });
+  stop.abort(new Error("left")); expect((await cancelled).message).toBe("left");
   await expect(client.call(key)).rejects.toMatchObject({ status: 409, receiptId: id });
   await expect(client.call({ ...key, joinWaitMs: 60 })).rejects.toMatchObject({ status: 408, receiptId: id, receiptState: "dispatched" });
   await expect(client.call({ ...key, args: { other: true }, joinWaitMs: 1000 })).rejects.toMatchObject({ status: 409, receiptId: id });
@@ -38,6 +40,7 @@ it("shares the original result and audit ID with matching callers while cancella
   for (const seen of results) expect(seen).toMatchObject({ receiptId: id, auditId: write.auditId, ok: true, joined: true, deduplicated: true, output: { pages: 0 } });
   const later = await client.call({ ...key, joinWaitMs: 1000 });
   expect(later).toMatchObject({ receiptId: id, deduplicated: true }); expect(later.joined).toBeUndefined(); expect(requests()).toBe(1);
+  expect((await client.health())?.callJoinLoad).toEqual({ subscribers: 0, receipts: 0, versionReaders: 0 });
 });
 
 it("pins a failed attempt across a reviewed retry and does not implicitly rerun a failed call", async ctx => {
@@ -92,4 +95,20 @@ it("lets a writable Control MCP call join a matching invocation owned by the HTT
     expect(JSON.parse(text.text)).toMatchObject({ ok: true, joined: true, receiptId: saved.receiptId, auditId: saved.auditId, output: "shared" });
     expect(requests()).toBe(1);
   } finally { await agent.close(); await control.close(); }
+});
+
+it("delivers separate payloads to joined SDK callers and releases the shared wait when the store closes", async () => {
+  const store = new ReceiptStore();
+  try {
+    const input = { ...key, requestFingerprint: "original", protocol: "cli" }, r = store.claim(input).receipt;
+    const wait = () => store.waitForExecution(r, 2000, AbortSignal.any([]));
+    const one = wait(), two = wait(); expect(store.getCallJoinLoad()).toEqual({ subscribers: 2, receipts: 1, versionReaders: 0 });
+    store.finish(r.id, { state: "completed", cachedResult: { pages: [1] } });
+    const [a, b] = await Promise.all([one, two]); (a.cachedResult as { pages: number[] }).pages.push(2);
+    expect(b.cachedResult).toEqual({ pages: [1] });
+    const other = store.claim({ ...input, idempotencyKey: "other" }).receipt;
+    const stopped = store.waitForExecution(other, 2000, AbortSignal.any([])).catch(error => error);
+    store.close(); expect(await stopped).toMatchObject({ status: 503, receiptId: other.id });
+    expect(store.getCallJoinLoad().subscribers).toBe(0);
+  } finally { store.close(); }
 });

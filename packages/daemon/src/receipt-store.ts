@@ -13,7 +13,7 @@ import { DaemonRequestError, TaskReceiptError } from "./request-error.js";
 import { ReceiptJobWatches, type ReceiptDataVersion } from "./receipt-job-watch.js";
 import { ReceiptWriteWaits, type ReceiptWriteKind } from "./receipt-write-wait.js";
 import { checkResultProof, receiptKeyScope, recordResultProof } from "./receipt-result-proof.js";
-import { waitForTerminalReceipt } from "./receipt-wait.js";
+import { ReceiptWatches } from "./receipt-watches.js";
 import { jobHistoryPage, parseJobHistory, type JobHistoryPage } from "./receipt-job-history.js";
 import { handleHistoryPage, parseHandleHistory, readRecordedHandle, type JobHandlePage } from "./receipt-handle-history.js";
 import { handleHistoryIndexes, historyIndexSql, monitorHistoryIndexes, receiptOrderIndex } from "./job-history-indexes.js";
@@ -133,6 +133,7 @@ const identityColumns = ["id", "package_id", "capability_id", "protocol", "dry_r
 const identityValues = (r: TaskReceipt) => [r.id, r.packageId, r.capabilityId, r.protocol, Number(r.dryRun), r.idempotencyKey ?? null, r.requestFingerprint ?? null, r.createdAt];
 const matchValues = (columns: string[]) => columns.map(name => name + " IS ?").join(" AND ");
 const identityMatch = matchValues(identityColumns);
+const resultWaitKey = (r: TaskReceipt) => JSON.stringify(identityValues(r));
 const insertedColumns = [...identityColumns, "state", "updated_at", "owner_pid", "owner_id", "result_json", "error_kind", "error", "duration_ms"];
 const insertReceipt = "INSERT INTO task_receipts (" + insertedColumns.join(",") + ") VALUES (" + insertedColumns.map(() => "?").join(",") + ")";
 const confirmInsert = "SELECT 1 FROM task_receipts WHERE " + matchValues(insertedColumns);
@@ -477,6 +478,7 @@ export class ReceiptStore {
   private readonly memory = new Map<string, TaskReceipt>();
   private readonly memoryMonitors = new Map<string, Map<string, MonitorRow>>();
   private readonly jobWatches = new ReceiptJobWatches(sqliteBusy, openReceiptDataVersion);
+  private readonly resultWatches = new ReceiptWatches<TaskReceipt>(sqliteBusy, openReceiptDataVersion, () => undefined, "Receipt store closed while waiting for the call outcome");
   private readonly writeWaits = new ReceiptWriteWaits(() => {
     const db = this.db;
     if (!db) throw new Error("Receipt storage is no longer open");
@@ -974,10 +976,12 @@ export class ReceiptStore {
   }
 
   /** Follow only the original admission, even if a later reviewed retry takes over the logical key. */
-  waitForExecution(original: TaskReceipt, timeoutMs: number, signal: AbortSignal): Promise<TaskReceipt> {
-    return waitForTerminalReceipt(original.id, timeoutMs, signal, () => {
-      const read = () => this.readForReplay(original.id, original.requestFingerprint, false);
-      const current = this.db ? withoutBusyWait(this.db, read) : read();
+  async waitForExecution(original: TaskReceipt, timeoutMs: number, signal: AbortSignal): Promise<TaskReceipt> {
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) throw new RangeError("Invalid receipt join timeout");
+    const timer = AbortSignal.timeout(timeoutMs), stop = AbortSignal.any([signal, timer]);
+    const read = () => {
+      const lookup = () => this.readForReplay(original.id, original.requestFingerprint, false);
+      const current = this.db ? withoutBusyWait(this.db, lookup) : lookup();
       const releasedKey = current?.idempotencyKey === undefined && (current?.state === "failed" || current?.state === "cancelled" || current?.state === "unknown");
       if (!current || current.id !== original.id || current.packageId !== original.packageId || current.capabilityId !== original.capabilityId ||
           current.protocol !== original.protocol || current.dryRun !== original.dryRun || current.createdAt !== original.createdAt ||
@@ -985,7 +989,23 @@ export class ReceiptStore {
         throw new TaskReceiptError(503, "Cannot verify the original receipt while joining the call", original.id);
       }
       return current;
-    });
+    };
+    const terminal = (r: TaskReceipt) => r.state !== "accepted" && r.state !== "dispatched";
+    try {
+      return await this.resultWatches.next(this.filePath, resultWaitKey(original), undefined, () => {
+        const receipt = read(); return terminal(receipt) ? receipt : undefined;
+      }, stop);
+    } catch (error) {
+      signal.throwIfAborted();
+      if (timer.aborted && stop.reason === timer.reason) {
+        let last = original;
+        try { last = read(); } catch (failure) { if (!sqliteBusy(failure)) throw failure; }
+        if (terminal(last)) return last;
+        throw new TaskReceiptError(408, "Timed out waiting for task receipt " + original.id + " (last observed state " + last.state + ")", original.id, last.state);
+      }
+      if (error instanceof DaemonRequestError) throw error;
+      throw new TaskReceiptError(503, "Could not follow the original task receipt", original.id);
+    }
   }
 
   /** Parallel leaves of one call share the committed transition, with independent admission and cancellation. */
@@ -1100,6 +1120,10 @@ export class ReceiptStore {
 
   getJobWaitLoad() { return this.jobWatches.load(); }
   getReceiptWriteLoad() { return { ...this.writeWaits.load(), opens: this.opening?.waits.load().opens ?? 0 }; }
+  getCallJoinLoad() {
+    const load = this.resultWatches.load();
+    return { subscribers: load.subscriptions, receipts: load.groups, versionReaders: load.versionReaders };
+  }
 
   /** Add optional query indexes to an existing writable store, outside the daemon's request thread. */
   prepareJobHistoryIndexes(): Promise<boolean> {
@@ -1208,7 +1232,10 @@ export class ReceiptStore {
     if (this.db) {
       this.setReceiptDurability(id);
       const row = writeOutcome(this.db, id, this.ownerId, value);
-      if (row) return withJobDetails(this.db, rowToReceipt(row));
+      if (row) {
+        const receipt = rowToReceipt(row); this.resultWatches.wake(resultWaitKey(receipt));
+        return withJobDetails(this.db, receipt);
+      }
       const existing = this.get(id);
       if (existing?.state === "accepted" || existing?.state === "dispatched") {
         throw new Error("Could not finish task receipt " + id + " as its writer");
@@ -1227,6 +1254,7 @@ export class ReceiptStore {
     }
     existing.updatedAt = value.finishedAt;
     if (!existing.idempotencyKey) this.evictable.add(id);
+    this.resultWatches.wake(resultWaitKey(existing));
     return this.get(id);
   }
 
@@ -1246,6 +1274,7 @@ export class ReceiptStore {
           ownsPhase = !!receiptStatement(db, "SELECT 1 FROM task_receipts WHERE id=? AND owner_id=? AND state=?").get(receipt.id, this.ownerId, phase);
           throw new Error("Could not confirm the task receipt transition");
         }
+        this.resultWatches.wake(resultWaitKey(receipt));
       } finally { if (options.waitForWriter) db.exec("PRAGMA busy_timeout = 3000"); }
     } catch (error) {
       if (!ownsPhase) throw error;
@@ -1299,6 +1328,7 @@ export class ReceiptStore {
 
   private settlePending(id: string, proof: PendingOutcome | null, written: boolean): void {
     this.pendingResultBytes -= proof?.bytes ?? 0;
+    if (proof && written) this.resultWatches.wake(resultWaitKey(proof.receipt));
     if (proof?.checkpointed && written) {
       try { this.lease?.forget(id); } catch { /* A committed receipt takes precedence; retirement releases the witness. */ }
     }
@@ -1444,6 +1474,7 @@ export class ReceiptStore {
   }
 
   close(): void {
+    this.resultWatches.close();
     this.opening?.waits.close(); this.opening = undefined;
     this.writeWaits.close();
     this.indexUpgrade?.stop(); this.indexUpgrade = undefined;

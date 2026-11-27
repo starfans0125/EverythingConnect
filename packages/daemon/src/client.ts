@@ -57,6 +57,11 @@ export class DaemonUnavailableError extends Error {
 }
 class DaemonStartingError extends DaemonRequestError {}
 
+function interruptedReceiptRead(error: unknown): boolean {
+  return error instanceof DaemonUnavailableError || error instanceof DaemonStartingError || hasCode(error, "ECONNRESET", "EPIPE", "ERR_STREAM_PREMATURE_CLOSE") ||
+    (error instanceof DaemonRequestError && error.status === 503 && error.message === "Daemon is shutting down");
+}
+
 interface RemoteRequest {
   method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   body?: unknown;
@@ -283,7 +288,7 @@ export class DaemonClient {
     if (body?.waitMs !== undefined && (body.recordedOnly || body.until === "accepted")) {
       const request = parseRequest(observeJobSchema, body);
       return waitForRecordedOutcome(request, request.waitMs!, this.timeout, this.getSignal(signal), (query, stop) => this.observeJobOnce(query, stop),
-        error => error instanceof DaemonUnavailableError || error instanceof DaemonStartingError || hasCode(error, "ECONNRESET", "EPIPE", "ERR_STREAM_PREMATURE_CLOSE") ||
+        error => interruptedReceiptRead(error) ||
           (error instanceof Error && (error.name === "TimeoutError" || (hasCode(error, "ABORT_ERR") && error.cause instanceof Error && error.cause.name === "TimeoutError"))));
     }
     return this.observeJobOnce(body, signal);
@@ -318,7 +323,7 @@ export class DaemonClient {
     return waitForTerminalReceipt(selector, options.timeoutMs ?? 30_000, this.getSignal(options.signal), async (target, signal) => {
       try { return await this.lookupReceipt(target, signal, 0, options.availableJobs, options.includeResult); }
       catch (error) {
-        if (error instanceof DaemonStartingError || error instanceof DaemonUnavailableError || hasCode(error, "ECONNRESET", "EPIPE") ||
+        if (interruptedReceiptRead(error) ||
             (options.includeResult && error instanceof DaemonRequestError && error.status === 503 && error.message === "Receipt storage is busy")) return undefined;
         throw error;
       }
