@@ -37,6 +37,9 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Ensure Electron binary is installed
+        run: node apps/desktop/node_modules/electron/install.js
+
       - name: Build
         run: pnpm run build
 

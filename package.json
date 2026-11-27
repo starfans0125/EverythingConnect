@@ -8,7 +8,7 @@
   "packageManager": "pnpm@10.0.0",
   "scripts": {
     "build:native": "node scripts/build-native.mjs",
-    "build:packages": "pnpm -r --filter './packages/*' --filter './apps/cli' run build",
+    "build:packages": "node scripts/build-packages.mjs",
     "build:desktop": "pnpm --filter @everything-connect/desktop run build",
     "build": "pnpm run build:native && pnpm run build:packages && pnpm run build:desktop",
     "typecheck": "pnpm -r run typecheck && tsc -p tsconfig.test.json",
