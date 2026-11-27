@@ -59,7 +59,12 @@ static int publish_app(const char *parent, const char *stage, const char *name,
     if (source < 0) { perror("Open bundle stage"); return 1; }
     int replace = strcmp(previous, "-") != 0;
     if (!matches_directory(source, name, candidate) || (replace && !matches_directory(target, name, previous))) return 2;
-    if (renameatx_np(source, name, target, name, replace ? RENAME_SWAP : RENAME_EXCL) == 0) return 0;
+    if (renameatx_np(source, name, target, name, replace ? RENAME_SWAP : RENAME_EXCL) == 0) {
+        if (!replace || matches_directory(source, name, previous)) return 0;
+        if (matches_directory(target, name, candidate) && renameatx_np(source, name, target, name, RENAME_SWAP) == 0) return 2;
+        fprintf(stderr, "Unexpected displaced entry; preserve the publication stage\n");
+        return 1;
+    }
     if (errno == EEXIST || errno == ENOTEMPTY || errno == ENOENT) return 2;
     if (errno == ENOTSUP || errno == EINVAL) return 3;
     perror("Publish app bundle"); return 1;

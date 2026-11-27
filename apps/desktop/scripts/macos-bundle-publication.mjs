@@ -1,15 +1,14 @@
 import { execFile } from "node:child_process";
-import { lstat, mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { bundleGeneration, fileIdentity as inode, inspectPath as inspect, sameGeneration } from "./macos-bundle-generation.mjs";
 
 const exec = promisify(execFile);
 const codegen = fileURLToPath(new URL("../../../packages/codegen/", import.meta.url));
 const tool = "ec-publish-directory-darwin-" + process.arch;
 const bundleId = "io.everythingconnect.desktop";
-const inspect = path => lstat(path, { bigint: true }).catch(error => { if (error.code !== "ENOENT") throw error; });
-const inode = info => info && info.dev + ":" + info.ino;
 
 export async function macBundleIdentity(path, message = "Refusing to replace a path that is not an EverythingConnect bundle: ") {
   const info = await inspect(path);
@@ -22,7 +21,12 @@ export async function macBundleIdentity(path, message = "Refusing to replace a p
   return inode(info);
 }
 
-async function commit(candidate, destination, selected, previous, signal) {
+async function snapshot(path, message, signal) {
+  const identity = await macBundleIdentity(path, message);
+  return identity && bundleGeneration(path, identity, signal);
+}
+
+async function commit(candidate, destination, selected, previous, signal, toolBundle = candidate) {
   const stage = dirname(candidate);
   const args = ["--publish-app", dirname(destination), basename(stage), basename(destination), selected, previous ?? "-"];
   async function tryTool(binary) {
@@ -43,7 +47,7 @@ async function commit(candidate, destination, selected, previous, signal) {
     }
   }
   if (await tryTool(join(codegen, "dist/native", tool))) return;
-  if (await tryTool(join(candidate, "Contents/Resources/app/node_modules/@everything-connect/codegen/dist/native", tool))) return;
+  if (await tryTool(join(toolBundle, "Contents/Resources/app/node_modules/@everything-connect/codegen/dist/native", tool))) return;
   // A previously built app can carry an older publisher. Build the current helper inside our private stage.
   await exec(process.execPath, [join(codegen, "scripts/build-publisher.mjs"), stage]);
   if (!await tryTool(join(stage, tool))) throw new Error("The native app directory publisher is unavailable");
@@ -51,7 +55,7 @@ async function commit(candidate, destination, selected, previous, signal) {
 
 /** Prepare privately, then publish at the final name in one filesystem operation. */
 export async function withMacBundleStage(destination, prefix, prepare, signal) {
-  const previous = await macBundleIdentity(destination);
+  const previous = await snapshot(destination, undefined, signal);
   signal?.throwIfAborted();
   const stage = await mkdtemp(join(dirname(destination), prefix));
   const candidate = join(stage, basename(destination));
@@ -59,20 +63,35 @@ export async function withMacBundleStage(destination, prefix, prepare, signal) {
   try {
     await prepare(candidate, stage);
     signal?.throwIfAborted();
-    const selected = await macBundleIdentity(candidate, "Expected a prepared EverythingConnect bundle at ");
+    const selected = await snapshot(candidate, "Expected a prepared EverythingConnect bundle at ", signal);
     if (!selected) throw new Error("Prepared app bundle is missing: " + candidate);
-    if (await macBundleIdentity(destination) !== previous) throw new Error("App destination changed during preparation: " + destination);
+    if (!sameGeneration(await snapshot(destination, undefined, signal), previous)) throw new Error("App destination changed during preparation: " + destination);
     disposable = false;
     let failure;
-    try { await commit(candidate, destination, selected, previous, signal); } catch (error) { failure = error; }
+    try { await commit(candidate, destination, selected.identity, previous?.identity, signal); } catch (error) { failure = error; }
     const displaced = inode(await inspect(candidate));
-    if (displaced === selected) {
+    if (displaced === selected.identity) {
+      if (!sameGeneration(await snapshot(candidate), selected)) throw new Error("Changed candidate retained at " + stage, { cause: failure });
       disposable = true;
       throw failure ?? new Error("App bundle publication was not committed: " + destination);
     }
-    if (displaced !== previous || inode(await inspect(destination)) !== selected ||
-        (previous && await macBundleIdentity(candidate, "Unexpected displaced bundle retained at ") !== previous)) {
+    if (displaced !== previous?.identity || inode(await inspect(destination)) !== selected.identity ||
+        !sameGeneration(await snapshot(destination, "Unexpected published app at "), selected)) {
       throw new Error("Could not confirm app publication; inspect the retained stage at " + stage, { cause: failure });
+    }
+    if (previous) {
+      let observed;
+      try { observed = await bundleGeneration(candidate, previous.identity); } catch (error) { failure = error; }
+      if (!sameGeneration(observed, previous)) {
+        // The original was edited after the last check. Return that same directory to its name.
+        try { await commit(candidate, destination, previous.identity, selected.identity, undefined, destination); }
+        catch (error) { failure = error; }
+        if (inode(await inspect(destination)) === previous.identity && sameGeneration(await snapshot(candidate), selected)) {
+          disposable = true;
+          throw new Error("App changed during publication; its original directory was restored: " + destination, { cause: failure });
+        }
+        throw new Error("Could not confirm restoration; inspect the retained stage at " + stage, { cause: failure });
+      }
     }
     disposable = true;
   } finally {

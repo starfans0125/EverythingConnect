@@ -70,6 +70,50 @@ describe.skipIf(process.platform !== "darwin")("macOS directory publication", ()
     expect(await readdir(apps)).toEqual([name]);
   });
 
+  it("preserves nested edits to the original directory during preparation", async ctx => {
+    const { apps, destination } = await fixture(ctx);
+    const work = withMacBundleStage(destination, prefix, async candidate => {
+      await app(candidate, "new");
+      await writeFile(join(destination, "Contents/user-note"), "edited during the build");
+    });
+    await expect(work).rejects.toThrow("changed during preparation");
+    expect(await readFile(join(destination, "Contents/user-note"), "utf8")).toBe("edited during the build");
+    expect(await readdir(apps)).toEqual([name]);
+  });
+
+  it("restores the original inode and its edit if the old bundle changes at the commit boundary", async ctx => {
+    const { root, apps, destination } = await fixture(ctx);
+    const ino = (await stat(destination, { bigint: true })).ino, hook = join(root, "edit.mjs");
+    await writeFile(hook, `
+      import cp from "node:child_process";
+      import { writeFile } from "node:fs/promises";
+      import { syncBuiltinESMExports } from "node:module";
+      import { promisify } from "node:util";
+      const base = cp.execFile, run = base[promisify.custom];
+      let changed = false;
+      cp.execFile = (...args) => base(...args);
+      cp.execFile[promisify.custom] = async (file, args, ...rest) => {
+        if (args[0] === "--publish-app" && !changed) {
+          changed = true; await writeFile(process.env.EC_TEST_NOTE, "mine");
+        }
+        return run(file, args, ...rest);
+      };
+      syncBuiltinESMExports();
+    `);
+    const note = join(destination, "Contents/user-note");
+    await expect(exec(process.execPath, ["--import", hook, "--input-type=module", "-e", `
+      import { cp } from "node:fs/promises";
+      const [module, dest, prefix] = process.argv.slice(1);
+      const { withMacBundleStage } = await import(module);
+      await withMacBundleStage(dest, prefix, candidate => cp(dest, candidate, { recursive: true }));
+    `, publication, destination, prefix], { env: { ...process.env, EC_TEST_NOTE: note } })).rejects.toMatchObject({
+      stderr: expect.stringContaining("original directory was restored"),
+    });
+    expect((await stat(destination, { bigint: true })).ino).toBe(ino);
+    expect(await readFile(note, "utf8")).toBe("mine");
+    expect(await readdir(apps)).toEqual([name]);
+  });
+
   it("allows one writer to replace an observed generation across competing commits", async ctx => {
     const { apps, destination } = await fixture(ctx);
     let prepared = 0, release;
