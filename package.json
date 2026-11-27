@@ -21,7 +21,8 @@
     "desktop:package:win": "pnpm --filter @everything-connect/desktop run desktop:package:win",
     "desktop:package:linux": "pnpm --filter @everything-connect/desktop run desktop:package:linux",
     "desktop:install": "node apps/desktop/scripts/install-macos-app.mjs",
-    "ec": "node apps/cli/dist/index.js"
+    "ec": "node apps/cli/dist/index.js",
+    "site:serve": "node scripts/serve-site.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

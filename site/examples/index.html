@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN" data-lang="zh" data-section="examples" class="docs-page">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>实操示例 · EverythingConnect v0.5.0</title>
+    <meta
+      name="description"
+      content="EverythingConnect v0.5.0 实操示例。跟着临时 Git 仓库完成能力试调、回执复用、MCP 宿主配置和独立工具包导出。"
+    />
+    <link rel="icon" type="image/svg+xml" href="../favicon.svg" />
+    <link rel="stylesheet" href="../styles.css" />
+    <link rel="stylesheet" href="../docs/docs.css" />
+    <script src="../theme-init.js"></script>
+    <script src="examples.js" defer></script>
+    <script src="../docs/docs.js" defer></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main" data-doc-i18n="skipLink">跳到正文</a>
+
+    <header class="site-masthead docs-head">
+      <div class="masthead-wrap masthead-inner">
+        <a class="masthead-brand" href="../" aria-label="EverythingConnect 首页">
+          <svg class="ec-mark" viewBox="34 54 186 148" width="26" height="21" aria-hidden="true">
+            <g class="ec-base" stroke-width="12">
+              <path d="M205.33 165.73A60 60 0 0 1 158.67 188L50.67 188L50.67 68L158.67 68A60 60 0 0 1 205.33 90.27" />
+              <path d="M50.67 128L174.67 128" />
+              <path d="M158.67 188A60 60 0 0 1 101.66 146.68" />
+              <path d="M101.66 109.32A60 60 0 0 1 158.67 68" />
+            </g>
+          </svg>
+          <span class="masthead-word" translate="no">EverythingConnect</span>
+        </a>
+
+        <form class="docs-search" role="search" data-docs-search-form>
+          <label class="visually-hidden" for="docs-q" data-doc-i18n="searchPlaceholder">搜索示例</label>
+          <svg class="docs-search-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="11" cy="11" r="7" />
+            <path d="M20 20l-3.6-3.6" />
+          </svg>
+          <input
+            id="docs-q"
+            type="search"
+            placeholder="搜索示例…"
+            autocomplete="off"
+            spellcheck="false"
+            data-docs-search-input
+          />
+          <span class="docs-search-kbd" aria-hidden="true">/</span>
+          <div class="search-results" data-docs-search-results hidden></div>
+        </form>
+
+        <nav class="head-nav" aria-label="Site Navigation">
+          <a href="../docs/" data-doc-i18n="navManual">技术手册</a>
+          <a href="./" aria-current="page" data-doc-i18n="navExamples">示例</a>
+          <a href="../#sandbox" data-doc-i18n="navSandbox">演练场</a>
+          <button type="button" class="nav-lang" data-lang-toggle data-doc-i18n="langSwitch" title="Switch Language">EN</button>
+          <button type="button" class="theme-toggle" data-theme-toggle aria-label="切换深色外观">
+            <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="12" cy="12" r="4.2" />
+              <path d="M12 2.5v2.2M12 19.3v2.2M4.93 4.93l1.56 1.56M17.51 17.51l1.56 1.56M2.5 12h2.2M19.3 12h2.2M4.93 19.07l1.56-1.56M17.51 6.49l1.56-1.56" />
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M20.2 14.6A8.2 8.2 0 1 1 9.4 3.8a6.6 6.6 0 0 0 10.8 10.8z" />
+            </svg>
+          </button>
+        </nav>
+      </div>
+    </header>
+
+    <div class="container wide docs-shell">
+      <aside class="docs-side" aria-label="示例目录">
+        <nav data-docs-sidebar></nav>
+      </aside>
+
+      <main id="main" class="docs-main" tabindex="-1">
+        <details class="menu-mobile">
+          <summary data-doc-i18n="mobileMenu">示例目录</summary>
+          <nav data-docs-sidebar-mobile></nav>
+        </details>
+
+        <details class="toc-mobile">
+          <summary data-doc-i18n="tocTitle">本页目录</summary>
+          <nav data-docs-toc-mobile></nav>
+        </details>
+
+        <article class="prose" id="doc-content" data-doc-article></article>
+
+        <nav class="doc-pager" aria-label="Chapter Pager" data-doc-pager></nav>
+      </main>
+
+      <aside class="docs-toc" aria-label="本页目录">
+        <p class="toc-title" data-doc-i18n="tocTitle">本页目录</p>
+        <ul data-docs-toc></ul>
+      </aside>
+    </div>
+
+    <footer class="site-footer">
+      <div class="container wide">
+        <div class="footer-meta">
+          <span class="footer-brand">
+            <svg class="ec-mark" viewBox="34 54 186 148" width="18" height="14" aria-hidden="true">
+              <g class="ec-base" stroke-width="13">
+                <path d="M205.33 165.73A60 60 0 0 1 158.67 188L50.67 188L50.67 68L158.67 68A60 60 0 0 1 205.33 90.27" />
+                <path d="M50.67 128L174.67 128" />
+              </g>
+            </svg>
+            <em translate="no">EverythingConnect</em>
+          </span>
+          <span>·</span>
+          <span>v0.5.0 · Apache-2.0</span>
+          <span>·</span>
+          <a class="text-link" href="../" data-doc-i18n="navHome">首页</a>
+          <span>·</span>
+          <a class="text-link" href="https://github.com/jiangxingfan1-coder/EverythingConnect" target="_blank" rel="noreferrer noopener" data-doc-i18n="repoLink">GitHub</a>
+          <span>·</span>
+          <a class="text-link" href="../fonts/LICENSE.txt">OFL-1.1 Fonts</a>
+        </div>
+      </div>
+    </footer>
+  </body>
+</html>
