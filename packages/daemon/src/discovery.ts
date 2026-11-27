@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { link, lstat, open, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { parseJsonDocument } from "@everything-connect/ir";
 import { z } from "zod";
 import { ensureStateDirectory, hasCode } from "./registry.js";
 
@@ -17,18 +18,32 @@ export const socketPath = (stateDir: string) => join(stateDir, "daemon.sock");
 const recordPath = (stateDir: string) => join(stateDir, "daemon.json");
 
 export async function readDiscovery(stateDir: string): Promise<DiscoveryRecord | undefined> {
-  const handle = await open(recordPath(stateDir), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(error => {
-    if (hasCode(error, "ENOENT")) return undefined;
-    throw error;
-  });
-  if (!handle) return undefined;
-  try {
-    const info = await handle.stat();
-    if (!info.isFile() || info.size > 4096 || (process.getuid && (info.uid !== process.getuid() || (info.mode & 0o077)))) {
-      throw new Error("Unsafe daemon discovery file in " + stateDir);
-    }
-    return discoverySchema.parse(JSON.parse(await handle.readFile("utf8")));
-  } finally { await handle.close(); }
+  const path = recordPath(stateDir);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(error => {
+      if (!hasCode(error, "ENOENT")) throw error;
+    });
+    if (!handle) return undefined;
+    try {
+      const info = await handle.stat({ bigint: true });
+      if (!info.isFile() || info.size > 4096n || (process.getuid && (info.uid !== BigInt(process.getuid()) || (info.mode & 0o077n)))) {
+        throw new Error("Unsafe daemon discovery file in " + stateDir);
+      }
+      const bytes = Buffer.allocUnsafe(Number(info.size));
+      let offset = 0;
+      while (offset < bytes.length) {
+        const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+        if (!bytesRead) break;
+        offset += bytesRead;
+      }
+      const named = await lstat(path, { bigint: true }).catch(error => { if (!hasCode(error, "ENOENT")) throw error; });
+      if (!named || offset !== bytes.length || info.dev !== named.dev || info.ino !== named.ino ||
+          info.ctimeNs !== named.ctimeNs || info.mtimeNs !== named.mtimeNs || info.size !== named.size) continue;
+      try { return discoverySchema.parse(parseJsonDocument(bytes)); }
+      catch { throw new Error("Invalid daemon discovery record in " + stateDir); }
+    } finally { await handle.close(); }
+  }
+  throw new Error("Daemon discovery changed during reading; retry the operation");
 }
 
 export function processExists(pid: number): boolean {

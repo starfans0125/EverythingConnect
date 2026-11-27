@@ -1,0 +1,46 @@
+import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import { expect, it } from "vitest";
+import { DaemonClient } from "../dist/index.js";
+
+it("keeps ambiguous and damaged discovery records out of the connection path and its diagnostics", async ctx => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-discovery-input-")), client = new DaemonClient({ stateDir: dir });
+  ctx.onTestFinished(async () => { await client.close(); await rm(dir, { recursive: true, force: true }); });
+  const token = randomBytes(32).toString("hex"), path = join(dir, "daemon.json");
+  for (const contents of ['{"pid":1,"pid":2,"token":"' + token + '"}', token, Buffer.alloc(4097)]) {
+    await writeFile(path, contents, { mode: 0o600 });
+    const error = await client.health().then(() => "", e => String(e.message));
+    expect(error).toMatch(/(?:Invalid|Unsafe) daemon discovery/);
+    expect(error).not.toContain(token);
+  }
+});
+
+it("reopens discovery if the name is replaced after opening the old record", async ctx => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-discovery-change-"));
+  ctx.onTestFinished(() => rm(dir, { recursive: true, force: true }));
+  const lib = new URL("../dist/index.js", import.meta.url).href;
+  const script = `
+    import fs from 'node:fs/promises'; import {syncBuiltinESMExports} from 'node:module';
+    import {join} from 'node:path'; import {randomBytes} from 'node:crypto';
+    const dir=process.argv[1], path=join(dir,'daemon.json'), next=join(dir,'next.json');
+    const token=randomBytes(32).toString('hex');
+    await fs.writeFile(path,JSON.stringify({pid:process.pid,token,port:1}),{mode:0o600});
+    await fs.writeFile(next,JSON.stringify({pid:process.pid,token}),{mode:0o600});
+    const open=fs.open;let count=0;
+    fs.open=async function(name,...options) {
+      const f=await open(name,...options);
+      if(name===path && ++count===1) await fs.rename(next,path);
+      return f;
+    };
+    syncBuiltinESMExports();
+    const {DaemonClient}=await import(process.argv[2]);const client=new DaemonClient({stateDir:dir,fallback:false});
+    try { await client.health(); } catch(e) { console.log(JSON.stringify({count,message:e.message})); }
+    finally { await client.close(); }
+  `;
+  const result = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", script, dir, lib]);
+  expect(JSON.parse(result.stdout)).toMatchObject({ count: 2, message: expect.stringMatching(/starting/i) });
+});
