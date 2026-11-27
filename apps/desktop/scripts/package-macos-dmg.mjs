@@ -29,6 +29,7 @@ async function main() {
   });
 
   const arch = values.arch || process.arch;
+  if (!["arm64", "x64"].includes(arch)) throw new Error("Unsupported macOS installer architecture: " + arch);
   const outDir = values["out-dir"] ? join(workspace, values["out-dir"]) : join(workspace, "release");
   const appBundle = join(workspace, "release", `${appName}.app`);
   const { version } = JSON.parse(await readFile(join(desktop, "package.json"), "utf8"));
@@ -37,7 +38,6 @@ async function main() {
     run(process.execPath, [join(desktop, "scripts/bundle-macos-app.mjs")]);
   }
   await access(join(appBundle, "Contents/MacOS", appName), constants.X_OK);
-  run("/usr/bin/codesign", ["--verify", "--deep", "--strict", appBundle]);
 
   await mkdir(outDir, { recursive: true });
   const dmgName = `${appName}-${version}-macOS-${arch}.dmg`;
@@ -49,6 +49,12 @@ async function main() {
   try {
     const stagedApp = join(stage, `${appName}.app`);
     run("/usr/bin/ditto", [appBundle, stagedApp]);
+    const contents = join(stagedApp, "Contents");
+    const packagedVersion = execFileSync("/usr/bin/plutil", ["-extract", "CFBundleShortVersionString", "raw", "-o", "-", join(contents, "Info.plist")],
+      { encoding: "utf8" }).trim();
+    if (packagedVersion !== version) throw new Error(`Bundled app version ${packagedVersion} does not match ${version}`);
+    run("/usr/bin/lipo", [join(contents, "MacOS", appName), "-verify_arch", arch === "x64" ? "x86_64" : arch]);
+    run("/usr/bin/codesign", ["--verify", "--deep", "--strict", stagedApp]);
     await symlink("/Applications", join(stage, "Applications"));
 
     await rm(dmgPath, { force: true });
@@ -63,7 +69,7 @@ async function main() {
     run("/usr/bin/hdiutil", ["verify", dmgPath]);
 
     await rm(zipPath, { force: true });
-    run("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", appBundle, zipPath]);
+    run("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", stagedApp, zipPath]);
   } finally {
     await rm(stage, { recursive: true, force: true });
   }
