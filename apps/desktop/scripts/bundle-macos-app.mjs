@@ -125,7 +125,7 @@ async function build() {
       env: { ...process.env, TMPDIR: stage, ECONNECT_SWIFT_TMPDIR: relative(workspace, stage) + "/", NODE_DISABLE_COMPILE_CACHE: "1",
         COREPACK_ENABLE_NETWORK: "0", npm_config_offline: "true" },
     });
-    run("/bin/cp", ["-R", template, candidate]);
+    run("/bin/cp", ["-cR", template, candidate]);
     const contents = join(candidate, "Contents");
     const plist = join(contents, "Info.plist");
     await rename(join(contents, "MacOS/Electron"), join(contents, "MacOS", appName));
