@@ -2,6 +2,19 @@
 
 EverythingConnect 是面向本地软件的协议转换工具。它将 CLI、MCP、ACP 和 OpenAPI 已公开的能力转换为统一的 **ConnectIR**，同一个连接包可分别通过四种协议导出和调用。所有入口共用参数校验和底层驱动；能力发现、转换、契约预演和执行都不调用语言模型。
 
+## Studio 实机演示
+
+<p align="center">
+  <img src="docs/assets/everythingconnect-studio-demo.gif" width="960" height="690" alt="EverythingConnect Studio 在 macOS 上接入临时 Git 仓库、开启 MCP、预演并执行 Git status，再从回执读取原结果" />
+  <br />
+  <sub>macOS v0.5.0 实机录屏。接入临时 Git 仓库并开启 MCP，预演、执行只读 Git status，再从「审批与审计」读回原调用结果。</sub>
+</p>
+
+<p align="center">
+  <a href="docs/assets/everythingconnect-studio-demo.mp4">高清 MP4</a> ·
+  <a href="https://everythingconnect.pages.dev/examples/?doc=first-call#studio-path">跟做实操示例</a>
+</p>
+
 ## 架构
 
 ConnectIR 以 JSON 或 YAML 表示，记录能力 ID、输入和输出模式、安全等级、驱动绑定、会话策略以及发现证据。导入器发现并生成能力，网关将能力转换为协议接口，驱动负责实际执行。守护进程维护本地注册表、会话、审批和审计事件，Studio 通过同源 HTTP API 和 WebSocket 使用这些能力。转换和执行不依赖语言模型。
