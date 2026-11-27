@@ -23,6 +23,7 @@ import { readHistoryWitness, type JobHistoryWitness } from "./job-history-page.j
 import { TaskReceiptError } from "./request-error.js";
 import { observeJobSchema, observeRecordedJob, type ObservedJob, type ObserveJobRequest } from "./observe-job.js";
 import { readAuditHistory, readAuditSummaries } from "./audit-store.js";
+import { auditStorageSchema, type AuditStorage } from "./audit-space.js";
 import { auditListItem, mergeAuditOverview, mergeAuditSnapshot, selectedAudit, summarizeAuditSnapshot } from "./audit-history.js";
 import { matchesAuditDetail, matchesAuditOverview, matchesAuditSnapshot, type AuditDetail, type AuditOverview, type AuditSelection } from "./audit-view.js";
 import { installationIdPattern, type InstallationPageQuery } from "./toolkit-installations.js";
@@ -697,6 +698,13 @@ export class DaemonClient {
     const snapshot = await this.apply(this.auditPath("/api/audit", checked), { signal }, () => this.localAudit(checked), false);
     if (!matchesAuditSnapshot(snapshot, checked)) throw new DaemonRequestError(502, "Received an inconsistent audit snapshot");
     return snapshot;
+  }
+
+  async getAuditStorage(signal?: AbortSignal): Promise<AuditStorage> {
+    const view = await this.apply("/api/audit/storage", { signal }, () => this.guard.auditStorage(this.localAuditPath), false);
+    const result = auditStorageSchema.safeParse(view);
+    if (!result.success) throw new DaemonRequestError(502, "Received inconsistent audit storage measurements");
+    return result.data;
   }
 
   async getAuditOverview(filter: AuditFilter = {}, options: { signal?: AbortSignal; allowLegacyPayloads?: boolean } = {}): Promise<AuditOverview> {

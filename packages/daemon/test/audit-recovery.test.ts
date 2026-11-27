@@ -167,6 +167,15 @@ it("serves summaries over authenticated HTTP and rejects a misfiled or overbroad
   await expect(client.getAuditOverview(query, { allowLegacyPayloads: true })).rejects.toMatchObject({ status: 502 });
 });
 
+it("authenticates storage inspection and rejects inconsistent page measurements", async ctx => {
+  const { client, daemon } = await fixture(ctx), view = await client.getAuditStorage();
+  expect(view.primary).not.toBeNull(); expect(view.checkpoint).toBeNull();
+  const denied = await fetch(daemon.url + "/api/audit/storage");
+  expect(denied.status).toBe(401); await denied.text();
+  vi.spyOn(daemon.safetyGuard, "auditStorage").mockReturnValueOnce({ ...view, primary: { ...view.primary!, freePages: view.primary!.pageCount + 1 } });
+  await expect(client.getAuditStorage()).rejects.toMatchObject({ status: 502 });
+});
+
 it("binds an explicit audit read to its receipt and selected revision, including the legacy snapshot surface", async ctx => {
   const { client, daemon, writes } = await fixture(ctx);
   const one = await client.call({ ...key, args: { note: "first" } }), two = await client.call({ ...key, idempotencyKey: "second", args: { note: "second" } });

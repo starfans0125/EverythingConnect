@@ -323,6 +323,7 @@ Control MCP 的 `ec_recover_toolkit` 和本地守护进程的 `POST /api/toolkit
 - `ec audit --receipt <回执ID> --json` 列出关联的审计元数据，`ec audit <审计ID> --json` 返回含参数和证据的单条记录。守护进程退出后，CLI 仍可只读查询主库和已提交的独立记录。HTTP 使用 `GET /api/audit?receiptId=<回执ID>` 或 `auditId` 查询。只读 Control MCP 的 `ec_get_call_audit` 按已知审计或回执 ID 返回状态、时间和证据数量。
 - 没有运行守护进程时，独立 CLI 默认只在当前进程保留审计。给 `ec call`、`ec call-once` 或可写的 `ec mcp` 加上 `--persist-local-audit`，可将新执行调用的审计保存在状态目录，包含输入参数。SDK 对应构造选项 `persistLocalAudit: true`。从其他进程可按回执查摘要，再按审计 ID 读详情。重放已有幂等回执时沿用原审计 ID；后来打开选项不会补写历史。只读 MCP 查询沿用已有记录。
 - 审计列表使用 `GET /api/audit/summary`，响应仅含调用和待审批项的元数据。SDK 的 `getAuditOverview(filter)` 默认要求服务端提供摘要。CLI 连接旧守护进程时继续使用原接口并在本地提取摘要。
+- `ec audit-storage --json` 可查询审计主库及其独立检查点的文件大小、WAL 大小和可复用页字节数。守护进程在线时使用其已打开的主库，退出后可从状态目录只读查询。SDK 使用 `getAuditStorage()`，HTTP 使用 `GET /api/audit/storage`。文件长度按读取时采样，`reusableBytes` 表示 SQLite 当前可以复用的整页。
 - 选中列表项后，`ec audit <审计ID> --if-revision <entryRevision> --json` 可读取当时看到的那份审计。SDK 的 `getAuditEntry({ auditId, receiptId, entryRevision })` 和 HTTP 的 `POST /api/audit/detail` 支持相同条件。版本已变化时返回 412，补记到主库时保持同一观察版本。
 - 在 Studio 的「任务回执」里点「查看调用审计」，可核对同一次调用的参数、证据和审计保存位置。审计流的「查看关联回执」可回到原任务。已派发写操作的外部结果无法确认时，审计详情会提示核对目标软件。
 - Studio 的审计流先加载摘要。展开一条记录时才读取该版本的参数、结果说明和证据，收起时释放正文。待审批操作按自己的审计 ID 单独读取参数，核对成功后方可批准。

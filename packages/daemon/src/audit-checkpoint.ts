@@ -3,6 +3,7 @@ import { lstatSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { auditTransaction, openAuditFile, verifyAuditFile } from "./audit-database.js";
+import { auditFileSpace } from "./audit-space.js";
 import type { PreparedAudit } from "./audit-store.js";
 import type { AuditEntry } from "./safety-guard.js";
 import { auditListItem } from "./audit-primary-proof.js";
@@ -154,6 +155,8 @@ export class AuditCheckpoints {
   ids(after: string, limit: number): string[] {
     return this.read(db => db ? db.prepare("SELECT id FROM pending_audits WHERE id>? ORDER BY id LIMIT ?").all(after, limit).map(row => String(row.id)) : []);
   }
+
+  storage() { return this.read(db => db ? auditFileSpace(db, this.path) : null); }
 
   snapshot<T>(read: (view?: AuditCheckpointView) => T): T {
     return this.read(db => read(db && this.view(db)));

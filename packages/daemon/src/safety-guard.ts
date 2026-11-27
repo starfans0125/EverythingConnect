@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { performance } from "node:perf_hooks";
 import { untilAborted, type DriverExecutionResult } from "@everything-connect/drivers";
 import { errorMessage, validateCapabilityInput, type Capability, type Evidence, type Inputs, type SafetyLevel } from "@everything-connect/ir";
-import { AuditStore } from "./audit-store.js";
+import { AuditStore, readAuditStorage } from "./audit-store.js";
 import { DaemonRequestError } from "./request-error.js";
 import { auditListItem, matchesAudit } from "./audit-history.js";
 import { approvalHeader, type AuditOverview } from "./audit-view.js";
@@ -133,6 +133,11 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
   }
 
   get auditPath(): string | undefined { return this.store?.path; }
+
+  auditStorage(path: string) {
+    try { return this.store?.path === path ? this.store.storage() : readAuditStorage(path); }
+    catch (error) { throw new DaemonRequestError(503, "Cannot inspect audit storage: " + errorMessage(error)); }
+  }
 
   async openAuditWhenAvailable(path: string, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();

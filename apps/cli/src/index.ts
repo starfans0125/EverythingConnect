@@ -1131,6 +1131,19 @@ async function inspectReceipt(client: DaemonClient, selector: string | ReceiptKe
   if (code) process.exitCode = code;
 }
 
+program.command("audit-storage").description("Inspect audit database files and reusable SQLite pages")
+  .option("--json", "Print structured storage measurements")
+  .action((options: { json?: boolean }) => withInterrupts(signal => useClient(async client => {
+    const view = await client.getAuditStorage(signal);
+    if (options.json) { json(view); return; }
+    if (!view.primary) { output("No audit database"); return; }
+    for (const kind of ["primary", "checkpoint"] as const) {
+      const file = view[kind]; if (!file) continue;
+      output(kind + "  database=" + file.databaseBytes + " B  reusable=" + file.reusableBytes + " B  WAL=" + file.walBytes +
+        " B  SHM=" + file.sharedMemoryBytes + " B  rollback=" + file.rollbackJournalBytes + " B  auto_vacuum=" + file.autoVacuum);
+    }
+  })));
+
 program.command("audit [auditId]").description("List audit metadata or retrieve a retained audit entry by ID")
   .option("--receipt <id>", "Find entries linked to this task receipt")
   .option("--if-revision <sha256>", "Read the exact observation selected from the audit list")

@@ -476,6 +476,9 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       if (path === "/api/audit/summary") {
         respond(res, 200, this.safetyGuard.auditOverview(parseRequest(auditFilterSchema, Object.fromEntries(url.searchParams)))); return;
       }
+      if (path === "/api/audit/storage") {
+        respond(res, 200, this.safetyGuard.auditStorage(this.options.auditDbPath ?? join(this.stateDir, "audit.sqlite"))); return;
+      }
       if (path === "/api/quarantine") { respond(res, 200, this.registry.listQuarantined()); return; }
       if (path === "/api/receipt-lookup") {
         const { availableJobs, ...selector } = Object.fromEntries(url.searchParams);

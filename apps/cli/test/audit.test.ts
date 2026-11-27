@@ -13,9 +13,11 @@ it("queries verified audit metadata and exact details through the daemon and aft
   const dir = await mkdtemp(join(tmpdir(), "ec-audit-cli-")), stateDir = join(dir, "state");
   const run = promisify(execFile), cli = fileURLToPath(new URL("../dist/index.js", import.meta.url));
   const invoke = (...args: string[]) => run(process.execPath, [cli, "audit", ...args, "--json"], { env: { ...process.env, ECONNECT_HOME: stateDir }, timeout: 6000 });
+  const space = async () => JSON.parse((await run(process.execPath, [cli, "audit-storage", "--json"], { env: { ...process.env, ECONNECT_HOME: stateDir } })).stdout);
   const read = async (...args: string[]) => JSON.parse((await invoke(...args)).stdout);
   const daemon = new EverythingConnectDaemon({ stateDir, port: 0 }), client = new DaemonClient({ stateDir, fallback: false });
   ctx.onTestFinished(async () => { await client.close(); await daemon.close(); await rm(dir, { recursive: true, force: true }); });
+  expect(await space()).toMatchObject({ storeId: null, primary: null, checkpoint: null });
   expect(await read()).toEqual([]); await expect(readdir(stateDir)).rejects.toMatchObject({ code: "ENOENT" });
   await daemon.start();
   await client.register({ irVersion: "2.0", id: "sample", name: "Sample", version: "1", description: "", sourceType: "custom", sessionStrategy: "stateless",
@@ -28,6 +30,11 @@ it("queries verified audit metadata and exact details through the daemon and aft
   let selectedRevision = "";
   for (const online of [true, false]) {
     if (!online) await daemon.close();
+    const usage = await space();
+    expect(usage.primary.pageCount).toBe(db.prepare("PRAGMA page_count").get()?.page_count);
+    expect(usage.checkpoint.databaseBytes).toBeGreaterThan(0);
+    expect(usage.checkpoint.reusableBytes).toBe(usage.checkpoint.freePages * usage.checkpoint.pageSize);
+    expect(JSON.stringify(usage)).not.toContain("private fixture value");
     const rows = await read("--receipt", result.receiptId!, "--package", "sample", "--capability", "version", "--limit", "1");
     expect(rows).toMatchObject([{ id: result.auditId, receiptId: result.receiptId, auditSource: "writer-checkpoint" }]);
     expect(rows[0]).not.toHaveProperty("args"); expect(rows[0]).not.toHaveProperty("evidenceUsed");

@@ -3,6 +3,7 @@ import { lstatSync, type BigIntStats } from "node:fs";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { AuditEntry, AuditFilter } from "./safety-guard.js";
 import { auditTransaction, openAuditFile, prepareAuditFile, verifyAuditFile } from "./audit-database.js";
+import { auditFileSpace, type AuditStorage } from "./audit-space.js";
 import { retrySqliteBusy } from "./sqlite-retry.js";
 import { AuditCheckpoints, verifyAuditCheckpoint, type AuditCheckpoint, type AuditCheckpointView } from "./audit-checkpoint.js";
 import { auditHistoryView, compactAudit, fullAudit, primaryEntries, type AuditProjection } from "./audit-history.js";
@@ -67,12 +68,15 @@ function snapshot<T>(db: DatabaseSync, path: string, info: BigIntStats, storeId:
   return checkpoints ? checkpoints.snapshot(read) : read();
 }
 
-function readSavedAudit<T>(path: string, filter: AuditFilter, projection: AuditProjection<T>): T[] {
+function openSavedAudit(path: string) {
   const primary = openAuditFile(path, "read");
-  if (!primary) {
-    if (lstatSync(path + ".pending", { throwIfNoEntry: false })) throw new Error("Audit checkpoint directory exists without its primary history");
-    return [];
-  }
+  if (!primary && lstatSync(path + ".pending", { throwIfNoEntry: false })) throw new Error("Audit checkpoint directory exists without its primary history");
+  return primary;
+}
+
+function readSavedAudit<T>(path: string, filter: AuditFilter, projection: AuditProjection<T>): T[] {
+  const primary = openSavedAudit(path);
+  if (!primary) return [];
   try {
     const meta = inspectAuditStore(primary.db);
     const checkpoints = meta ? new AuditCheckpoints(path + ".pending", meta.storeId) : undefined;
@@ -82,6 +86,25 @@ function readSavedAudit<T>(path: string, filter: AuditFilter, projection: AuditP
 
 export function readAuditHistory(path: string, filter: AuditFilter = {}) { return readSavedAudit(path, filter, fullAudit); }
 export function readAuditSummaries(path: string, filter: AuditFilter = {}) { return readSavedAudit(path, filter, compactAudit); }
+
+function storageSnapshot(db: DatabaseSync, path: string, info: BigIntStats, expectedStoreId?: string): AuditStorage {
+  db.exec("BEGIN");
+  try {
+    const storeId = inspectAuditStore(db)?.storeId ?? null;
+    if (expectedStoreId && storeId !== expectedStoreId) throw new AuditConflict("Audit store identity has changed");
+    const checkpoint = storeId ? new AuditCheckpoints(path + ".pending", storeId).storage() : null;
+    const primary = auditFileSpace(db, path);
+    verifyAuditFile(path, info);
+    return { format: "ec-audit-storage/1", storeId, primary, checkpoint };
+  } finally { db.exec("END"); }
+}
+
+export function readAuditStorage(path: string): AuditStorage {
+  const primary = openSavedAudit(path);
+  if (!primary) return { format: "ec-audit-storage/1", storeId: null, primary: null, checkpoint: null };
+  try { return storageSnapshot(primary.db, path, primary.info); }
+  finally { primary.db.close(); }
+}
 
 export class AuditStore {
   private readonly db: DatabaseSync;
@@ -184,6 +207,8 @@ export class AuditStore {
   summaries(filter: AuditFilter = {}) {
     return snapshot(this.db, this.path, this.info, this.storeId, this.checkpoints, this.volatile, filter, compactAudit);
   }
+
+  storage(): AuditStorage { return storageSnapshot(this.db, this.path, this.info, this.storeId); }
 
   load(): AuditEntry[] { return this.history().reverse(); }
 
