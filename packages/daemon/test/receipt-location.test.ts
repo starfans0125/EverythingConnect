@@ -3,7 +3,8 @@ import { mkdtemp, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, type TestContext } from "vitest";
-import { DaemonClient } from "../dist/index.js";
+import { callCapability, DaemonClient, ReceiptStore, SafetyGuard } from "../dist/index.js";
+import { DriverDispatcher } from "@everything-connect/drivers";
 
 const target = { packageId: "reports", capabilityId: "save" };
 
@@ -65,4 +66,41 @@ it.for([false, true])("reports the original receipt when the directory moves aft
     state: "completed", resultEvidence: "verified", cachedResult: { ok: true, output: "original report", auditId: result.auditId },
   });
   expect(writes()).toBe(2);
+});
+
+it("stops a queued write before dispatch and preserves its failed original reservation", async ctx => {
+  const { writer, state, archive, open, swap, writes } = await fixture(ctx);
+  const receipts = new ReceiptStore(), guard = new SafetyGuard(), dispatcher = new DriverDispatcher();
+  receipts.open(join(state, "receipts.sqlite"));
+  let enter!: () => void, resume!: () => void;
+  const pending = new Promise<void>(r => { enter = r; }), release = new Promise<void>(r => { resume = r; });
+  try {
+    const result = callCapability(writer.registry, dispatcher, guard, { ...target, idempotencyKey: "queued" }, {
+      beforeDriverStart: async () => { enter(); await release; },
+    }, receipts);
+    void result.catch(() => {});
+    await pending; await swap(); resume();
+    const call = await result;
+    expect(call).toMatchObject({ ok: false, receiptState: "failed", receiptStoreUnavailable: true });
+    expect(await open(archive).getReceipt(call.receiptId!)).toMatchObject({ state: "failed" });
+    expect(await open(state).getReceipt(call.receiptId!)).toBeUndefined(); expect(writes()).toBe(1);
+  } finally { resume(); await guard.close(); await dispatcher.close(); receipts.close(); }
+});
+
+it("fences held history reads, pending waits and targeted recovery to their opened file", async ctx => {
+  const { writer, state, archive, open, swap, writes } = await fixture(ctx);
+  const receipts = new ReceiptStore(); receipts.open(join(state, "receipts.sqlite"));
+  try {
+    const done = await writer.call({ ...target, idempotencyKey: "done" });
+    const waiting = receipts.claim({ ...target, protocol: "cli", idempotencyKey: "waiting" }).receipt;
+    const watch = receipts.waitForHistory(waiting.id, 3000, AbortSignal.any([])).catch(error => error);
+    await expect.poll(() => receipts.getHistoryWaitLoad().subscriptions).toBe(1); await swap();
+    for (const read of [() => receipts.get(done.receiptId!, false, true), () => receipts.list(), () => receipts.recoverReceipt(done.receiptId!),
+      () => receipts.findByIdempotencyKey(target.packageId, target.capabilityId, "done"), () => receipts.pageJobs(), () => receipts.pageJobHandles()]) {
+      expect(read).toThrowError(expect.objectContaining({ status: 503 }));
+    }
+    expect(await watch).toMatchObject({ status: 503 });
+    expect(await open(archive).getReceipt(done.receiptId!, { includeResult: true })).toMatchObject({ cachedResult: { output: "saved" } });
+    expect(writes()).toBe(2);
+  } finally { receipts.close(); }
 });

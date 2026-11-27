@@ -1,5 +1,6 @@
 import { chmodSync, closeSync, constants, mkdirSync, openSync } from "node:fs";
-import { inspectReceiptFiles, ReceiptDatabaseChanged, receiptFile, sqliteBusy, sqliteSuffixes, verifyReceiptFile, type ReceiptFileId } from "./receipt-files.js";
+import { bindReceiptConnection, inspectReceiptFiles, openReceiptReader, receiptConnection, ReceiptDatabaseChanged, receiptFile, sqliteBusy,
+  sqliteSuffixes, verifyReceiptConnection, verifyReceiptFile, type ReceiptFileId } from "./receipt-files.js";
 export { sqliteBusy } from "./receipt-files.js";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
@@ -171,8 +172,10 @@ function writeTransaction<T>(db: DatabaseSync, work: () => T, verify?: () => voi
 }
 
 function readSnapshot<T>(db: DatabaseSync, read: () => T): T {
+  verifyReceiptConnection(db);
   db.exec("BEGIN");
-  try { return read(); } finally { if (db.isTransaction) db.exec("END"); }
+  try { const value = read(); verifyReceiptConnection(db); return value; }
+  finally { if (db.isTransaction) db.exec("END"); }
 }
 
 function withoutBusyWait<T>(db: DatabaseSync, work: () => T): T {
@@ -295,9 +298,8 @@ function readPersistedReplay(db: DatabaseSync, path: string | undefined, selecto
 }
 
 function readJoinedReceiptFile(path: string, id: string, fingerprint?: string): TaskReceipt | undefined {
-  if (!inspectReceiptFiles(path)) return;
-  const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
-  const db = new DatabaseSync(path, { readOnly: true, timeout: 0 });
+  const db = openReceiptReader(path);
+  if (!db) return;
   try { return readPersistedReplay(db, path, id, fingerprint, false); } finally { db.close(); }
 }
 
@@ -355,12 +357,11 @@ function readRetryNeighbors(db: DatabaseSync, receipt: TaskReceipt) {
 
 
 function openReceiptDataVersion(path: string): ReceiptDataVersion {
-  if (!inspectReceiptFiles(path)) throw new Error("Missing receipt database");
-  const { DatabaseSync: SqliteDatabase } = require("node:sqlite") as typeof import("node:sqlite");
-  const reader = new SqliteDatabase(path, { readOnly: true, timeout: 0 });
+  const reader = openReceiptReader(path);
+  if (!reader) throw new Error("Missing receipt database");
   try {
     const query = reader.prepare("PRAGMA data_version");
-    return { read: () => Number(query.get()!.data_version), close: () => reader.close() };
+    return { read: () => { verifyReceiptConnection(reader); return Number(query.get()!.data_version); }, close: () => reader.close() };
   } catch (error) { reader.close(); throw error; }
 }
 
@@ -477,11 +478,9 @@ const savedResultColumns = "CASE WHEN state='completed' AND octet_length(result_
 
 /** Read a consistent WAL snapshot, including older schemas, without running write-side recovery. */
 export function readReceiptHistory(path: string, query: ReceiptHistoryQuery, busyTimeoutMs = 3000): TaskReceipt[] {
-  if (!inspectReceiptFiles(path)) return [];
-  const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
-  const db = new DatabaseSync(path, { readOnly: true, timeout: busyTimeoutMs });
-  try {
-    db.exec("BEGIN");
+  const db = openReceiptReader(path, busyTimeoutMs);
+  if (!db) return [];
+  try { return readSnapshot(db, () => {
     const columns = new Set(db.prepare("PRAGMA table_info(task_receipts)").all().map(col => String(col.name)));
     if (!columns.size) throw new Error("Receipt database has no task_receipts table");
     const projection = metadataColumns.map(name =>
@@ -492,7 +491,7 @@ export function readReceiptHistory(path: string, query: ReceiptHistoryQuery, bus
     if (query.byKey && !columns.has("idempotency_key")) return [];
     return selectHistory(db, query, projection.join(", "), path, () =>
       !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='receipt_jobs'").get(), columns.has("owner_id") && columns.has("owner_pid"));
-  } finally { db.close(); }
+  }); } finally { db.close(); }
 }
 
 /**
@@ -503,8 +502,7 @@ export class ReceiptStore {
   private db?: DatabaseSync;
   private fullSync?: boolean;
   private ownerId: string = randomUUID();
-  private filePath?: string;
-  private fileIdentity?: ReceiptFileId;
+  private get filePath(): string | undefined { return this.db && receiptConnection(this.db)?.path; }
   private lease?: ReceiptOwnerLease;
   private readonly memory = new Map<string, TaskReceipt>();
   private readonly memoryMonitors = new Map<string, Map<string, MonitorRow>>();
@@ -534,7 +532,7 @@ export class ReceiptStore {
   hasSessionReceipt(id: string): boolean { return this.sessionOnly && (!!this.db || this.memory.has(id)); }
 
   verifyLocation(): void {
-    if (this.filePath && this.fileIdentity) verifyReceiptFile(this.filePath, this.fileIdentity);
+    if (this.db) verifyReceiptConnection(this.db);
   }
 
   get locationUnavailable(): boolean {
@@ -554,7 +552,7 @@ export class ReceiptStore {
     if (url) url.searchParams.set("mode", "rw");
     const db = new SqliteDatabase(url ? url.href : dbPath, { timeout: immediate ? 0 : 3000 });
     try {
-      verify();
+      if (path && selected) bindReceiptConnection(db, path, selected);
       if (dbPath !== ":memory:") {
         const schema = db.prepare(`SELECT
           EXISTS (SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*') AS occupied,
@@ -602,8 +600,6 @@ export class ReceiptStore {
       if (immediate) db.exec("PRAGMA busy_timeout=3000");
       verify();
       this.db = db;
-      this.filePath = path;
-      this.fileIdentity = selected;
       liveStatements.set(db, new Map());
       this.fullSync = dbPath !== ":memory:" ? true : undefined;
       this.memory.clear();
@@ -622,15 +618,16 @@ export class ReceiptStore {
   }
 
   /** A temporary lock on an existing database must not turn a durable call into a session-only call. */
-  async openWhenAvailable(dbPath: string, { recoverRetired = true, signal }: { recoverRetired?: boolean; signal?: AbortSignal } = {}): Promise<boolean> {
+  async openWhenAvailable(dbPath: string, { recoverRetired = true, signal, expected }: { recoverRetired?: boolean; signal?: AbortSignal; expected?: ReceiptFileId } = {}): Promise<boolean> {
     signal?.throwIfAborted();
     const path = dbPath === ":memory:" ? dbPath : resolve(dbPath), end = performance.now() + 3000;
+    if (expected) verifyReceiptFile(path, expected);
     let pending = this.opening;
     if (pending) {
       if (pending.path !== path) throw new Error("A different receipt database is being opened");
       pending.recoverRetired ||= recoverRetired;
     } else {
-      const original = !this.db && path !== ":memory:" ? prepareReceiptFile(path) : undefined;
+      const original = !this.db && path !== ":memory:" ? expected ?? prepareReceiptFile(path) : undefined;
       const open = (recover: boolean) => {
         if (this.db && (this.filePath ?? ":memory:") !== path) throw new Error("Receipt store is open for a different database");
         this.open(path, { recoverRetired: recover, immediate: true, expected: original });
@@ -655,6 +652,7 @@ export class ReceiptStore {
       signal?.throwIfAborted();
       if (!this.db || (this.filePath ?? ":memory:") !== path) throw new Error("Receipt store closed while opening");
       this.verifyLocation();
+      if (expected) verifyReceiptFile(path, expected);
       return true;
     } finally { if (this.opening === pending && !pending.waits.load().opens) this.opening = undefined; }
   }
@@ -667,6 +665,7 @@ export class ReceiptStore {
       if (!db) return;
       let next: number | undefined;
       try {
+        this.verifyLocation();
         db.exec("PRAGMA busy_timeout=0");
         try {
           this.setWriteDurability(true);
@@ -779,6 +778,7 @@ export class ReceiptStore {
   }
 
   releaseIdempotencyKey(id: string): void {
+    this.verifyLocation();
     const now = new Date().toISOString();
     if (this.db) {
       this.setWriteDurability(true);
@@ -1157,9 +1157,8 @@ export class ReceiptStore {
         throw error;
       }
     }
-    if (!pathIfClosed || !inspectReceiptFiles(pathIfClosed)) throw new DaemonRequestError(404, "Unknown receipt: " + receiptId);
-    const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
-    const db = new DatabaseSync(pathIfClosed, { readOnly: true, timeout: 0 });
+    const db = pathIfClosed && openReceiptReader(pathIfClosed);
+    if (!db) throw new DaemonRequestError(404, "Unknown receipt: " + receiptId);
     try { return read(db); } finally { db.close(); }
   }
 
@@ -1206,7 +1205,7 @@ export class ReceiptStore {
       });
       if (!missing.length) return Promise.resolve(true);
       this.verifyLocation();
-      const info = this.fileIdentity;
+      const info = receiptConnection(db)?.id;
       if (!info) return Promise.resolve(false);
       const cancellation = new SharedArrayBuffer(4);
       const worker = new Worker(new URL("./job-history-index-worker.js", import.meta.url), { execArgv: [],
@@ -1249,12 +1248,11 @@ export class ReceiptStore {
     try {
       const opened = this.db;
       if (opened) return withoutBusyWait(opened, () => snapshot(opened));
-      if (!pathIfClosed || !inspectReceiptFiles(pathIfClosed)) {
+      const reader = pathIfClosed && openReceiptReader(pathIfClosed);
+      if (!reader) {
         if (witness) throw mismatch();
         return select();
       }
-      const { DatabaseSync: SqliteDatabase } = require("node:sqlite") as typeof import("node:sqlite");
-      const reader = new SqliteDatabase(pathIfClosed, { readOnly: true, timeout: 0 });
       try { return snapshot(reader); } finally { reader.close(); }
     } catch (error) {
       if (error instanceof DaemonRequestError) throw error;
@@ -1304,12 +1302,11 @@ export class ReceiptStore {
         if (!sqliteBusy(error)) throw error;
         await this.waitForJobRegistration(receiptId, monitorId, pathIfClosed, stop);
       }
-      const current = inspectReceiptFiles(pathIfClosed);
-      if (!current || current.dev !== original.dev || current.ino !== original.ino) throw new TaskReceiptError(503, "Receipt database changed before recording the observation", receiptId);
-      await this.openWhenAvailable(pathIfClosed, { recoverRetired: false, signal: stop });
+      await this.openWhenAvailable(pathIfClosed, { recoverRetired: false, signal: stop, expected: original });
       return await this.waitForReceiptWrite("jobRecords", record, stop);
     } catch (error) {
       signal?.throwIfAborted();
+      if (error instanceof ReceiptDatabaseChanged) throw new TaskReceiptError(503, "Receipt database changed before recording the observation", receiptId, undefined, undefined, true);
       if (timer.aborted) throw new TaskReceiptError(503, "Receipt storage remained busy while recording the job observation", receiptId);
       throw error;
     }
@@ -1506,13 +1503,14 @@ export class ReceiptStore {
     let found = false;
     try {
       if (!this.db) {
-        if (!pathIfClosed || !inspectReceiptFiles(pathIfClosed)) throw unknown();
-        const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
-        const reader = new DatabaseSync(pathIfClosed, { readOnly: true, timeout: 0 });
-        try { if (!reader.prepare("SELECT 1 FROM task_receipts WHERE id=?").get(id)) throw unknown(); }
+        const reader = pathIfClosed && openReceiptReader(pathIfClosed);
+        if (!reader) throw unknown();
+        const original = receiptConnection(reader)!;
+        try { if (!readSnapshot(reader, () => reader.prepare("SELECT 1 FROM task_receipts WHERE id=?").get(id))) throw unknown(); }
         finally { reader.close(); }
-        this.open(pathIfClosed, { recoverRetired: false });
+        this.open(original.path, { recoverRetired: false, expected: original.id });
       }
+      this.verifyLocation();
       const db = this.db!;
       db.exec("PRAGMA busy_timeout=0");
       try {
@@ -1539,7 +1537,7 @@ export class ReceiptStore {
             if (!written) throw new Error("The primary receipt update was not confirmed");
           } finally { proofs.close(); }
           return own;
-        });
+        }, () => this.verifyLocation());
         if (usedPending && pending) { this.pendingRepairs.delete(id); this.settlePending(id, pending, true); }
         const receipt = this.get(id);
         if (!receipt || receipt.outcomeSource || receipt.state === "accepted" || receipt.state === "dispatched") throw new Error("Primary receipt is not settled");
@@ -1583,7 +1581,8 @@ export class ReceiptStore {
   list(limit = 50, state?: TaskReceiptState): TaskReceipt[] {
     const bounded = boundedReceiptLimit(limit);
     if (this.db) {
-      const rows = selectHistory(this.db, { limit: bounded, state }, receiptColumns + ", owner_pid, owner_id", this.filePath);
+      const db = this.db;
+      const rows = readSnapshot(db, () => selectHistory(db, { limit: bounded, state }, receiptColumns + ", owner_pid, owner_id", this.filePath));
       if (this.sessionOnly) for (const r of rows) r.receiptStorage = "session";
       return rows;
     }
@@ -1632,8 +1631,6 @@ export class ReceiptStore {
         try { this.db.close(); } finally { this.lease?.close(settled); }
         this.db = undefined;
         this.lease = undefined;
-        this.filePath = undefined;
-        this.fileIdentity = undefined;
         this.fullSync = undefined;
         for (const pending of this.pendingRepairs.values()) pending?.acknowledge?.(false);
         this.pendingRepairs.clear();
