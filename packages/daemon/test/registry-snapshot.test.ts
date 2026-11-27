@@ -1,7 +1,9 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { PackageRegistry } from "../dist/index.js";
 import { promisify } from "node:util";
 import { expect, it } from "vitest";
 
@@ -195,3 +197,40 @@ it("restores daemon discovery after storage recovers without a second filesystem
     expect(JSON.parse(stdout)).toEqual({ list: 503, call: 503, receiptCount: 0, prior: "Old", hits: 1, output: "current" });
   } finally { await rm(root, { recursive: true, force: true }); }
 }, 10_000);
+
+it("checks stored definition bytes before SQLite can replace malformed text", async ctx => {
+  const root = await mkdtemp(join(tmpdir(), "ec-definition-bytes-"));
+  ctx.onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const registry = new PackageRegistry({ stateDir: root });
+  const pkg = { irVersion: "2.0", id: "notes", name: "记录�", version: "1", description: "", sourceType: "custom",
+    sessionStrategy: "stateless", exposedProtocols: { cli: true, mcp: false, acp: false }, capabilities: [] };
+  await registry.registerBatch([pkg]);
+  const db = new DatabaseSync(join(registry.packagesDir, ".ec-imports.sqlite"));
+  try {
+    const row = db.prepare("SELECT definition FROM packages WHERE id='notes'").get()!;
+    const data = String(row.definition), bytes = Buffer.from(data), at = bytes.indexOf("�");
+    expect(at).toBeGreaterThan(0);
+    const damaged = Buffer.concat([bytes.subarray(0, at), Buffer.from([0xff]), bytes.subarray(at + 3)]);
+    db.prepare("UPDATE packages SET definition=CAST(? AS TEXT) WHERE id='notes'").run(damaged);
+    expect(db.prepare("SELECT definition FROM packages WHERE id='notes'").get()?.definition).toBe(data);
+    const cold = new PackageRegistry({ stateDir: root });
+    await expect(cold.loadAll()).rejects.toThrow(/Invalid imported-package definition/);
+    db.prepare("UPDATE packages SET definition=? WHERE id='notes'").run(data);
+    expect(await cold.loadAll()).toMatchObject([{ id: "notes", name: "记录�" }]);
+  } finally { db.close(); }
+});
+
+it.each(["UTF-16le", "UTF-16be"])("reads valid definitions from a %s SQLite catalog", async encoding => {
+  const root = await mkdtemp(join(tmpdir(), "ec-definition-encoding-"));
+  try {
+    const registry = new PackageRegistry({ stateDir: root });
+    await mkdir(registry.packagesDir, { mode: 0o700, recursive: true });
+    const db = new DatabaseSync(join(registry.packagesDir, ".ec-imports.sqlite"));
+    try { db.exec("PRAGMA encoding='" + encoding + "'; CREATE TABLE seed(value); DROP TABLE seed"); } finally { db.close(); }
+    await registry.registerBatch([{ irVersion: "2.0", id: "notes", name: "笔记🚉", version: "1", description: "", sourceType: "custom",
+      sessionStrategy: "stateless", exposedProtocols: { cli: true, mcp: false, acp: false }, capabilities: [] }]);
+    const stored = new DatabaseSync(join(registry.packagesDir, ".ec-imports.sqlite"), { readOnly: true });
+    try { expect(stored.prepare("PRAGMA encoding").get()?.encoding).toBe(encoding); } finally { stored.close(); }
+    expect(await new PackageRegistry({ stateDir: root }).loadAll()).toMatchObject([{ name: "笔记🚉" }]);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

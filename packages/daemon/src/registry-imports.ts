@@ -2,6 +2,7 @@ import { closeSync, constants, lstatSync, openSync } from "node:fs";
 import { createRequire } from "node:module";
 import type { DatabaseSync } from "node:sqlite";
 import { setImmediate as yieldToLoop } from "node:timers/promises";
+import { storedDefinitionReader } from "./stored-definition.js";
 import { sha256Hex } from "@everything-connect/ir";
 import { retrySqliteBusy as retryRegistryBusy } from "./sqlite-retry.js";
 import { DaemonRequestError } from "./request-error.js";
@@ -93,13 +94,14 @@ export function importedCatalogRevision(path: string): string {
 export function visitImportedPackages(path: string, visit: (id: string, digest: string, load: () => string) => void): void {
   readImportStore(path, db => {
     if (!hasImportSchema(db)) return;
-    const lookup = db.prepare("SELECT CASE WHEN length(CAST(definition AS BLOB)) <= 8388608 THEN definition END AS definition FROM packages WHERE id = ?");
+    const decode = storedDefinitionReader(db);
+    const lookup = db.prepare("SELECT CASE WHEN typeof(definition)='text' AND length(CAST(definition AS BLOB)) <= 8388608 THEN CAST(definition AS BLOB) END AS definition FROM packages WHERE id = ?");
     for (const { id, digest } of db.prepare("SELECT id, digest FROM packages ORDER BY id").iterate()) {
       if (typeof id !== "string" || typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest)) throw new Error("Invalid imported-package record");
       visit(id, digest, () => {
         const data = lookup.get(id)?.definition;
-        if (typeof data !== "string" || sha256Hex(data) !== digest) throw new Error("Invalid imported-package definition: " + id);
-        return data;
+        try { return decode(data, digest); }
+        catch { throw new Error("Invalid imported-package definition: " + id); }
       });
     }
   });

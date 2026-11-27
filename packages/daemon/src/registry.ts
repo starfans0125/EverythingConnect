@@ -439,7 +439,7 @@ export class PackageRegistry extends EventEmitter<RegistryEvents> {
           if (verifyImports) load(); // Recheck the stored bytes before reusing a validated dependency graph for removal.
           addImported(filename, cached); return;
         }
-        const pkg = checkPackage(JSON.parse(load()));
+        const pkg = checkPackage(parseJsonDocument(load()));
         if (pkg.id !== id) throw new Error("Imported package ID does not match its record: " + id);
         addImported(filename, { stamp, imported: true, pkg });
       });

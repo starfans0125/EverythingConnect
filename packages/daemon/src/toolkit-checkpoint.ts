@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { setImmediate as yieldToLoop } from "node:timers/promises";
-import { sha256Hex, validateConnectPackage, type ConnectPackage } from "@everything-connect/ir";
+import { storedDefinitionReader } from "./stored-definition.js";
+import { parseJsonDocument, sha256Hex, validateConnectPackage, type ConnectPackage } from "@everything-connect/ir";
 import { z } from "zod";
 import { DaemonRequestError } from "./request-error.js";
 import { recordedMembership } from "./toolkit-installations.js";
@@ -70,7 +71,8 @@ export function checkpointBytes(db: DatabaseSync, id: string, target: Checkpoint
 export async function retainedDefinitions(db: DatabaseSync, id: string, target: CheckpointTarget, signal?: AbortSignal): Promise<ConnectPackage[] | undefined> {
   const expectedBytes = checkpointBytes(db, id, target);
   if (expectedBytes === undefined) return;
-  const load = db.prepare(`SELECT CASE WHEN length(CAST(b.definition AS BLOB))<=8388608 THEN b.definition END AS definition
+  const decode = storedDefinitionReader(db);
+  const load = db.prepare(`SELECT CASE WHEN typeof(b.definition)='text' AND length(CAST(b.definition AS BLOB))<=8388608 THEN CAST(b.definition AS BLOB) END AS definition
     FROM toolkit_rollback_refs r JOIN toolkit_rollback_blobs b ON b.digest=r.digest WHERE r.installation_id=? AND r.digest=?`);
   let bytes = 0, lastYield = performance.now();
   const packages: ConnectPackage[] = [];
@@ -79,11 +81,11 @@ export async function retainedDefinitions(db: DatabaseSync, id: string, target: 
       await yieldToLoop(); lastYield = performance.now();
     }
     signal?.throwIfAborted();
-    const data = load.get(id, member.digest)?.definition;
+    const raw = load.get(id, member.digest)?.definition;
     try {
-      if (typeof data !== "string" || sha256Hex(data) !== member.digest) throw new Error();
+      const data = decode(raw, member.digest);
       bytes += Buffer.byteLength(data);
-      const pkg = validateConnectPackage(JSON.parse(data));
+      const pkg = validateConnectPackage(parseJsonDocument(data));
       if (pkg.id !== member.id) throw new Error();
       packages.push(pkg);
     } catch { throw new DaemonRequestError(503, "Damaged rollback definition: " + member.id); }
