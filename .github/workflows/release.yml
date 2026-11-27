@@ -115,7 +115,9 @@ jobs:
           packages/drivers/test/batch-script.test.ts packages/drivers/test/process-output.test.ts
           packages/daemon/test/http-json.test.ts packages/daemon/test/client-events.test.ts
           packages/daemon/test/sqlite-deadline.test.ts packages/daemon/test/archive-conversion.test.ts apps/cli/test/events.test.ts
+          packages/daemon/test/audit-store.test.ts packages/daemon/test/audit-recovery.test.ts packages/daemon/test/catalog-sync.test.ts
           packages/codegen/test/zero-install-toolkit.test.ts packages/transpilers/test/protocol-mesh.test.ts
+          packages/transpilers/test/gateway-catalog-isolation.test.ts
 
       - name: Package macOS installers (.dmg, .zip)
         if: matrix.platform == 'macos'

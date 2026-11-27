@@ -26,7 +26,7 @@ import {
   type ConnectPackage, type Inputs, type SafetyLevel,
 } from "@everything-connect/ir";
 import {
-  exportSkillMarkdown, exportToolsManualMarkdown, gatewayCommands, listHubTemplates, McpHttpBodyError, readMcpHttpBody,
+  exportSkillMarkdown, exportToolsManualMarkdown, gatewayCommands, listHubTemplates, McpHttpBodyError, McpHttpListeners, readMcpHttpBody,
   type GatewayCommand, type McpHttpListener, type McpHttpOptions,
 } from "@everything-connect/transpilers";
 import { generateClientConfigs, type ClientConfigOptions } from "./client-configs.js";
@@ -942,7 +942,8 @@ export class EverythingConnectControlMcpServer {
   private readonly maxFlatTools: number;
   private readonly readOnly: boolean;
   private readonly servers = new Set<Server>();
-  private readonly listeners = new Set<McpHttpListener>();
+  private readonly listeners = new McpHttpListeners("Control MCP server is closed");
+  private closing?: Promise<void>;
   private converted: ReturnType<typeof convertedCatalog>;
   private stopped = false;
   private initialized = false;
@@ -1560,8 +1561,11 @@ export class EverythingConnectControlMcpServer {
     catch (error) { await server.close(); throw error; }
   }
 
-  async listen(options: McpHttpOptions = {}): Promise<McpHttpListener> {
-    if (this.stopped) throw new Error("Control MCP server is closed");
+  listen(options: McpHttpOptions = {}): Promise<McpHttpListener> {
+    return this.listeners.open(() => this.openListener(options));
+  }
+
+  private async openListener(options: McpHttpOptions): Promise<McpHttpListener> {
     await this.ensureLoaded(false, true);
     const path = options.path ?? "/mcp", max = options.maxSessions ?? 64;
     if (!/^\/[a-z0-9_/-]*$/i.test(path) || !Number.isSafeInteger(max) || max < 1 || max > 1024) {
@@ -1651,7 +1655,6 @@ export class EverythingConnectControlMcpServer {
       url: "http://127.0.0.1:" + port + path,
       close: () => closing ??= (async () => {
         clearInterval(sweep);
-        this.listeners.delete(listener);
         const closed = new Promise<void>(resolveClose => node.close(() => resolveClose()));
         const pending = [...sessions.values()];
         sessions.clear();
@@ -1660,16 +1663,17 @@ export class EverythingConnectControlMcpServer {
         await closed;
       })(),
     };
-    this.listeners.add(listener);
     return listener;
   }
 
-  async close(): Promise<void> {
+  close(): Promise<void> { return this.closing ??= this.stop(); }
+
+  private async stop(): Promise<void> {
     this.stopped = true;
     this.storeLifetime.abort(new Error("Control MCP server is closed"));
     this.registry.off("catalogChanged", this.onCatalogChanged);
     this.registry.off("observation", this.onCatalogChanged);
-    await Promise.allSettled([...this.listeners].map(listener => listener.close()));
+    await this.listeners.close();
     await Promise.allSettled([...this.servers].map(server => server.close()));
     const [audit] = await Promise.allSettled([this.guard.close(), this.dispatcher.close()]);
     if (this.ownsReceiptStore) this.receiptStore.close();

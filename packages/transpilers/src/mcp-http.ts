@@ -1,3 +1,4 @@
+import type { McpHttpListener } from "./mcp-gateway.js";
 import type { IncomingMessage } from "node:http";
 
 export class McpHttpBodyError extends Error {
@@ -24,4 +25,37 @@ export async function readMcpHttpBody(req: IncomingMessage, maxMiB: number): Pro
   }
   try { return JSON.parse(decoder.decode(chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, bytes))); }
   catch { throw new McpHttpBodyError(400, "Expected a valid UTF-8 JSON body"); }
+}
+
+/** Tracks bound sockets and binds in flight until both have finished shutting down. */
+export class McpHttpListeners {
+  private stopped = false;
+  private readonly opening = new Set<Promise<McpHttpListener>>();
+  private readonly active = new Set<McpHttpListener>();
+
+  constructor(private readonly closedMessage: string) {}
+
+  open(create: () => Promise<McpHttpListener>): Promise<McpHttpListener> {
+    if (this.stopped) return Promise.reject(new Error(this.closedMessage));
+    const pending = create().then(async raw => {
+      if (this.stopped) {
+        await raw.close();
+        throw new Error(this.closedMessage);
+      }
+      const listener = { url: raw.url, close: async () => {
+        try { await raw.close(); } finally { this.active.delete(listener); }
+      } };
+      this.active.add(listener);
+      return listener;
+    });
+    this.opening.add(pending);
+    const settled = () => this.opening.delete(pending);
+    void pending.then(settled, settled);
+    return pending;
+  }
+
+  async close(): Promise<void> {
+    this.stopped = true;
+    await Promise.allSettled([...this.opening, ...[...this.active].map(listener => listener.close())]);
+  }
 }

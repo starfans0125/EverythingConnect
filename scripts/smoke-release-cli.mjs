@@ -50,7 +50,7 @@ try {
   assert.equal(result.package.irVersion, "2.0");
   assert.match(result.configFingerprint, /^[a-f0-9]{64}$/);
   run(["register", "smoke.json"]);
-  const call = JSON.parse(run(["call", "smoke", "rows", "--retain-result", "--json"]));
+  const call = JSON.parse(run(["call", "smoke", "rows", "--retain-result", "--persist-local-audit", "--json"]));
   assert.equal(call.ok, true);
   assert.deepEqual(call.output, [{ value: 42 }]);
   assert.match(call.receiptId, /^[a-f0-9-]+$/i);
@@ -58,6 +58,16 @@ try {
   assert.equal(receipt.id, call.receiptId);
   assert.equal(receipt.state, "completed");
   assert.deepEqual(receipt.cachedResult.output, call.output);
+  const audits = JSON.parse(run(["audit", "--receipt", call.receiptId, "--json"]));
+  assert.equal(audits.length, 1);
+  assert.equal(audits[0].id, call.auditId);
+  assert.match(audits[0].entryRevision, /^[a-f0-9]{64}$/);
+  const detail = JSON.parse(run(["audit", call.auditId, "--if-revision", audits[0].entryRevision, "--json"]));
+  assert.equal(detail.receiptId, call.receiptId);
+  assert.equal(detail.status, "completed");
+  assert.equal(detail.capabilityId, "rows");
+  const spec = JSON.parse(run(["inspect", "smoke", "--openapi"]));
+  assert.equal(spec.paths["/capabilities/rows"].post.operationId, "rows");
   const encoded = JSON.parse(run(["call", "smoke", "encoded", "--json"]));
   assert.equal(encoded.ok, true);
   assert.deepEqual(encoded.output, { title: "报表" });
@@ -70,7 +80,7 @@ try {
   const script = JSON.parse(run(["ingest", "cli", process.execPath, "--entry-file", entry, "--id", "report", "--no-subcommands", "--save"]));
   assert.equal(script.capabilities[0].safetyLevel, "destructive");
   assert.deepEqual(JSON.parse(run(["call", "report", "run", "--name", "weekly", "--yes", "--json"])).output, { name: "weekly" });
-  console.log(`Verified archived CLI, native output decoding, script entry and SQLite receipt ${version} on ${process.platform} ${process.arch}`);
+  console.log(`Verified archived CLI, native output decoding, script entry, OpenAPI export, SQLite receipt and audit revision ${version} on ${process.platform} ${process.arch}`);
 } finally {
   // The Windows loader can briefly retain the executable after the launcher exits.
   try {

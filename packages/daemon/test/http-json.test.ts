@@ -77,3 +77,21 @@ it.each(["gateway", "control"] as const)("%s MCP HTTP checks encoding and size b
     await ready.text();
   } finally { await server.close(); await rm(stateDir, { recursive: true, force: true }); }
 });
+
+it.each(["gateway", "control"] as const)("%s MCP shutdown joins a concurrent listener startup", async mode => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ec-mcp-bind-"));
+  const server = mode === "control" ? new EverythingConnectControlMcpServer({ stateDir, readOnly: true }) : new McpGatewayServer([]);
+  try {
+    const active = await server.listen();
+    const previous = await server.listen();
+    await previous.close();
+    const opening = server.listen({ port: Number(new URL(previous.url).port) });
+    const rejected = expect(opening).rejects.toThrow(/closed/i);
+    const closing = server.close();
+    expect(server.close()).toBe(closing);
+    await Promise.all([closing, rejected]);
+    await expect(fetch(active.url)).rejects.toThrow();
+    await expect(fetch(previous.url)).rejects.toThrow();
+    await expect(server.listen()).rejects.toThrow(/closed/i);
+  } finally { await server.close(); await rm(stateDir, { recursive: true, force: true }); }
+});

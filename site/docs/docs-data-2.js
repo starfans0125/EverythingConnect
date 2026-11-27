@@ -1,4 +1,4 @@
-// EverythingConnect v0.5.6 Technical Manual — Chapters 06–10 (Bilingual ZH / EN)
+// EverythingConnect v0.5.7 Technical Manual — Chapters 06–10 (Bilingual ZH / EN)
 window.EC_DOCS_PART_2 = [
   {
     slug: 'deconstructor',
@@ -115,7 +115,7 @@ window.EC_DOCS_PART_2 = [
         <li><strong>CLI（<code>ec call</code> / <code>ec call-once</code>）</strong>：支持具名 CLI 标志、<code>--input-json '&lt;obj&gt;'</code> 以及标准输入 <code>--input-json -</code>（上限 8 MiB；Python SDK 自动经标准输入传参）。</li>
         <li><strong>MCP 网关（<code>ec serve mcp &lt;id&gt;</code>）</strong>：默认使用 stdio，加 <code>--http-port 0</code> 启用临时端口本地 HTTP。除发布能力工具外，还自动提供 <code>econnect://packages/&lt;id&gt;/{ir,skill,evidence}</code> 资源以及 <code>use-&lt;id&gt;</code> 提示（注意 IR 资源可能含本机路径，仅向受信任客户端开放）。</li>
         <li><strong>ACP 网关（<code>ec serve acp &lt;id&gt;</code>）</strong>：基于 stdio，支持 <code>/help</code>、<code>/schema</code> 与 <code>/&lt;能力ID&gt; --flag value</code>；高危操作默认向宿主请求确认。</li>
-        <li><strong>OpenAPI 网关（<code>ec serve openapi [id|--all] --port 43902</code>）</strong>：默认仅监听环回地址，可用 <code>--token</code> 或 <code>EC_OPENAPI_TOKEN</code> 启用 Bearer 认证。<code>GET /openapi.json</code> 返回实时路由与 JSON Schema；调用走 <code>POST /capabilities/…</code>，附加请求头 <code>X-EC-Dry-Run: true</code> 即可执行无副作用预演；由守护进程托管时自动随注册表热刷新并写入 <code>audit.sqlite</code>（<code>GET /api/audit?protocol=openapi</code>）。</li>
+        <li><strong>OpenAPI 网关（<code>ec serve openapi [id|--all] --port 43902</code>）</strong>：默认仅监听环回地址，可用 <code>--token</code> 或 <code>EC_OPENAPI_TOKEN</code> 启用 Bearer 认证。<code>GET /openapi.json</code> 返回实时路由与 JSON Schema。<code>HEAD /openapi.json</code> 只取响应头。用上次的 <code>ETag</code> 发送 <code>If-None-Match</code>，目录相同时返回 <code>304</code>。调用走 <code>POST /capabilities/…</code>，附加请求头 <code>X-EC-Dry-Run: true</code> 即可执行无副作用预演；由守护进程托管时自动随注册表热刷新并写入 <code>audit.sqlite</code>（<code>GET /api/audit?protocol=openapi</code>）。</li>
       </ul>
 
       <p>在 MCP、ACP 或 OpenAPI 网关启动命令中加入 <code>--state-dir &lt;dir&gt;</code>，可以为当前宿主选择独立的连接包与回执目录。例如 <code>ec serve acp --all --state-dir ./team-state</code>。</p>
@@ -157,7 +157,7 @@ window.EC_DOCS_PART_2 = [
         <li><strong>CLI</strong>: Named flags, <code>--input-json '&lt;obj&gt;'</code>, or stdin <code>--input-json -</code> (8 MiB limit; used automatically by the Python SDK).</li>
         <li><strong>MCP (<code>ec serve mcp &lt;id&gt;</code>)</strong>: stdio by default or <code>--http-port 0</code> for ephemeral loopback HTTP. Exposes tools plus <code>econnect://packages/&lt;id&gt;/{ir,skill,evidence}</code> resources and <code>use-&lt;id&gt;</code> prompts.</li>
         <li><strong>ACP (<code>ec serve acp &lt;id&gt;</code>)</strong>: stdio slash commands (<code>/help</code>, <code>/schema</code>, <code>/&lt;cap&gt; --flag value</code>) with host confirmation for destructive calls.</li>
-        <li><strong>OpenAPI (<code>ec serve openapi [id|--all] --port 43902</code>)</strong>: Loopback-only by default with optional Bearer token (<code>--token</code> / <code>EC_OPENAPI_TOKEN</code>). Serves <code>GET /openapi.json</code>, accepts <code>POST /capabilities/…</code> and <code>X-EC-Dry-Run: true</code>, and writes to <code>audit.sqlite</code> when hosted by the daemon.</li>
+        <li><strong>OpenAPI (<code>ec serve openapi [id|--all] --port 43902</code>)</strong>: Loopback-only by default with optional Bearer token (<code>--token</code> / <code>EC_OPENAPI_TOKEN</code>). Use <code>GET /openapi.json</code> for the document or <code>HEAD</code> for headers only. Send its previous <code>ETag</code> in <code>If-None-Match</code> to receive <code>304</code> when the document is unchanged. The gateway accepts <code>POST /capabilities/…</code> and <code>X-EC-Dry-Run: true</code>, and writes to <code>audit.sqlite</code> when hosted by the daemon.</li>
       </ul>
 
       <p>Pass <code>--state-dir &lt;dir&gt;</code> to an MCP, ACP or OpenAPI gateway to use a separate registry and receipt directory for that host. For example, run <code>ec serve acp --all --state-dir ./team-state</code>.</p>
@@ -176,8 +176,8 @@ window.EC_DOCS_PART_2 = [
     group: 'ops',
     titleZh: '持久回执、幂等键与 SQLite 审计',
     titleEn: 'Durable Receipts, Idempotency & Audit',
-    summaryZh: 'v0.5.6 的调用回执、结果留存、按引用交接、异步任务、核对后重试与本地审计。',
-    summaryEn: 'Call receipts, result retention, handoff by reference, async jobs, reviewed retries, and the local audit log in v0.5.6.',
+    summaryZh: 'v0.5.7 的调用回执、结果留存、按引用交接、异步任务、核对后重试与本地审计。',
+    summaryEn: 'Call receipts, result retention, handoff by reference, async jobs, reviewed retries, and the local audit log in v0.5.7.',
     bodyZh: `
       <h2 id="call-once">幂等调用（<code>call-once</code>）与缓存规则</h2>
       <p><code>ec call-once &lt;key&gt; &lt;id&gt; &lt;capability&gt;</code> 将幂等键按「连接包 + 能力」存入状态目录的 <code>receipts.sqlite</code>。守护进程与直接运行的 CLI 共享同一状态目录时，会准确识别同一次调用：</p>

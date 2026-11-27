@@ -10,7 +10,7 @@ import { CallToolRequestSchema, ErrorCode, GetPromptRequestSchema, ListPromptsRe
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { DriverDispatcher, DriverSessionManager } from "@everything-connect/drivers";
 import { errorMessage, serializeConnectPackage, validateCapabilityInput, validateConnectPackage, type ConnectPackage } from "@everything-connect/ir";
-import { McpHttpBodyError, readMcpHttpBody } from "./mcp-http.js";
+import { McpHttpBodyError, McpHttpListeners, readMcpHttpBody } from "./mcp-http.js";
 import { indexGatewayCatalog, type GatewayCommand } from "./gateway-catalog.js";
 import { executeGatewayCommand, type GatewayOptions } from "./gateway-execution.js";
 import { exportSkillMarkdown } from "./exporters.js";
@@ -84,7 +84,8 @@ export class McpGatewayServer {
   private readonly dispatcher = new DriverDispatcher();
   private catalog: ReturnType<typeof catalog>;
   private readonly servers = new Set<Server>();
-  private readonly listeners = new Set<McpHttpListener>();
+  private readonly listeners = new McpHttpListeners("MCP gateway is closed");
+  private closing?: Promise<void>;
   private stopped = false;
   constructor(packages: ConnectPackage | readonly ConnectPackage[], private readonly options: McpGatewayOptions = {}) {
     this.catalog = catalog(packages, options.qualifyToolNames);
@@ -156,8 +157,11 @@ export class McpGatewayServer {
     catch (error) { await server.close(); throw error; }
   }
 
-  async listen(options: McpHttpOptions = {}): Promise<McpHttpListener> {
-    if (this.stopped) throw new Error("MCP gateway is closed");
+  listen(options: McpHttpOptions = {}): Promise<McpHttpListener> {
+    return this.listeners.open(() => this.openListener(options));
+  }
+
+  private async openListener(options: McpHttpOptions): Promise<McpHttpListener> {
     const path = options.path ?? "/mcp", max = options.maxSessions ?? 64;
     if (!/^\/[a-z0-9_/-]*$/i.test(path) || !Number.isSafeInteger(max) || max < 1 || max > 1024) throw new Error("Invalid MCP HTTP listener configuration");
     type Session = { protocol: Server; transport: StreamableHTTPServerTransport; lastUsed: number; active: number };
@@ -239,7 +243,6 @@ export class McpGatewayServer {
       url: "http://127.0.0.1:" + port + path,
       close: () => closing ??= (async () => {
         clearInterval(sweep);
-        this.listeners.delete(listener);
         const closed = new Promise<void>(resolve => node.close(() => resolve()));
         const pending = [...sessions.values()];
         sessions.clear();
@@ -248,13 +251,14 @@ export class McpGatewayServer {
         await closed;
       })(),
     };
-    this.listeners.add(listener);
     return listener;
   }
 
-  async close(): Promise<void> {
+  close(): Promise<void> { return this.closing ??= this.stop(); }
+
+  private async stop(): Promise<void> {
     this.stopped = true;
-    await Promise.allSettled([...this.listeners].map(listener => listener.close()));
+    await this.listeners.close();
     await Promise.allSettled([...this.servers].map(server => server.close()));
     await this.dispatcher.close();
   }
