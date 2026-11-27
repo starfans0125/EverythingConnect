@@ -225,12 +225,13 @@ export const stageOptions = { "list-stages": { type: "boolean" }, "resume-stage"
 export function macPublicationHelp(command) {
   const install = command === "install";
   return [
-    "pnpm run desktop:" + command + (install ? " [--dir <directory>] [--skip-bundle]" : ""),
+    "pnpm run desktop:" + command + (install ? " [--dir <directory>] [--skip-bundle]" : " [--skip-build]"),
     "pnpm run desktop:" + command + (install ? " [--dir <directory>]" : "") + " <stage operation>",
     ...(install ? ["pnpm run desktop:install [--dir <directory>] --restore-copy <signed-app>"] : []),
     ...(install ? ["", "  --dir <directory>          Set the Applications directory (default /Applications).",
       "  --skip-bundle              Install the existing signed release.",
       "  --restore-copy <app>       Copy a signed backup into a missing installation."] : []),
+    ...(!install ? ["", "  --skip-build               Bundle existing workspace build outputs."] : []),
     "", "Stage operations",
     "  --list-stages              Inspect stage names and states as JSON.",
     "  --resume-stage <name>      Make the recorded new app visible.",

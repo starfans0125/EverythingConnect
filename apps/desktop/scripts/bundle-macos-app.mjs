@@ -97,7 +97,7 @@ const launcher = [
 ].join("\n");
 
 async function build() {
-  const { values } = parseArgs({ options: { help: { type: "boolean", short: "h" }, ...stageOptions } });
+  const { values } = parseArgs({ options: { help: { type: "boolean", short: "h" }, "skip-build": { type: "boolean" }, ...stageOptions } });
   if (values.help) { process.stdout.write(macPublicationHelp("bundle")); return; }
   if (process.platform !== "darwin") throw new Error("desktop:bundle requires macOS");
   if (Object.keys(stageOptions).some(key => values[key] !== undefined)) {
@@ -122,11 +122,13 @@ async function build() {
   const releaseRoot = await realpath(release);
   if (!withinWorkspace(releaseRoot)) throw new Error("Release directory is outside the workspace");
   await withMacBundleStage(join(releaseRoot, appName + ".app"), ".bundle-", async (candidate, stage) => {
-    run("pnpm", ["run", "build"], {
-      // Use a relative temporary path only for Swift: its frontend rejects non-ASCII TMPDIR paths.
-      env: { ...process.env, TMPDIR: stage, ECONNECT_SWIFT_TMPDIR: relative(workspace, stage) + "/", NODE_DISABLE_COMPILE_CACHE: "1",
-        COREPACK_ENABLE_NETWORK: "0", npm_config_offline: "true" },
-    });
+    if (!values["skip-build"]) {
+      run("pnpm", ["run", "build"], {
+        // Use a relative temporary path only for Swift: its frontend rejects non-ASCII TMPDIR paths.
+        env: { ...process.env, TMPDIR: stage, ECONNECT_SWIFT_TMPDIR: relative(workspace, stage) + "/", NODE_DISABLE_COMPILE_CACHE: "1",
+          COREPACK_ENABLE_NETWORK: "0", npm_config_offline: "true" },
+      });
+    }
     run("/bin/cp", ["-cR", template, candidate]);
     const contents = join(candidate, "Contents");
     const plist = join(contents, "Info.plist");

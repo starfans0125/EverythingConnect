@@ -54,7 +54,7 @@ jobs:
       - name: Bundle macOS app for desktop tests
         if: runner.os == 'macOS'
         run: |
-          pnpm run desktop:bundle
+          pnpm run desktop:bundle --skip-build
           /usr/bin/codesign --verify --deep --strict release/EverythingConnect.app
 
       - name: Install shells for completion tests

@@ -23,6 +23,7 @@ async function main() {
     args: rawArgs[0] === "--" ? rawArgs.slice(1) : rawArgs,
     options: {
       "skip-bundle": { type: "boolean" },
+      "skip-build": { type: "boolean" },
       arch: { type: "string" },
       "out-dir": { type: "string" },
     },
@@ -35,7 +36,9 @@ async function main() {
   const { version } = JSON.parse(await readFile(join(desktop, "package.json"), "utf8"));
 
   if (!values["skip-bundle"]) {
-    run(process.execPath, [join(desktop, "scripts/bundle-macos-app.mjs")]);
+    const args = [join(desktop, "scripts/bundle-macos-app.mjs")];
+    if (values["skip-build"]) args.push("--skip-build");
+    run(process.execPath, args);
   }
   await access(join(appBundle, "Contents/MacOS", appName), constants.X_OK);
 

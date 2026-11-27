@@ -122,7 +122,7 @@ jobs:
       - name: Package macOS installers (.dmg, .zip)
         if: matrix.platform == 'macos'
         run: |
-          pnpm run desktop:package:macos --arch ${{ matrix.arch }} --out-dir dist-release
+          pnpm run desktop:package:macos --skip-build --arch ${{ matrix.arch }} --out-dir dist-release
 
       - name: Ensure Inno Setup 6 (Windows)
         if: matrix.platform == 'win'
