@@ -160,3 +160,25 @@ it("keeps the original checkpoint when the committed primary row changes before 
     expect(readAuditHistory(path)).toEqual([original, healthy]);
   } finally { journal.close(); db.close(); store.close(); }
 });
+
+it("recovers independent volatile entries at shutdown when one ID belongs to a different primary record", async ctx => {
+  const dir = await temporary(ctx), path = join(dir, "audit.sqlite"), store = new AuditStore(path, 8), db = new DatabaseSync(path);
+  db.exec("CREATE TRIGGER hold BEFORE INSERT ON audit_entries BEGIN SELECT RAISE(IGNORE); END");
+  store.append(entry("seed"));
+  const journal = new DatabaseSync(join(path + ".pending", store.storeId + ".sqlite"));
+  try {
+    journal.exec("CREATE TRIGGER hold BEFORE INSERT ON pending_audits BEGIN SELECT RAISE(IGNORE); END");
+    const first = entry("first"), conflict = entry("conflict"), last = entry("last");
+    for (const record of [first, conflict, last]) expect(() => store.append(record)).toThrow(/Checkpoint write failed/);
+    db.exec("DROP TRIGGER hold");
+    const different = { ...conflict, resultSummary: "separate observation" };
+    db.prepare("INSERT INTO audit_entries(entry) VALUES (?)").run(JSON.stringify(different));
+    let failure: unknown;
+    try { store.close(); } catch (error) { failure = error; }
+    expect(readAuditHistory(path, { auditId: first.id })).toEqual([first]);
+    expect(readAuditHistory(path, { auditId: last.id })).toEqual([last]);
+    expect(readAuditHistory(path, { auditId: conflict.id })).toEqual([different]);
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).message).toMatch(/1 audit entry.*conflict/);
+  } finally { journal.close(); db.close(); }
+});

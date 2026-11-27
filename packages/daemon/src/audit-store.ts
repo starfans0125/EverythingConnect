@@ -270,23 +270,24 @@ export class AuditStore {
       const outstanding = [...this.volatile.values()];
       try { this.commitAll(outstanding); }
       catch (primaryError) {
-        if (primaryError instanceof AuditConflict) throw primaryError;
         verifyAuditFile(this.path, this.info);
-        try { this.checkpoints.putAll(outstanding); }
-        catch (checkpointError) {
-          // One rejected entry must not discard the rest of the queue at shutdown.
-          for (const item of outstanding) {
-            try {
-              try { this.commit(item); } catch (error) {
-                if (error instanceof AuditConflict) throw error;
-                verifyAuditFile(this.path, this.info); this.checkpoints.put(item);
-              }
-              this.volatile.delete(item.id);
-            } catch { /* Report entries that could not reach either store. */ }
-          }
-          if (this.volatile.size) throw new Error(this.volatile.size + (this.volatile.size === 1 ? " audit entry" : " audit entries") +
-            " could not be persisted at shutdown: " + detail(checkpointError));
+        // A conflicting primary ID cannot be acknowledged through the checkpoint store.
+        if (!(primaryError instanceof AuditConflict)) {
+          try { this.checkpoints.putAll(outstanding); this.volatile.clear(); }
+          catch { /* Isolate independent records below. */ }
         }
+        let failure: unknown;
+        for (const [id, item] of this.volatile) {
+          try {
+            try { this.commit(item); } catch (error) {
+              if (error instanceof AuditConflict) throw error;
+              verifyAuditFile(this.path, this.info); this.checkpoints.put(item);
+            }
+            this.volatile.delete(id);
+          } catch (error) { failure ??= error; }
+        }
+        if (this.volatile.size) throw new Error(this.volatile.size + (this.volatile.size === 1 ? " audit entry" : " audit entries") +
+          " could not be persisted at shutdown: " + detail(failure), { cause: failure });
       }
       this.volatile.clear(); this.volatileBytes = 0;
     } finally { this.db.close(); }
