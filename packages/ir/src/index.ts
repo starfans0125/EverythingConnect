@@ -299,7 +299,7 @@ export const emptyInput: JsonSchema = { type: "object", properties: {}, addition
 type PipelineLocation = { packageId: string; capabilityId: string };
 const pipelineKey = ({ packageId, capabilityId }: PipelineLocation) => packageId + ":" + capabilityId;
 
-function walkPipelineGraph(roots: Iterable<PipelineLocation>, resolvePackage: (id: string) => ConnectPackage | undefined) {
+function pipelineIndex(resolvePackage: (id: string) => ConnectPackage | undefined) {
   const packages = new Map<string, ConnectPackage>();
   const capabilities = new Map<string, Map<string, Capability>>();
   function get(location: PipelineLocation): Capability {
@@ -317,6 +317,11 @@ function walkPipelineGraph(roots: Iterable<PipelineLocation>, resolvePackage: (i
     return cap;
   }
 
+  return { get, packages };
+}
+
+function walkPipelineGraph(roots: Iterable<PipelineLocation>, resolvePackage: (id: string) => ConnectPackage | undefined) {
+  const { get, packages } = pipelineIndex(resolvePackage);
   function frame(location: PipelineLocation, cap: Capability) {
     return { key: pipelineKey(location), packageId: location.packageId, cap, next: 0 };
   }
@@ -383,18 +388,18 @@ export function fingerprintResolvedCapability(capability: Capability, pkg?: Conn
   resolvePackage?: (id: string) => ConnectPackage | undefined): string {
   let definition: unknown = capability;
   if (pkg && capability.binding.type === "pipeline") {
+    const index = pipelineIndex(id => id === pkg.id ? pkg : resolvePackage?.(id));
     const pending = [{ packageId: pkg.id, capabilityId: capability.id }];
     const seen = new Set<string>();
     const entries = [];
     while (pending.length) {
-      const { packageId, capabilityId } = pending.pop()!;
-      const key = packageId + ":" + capabilityId;
+      const location = pending.pop()!;
+      const { packageId } = location;
+      const key = pipelineKey(location);
       if (seen.has(key)) continue;
       seen.add(key);
-      const owner = packageId === pkg.id ? pkg : resolvePackage?.(packageId);
-      const target = owner?.capabilities.find(cap => cap.id === capabilityId);
-      if (!owner || !target) throw new Error("Missing resolved pipeline capability: " + key);
-      entries.push({ packageId, sessionStrategy: owner.sessionStrategy, capability: target });
+      const target = index.get(location);
+      entries.push({ packageId, sessionStrategy: index.packages.get(packageId)!.sessionStrategy, capability: target });
       if (target.binding.type === "pipeline") for (const step of target.binding.steps) {
         pending.push({ packageId: step.packageId ?? packageId, capabilityId: step.capabilityId });
       }
