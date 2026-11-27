@@ -405,26 +405,40 @@ it("exposes EverythingConnect itself over stdio (`ec mcp`) and Streamable HTTP C
   const stateDir = join(root, "state");
 
   // Prepare a real executable CLI tool and a sample ASAR archive + SQLite DB
-  const toolBin = join(root, "greetcli");
-  await writeFile(toolBin, [
-    "#!/bin/sh",
-    'if [ "$1" = "--help" ]; then',
-    '  echo "Usage: greetcli <command>"',
-    '  echo ""',
-    '  echo "Commands:"',
-    '  echo "  hello    Say hello to a user"',
-    '  exit 0',
-    'fi',
-    'if [ "$1" = "hello" ] && [ "$2" = "--help" ]; then',
-    '  echo "Usage: greetcli hello [options]"',
-    '  echo "  --who <name>  Person to greet"',
-    '  exit 0',
-    'fi',
-    'if [ "$1" = "hello" ]; then',
-    '  echo "Hello $3!"',
-    '  exit 0',
-    'fi',
-  ].join("\n"), { mode: 0o700 });
+  const toolBin = join(root, process.platform === "win32" ? "greetcli.exe" : "greetcli");
+  if (process.platform === "win32") {
+    const source = join(root, "Greet.cs");
+    await writeFile(source, [
+      "using System;",
+      "class Greet { static int Main(string[] args) {",
+      '  if (args.Length == 1 && args[0] == "--help") Console.WriteLine("Usage: greetcli <command>\\n\\nCommands:\\n  hello    Say hello to a user");',
+      '  else if (args.Length == 2 && args[0] == "hello" && args[1] == "--help") Console.WriteLine("Usage: greetcli hello [options]\\n  --who <name>  Person to greet");',
+      '  else if (args.Length == 3 && args[0] == "hello" && args[1] == "--who") Console.WriteLine("Hello " + args[2] + "!");',
+      "  else return 2; return 0; } }",
+    ].join("\n"));
+    const compiler = join(process.env.SystemRoot ?? "C:\\Windows", "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
+    await run(compiler, ["/nologo", "/target:exe", "/out:" + toolBin, source], { timeout: 10_000 });
+  } else {
+    await writeFile(toolBin, [
+      "#!/bin/sh",
+      'if [ "$1" = "--help" ]; then',
+      '  echo "Usage: greetcli <command>"',
+      '  echo ""',
+      '  echo "Commands:"',
+      '  echo "  hello    Say hello to a user"',
+      '  exit 0',
+      'fi',
+      'if [ "$1" = "hello" ] && [ "$2" = "--help" ]; then',
+      '  echo "Usage: greetcli hello [options]"',
+      '  echo "  --who <name>  Person to greet"',
+      '  exit 0',
+      'fi',
+      'if [ "$1" = "hello" ]; then',
+      '  echo "Hello $3!"',
+      '  exit 0',
+      'fi',
+    ].join("\n"), { mode: 0o700 });
+  }
 
   const asarSrc = join(root, "mini-asar");
   await mkdir(asarSrc, { recursive: true });
