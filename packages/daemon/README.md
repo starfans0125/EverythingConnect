@@ -13,6 +13,15 @@ non-default state directory. `DaemonClient` discovers the daemon using the priva
 record in that directory. It only falls back to direct execution when it cannot
 connect, never after the daemon may have received the request.
 
+A caller that supplies an idempotency key and `joinWaitMs` can also send
+`X-EC-Call-Join: 1` with `POST /api/call`. A matching active attempt returns
+HTTP 202 with a `joinReceipt` object. New calls and completed results use their
+usual response. To follow an acknowledged attempt, send the same arguments, key,
+protocol and wait duration to `POST /api/call/follow`, with the base64url-encoded
+JSON `joinReceipt` in `X-EC-Call-Join`. Omit approval and retry options on this
+read. Each follow requires authentication and checks the original receipt,
+arguments and current capability exposure before returning its result.
+
 `ec mcp --read-only` exposes task history through `ec_get_receipt`. Pass a
 `receiptId` to inspect one call, or `{"state":"unknown","limit":20}` to find
 calls whose outcome needs checking. Results include this session's receipts and

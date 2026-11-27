@@ -17,7 +17,8 @@ import {
 import { applyHostProjectLinks, gatewayCommands, getHubTemplate, ingestAcp, ingestCli, ingestMcp, ingestOpenApi,
   materializeHubTemplate, planHostProjectLinks, type HostProjectLinkPlan } from "@everything-connect/transpilers";
 import type { ClientConfigOptions } from "./client-configs.js";
-import { taskReceiptStates, type ReceiptOutcome, type ReceiptStore } from "./receipt-store.js";
+import { callProtocol, type CallJoinSelection } from "./call-join.js";
+import { taskReceiptStates, type ReceiptOutcome, type ReceiptStore, type TaskReceipt } from "./receipt-store.js";
 import { TaskReceiptError } from "./request-error.js";
 import { jobRootRevision } from "./receipt-job-monitors.js";
 import { assertPackageId, checkPackage, DaemonRequestError, PackageRegistry, type QuarantinedPackage } from "./registry.js";
@@ -42,7 +43,7 @@ export const deconstructSchema = z.strictObject({
 export const callSchema = z.strictObject({
   packageId: text, capabilityId: text, args: z.record(z.string(), z.json()).optional(),
   dryRun: z.boolean().optional(), approveDestructive: z.boolean().optional(),
-  protocol: z.enum(["cli", "mcp", "acp", "openapi", "http", "studio"]).optional(),
+  protocol: callProtocol.optional(),
   expectedCapability: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   idempotencyKey: z.string().min(1).max(256).regex(/^[A-Za-z0-9_.:-]+$/).optional(),
   forceRetryUnknown: z.boolean().optional(),
@@ -299,13 +300,7 @@ export function findCapabilityOrThrow(pkg: ConnectPackage, capabilityId: string)
   throw new DaemonRequestError(404, "Unknown capability: " + capabilityId + hint);
 }
 
-export async function callCapability(registry: PackageRegistry, dispatcher: DriverDispatcher, guard: SafetyGuard,
-  request: CallRequest, context: DriverExecutionContext = {}, receiptStore?: ReceiptStore): Promise<CallResult> {
-  request = parseRequest(callSchema, request);
-  if (registry.needsRefresh) await registry.refresh();
-  if (request.forceRetryUnknown && !request.idempotencyKey) throw new DaemonRequestError(400, "forceRetryUnknown requires an idempotency key");
-  if (request.retryOf !== undefined && !request.idempotencyKey) throw new DaemonRequestError(400, "retryOf requires an idempotency key");
-  if (request.joinWaitMs !== undefined && !request.idempotencyKey) throw new DaemonRequestError(400, "joinWaitMs requires an idempotency key");
+function callTarget(registry: PackageRegistry, request: CallRequest) {
   const protocol = request.protocol ?? "http";
   const pkg = requirePackage(registry, request.packageId);
   const capability = findCapabilityOrThrow(pkg, request.capabilityId);
@@ -318,8 +313,6 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
     protocol === "http" || protocol === "studio" || Boolean(value.exposedProtocols[protocol]);
   if (!exposed(pkg)) throw new DaemonRequestError(403, protocol.toUpperCase() + " exposure is disabled for " + pkg.id);
 
-  if (request.idempotencyKey && !receiptStore) throw new DaemonRequestError(503, "Idempotent calls require a receipt store");
-  if (request.retainResult && (!receiptStore || receiptStore.sessionOnly)) throw new DaemonRequestError(503, "Saving a call result requires a persistent receipt store");
   const requestFingerprint = request.idempotencyKey || request.retainResult ? sha256Hex(canonicalJson({
     fingerprint, dryRun: Boolean(request.dryRun), args: request.args ?? {},
   })) : undefined;
@@ -334,6 +327,76 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
     checkedVersion = registry.catalogVersion;
     return checkedPackage;
   };
+  return { protocol, pkg, capability, fingerprint, requestFingerprint, currentPackage, resolvePackage };
+}
+
+async function existingCallResult(registry: PackageRegistry, request: CallRequest, receiptStore: ReceiptStore | undefined,
+  prior: TaskReceipt, currentPackage: () => ConnectPackage | undefined, joined: boolean, signal?: AbortSignal): Promise<CallResult> {
+  if (request.joinWaitMs !== undefined || registry.needsRefresh) {
+    try { await registry.refresh(); } catch { throw new TaskReceiptError(503, "Cannot recheck the registered capability for this receipt", prior.id, prior.state); }
+  }
+  signal?.throwIfAborted();
+  if (!currentPackage()) throw new TaskReceiptError(409, "Capability changed before the existing result could be returned", prior.id, prior.state);
+  if (prior.state === "completed") {
+    const cached = prior.cachedResult as DriverExecutionResult | undefined;
+    if (cached?.ok === true) return { ...cached, receiptId: prior.id, receiptState: "completed", deduplicated: true,
+      ...(receiptStore?.sessionOnly && { receiptStorage: "session" }), ...(request.retainResult && { resultRetained: true }), ...(joined && { joined: true }) };
+    throw new TaskReceiptError(409, "Call already completed (receipt " + prior.id + "); its result is unavailable for replay", prior.id, prior.state);
+  }
+  if (prior.state === "unknown") {
+    throw new TaskReceiptError(409,
+      "Previous call with idempotencyKey '" + request.idempotencyKey + "' ended in 'unknown' state (receipt " + prior.id +
+      "); verify external state and set retryOf to that receipt ID. Unscoped forceRetryUnknown is limited to the first retry", prior.id, prior.state);
+  }
+  if (prior.state === "failed" || prior.state === "cancelled") {
+    throw new TaskReceiptError(409, (request.joinWaitMs !== undefined ? "The matching call" : "The reviewed retry") + " already ended in '" + prior.state + "' state (receipt " + prior.id + ")", prior.id, prior.state);
+  }
+  throw new TaskReceiptError(409, "A call with idempotencyKey '" + request.idempotencyKey + "' is already in flight (receipt " + prior.id + ")", prior.id, prior.state);
+}
+
+const followCallSchema = callSchema.omit({ approveDestructive: true, retryOf: true, forceRetryUnknown: true })
+  .required({ joinWaitMs: true, idempotencyKey: true });
+
+/** Read only the selected attempt. This path has no dispatcher, admission or key lookup. */
+export async function followCall(registry: PackageRegistry, store: ReceiptStore, selection: CallJoinSelection,
+  body: CallRequest, signal: AbortSignal): Promise<CallResult> {
+  const request = parseRequest(followCallSchema, body);
+  let target: ReturnType<typeof callTarget>;
+  try {
+    await registry.refresh();
+    signal.throwIfAborted();
+    target = callTarget(registry, request);
+  } catch (error) {
+    signal.throwIfAborted();
+    throw new TaskReceiptError(error instanceof DaemonRequestError ? error.status : 503,
+      errorMessage(error), selection.receiptId);
+  }
+  if (target.requestFingerprint !== selection.requestFingerprint || target.protocol !== selection.protocol ||
+      target.pkg.sessionStrategy !== selection.sessionStrategy) {
+    throw new TaskReceiptError(409, "Call arguments, protocol or capability changed since this receipt was selected", selection.receiptId);
+  }
+  const prior = await store.waitForExecution({
+    id: selection.receiptId, packageId: target.pkg.id, capabilityId: target.capability.id, protocol: selection.writerProtocol,
+    dryRun: Boolean(request.dryRun), idempotencyKey: request.idempotencyKey, requestFingerprint: target.requestFingerprint,
+    createdAt: selection.createdAt, state: selection.state,
+  }, request.joinWaitMs, signal);
+  return existingCallResult(registry, request, store, prior, target.currentPackage, true, signal);
+}
+
+export function callCapability(registry: PackageRegistry, dispatcher: DriverDispatcher, guard: SafetyGuard,
+  request: CallRequest, context?: DriverExecutionContext, receiptStore?: ReceiptStore): Promise<CallResult>;
+export function callCapability(registry: PackageRegistry, dispatcher: DriverDispatcher, guard: SafetyGuard,
+  request: CallRequest, context: DriverExecutionContext, receiptStore: ReceiptStore, selectJoin: true): Promise<CallResult | { joinReceipt: CallJoinSelection }>;
+export async function callCapability(registry: PackageRegistry, dispatcher: DriverDispatcher, guard: SafetyGuard,
+  request: CallRequest, context: DriverExecutionContext = {}, receiptStore?: ReceiptStore, selectJoin = false): Promise<CallResult | { joinReceipt: CallJoinSelection }> {
+  request = parseRequest(callSchema, request);
+  if (registry.needsRefresh) await registry.refresh();
+  if (request.forceRetryUnknown && !request.idempotencyKey) throw new DaemonRequestError(400, "forceRetryUnknown requires an idempotency key");
+  if (request.retryOf !== undefined && !request.idempotencyKey) throw new DaemonRequestError(400, "retryOf requires an idempotency key");
+  if (request.joinWaitMs !== undefined && !request.idempotencyKey) throw new DaemonRequestError(400, "joinWaitMs requires an idempotency key");
+  const { protocol, pkg, capability, fingerprint, requestFingerprint, currentPackage, resolvePackage } = callTarget(registry, request);
+  if (request.idempotencyKey && !receiptStore) throw new DaemonRequestError(503, "Idempotent calls require a receipt store");
+  if (request.retainResult && (!receiptStore || receiptStore.sessionOnly)) throw new DaemonRequestError(503, "Saving a call result requires a persistent receipt store");
   let claim: ReturnType<ReceiptStore["claim"]> | undefined;
   try {
     claim = await receiptStore?.reserveExecution({
@@ -357,29 +420,14 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
     if (request.joinWaitMs !== undefined) {
       if (!prior.requestFingerprint) throw new TaskReceiptError(409, "The original receipt has no request fingerprint for joining", prior.id, prior.state);
       if (prior.state === "accepted" || prior.state === "dispatched") {
+        if (selectJoin) return { joinReceipt: {
+          version: 1, receiptId: prior.id, createdAt: prior.createdAt, state: prior.state, writerProtocol: prior.protocol,
+          protocol, sessionStrategy: pkg.sessionStrategy, requestFingerprint: prior.requestFingerprint,
+        } };
         prior = await receiptStore!.waitForExecution(prior, request.joinWaitMs, context.signal ?? AbortSignal.any([])); joined = true;
       }
     }
-    if (request.joinWaitMs !== undefined || registry.needsRefresh) {
-      try { await registry.refresh(); } catch { throw new TaskReceiptError(503, "Cannot recheck the registered capability for this receipt", prior.id, prior.state); }
-    }
-    context.signal?.throwIfAborted();
-    if (!currentPackage()) throw new TaskReceiptError(409, "Capability changed before the existing result could be returned", prior.id, prior.state);
-    if (prior.state === "completed") {
-      const cached = prior.cachedResult as DriverExecutionResult | undefined;
-      if (cached?.ok === true) return { ...cached, receiptId: prior.id, receiptState: "completed", deduplicated: true,
-        ...(receiptStore?.sessionOnly && { receiptStorage: "session" }), ...(request.retainResult && { resultRetained: true }), ...(joined && { joined: true }) };
-      throw new TaskReceiptError(409, "Call already completed (receipt " + prior.id + "); its result is unavailable for replay", prior.id, prior.state);
-    }
-    if (prior.state === "unknown") {
-      throw new TaskReceiptError(409,
-        "Previous call with idempotencyKey '" + request.idempotencyKey + "' ended in 'unknown' state (receipt " + prior.id +
-        "); verify external state and set retryOf to that receipt ID. Unscoped forceRetryUnknown is limited to the first retry", prior.id, prior.state);
-    }
-    if (prior.state === "failed" || prior.state === "cancelled") {
-      throw new TaskReceiptError(409, (request.joinWaitMs !== undefined ? "The matching call" : "The reviewed retry") + " already ended in '" + prior.state + "' state (receipt " + prior.id + ")", prior.id, prior.state);
-    }
-    throw new TaskReceiptError(409, "A call with idempotencyKey '" + request.idempotencyKey + "' is already in flight (receipt " + prior.id + ")", prior.id, prior.state);
+    return existingCallResult(registry, request, receiptStore, prior, currentPackage, joined, context.signal);
   }
 
   const receipt = claim?.receipt;

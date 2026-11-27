@@ -66,6 +66,8 @@ export interface TaskReceipt {
   updatedAt: string;
 }
 
+type ReceiptIdentity = Pick<TaskReceipt, "id" | "packageId" | "capabilityId" | "protocol" | "dryRun" | "idempotencyKey" | "requestFingerprint" | "createdAt">;
+
 type ReceiptInput = Pick<TaskReceipt, "packageId" | "capabilityId" | "protocol">
   & Partial<Pick<TaskReceipt, "id" | "dryRun" | "idempotencyKey" | "requestFingerprint">> & { retainResult?: boolean };
 
@@ -131,10 +133,10 @@ function writeOutcome(db: DatabaseSync, id: string, ownerId: string, value: Prep
 }
 
 const identityColumns = ["id", "package_id", "capability_id", "protocol", "dry_run", "idempotency_key", "request_fingerprint", "created_at"];
-const identityValues = (r: TaskReceipt) => [r.id, r.packageId, r.capabilityId, r.protocol, Number(r.dryRun), r.idempotencyKey ?? null, r.requestFingerprint ?? null, r.createdAt];
+const identityValues = (r: ReceiptIdentity) => [r.id, r.packageId, r.capabilityId, r.protocol, Number(r.dryRun), r.idempotencyKey ?? null, r.requestFingerprint ?? null, r.createdAt];
 const matchValues = (columns: string[]) => columns.map(name => name + " IS ?").join(" AND ");
 const identityMatch = matchValues(identityColumns);
-const resultWaitKey = (r: TaskReceipt) => JSON.stringify(identityValues(r));
+const resultWaitKey = (r: ReceiptIdentity) => JSON.stringify(identityValues(r));
 const insertedColumns = [...identityColumns, "state", "updated_at", "owner_pid", "owner_id", "result_json", "error_kind", "error", "duration_ms"];
 const insertReceipt = "INSERT INTO task_receipts (" + insertedColumns.join(",") + ") VALUES (" + insertedColumns.map(() => "?").join(",") + ")";
 const confirmInsert = "SELECT 1 FROM task_receipts WHERE " + matchValues(insertedColumns);
@@ -980,7 +982,7 @@ export class ReceiptStore {
   }
 
   /** Follow only the original admission, even if a later reviewed retry takes over the logical key. */
-  async waitForExecution(original: TaskReceipt, timeoutMs: number, signal: AbortSignal): Promise<TaskReceipt> {
+  async waitForExecution(original: ReceiptIdentity & Pick<TaskReceipt, "state">, timeoutMs: number, signal: AbortSignal): Promise<TaskReceipt> {
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) throw new RangeError("Invalid receipt join timeout");
     const timer = AbortSignal.timeout(timeoutMs), stop = AbortSignal.any([signal, timer]);
     const read = () => {
@@ -1002,10 +1004,11 @@ export class ReceiptStore {
     } catch (error) {
       signal.throwIfAborted();
       if (timer.aborted && stop.reason === timer.reason) {
-        let last = original;
+        let last: TaskReceipt | undefined;
         try { last = read(); } catch (failure) { if (!sqliteBusy(failure)) throw failure; }
-        if (terminal(last)) return last;
-        throw new TaskReceiptError(408, "Timed out waiting for task receipt " + original.id + " (last observed state " + last.state + ")", original.id, last.state);
+        if (last && terminal(last)) return last;
+        const state = last?.state ?? original.state;
+        throw new TaskReceiptError(408, "Timed out waiting for task receipt " + original.id + " (last observed state " + state + ")", original.id, state);
       }
       if (error instanceof DaemonRequestError) throw error;
       throw new TaskReceiptError(503, "Could not follow the original task receipt", original.id);

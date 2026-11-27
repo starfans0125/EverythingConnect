@@ -18,6 +18,7 @@ import {
 import { generateClientConfigs, type ClientConfigOptions } from "./client-configs.js";
 import { claimDiscovery, newToken, socketPath } from "./discovery.js";
 import { closeServer, listen, requestJson, resolveStudioRoot, respond, serveStatic } from "./http.js";
+import { callJoinHeader, decodeCallJoin } from "./call-join.js";
 import { ReceiptStore, sqliteBusy } from "./receipt-store.js";
 import { waitForTerminalReceipt } from "./receipt-wait.js";
 import type { JobWaitLoad } from "./receipt-job-watch.js";
@@ -30,7 +31,7 @@ import { watchPackageRegistry } from "./registry-watcher.js";
 import {
   applyHostLinks, applyHostLinksSchema, auditFilterSchema, callCapability, callSchema, cdpPreviewSchema, deconstructPackage,
   deconstructSchema, doctorPackage, doctorPackages, exportPackage, exportSchema, exposureSchema, getKernelStatus, hostLinksSchema, planHostLinks,
-  fingerprintCapability, getRunningApps, hubInstallSchema, ingestPackage, ingestSchema, installHubTemplate, parseRequest,
+  fingerprintCapability, followCall, getRunningApps, hubInstallSchema, ingestPackage, ingestSchema, installHubTemplate, parseRequest,
   backupInstallation, verifyInstallation,
   importToolkit, previewCdpTraffic, receiptKeySchema, receiptStateSchema, recoverToolkit, requirePackage, rollbackToolkit, uninstallToolkit, upgradeToolkit, validateExposures, verifyPackage, verifyPackages, verifyRequestSchema, type CallRequest, type CallResult, type DeconstructProgress,
 } from "./runtime.js";
@@ -491,12 +492,21 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       if (path === "/api/cdp/synthesize") {
         respond(res, 200, await previewCdpTraffic(parseRequest(cdpPreviewSchema, await requestJson(req)), context.signal)); return;
       }
-      if (path === "/api/call") {
+      if (path === "/api/call" || path === "/api/call/follow") {
         const request = parseRequest(callSchema, await requestJson(req));
         if (auth === "studio" && (request.approveDestructive || (request.protocol && !["studio", "http"].includes(request.protocol)))) {
           throw new DaemonRequestError(403, "Studio must resolve a pending approval to confirm a destructive call");
         }
-        respond(res, 200, await this.call({ ...request, protocol: request.protocol ?? (auth === "studio" ? "studio" : "http") }, context.signal)); return;
+        const body: CallRequest = { ...request, protocol: request.protocol ?? (auth === "studio" ? "studio" : "http") };
+        if (path === "/api/call/follow") {
+          const selection = decodeCallJoin(req.headers[callJoinHeader]);
+          respond(res, 200, await followCall(this.registry, this.receiptStore, selection, body, context.signal ?? this.stop.signal)); return;
+        }
+        if (body.joinWaitMs !== undefined && req.headers[callJoinHeader] === "1") {
+          const result = await callCapability(this.registry, this.dispatcher, this.safetyGuard, body, context, this.receiptStore, true);
+          respond(res, "joinReceipt" in result ? 202 : 200, result); return;
+        }
+        respond(res, 200, await this.call(body, context.signal)); return;
       }
       if (path === "/api/ingest") { respond(res, 200, await ingestPackage(this.registry, parseRequest(ingestSchema, await requestJson(req)), context)); return; }
       if (path === "/api/convert") {

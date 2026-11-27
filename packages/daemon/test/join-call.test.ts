@@ -1,5 +1,5 @@
 import { createServer, type RequestListener } from "node:http";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi, type TestContext } from "vitest";
@@ -67,6 +67,38 @@ it("keeps uncertain results reserved and rejects legacy or unkeyed joins that ca
   await expect(client.call({ ...key, idempotencyKey: "legacy", joinWaitMs: 1000 })).rejects.toMatchObject({ status: 409, receiptId: legacy.id });
   await expect(client.call({ packageId: key.packageId, capabilityId: key.capabilityId, joinWaitMs: 1000 })).rejects.toMatchObject({ status: 400 });
   expect(requests()).toBe(1);
+});
+
+it("acknowledges an active match and authenticates each passive follow against its original identity and current exposure", async ctx => {
+  let received!: () => void, finish!: () => void;
+  const entered = new Promise<void>(r => { received = r; });
+  const { client, daemon, stateDir, pkg, requests } = await setup(ctx, (_req, res) => { finish = () => res.end("report"); received(); });
+  const { token } = JSON.parse(await readFile(join(stateDir, "daemon.json"), "utf8"));
+  const body = { ...key, protocol: "cli", joinWaitMs: 1000, args: { title: "monthly" } };
+  const post = (path: string, header: string, data: unknown, authenticated = true) => fetch(daemon.url + path, {
+    method: "POST", headers: { "Content-Type": "application/json", "X-EC-Call-Join": header,
+      ...(authenticated && { Authorization: "Bearer " + token }) }, body: JSON.stringify(data),
+  });
+  const writing = client.call({ ...key, args: body.args }); await entered;
+  const selected = await post("/api/call", "1", body); expect(selected.status).toBe(202);
+  const { joinReceipt } = await selected.json(), id = (await client.getReceipt(key))!.id;
+  expect(joinReceipt).toMatchObject({ receiptId: id, state: "dispatched", version: 1, protocol: "cli", writerProtocol: "http" });
+  expect(joinReceipt).not.toHaveProperty("args");
+  const header = Buffer.from(JSON.stringify(joinReceipt)).toString("base64url"), path = "/api/call/follow";
+  expect((await post(path, header, body, false)).status).toBe(401);
+  expect((await post(path, "bad", body)).status).toBe(400);
+  expect((await post(path, header, { ...body, retryOf: id })).status).toBe(400);
+  expect((await post(path, header, { ...body, args: {} })).status).toBe(409);
+  expect((await post(path, header, { ...body, protocol: "http" })).status).toBe(409);
+  const wrong = Buffer.from(JSON.stringify({ ...joinReceipt, createdAt: "2000-01-01T00:00:00.000Z" })).toString("base64url");
+  expect((await post(path, wrong, body)).status).toBe(503);
+  finish(); const original = await writing;
+  const followed = await post(path, header, body);
+  expect(followed.status).toBe(200);
+  expect(await followed.json()).toMatchObject({ receiptId: id, auditId: original.auditId, joined: true, output: "report" });
+  const cached = await post("/api/call", "1", body); expect(cached.status).toBe(200); expect((await cached.json()).joined).toBeUndefined();
+  await client.updatePackage(pkg.id, { ...pkg, exposedProtocols: { ...pkg.exposedProtocols, cli: false } });
+  expect((await post(path, header, body)).status).toBe(403); expect(requests()).toBe(1);
 });
 
 it("rechecks protocol exposure before handing the saved body to a follower", async ctx => {
