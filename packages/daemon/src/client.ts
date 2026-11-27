@@ -869,7 +869,21 @@ export class DaemonClient {
     });
     this.sockets.add(socket);
     socket.once("close", () => { this.sockets.delete(socket); });
-    socket.on("message", data => onEvent(JSON.parse(data.toString()) as DaemonEvent));
+    const listenerFailed = () => socket.close(1011, "Event listener failed");
+    socket.on("message", (data, binary) => {
+      if (socket.readyState !== WebSocket.OPEN) return;
+      if (binary) { socket.close(1003, "Expected a text event"); return; }
+      let event: DaemonEvent;
+      try {
+        const bytes = Array.isArray(data) ? Buffer.concat(data) : data instanceof ArrayBuffer ? new Uint8Array(data) : data;
+        const value = parseJsonBytes(bytes);
+        if (!value || typeof value !== "object" || !("type" in value) || typeof value.type !== "string" || !value.type ||
+            !("timestamp" in value) || typeof value.timestamp !== "string") throw new Error("Invalid event envelope");
+        event = value as DaemonEvent;
+      } catch { socket.close(1007, "Invalid daemon event"); return; }
+      try { void Promise.resolve(onEvent(event)).catch(listenerFailed); }
+      catch { listenerFailed(); }
+    });
     await new Promise<void>((resolve, reject) => {
       socket.once("open", resolve);
       socket.on("error", reject);
