@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { copyFile, link, mkdtemp, mkdir, readFile, readdir, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { copyFile, link, mkdtemp, mkdir, readFile, readdir, rename, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -90,6 +90,21 @@ async function signedStage(ctx, cut = "before") {
 }
 
 describe.skipIf(process.platform !== "darwin")("macOS directory publication", () => {
+  it("rejects nested install destinations before creating them and verifies a source already in place", async ctx => {
+    const { root, source, installer } = await installerFixture(ctx), alias = join(root, "alias");
+    await symlink(join(source, "Contents"), alias, "dir");
+    for (const directory of [join(source, "Contents/new/output"), join(alias, "elsewhere/output")]) {
+      await expect(exec(process.execPath, [installer, "--dir", directory])).rejects.toMatchObject({ stderr: expect.stringContaining("overlaps the source app") });
+      await expect(stat(directory)).rejects.toMatchObject({ code: "ENOENT" });
+    }
+    const before = (await stat(source, { bigint: true })).ino;
+    const { stdout } = await exec(process.execPath, [installer, "--skip-bundle", "--dir", join(root, "release")]);
+    expect(stdout).toContain("Verified existing app at ");
+    expect((await stat(source, { bigint: true })).ino).toBe(before);
+    expect(await readdir(join(root, "release"))).toEqual([name]);
+    await exec("/usr/bin/codesign", ["--verify", "--deep", "--strict", source]);
+  });
+
   it.for(["advance", "swap-back"])("rejects a signed release change during the actual installation copy (%s)", async (mode, ctx) => {
     const { root, dest, source, alternate, installer } = await installerFixture(ctx);
     const original = (await stat(dest, { bigint: true })).ino, hook = join(root, "change-source.mjs");

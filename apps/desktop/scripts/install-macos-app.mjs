@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { constants } from "node:fs";
 import { mkdir, open, realpath, utimes } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { macBundleIdentity, manageMacBundleStage, stageOptions, withMacBundleStage } from "./macos-bundle-publication.mjs";
@@ -31,6 +31,33 @@ async function run(file, args, signal) {
 
 function verifySignature(bundle, signal) {
   return run("/usr/bin/codesign", ["--verify", "--deep", "--strict", bundle], signal);
+}
+
+async function physicalPath(requested) {
+  const suffix = [];
+  let path = resolve(requested);
+  while (!await inspectPath(path)) {
+    suffix.push(basename(path)); path = dirname(path);
+  }
+  return join(await realpath(path), ...suffix.reverse());
+}
+
+async function encloses(root, child) {
+  const part = relative(root, child);
+  if (part !== ".." && !part.startsWith(".." + sep) && !isAbsolute(part)) return true;
+  const rootId = fileIdentity(await inspectPath(root));
+  if (rootId) for (let dir = child; dir !== dirname(dir); dir = dirname(dir)) {
+    if (fileIdentity(await inspectPath(dir)) === rootId) return true;
+  }
+  return false;
+}
+
+async function installDestination(requested) {
+  const [directory, input] = await Promise.all([physicalPath(requested), physicalPath(source)]);
+  const output = join(directory, appName), sourceId = fileIdentity(await inspectPath(input));
+  if (output === input || (sourceId && fileIdentity(await inspectPath(output)) === sourceId)) return { directory, same: true };
+  if (await encloses(input, directory) || await encloses(output, input)) throw new Error("Install destination overlaps the source app: " + output);
+  return { directory, same: false };
 }
 
 async function withVerifiedSource(signal, installFrom) {
@@ -66,22 +93,25 @@ async function install(signal) {
     process.stdout.write(JSON.stringify(managed, null, 2) + "\n");
     return;
   }
+  await installDestination(directory);
   // Let an independent bundle publication finish its own staging before leaving installation.
   if (!values["skip-bundle"]) await run(process.execPath, [bundler]);
   signal.throwIfAborted();
-  const targetDir = await withVerifiedSource(signal, async recheck => {
-    await mkdir(directory, { recursive: true });
-    const target = await realpath(directory);
-    await withMacBundleStage(join(target, appName), ".EverythingConnect.install-", async candidate => {
+  const target = await withVerifiedSource(signal, async recheck => {
+    const proposed = await installDestination(directory);
+    if (!proposed.same) await mkdir(proposed.directory, { recursive: true });
+    const current = await installDestination(proposed.directory);
+    if (current.same) { await recheck(); return current; }
+    await withMacBundleStage(join(current.directory, appName), ".EverythingConnect.install-", async candidate => {
       await run("/usr/bin/ditto", [source, candidate], signal);
       await recheck(); await verifySignature(candidate, signal);
       const now = new Date(); await utimes(candidate, now, now);
     }, signal);
-    return target;
+    return current;
   });
-  const destination = join(targetDir, appName);
-  if (targetDir === await realpath(systemApplications)) await run(lsregister, ["-f", join(systemApplications, appName)]);
-  process.stdout.write("Installed " + destination + "\n");
+  const destination = join(target.directory, appName);
+  if (target.directory === await realpath(systemApplications)) await run(lsregister, ["-f", join(systemApplications, appName)]);
+  process.stdout.write((target.same ? "Verified existing app at " : "Installed ") + destination + "\n");
 }
 
 const stop = new AbortController();
