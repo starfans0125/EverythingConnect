@@ -15,7 +15,7 @@ import { ExecDriver, OsAutomationDriver, ScriptHookDriver, L4HookDriver, L4Plugi
 import { CdpDriver, HttpWsDriver } from "./network.js";
 import { prepareJobObservation, readPreparedJob } from "./http-job.js";
 import { PackageConcurrencyLimiter, type DriverLimits, type DriverLoad } from "./driver-load.js";
-export type { DriverLimits, DriverLoad } from "./driver-load.js";
+export type { DriverLimits, DriverLoad, DriverLoadReport } from "./driver-load.js";
 import { JobReads } from "./job-reads.js";
 import { AcpClientDriver, McpClientDriver } from "./protocol-clients.js";
 import { SqliteDriver } from "./sqlite.js";
@@ -163,6 +163,7 @@ export class DriverDispatcher {
   }
 
   getLoad(): DriverLoad { return this.bulkhead.load(); }
+  getLoadReport(limit = 20, packageId?: string) { return this.bulkhead.report(limit, packageId); }
 
   async observeJob(pkg: ConnectPackage, monitor: DriverJobMonitor, recovery: JobObservationContext = {},
     ctx: DriverExecutionContext = {}, schedule: number | { notBefore: number; afterQueue: () => number } = monitor.proof.notBefore, includeOutput = true): Promise<JobObservation> {

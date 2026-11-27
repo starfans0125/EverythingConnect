@@ -348,6 +348,14 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
     const auth = this.authority(req, unix);
     if (!auth) throw new DaemonRequestError(401, "Daemon credentials are required");
     if (auth === "studio" && method !== "GET" && req.headers.origin !== this.url) throw new DaemonRequestError(403, "Studio requests require a matching Origin");
+    if (method === "GET" && path === "/api/drivers/load") {
+      const query = parseRequest(z.strictObject({ packageId: z.string().min(1).max(128).optional(),
+        limit: z.coerce.number().int().min(1).max(100).default(20) }), Object.fromEntries(url.searchParams));
+      if (url.searchParams.getAll("packageId").length > 1 || url.searchParams.getAll("limit").length > 1) {
+        throw new DaemonRequestError(400, "Repeated driver load query parameter");
+      }
+      respond(res, 200, this.dispatcher.getLoadReport(query.limit, query.packageId)); return;
+    }
     if (this.registry.needsRefresh && method === "GET" &&
         /^\/api\/(?:packages|quarantine|doctor|skills|tools-manual|openapi|client-configs)(?:\/|$)/.test(path)) {
       await this.registry.refresh();

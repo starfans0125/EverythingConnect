@@ -1126,6 +1126,18 @@ program.command("check-package <dir>").description("Verify SHA-256 integrity, ex
     else output(`OK ${result.packageId} (irVersion=${result.irVersion}, files=${result.filesChecked}, sha256=${result.configFingerprint})`);
   }));
 
+program.command("load [packageId]").description("Inspect active and queued daemon drivers by package")
+  .option("--state-dir <dir>", "Daemon state directory (defaults to ECONNECT_HOME)")
+  .option("--limit <n>", "Maximum package rows", integer("Limit", 1, 100), 20)
+  .option("--json", "Print aggregate limits and package counts as JSON")
+  .action((packageId: string | undefined, options: { stateDir?: string; limit: number; json?: boolean }) => withInterrupts(signal => useClient(async client => {
+    const report = await client.driverLoad({ packageId, limit: options.limit }, signal);
+    if (options.json) { json(report); return; }
+    output("Active " + report.totals.active + "/" + report.totals.maxConcurrentTotal + "  queued " + report.totals.queued + "/" + report.totals.maxQueuedTotal);
+    for (const row of report.packages) output(row.packageId + "  active=" + row.active + "  queued=" + row.queued);
+    if (report.truncated) output("More packages are waiting or active; increase --limit.");
+  }, { stateDir: options.stateDir })));
+
 program.command("health").description("Check whether the local daemon responds")
   .option("--state-dir <dir>", "Daemon state directory (defaults to ECONNECT_HOME)")
   .option("--wait-ms <ms>", "Wait for startup within this deadline", integer("Wait", 0, 2_147_483_647), 0)

@@ -25,6 +25,8 @@ it("checks offline, starting and online daemons without creating state on offlin
   const pending = client.readiness(5000);
   await rm(marker); await daemon.start();
   expect(await pending).toMatchObject({ status: "online", health: { pid: process.pid } });
+  const load = await promisify(execFile)(process.execPath, [cli, "load", "--state-dir", dir, "--json", "--limit", "1"]);
+  expect(JSON.parse(load.stdout)).toMatchObject({ totals: { active: 0, queued: 0 }, packages: [], truncated: false });
   expect(JSON.parse((await check(dir)).stdout)).toMatchObject({ status: "online", health: { ok: true, packageCount: 0 } });
 }, 20_000);
 

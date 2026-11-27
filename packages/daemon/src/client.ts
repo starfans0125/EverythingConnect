@@ -6,7 +6,7 @@ import { on } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocket, type RawData } from "ws";
 import { synthesizeCapabilityInput, type PackageHealthReport, type PackageVerificationReport } from "@everything-connect/deconstructor";
-import { DriverDispatcher, untilAborted, type DriverExecutionContext } from "@everything-connect/drivers";
+import { DriverDispatcher, untilAborted, type DriverLoadReport, type DriverExecutionContext } from "@everything-connect/drivers";
 import { canonicalJson, errorMessage, sha256Hex, type ConnectPackage } from "@everything-connect/ir";
 import {
   exportOpenApiSpec, exportSkillMarkdown, exportToolsManualMarkdown, listHubTemplates,
@@ -269,6 +269,13 @@ export class DaemonClient {
       if (error instanceof DaemonUnavailableError) return null;
       throw error;
     }
+  }
+
+  driverLoad(options: { packageId?: string; limit?: number } = {}, signal?: AbortSignal): Promise<DriverLoadReport> {
+    const query = new URLSearchParams();
+    if (options.packageId !== undefined) query.set("packageId", options.packageId);
+    if (options.limit !== undefined) query.set("limit", String(options.limit));
+    return this.request("/api/drivers/load?" + query, { signal });
   }
 
   /** Probe the actual daemon without starting a process or opening local storage. */

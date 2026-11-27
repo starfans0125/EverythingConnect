@@ -16,6 +16,12 @@ export interface DriverLoad {
   maxQueuedTotal?: number;
 }
 
+export interface DriverLoadReport {
+  totals: DriverLoad;
+  packages: { packageId: string; active: number; queued: number }[];
+  truncated: boolean;
+}
+
 export class PackageConcurrencyLimiter {
   private readonly active = new Map<string, number>();
   private readonly queues = new Map<string, Set<() => void>>();
@@ -35,6 +41,18 @@ export class PackageConcurrencyLimiter {
   }
 
   load(): DriverLoad { return { active: this.activeTotal, queued: this.queuedTotal, ...this.limits }; }
+
+  report(limit: number, packageId?: string): DriverLoadReport {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new RangeError("Driver load limit must be between 1 and 100");
+    const ids = packageId === undefined ? new Set([...this.active.keys(), ...this.queues.keys()]) : [packageId];
+    const rows = [];
+    for (const id of ids) {
+      const active = this.active.get(id) ?? 0, queued = this.queues.get(id)?.size ?? 0;
+      if (active || queued) rows.push({ packageId: id, active, queued });
+    }
+    rows.sort((a, b) => b.queued - a.queued || b.active - a.active || a.packageId.localeCompare(b.packageId));
+    return { totals: this.load(), packages: rows.slice(0, limit), truncated: rows.length > limit };
+  }
 
   private take(packageId: string): void {
     this.activeTotal++;

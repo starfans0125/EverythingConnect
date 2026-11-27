@@ -43,6 +43,12 @@ it("bounds the daemon queue, keeps waiting receipts accepted, and revalidates up
     expect(await client.getReceipt(excess.receiptId!)).toMatchObject({ state: "failed", errorKind: "queue_full" });
     expect(writes).toEqual([]);
     // An independent registry writer can publish just before a slot opens.
+    expect(await client.driverLoad()).toMatchObject({ totals: { active: 1, queued: 1 },
+      packages: [{ packageId: "queue", active: 1, queued: 1 }], truncated: false });
+    expect((await client.driverLoad({ packageId: "idle" })).packages).toEqual([]);
+    expect((await fetch(daemon.url + "/api/drivers/load")).status).toBe(401);
+    expect(await (await fetch(daemon.url + "/api/health")).text()).not.toContain('"packageId":"queue"');
+    await expect(client.driverLoad({ limit: 101 })).rejects.toMatchObject({ status: 400 });
     await new PackageRegistry({ stateDir }).update(pkg.id, { ...pkg, capabilities: [pkg.capabilities[0], cap("write", "/new")] });
     response.end("done");
     const stale = await queued;
