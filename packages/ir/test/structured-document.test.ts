@@ -37,3 +37,18 @@ it("checks decoded field names within each JSON object while preserving native n
   }
   expect(parseStructuredDocument("{notes: [one, two]}")).toEqual({ notes: ["one", "two"] });
 });
+
+it("preserves independently constructed member names across differently escaped and indented documents", () => {
+  let state = 73;
+  const next = (n: number) => { state = (Math.imul(state, 1664525) + 1013904223) >>> 0; return state % n; };
+  const labels = ["x", "{", "}", ":", 'a"b', "\\", "", "\t", "\0", "notes", "🚉", "a\\b", "\ud800", "e\u0301"];
+  function sample(depth: number): unknown {
+    if (!depth) return labels[next(labels.length)];
+    if (next(3) === 0) return Array.from({ length: next(4) }, () => sample(depth - 1));
+    return Object.fromEntries(Array.from({ length: 1 + next(5) }, () => [labels[next(labels.length)], sample(depth - 1)]));
+  }
+  for (let i = 0; i < 400; i++) {
+    const record = sample(3);
+    expect(parseStructuredDocument(" " + JSON.stringify(record, null, "\t"))).toEqual(record);
+  }
+});

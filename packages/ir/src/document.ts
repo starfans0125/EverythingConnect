@@ -8,7 +8,8 @@ export function decodeDocumentBytes(bytes: Uint8Array): string {
 }
 
 /** The native parser has already checked all syntax. Only object member names need a second look. */
-function checkMemberNames(json: string): void {
+function checkMemberNames(json: string): boolean {
+  let hasEscapedName = false;
   const scopes: Set<string>[] = [];
   for (let i = 0; i < json.length; i++) {
     const ch = json.charCodeAt(i);
@@ -23,11 +24,13 @@ function checkMemberNames(json: string): void {
     let next = i + 1;
     while (json.charCodeAt(next) <= 32) next++;
     if (json.charCodeAt(next) !== 58) continue; // Only a field name precedes a colon.
+    if (escaped) hasEscapedName = true;
     const name: string = escaped ? JSON.parse(json.slice(start, i + 1)) : json.slice(start + 1, i);
     const keys = scopes[scopes.length - 1];
     if (keys.has(name)) throw new Error("Duplicate JSON object member name");
     keys.add(name);
   }
+  return hasEscapedName;
 }
 
 export function parseJsonDocument(input: string | Uint8Array): unknown {
@@ -40,8 +43,9 @@ export function parseJsonDocument(input: string | Uint8Array): unknown {
   try {
     if (JSON.stringify(value, null, body.includes("\n") ? 2 : undefined) === body) return value;
   } catch (error) { if (!(error instanceof RangeError)) throw error; }
-  checkMemberNames(json);
-  return value;
+  if (!checkMemberNames(json)) return value;
+  // When field names have escapes, use the independent JSON-schema parser for their decoded spellings.
+  return readYaml(json, "json");
 }
 
 export function parseStructuredDocument(input: string | Uint8Array): unknown {
@@ -50,7 +54,11 @@ export function parseStructuredDocument(input: string | Uint8Array): unknown {
     try { return parseJsonDocument(source); }
     catch (error) { if (!(error instanceof SyntaxError)) throw error; }
   }
-  const doc = parseDocument(source, { schema: "core", uniqueKeys: true });
+  return readYaml(source, "core");
+}
+
+function readYaml(source: string, schema: "core" | "json"): unknown {
+  const doc = parseDocument(source, { schema, uniqueKeys: true });
   if (doc.errors.length || doc.warnings.length) throw new Error([...doc.errors, ...doc.warnings].map(e => e.message).join("; "));
   return doc.toJS({ maxAliasCount: 0 });
 }

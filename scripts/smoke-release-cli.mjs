@@ -39,15 +39,18 @@ try {
     version: "1", description: "", sourceType: "custom", sessionStrategy: "stateless",
     exposedProtocols: { cli: true, mcp: false, acp: false }, capabilities: [{
       id: "rows", name: "Rows", description: "", safetyLevel: "read-only", evidence: [],
-      inputSchema: { type: "object" }, binding: { type: "sqlite", dbPath: ":memory:", sql: "SELECT 42 AS value" },
+      inputSchema: { type: "object", properties: { 'report"label': { type: "string" }, "folder\\label": { type: "string" } } },
+      binding: { type: "sqlite", dbPath: ":memory:", sql: "SELECT 42 AS value" },
     }, {
       id: "encoded", name: "Encoded report", description: "", safetyLevel: "read-only", evidence: [],
       inputSchema: { type: "object" }, binding: { type: "exec", binary: process.execPath, stdoutEncoding: "utf-16le", jsonOutputPrefix: "REPORT:",
         argsTemplate: ["-e", "process.stdout.write(Buffer.from('REPORT:' + JSON.stringify({title:'报表'}), 'utf16le'))"] },
-    }] }));
+    }] }, null, 4));
   const result = JSON.parse(run(["compile", "smoke.json", "--json"]));
   assert.equal(result.migratedFrom, "1.0");
   assert.equal(result.package.irVersion, "2.0");
+  const rows = result.package.capabilities.find(capability => capability.id === "rows");
+  assert.deepEqual(Object.keys(rows.inputSchema.properties).sort(), ['folder\\label', 'report"label']);
   assert.match(result.configFingerprint, /^[a-f0-9]{64}$/);
   const canonical = "compiled-smoke.json";
   run(["compile", "smoke.json", "--out", canonical]);
