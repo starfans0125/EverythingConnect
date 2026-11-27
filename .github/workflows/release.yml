@@ -55,10 +55,10 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Typecheck and build
+      - name: Build and typecheck
         run: |
-          pnpm run typecheck
           pnpm run build
+          pnpm run typecheck
 
       - name: Package macOS installers (.dmg, .zip)
         if: matrix.platform == 'macos'
