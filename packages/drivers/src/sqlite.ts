@@ -3,7 +3,7 @@ import { setImmediate as yieldToLoop } from "node:timers/promises";
 import { createRequire } from "node:module";
 import type { DatabaseSync, SQLInputValue, SQLOutputValue } from "node:sqlite";
 import { inputValue, type Binding, type Inputs, type JsonSchema } from "@everything-connect/ir";
-import { deadline, MAX_OUTPUT_BYTES, type DriverExecutionContext, type DriverOutcome } from "./core.js";
+import { checkDeadline, deadline, MAX_OUTPUT_BYTES, type DriverExecutionContext, type DriverOutcome } from "./core.js";
 
 type Authorizer = (action: number, first: string | null, second: string | null) => number;
 type AuthorizableDb = DatabaseSync & { setAuthorizer?: (callback: Authorizer) => void };
@@ -141,22 +141,24 @@ export function quoteSqliteIdentifier(name: string): string {
 export class SqliteDriver {
   async execute(binding: Binding<"sqlite">, input: Inputs, ctx: DriverExecutionContext = {}, schema?: JsonSchema): Promise<DriverOutcome> {
     const signal = deadline(ctx);
-    signal.throwIfAborted();
+    checkDeadline(signal);
     let yieldAt = performance.now() + 8;
     const { sql } = binding;
     if (sql.includes("\0")) throw new Error("SQLite statements cannot contain NUL");
     const dbPath = binding.dbPath === ":memory:" ? binding.dbPath : resolve(ctx.cwd ?? process.cwd(), binding.dbPath);
     const readOnly = binding.mode !== "read-write";
     const { display: boundParams, positional, named } = bindings(sql, binding.params, input, schema);
+    checkDeadline(signal);
     if (ctx.dryRun) return { ok: true, output: { dbPath, sql, boundParams, readOnly } };
     let writes = false;
     const db = connectSqlite(dbPath, readOnly, Math.min(1000, ctx.timeoutMs ?? 1000), !readOnly, () => { writes = true; });
     try {
-      signal.throwIfAborted();
+      checkDeadline(signal);
       const statement = prepareBindingStatement(db, sql);
       statement.setReadBigInts(true);
       // SQLite can retain earlier row changes after OR FAIL or when a RETURNING cursor is abandoned.
       // Keep them provisional until the result has been fully consumed and checked.
+      checkDeadline(signal);
       const transactional = writes;
       if (transactional) db.exec("BEGIN");
       let output: unknown;
@@ -169,7 +171,7 @@ export class SqliteDriver {
             await yieldToLoop();
             yieldAt = performance.now() + 8;
           }
-          signal.throwIfAborted();
+          checkDeadline(signal);
           if (rows.length >= 10_000) throw outputLimit();
           if (rows.length) bytes++;
           const decoded = decodeRow(row, MAX_OUTPUT_BYTES - bytes);
@@ -184,7 +186,7 @@ export class SqliteDriver {
       }
       // A single native step may have consumed the entire slice before returning the first row.
       if (performance.now() >= yieldAt) await yieldToLoop();
-      signal.throwIfAborted();
+      checkDeadline(signal);
       if (transactional) db.exec("COMMIT");
       return { ok: true, output };
     } finally { db.close(); }

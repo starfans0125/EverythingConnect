@@ -446,6 +446,7 @@ export class DriverDispatcher {
       if (context.signal?.aborted) {
         return { ok: false, output: null, errorKind: abortKind(context.signal), error: errorMessage(context.signal.reason), evidenceUsed: undefined };
       }
+      if (error instanceof DOMException && error.name === "TimeoutError") return { ok: false, output: null, errorKind: "timeout", error: error.message };
       if (error instanceof DriverSessionCapacityError) return { ok: false, output: null, errorKind: "queue_full", error: error.message };
       return { ok: false, output: null, errorKind: "validation_error", error: errorMessage(error), evidenceUsed: undefined };
     } finally {

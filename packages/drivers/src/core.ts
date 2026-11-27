@@ -108,6 +108,15 @@ export function deadline(ctx: DriverExecutionContext, fallback = DEFAULT_TIMEOUT
   return signal;
 }
 
+/** Synchronous native work can outlast its timer before Node delivers the abort event. */
+export function checkDeadline(signal: AbortSignal): void {
+  signal.throwIfAborted();
+  const end = deadlines.get(signal);
+  if (end !== undefined && performance.now() >= end) {
+    throw new DOMException("The operation exceeded its deadline", "TimeoutError");
+  }
+}
+
 export const abortKind = (signal: AbortSignal): "timeout" | "cancelled" =>
   signal.reason?.name === "TimeoutError" ? "timeout" : "cancelled";
 
