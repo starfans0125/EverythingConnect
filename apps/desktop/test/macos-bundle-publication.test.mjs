@@ -331,4 +331,37 @@ describe.skipIf(process.platform !== "darwin")("macOS directory publication", ()
     expect(await pruneMacBundleStage(dest, prefix, stage)).toMatchObject({ state: "pruned" });
     expect(await readdir(apps)).toEqual([name]);
   });
+
+  it("keeps the backup if the visible app is replaced while verifying a resumed retirement", async ctx => {
+    const { root, apps, dest, stage } = await signedStage(ctx, "after");
+    const hook = join(root, "prune-boundary.mjs");
+    await writeFile(hook, `
+      import fs from "node:fs/promises";
+      import cp from "node:child_process";
+      import { syncBuiltinESMExports } from "node:module";
+      import { promisify } from "node:util";
+      const unlink = fs.unlink, base = cp.execFile, run = base[promisify.custom];
+      fs.unlink = path => {
+        if (process.env.EC_TEST_CUT === "stop") process.kill(process.pid, "SIGKILL");
+        return unlink(path);
+      };
+      cp.execFile = (...args) => base(...args);
+      cp.execFile[promisify.custom] = async (file, args, ...rest) => {
+        const result = await run(file, args, ...rest);
+        if (process.env.EC_TEST_CUT === "replace" && file === "/usr/bin/codesign") {
+          const dest = args.at(-1); await fs.rename(dest, dest + ".saved"); await fs.rename(process.env.EC_TEST_SOURCE, dest);
+        }
+        return result;
+      };
+      syncBuiltinESMExports();
+    `);
+    const prune = cut => exec(process.execPath, ["--import", hook, "--input-type=module", "-e", `
+      const [lib, dest, prefix, stage] = process.argv.slice(1);
+      await (await import(lib)).pruneMacBundleStage(dest, prefix, stage);
+    `, publication, dest, prefix, stage], { env: { ...process.env, EC_TEST_CUT: cut, EC_TEST_SOURCE: join(root, "release", name) } });
+    await expect(prune("stop")).rejects.toMatchObject({ signal: "SIGKILL" });
+    expect((await listMacBundleStages(dest, prefix)).stages[0].state).toBe("pruning");
+    await expect(prune("replace")).rejects.toMatchObject({ stderr: expect.stringContaining("Visible app changed") });
+    expect(await readFile(join(apps, stage, name, "Contents/Resources/linked"), "utf8")).toBe("same bytes");
+  });
 });

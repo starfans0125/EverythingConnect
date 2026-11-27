@@ -7,6 +7,21 @@ export const fileIdentity = info => info && info.dev + ":" + info.ino;
 export const inspectPath = path => lstat(path, { bigint: true }).catch(error => { if (error.code !== "ENOENT") throw error; });
 export const privateEntry = info => info && info.uid === BigInt(process.getuid()) && (info.mode & 0o077n) === 0n;
 
+export async function withPinnedBundleName(path, identity, message, work) {
+  const directory = await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+    .catch(cause => { throw new Error(message + path, { cause }); });
+  try {
+    const first = await directory.stat({ bigint: true });
+    if (fileIdentity(first) !== identity) throw new Error(message + path);
+    const check = async () => {
+      const current = await inspectPath(path);
+      if (fileIdentity(current) !== identity || current.ctimeNs !== first.ctimeNs) throw new Error(message + path);
+    };
+    await check();
+    return await work(check);
+  } finally { await directory.close(); }
+}
+
 export async function readStageFile(path, maxBytes) {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {

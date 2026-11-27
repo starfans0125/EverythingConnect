@@ -89,7 +89,7 @@ export async function inspectRetirement(stage, destination, record, name, signal
 }
 
 /** Only unlink observed, matching entries. rmdir keeps any late arrivals in place. */
-export async function removeRetiredEntries(stage, record, plan, signal) {
+export async function removeRetiredEntries(stage, record, plan, signal, checkVisible) {
   const root = join(stage, record.target), depths = [];
   for (const row of plan.remaining) {
     const depth = row[0] ? row[0].split("/").length : 0;
@@ -107,6 +107,7 @@ export async function removeRetiredEntries(stage, record, plan, signal) {
     if (info.isDirectory()) await rmdir(path); else await unlink(path);
   }
   for (const level of depths.reverse()) for (let at = 0; at < level.length; at += 24) {
+    await checkVisible();
     const settled = await Promise.allSettled(level.slice(at, at + 24).map(removeOne));
     const failure = settled.find(item => item.status === "rejected");
     if (failure) throw failure.reason;

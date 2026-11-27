@@ -1,11 +1,10 @@
 import { spawn } from "node:child_process";
-import { constants } from "node:fs";
-import { mkdir, open, realpath, utimes } from "node:fs/promises";
+import { mkdir, realpath, utimes } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { macBundleIdentity, manageMacBundleStage, stageOptions, withMacBundleStage } from "./macos-bundle-publication.mjs";
-import { bundleGeneration, fileIdentity, inspectPath, sameGeneration } from "./macos-bundle-generation.mjs";
+import { bundleGeneration, fileIdentity, inspectPath, sameGeneration, withPinnedBundleName } from "./macos-bundle-generation.mjs";
 
 const appName = "EverythingConnect.app";
 const systemApplications = "/Applications";
@@ -63,23 +62,17 @@ async function installDestination(requested) {
 async function withVerifiedSource(signal, installFrom) {
   const identity = await macBundleIdentity(source, "Expected a built EverythingConnect bundle at ");
   if (!identity) throw new Error("Missing built app: " + source);
-  const directory = await open(source, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-  try {
-    const first = await directory.stat({ bigint: true });
-    const changed = () => new Error("Source app changed during installation: " + source);
-    if (fileIdentity(first) !== identity) throw changed();
+  const message = "Source app changed during installation: ";
+  return withPinnedBundleName(source, identity, message, async checkName => {
     const original = await bundleGeneration(source, identity, signal);
     await verifySignature(source, signal);
-    async function checkName() {
-      if (fileIdentity(await inspectPath(source)) !== identity || (await directory.stat({ bigint: true })).ctimeNs !== first.ctimeNs) throw changed();
-    }
     await checkName();
     return await installFrom(async () => {
       await checkName();
-      if (!sameGeneration(await bundleGeneration(source, identity, signal), original)) throw changed();
+      if (!sameGeneration(await bundleGeneration(source, identity, signal), original)) throw new Error(message + source);
       await checkName();
     });
-  } finally { await directory.close(); }
+  });
 }
 
 async function install(signal) {

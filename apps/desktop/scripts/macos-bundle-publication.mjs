@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { bundleGeneration, fileIdentity as inode, inspectPath as inspect, sameGeneration } from "./macos-bundle-generation.mjs";
+import { bundleGeneration, fileIdentity as inode, inspectPath as inspect, sameGeneration, withPinnedBundleName } from "./macos-bundle-generation.mjs";
 import { checkFinishedStage, finishedBase, finishedName, leaseName, listMacBundleStages, lockStage, readPublicationState, recordName, recordPublication, stageNameMatches } from "./macos-publication-record.mjs";
 import { inspectRetirement, prepareRetirement, removeRetiredEntries } from "./macos-bundle-retirement.mjs";
 
@@ -170,12 +170,19 @@ async function clearFinished(stage, destination, prefix, signal) {
 async function pruneLocked(stage, destination, prefix, record, phase, pruning, signal) {
   const permitted = new Set([leaseName, recordName, record.target, pruning?.name]);
   if ((await readdir(stage)).some(name => !permitted.has(name))) throw new Error("Unrecognized entry retained at " + stage);
-  if (!pruning || pruning.partial) {
-    const name = await prepareRetirement(stage, record, phase, pruning?.name, signal);
-    pruning = await inspectRetirement(stage, destination, record, name, signal);
-  }
-  await removeRetiredEntries(stage, record, pruning, signal);
-  signal?.throwIfAborted();
+  const kept = phase === "published" ? record.selected : record.previous;
+  if (!kept) throw new Error("No visible app to retain; resume the first installation before pruning");
+  const message = "Visible app changed during stage retirement: ";
+  await withPinnedBundleName(destination, kept.identity, message, async checkVisible => {
+    if (!pruning || pruning.partial) {
+      const name = await prepareRetirement(stage, record, phase, pruning?.name, signal);
+      pruning = await inspectRetirement(stage, destination, record, name, signal);
+    } else if (!sameGeneration(await bundleGeneration(destination, kept.identity, signal), kept)) throw new Error(message + destination);
+    await removeRetiredEntries(stage, record, pruning, signal, checkVisible);
+    signal?.throwIfAborted();
+    await checkVisible();
+    if (!sameGeneration(await bundleGeneration(destination, kept.identity, signal), kept)) throw new Error(message + destination);
+  });
   if (inode(await inspect(stage)) !== record.stage || (await readdir(stage)).some(name => ![leaseName, recordName, pruning.name].includes(name))) {
     throw new Error("Stage changed during retirement: " + stage);
   }
