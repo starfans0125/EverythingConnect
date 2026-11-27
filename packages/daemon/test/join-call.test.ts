@@ -151,7 +151,7 @@ it("acknowledges an active match and authenticates each passive follow against i
   });
   const writing = client.call({ ...key, args: body.args }); await entered;
   const selected = await post("/api/call", "1", body); expect(selected.status).toBe(202);
-  const { joinReceipt } = await selected.json(), id = (await client.getReceipt(key))!.id;
+  const { joinReceipt } = await selected.json() as { joinReceipt: Record<string, unknown> }, id = (await client.getReceipt(key))!.id;
   expect(joinReceipt).toMatchObject({ receiptId: id, state: "dispatched", version: 1, protocol: "cli", writerProtocol: "http" });
   expect(joinReceipt).not.toHaveProperty("args");
   const header = Buffer.from(JSON.stringify(joinReceipt)).toString("base64url"), path = "/api/call/follow";
@@ -166,7 +166,7 @@ it("acknowledges an active match and authenticates each passive follow against i
   const followed = await post(path, header, body);
   expect(followed.status).toBe(200);
   expect(await followed.json()).toMatchObject({ receiptId: id, auditId: original.auditId, joined: true, output: "report" });
-  const cached = await post("/api/call", "1", body); expect(cached.status).toBe(200); expect((await cached.json()).joined).toBeUndefined();
+  const cached = await post("/api/call", "1", body); expect(cached.status).toBe(200); expect(await cached.json()).not.toHaveProperty("joined");
   await client.updatePackage(pkg.id, { ...pkg, exposedProtocols: { ...pkg.exposedProtocols, cli: false } });
   expect((await post(path, header, body)).status).toBe(403); expect(requests()).toBe(1);
 });
