@@ -1,5 +1,8 @@
+import { setTimeout as delay } from "node:timers/promises";
+import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { open, stat } from "node:fs/promises";
+import { access, lstat, open, readlink, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 
 /** Compare the canonical bytes without loading an arbitrarily large destination into memory. */
 export async function checkCompileOutput(path: string, expected: Buffer): Promise<"current" | "outdated" | "missing"> {
@@ -22,4 +25,57 @@ export async function checkCompileOutput(path: string, expected: Buffer): Promis
         before.mtimeNs !== after.mtimeNs || before.size !== after.size) throw new Error("Compiled output changed during comparison");
     return "current";
   } finally { await file.close(); }
+}
+
+const absent = (error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; };
+
+async function outputTarget(path: string): Promise<string> {
+  for (let depth = 0; depth < 40; depth++) {
+    const parent = await realpath(dirname(path));
+    const target = join(parent, basename(path));
+    const info = await lstat(target).catch(absent);
+    if (!info?.isSymbolicLink()) return target;
+    path = resolve(parent, await readlink(target));
+  }
+  throw new Error("Too many links in compiled output path");
+}
+
+/** Publish a complete generation while leaving an existing file intact on a failed write or sync. */
+export async function writeCompileOutput(path: string, content: string): Promise<void> {
+  const target = await outputTarget(path);
+  const prior = await lstat(target, { bigint: true }).catch(absent);
+  if (prior && !prior.isFile()) {
+    await writeFile(path, content, { encoding: "utf8", mode: 0o600 });
+    return;
+  }
+  if (prior) await access(target, constants.W_OK);
+  const temporary = join(dirname(target), ".ec-compile-" + randomUUID() + ".tmp");
+  const file = await open(temporary, "wx", 0o600);
+  let published = false;
+  try {
+    try {
+      await file.writeFile(content, "utf8");
+      if (prior && process.getuid) {
+        const staged = await file.stat({ bigint: true });
+        if (prior.uid !== staged.uid || prior.gid !== staged.gid) await file.chown(Number(prior.uid), Number(prior.gid));
+        await file.chmod(Number(prior.mode & 0o777n));
+      }
+      await file.sync();
+    } finally { await file.close(); }
+    for (let attempt = 0; ; attempt++) {
+      const current = await lstat(target, { bigint: true }).catch(absent);
+      if (await outputTarget(path) !== target || current?.ino !== prior?.ino || current?.dev !== prior?.dev ||
+          current?.ctimeNs !== prior?.ctimeNs || current?.mtimeNs !== prior?.mtimeNs || current?.size !== prior?.size) {
+        throw new Error("Compiled output changed before publication");
+      }
+      try { await rename(temporary, target); break; }
+      catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        const busy = code === "EBUSY" || (process.platform === "win32" && (code === "EACCES" || code === "EPERM"));
+        if (!busy || attempt >= 6) throw error;
+        await delay(10 * 2 ** attempt);
+      }
+    }
+    published = true;
+  } finally { if (!published) await unlink(temporary).catch(absent); }
 }

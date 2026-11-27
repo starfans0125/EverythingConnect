@@ -17,7 +17,7 @@ import { startSelfHostMcpServer } from "@everything-connect/deconstructor/self-h
 import { compileConnectPackage, errorMessage, parseConnectPackage, type ConnectPackage } from "@everything-connect/ir";
 import { stringifyStructuredDocument } from "@everything-connect/ir/document";
 import { AcpGatewayAgent, McpGatewayServer, OpenApiGatewayServer, parseFlagArguments, readCliJsonObject, readCliJsonStream, startMcpStdioBridge, withCliSignals } from "@everything-connect/transpilers";
-import { checkCompileOutput } from "./compile-output.js";
+import { checkCompileOutput, writeCompileOutput } from "./compile-output.js";
 import { completionScript, completionShells, type CompletionShell } from "./completion.js";
 
 const program = new Command().name("ec").description("Discover, inspect and connect local capabilities across CLI, MCP, ACP and OpenAPI.")
@@ -942,10 +942,7 @@ program.command("compile <irFile>").description("Validate, migrate (1.0 -> 2.0),
       if (status !== "current") process.exitCode = 1;
       return;
     }
-    if (options.out) {
-      const { writeFile } = await import("node:fs/promises");
-      await writeFile(resolve(options.out), serialize(), { encoding: "utf8", mode: 0o600 });
-    }
+    if (options.out) await writeCompileOutput(resolve(options.out), serialize());
     if (options.json) {
       json(compiled);
     } else if (options.out) {

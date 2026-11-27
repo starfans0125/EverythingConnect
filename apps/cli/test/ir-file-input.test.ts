@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { link, mkdtemp, readdir, readFile, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { PackageRegistry } from "@everything-connect/daemon";
 import { expect, it } from "vitest";
@@ -59,3 +59,49 @@ it("checks canonical JSON and YAML outputs without creating or rewriting them", 
   expect(JSON.parse((await check("--yaml")).stdout)).toMatchObject({ status: "current", format: "yaml" });
   expect((await run(out, "--check", "--yaml")).stdout).toContain("current  ");
 }, 20_000);
+
+it("preserves a previous output on a mid-write failure and replaces only the selected hard link", async ctx => {
+  const root = await mkdtemp(join(tmpdir(), "ec-compile-publish-"));
+  ctx.onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const source = join(root, "input.json"), out = join(root, "out.json"), prior = join(root, "prior.json"), hook = join(root, "interrupt.mjs");
+  const cli = fileURLToPath(new URL("../dist/index.js", import.meta.url));
+  const input = JSON.stringify({ irVersion: "1.0", id: "notes", name: "笔记", description: "", version: "1",
+    sourceType: "custom", sessionStrategy: "stateless", exposedProtocols: { cli: true, acp: false, mcp: false }, capabilities: [] });
+  await writeFile(source, input); await writeFile(out, "saved output", { mode: 0o640 }); await link(out, prior);
+  await writeFile(hook, `
+    import fs from 'node:fs/promises';import {basename} from 'node:path';import {syncBuiltinESMExports} from 'node:module';
+    const open=fs.open;
+    fs.open=async function(path,...args){
+      const f=await open(path,...args);
+      if(basename(path).startsWith('.ec-compile-')) f.writeFile=async()=>{await f.write('partial');throw Error('injected write interruption')};
+      return f;
+    };
+    syncBuiltinESMExports();
+  `);
+  const run = promisify(execFile);
+  await expect(run(process.execPath, ["--import", pathToFileURL(hook).href, cli, "compile", source, "--out", out]))
+    .rejects.toMatchObject({ code: 1, stderr: expect.stringContaining("injected write interruption") });
+  expect(await readFile(out, "utf8")).toBe("saved output");
+  expect((await readdir(root)).some(name => name.startsWith(".ec-compile-"))).toBe(false);
+  const mode = (await stat(out)).mode & 0o777;
+  await run(process.execPath, [cli, "compile", source, "--out", out]);
+  expect(JSON.parse(await readFile(out, "utf8")).name).toBe("笔记");
+  expect(await readFile(prior, "utf8")).toBe("saved output");
+  expect((await stat(out)).mode & 0o777).toBe(mode);
+  await run(process.execPath, [cli, "compile", source, "--out", source]);
+  expect(JSON.parse(await readFile(source, "utf8")).irVersion).toBe("2.0");
+}, 20_000);
+
+it("publishes through a dangling relative symlink without replacing the link", async ctx => {
+  const root = await mkdtemp(join(tmpdir(), "ec-compile-alias-"));
+  ctx.onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const alias = join(root, "alias.json"), source = join(root, "input.json");
+  try { await symlink("target.json", alias, "file"); }
+  catch (error) { if (process.platform === "win32" && (error as NodeJS.ErrnoException).code === "EPERM") return ctx.skip(); throw error; }
+  await writeFile(source, JSON.stringify({ irVersion: "2.0", id: "notes", name: "Notes", description: "", version: "1",
+    sourceType: "custom", sessionStrategy: "stateless", exposedProtocols: { cli: true, acp: false, mcp: false }, capabilities: [] }));
+  const cli = fileURLToPath(new URL("../dist/index.js", import.meta.url));
+  await promisify(execFile)(process.execPath, [cli, "compile", source, "--out", alias]);
+  expect(await readlink(alias)).toBe("target.json");
+  expect(JSON.parse(await readFile(join(root, "target.json"), "utf8")).id).toBe("notes");
+});
