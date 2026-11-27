@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { access, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat } from "node:fs/promises";
+import { access, lstat, mkdtemp, readdir, readFile, realpath, rm, stat } from "node:fs/promises";
 import { createServer as createTcpServer } from "node:net";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -792,11 +792,16 @@ export async function convertSoftware(
     };
   } catch (error) {
     if (archiveDirectory && unpublished) {
-      const current = await lstat(archiveDirectory, { bigint: true }).catch(e => {
-        if (e.code !== "ENOENT") throw e;
-      });
-      if (current?.isDirectory() && current.dev === unpublished.dev && current.ino === unpublished.ino) {
-        await rm(archiveDirectory, { recursive: true, force: true });
+      try {
+        const current = await lstat(archiveDirectory, { bigint: true }).catch(e => {
+          if (e.code !== "ENOENT") throw e;
+        });
+        if (current?.isDirectory() && current.dev === unpublished.dev && current.ino === unpublished.ino) {
+          await rm(archiveDirectory, { recursive: true, force: true });
+        }
+      } catch (cleanupError) {
+        throw new DaemonRequestError(error instanceof DaemonRequestError ? error.status : 422,
+          errorMessage(error) + ". Could not clean up " + archiveDirectory + ": " + errorMessage(cleanupError));
       }
     }
     if (error instanceof DaemonRequestError) throw error;

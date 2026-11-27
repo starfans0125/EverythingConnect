@@ -107,8 +107,14 @@ jobs:
           pnpm run build
           pnpm run typecheck
 
-      - name: Verify compiler, SQLite, toolkit launchers and protocol round trips
-        run: pnpm exec vitest run packages/ir/test/template-rendering.test.ts packages/ir/test/structured-document.test.ts packages/drivers/test/sqlite-write.test.ts packages/codegen/test/zero-install-toolkit.test.ts packages/transpilers/test/protocol-mesh.test.ts
+      - name: Verify protocol, storage and archive behavior on this platform
+        run: >-
+          pnpm exec vitest run
+          packages/ir/test/template-rendering.test.ts packages/ir/test/structured-document.test.ts
+          packages/drivers/test/sqlite-write.test.ts packages/drivers/test/execution-deadline.test.ts
+          packages/daemon/test/http-json.test.ts packages/daemon/test/client-events.test.ts
+          packages/daemon/test/sqlite-deadline.test.ts packages/daemon/test/archive-conversion.test.ts
+          packages/codegen/test/zero-install-toolkit.test.ts packages/transpilers/test/protocol-mesh.test.ts
 
       - name: Package macOS installers (.dmg, .zip)
         if: matrix.platform == 'macos'

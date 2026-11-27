@@ -29,6 +29,13 @@ it("keeps each returned archive-backed database when another conversion uses the
   const options = { id: "reports", verify: false };
   const first = await convertSoftware(registry, { ...options, target: await archive("first"), register: true });
   const second = await convertSoftware(registry, { ...options, target: await archive("second") });
+  expect(first.archiveDirectory).toEqual(expect.any(String));
+  expect(second.archiveDirectory).toEqual(expect.any(String));
+  expect(first.archiveDirectory).not.toBe(second.archiveDirectory);
+  for (const result of [first, second]) {
+    expect(result.package.capabilities.find(cap => cap.id === "list_notes")?.binding)
+      .toMatchObject({ type: "sqlite", dbPath: join(result.archiveDirectory!, "report.sqlite") });
+  }
   const entries = (await readdir(store)).sort();
   await writeFile(join(root, "bad.zip"), "incomplete download");
   await expect(convertSoftware(registry, { ...options, target: join(root, "bad.zip") })).rejects.toThrow();

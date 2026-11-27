@@ -154,6 +154,7 @@ program.command("convert <target>").description("Auto-detect and convert any sof
     });
     if (options.json) { json(result); return; }
     output(result.package.name + " [" + result.detectedKind + "]  readiness " + result.fusion.readinessScore + "/100");
+    if (result.archiveDirectory) output("Extracted files: " + result.archiveDirectory);
     output("Strategies: " + result.strategies.join(", "));
     output("Capabilities: " + result.package.capabilities.length + " (" +
       Object.entries(result.fusion.byDriver).map(([k, v]) => k + ":" + v).join(", ") + ")");

@@ -1,4 +1,4 @@
-// EverythingConnect v0.5.4 bilingual site copy and browser sample data.
+// EverythingConnect v0.5.5 bilingual site copy and browser sample data.
 window.EC_SITE_DATA = {
   ui: {
     zh: {
@@ -10,7 +10,7 @@ window.EC_SITE_DATA = {
       langSwitch: 'EN',
       themeToDark: '切换为深色外观',
       themeToLight: '切换为浅色外观',
-      heroEyebrow: '零 LLM 转换与执行 · ConnectIR · 本地回环优先 · v0.5.4',
+      heroEyebrow: '零 LLM 转换与执行 · ConnectIR · 本地回环优先 · v0.5.5',
       heroHeadlinePrefix: '一次定义 ConnectIR，',
       heroHeadlineEm: '四协议同源直出。',
       heroLead:
@@ -142,7 +142,7 @@ window.EC_SITE_DATA = {
       langSwitch: '中文',
       themeToDark: 'Switch to dark mode',
       themeToLight: 'Switch to light mode',
-      heroEyebrow: 'Zero-LLM Transpilation & Runtime · ConnectIR · Loopback-First · v0.5.4',
+      heroEyebrow: 'Zero-LLM Transpilation & Runtime · ConnectIR · Loopback-First · v0.5.5',
       heroHeadlinePrefix: 'One ConnectIR, ',
       heroHeadlineEm: 'four native protocols.',
       heroLead:
