@@ -105,3 +105,27 @@ it("publishes through a dangling relative symlink without replacing the link", a
   expect(await readlink(alias)).toBe("target.json");
   expect(JSON.parse(await readFile(join(root, "target.json"), "utf8")).id).toBe("notes");
 });
+
+it("publishes a new output exclusively when another writer arrives at the last step", async ctx => {
+  const root = await mkdtemp(join(tmpdir(), "ec-compile-create-"));
+  ctx.onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const source = join(root, "input.json"), out = join(root, "generated.json"), hook = join(root, "race.mjs");
+  const cli = fileURLToPath(new URL("../dist/index.js", import.meta.url)), run = promisify(execFile);
+  await writeFile(source, JSON.stringify({ irVersion: "2.0", id: "notes", name: "Notes", description: "", version: "1",
+    sourceType: "custom", sessionStrategy: "stateless", exposedProtocols: { cli: true, acp: false, mcp: false }, capabilities: [] }));
+  await writeFile(hook, `
+    import fs from 'node:fs/promises';import {basename} from 'node:path';import {syncBuiltinESMExports} from 'node:module';
+    for(const op of ['rename','link']){const action=fs[op];fs[op]=async(from,to)=>{
+      if(basename(to)==='generated.json')await fs.writeFile(to,'other writer',{flag:'wx'});return action(from,to);
+    }}syncBuiltinESMExports();
+  `);
+  await expect(run(process.execPath, ["--import", pathToFileURL(hook).href, cli, "compile", source, "--out", out]))
+    .rejects.toMatchObject({ code: 1, stderr: expect.stringContaining("already exists") });
+  expect(await readFile(out, "utf8")).toBe("other writer");
+  await expect(run(process.execPath, [cli, "compile", source, "--out", out, "--create-only"])).rejects.toMatchObject({ code: 1 });
+  expect(await readFile(out, "utf8")).toBe("other writer");
+  await rm(out);
+  await run(process.execPath, [cli, "compile", source, "--out", out, "--create-only"]);
+  expect(JSON.parse(await readFile(out, "utf8")).id).toBe("notes");
+  expect((await readdir(root)).some(n => n.startsWith(".ec-compile-"))).toBe(false);
+}, 20_000);

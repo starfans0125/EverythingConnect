@@ -927,10 +927,12 @@ program.command("toolkit <targetOrPkgId>").description("Convert or select a pack
 
 program.command("compile <irFile>").description("Validate, migrate (1.0 -> 2.0), and canonically compile a ConnectIR JSON/YAML file offline")
   .option("--out <file>", "Write canonical ConnectIR v2.0 output to a file")
+  .addOption(new Option("--create-only", "Require --out to name a new file").conflicts("check"))
   .option("--check", "Compare --out (or the input file) with canonical output; exit 1 for missing or outdated output")
   .option("--yaml", "Emit the compiled package as YAML to stdout or --out")
   .option("--json", "Print compiler metadata and canonical package as JSON")
-  .action(async (irFile: string, options: { out?: string; check?: boolean; yaml?: boolean; json?: boolean }) => {
+  .action(async (irFile: string, options: { out?: string; createOnly?: boolean; check?: boolean; yaml?: boolean; json?: boolean }) => {
+    if (options.createOnly && !options.out) throw new Error("--create-only requires --out");
     const raw = await readFile(resolve(irFile));
     const compiled = compileConnectPackage(raw);
     const serialize = () => stringifyStructuredDocument(compiled.package, options.yaml ? "yaml" : "json");
@@ -942,7 +944,7 @@ program.command("compile <irFile>").description("Validate, migrate (1.0 -> 2.0),
       if (status !== "current") process.exitCode = 1;
       return;
     }
-    if (options.out) await writeCompileOutput(resolve(options.out), serialize());
+    if (options.out) await writeCompileOutput(resolve(options.out), serialize(), options.createOnly);
     if (options.json) {
       json(compiled);
     } else if (options.out) {

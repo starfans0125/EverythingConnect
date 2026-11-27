@@ -111,7 +111,7 @@ ConnectIR 是用 JSON 或 YAML 描述的统一中间层，记录能力 ID、JSON
 
 在 CI 中运行 `ec compile source.yaml --out generated.json --check` 可逐字节核对生成文件。文件一致时退出码为 0，缺失或过期时为 1。加 `--yaml` 检查 YAML 输出，加 `--json` 获取机器可读的状态。
 
-`ec compile --out` 在目标目录写完并同步普通文件后再替换目标。符号链接仍指向原目标路径，其他硬链接保留替换前的文件内容。
+`ec compile --out` 在目标目录写完并同步普通文件后再替换目标。符号链接仍指向原目标路径，其他硬链接保留替换前的文件内容。 需要仅创建新文件时加 `--create-only`；其他进程已创建目标时命令会退出并保留该文件。
 
 - **四协议双向互通**：支持导入 CLI、MCP（stdio / HTTP）、ACP、OpenAPI；导出或启动对应网关，其中 MCP 网关自动提供 `econnect://packages/<id>/{ir,skill,evidence}` 资源与 `use-<id>` 提示，OpenAPI 网关提供 `/openapi.json` 与 `X-EC-Dry-Run: true` 预演头。
 - **15 类类型化驱动**：覆盖本机进程、HTTP / WebSocket / 异步轮询任务、JSONL、MCP / ACP 客户端、SQLite（基于 Node.js 24 `node:sqlite`，默认只读且无额外驱动依赖）、Plist、AppleScript、macOS 辅助功能（AX）与 CDP 等。

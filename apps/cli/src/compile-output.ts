@@ -1,7 +1,8 @@
+import { renameWithoutReplacement } from "@everything-connect/codegen";
 import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { access, lstat, open, readlink, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { access, link, lstat, open, readlink, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 
 /** Compare the canonical bytes without loading an arbitrarily large destination into memory. */
@@ -41,9 +42,10 @@ async function outputTarget(path: string): Promise<string> {
 }
 
 /** Publish a complete generation while leaving an existing file intact on a failed write or sync. */
-export async function writeCompileOutput(path: string, content: string): Promise<void> {
+export async function writeCompileOutput(path: string, content: string, createOnly = false): Promise<void> {
   const target = await outputTarget(path);
   const prior = await lstat(target, { bigint: true }).catch(absent);
+  if (createOnly && prior) throw new Error("Compiled output already exists");
   if (prior && !prior.isFile()) {
     await writeFile(path, content, { encoding: "utf8", mode: 0o600 });
     return;
@@ -51,7 +53,7 @@ export async function writeCompileOutput(path: string, content: string): Promise
   if (prior) await access(target, constants.W_OK);
   const temporary = join(dirname(target), ".ec-compile-" + randomUUID() + ".tmp");
   const file = await open(temporary, "wx", 0o600);
-  let published = false;
+  let renamed = false;
   try {
     try {
       await file.writeFile(content, "utf8");
@@ -68,6 +70,19 @@ export async function writeCompileOutput(path: string, content: string): Promise
           current?.ctimeNs !== prior?.ctimeNs || current?.mtimeNs !== prior?.mtimeNs || current?.size !== prior?.size) {
         throw new Error("Compiled output changed before publication");
       }
+      if (!prior) {
+        try { await link(temporary, target); return; }
+        catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code === "EEXIST") throw new Error("Compiled output already exists");
+          if (!["EPERM", "EACCES", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EXDEV", "EMLINK"].includes(code ?? "")) throw error;
+        }
+        const result = await renameWithoutReplacement(temporary, target);
+        if (result === "occupied") throw new Error("Compiled output already exists");
+        if (result === "unsupported") throw new Error("This filesystem cannot publish a new compiled file exclusively");
+        renamed = true;
+        return;
+      }
       try { await rename(temporary, target); break; }
       catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
@@ -76,6 +91,6 @@ export async function writeCompileOutput(path: string, content: string): Promise
         await delay(10 * 2 ** attempt);
       }
     }
-    published = true;
-  } finally { if (!published) await unlink(temporary).catch(absent); }
+    renamed = true;
+  } finally { if (!renamed) await unlink(temporary).catch(absent); }
 }
