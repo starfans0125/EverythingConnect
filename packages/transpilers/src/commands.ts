@@ -1,4 +1,4 @@
-import { validateConnectPackage, type Capability, type ConnectPackage, type Inputs, type JsonSchema } from "@everything-connect/ir";
+import { validateConnectPackage, type ConnectPackage, type Inputs, type JsonSchema } from "@everything-connect/ir";
 
 import { indexGatewayCatalog, type GatewayCommand, type GatewayProtocol } from "./gateway-catalog.js";
 export type { GatewayCommand } from "./gateway-catalog.js";

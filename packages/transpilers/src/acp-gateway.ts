@@ -8,7 +8,7 @@ import { agent, AGENT_METHODS, CLIENT_METHODS, ndJsonStream, PROTOCOL_VERSION, R
 import { DriverDispatcher, DriverSessionManager } from "@everything-connect/drivers";
 import { errorMessage, validateCapabilityInput, type ConnectPackage } from "@everything-connect/ir";
 import { ACP_INPUT_SCHEMA_META, ACP_SAFETY_META, gatewayCommands, parseAcpCommand } from "./commands.js";
-import type { GatewayOptions } from "./mcp-gateway.js";
+import { executeGatewayCommand, type GatewayOptions } from "./gateway-execution.js";
 
 export interface AcpGatewayOptions extends GatewayOptions {
   requireConfirmation?: boolean;
@@ -149,8 +149,7 @@ export class AcpGatewayAgent {
           signal.throwIfAborted();
           await update({ sessionUpdate: "tool_call_update", toolCallId, status: "in_progress" });
           signal.throwIfAborted();
-          const exec = settings.executor ?? this.dispatcher.executeCapability.bind(this.dispatcher);
-          const result = await exec(pkg, capability.id, args, { ...settings.context, cwd: state.cwd, signal,
+          const result = await executeGatewayCommand(this.dispatcher, settings.executor, pkg, capability.id, args, { ...settings.context, cwd: state.cwd, signal,
             sessionPool: settings.context?.sessionPool ?? (pkg.sessionStrategy === "daemon-pooled" ? state.pool : undefined) });
           signal.throwIfAborted();
           const rendered = jsonBlock(result);

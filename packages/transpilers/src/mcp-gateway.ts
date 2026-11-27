@@ -8,14 +8,13 @@ import { CallToolRequestSchema, ErrorCode, GetPromptRequestSchema, ListPromptsRe
   ListResourcesRequestSchema, ListToolsRequestSchema, McpError, ReadResourceRequestSchema, isInitializeRequest,
   type CallToolResult, type Prompt, type Resource, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import { DriverDispatcher, DriverSessionManager, type DriverExecutionContext, type DriverExecutionResult } from "@everything-connect/drivers";
-import { errorMessage, serializeConnectPackage, validateCapabilityInput, validateConnectPackage, type ConnectPackage, type Inputs } from "@everything-connect/ir";
+import { DriverDispatcher, DriverSessionManager } from "@everything-connect/drivers";
+import { errorMessage, serializeConnectPackage, validateCapabilityInput, validateConnectPackage, type ConnectPackage } from "@everything-connect/ir";
 import { indexGatewayCatalog, type GatewayCommand } from "./gateway-catalog.js";
+import { executeGatewayCommand, type GatewayOptions } from "./gateway-execution.js";
 import { exportSkillMarkdown } from "./exporters.js";
 
-export type CapabilityExecutor = (pkg: ConnectPackage, capabilityId: string, args: Inputs,
-  context: DriverExecutionContext) => DriverExecutionResult | Promise<DriverExecutionResult>;
-export interface GatewayOptions { executor?: CapabilityExecutor; context?: DriverExecutionContext }
+export type { CapabilityExecutor, GatewayOptions } from "./gateway-execution.js";
 export interface McpGatewayOptions extends GatewayOptions { qualifyToolNames?: boolean }
 export interface McpHttpListener { url: string; close(): Promise<void> }
 export interface McpHttpOptions { port?: number; path?: string; maxSessions?: number }
@@ -130,8 +129,7 @@ export class McpGatewayServer {
           sessionPool: this.options.context?.sessionPool ?? (pkg.sessionStrategy === "daemon-pooled" ? pool : undefined) };
         const input = validateCapabilityInput(capability, params.arguments ?? {});
         ctx.signal.throwIfAborted();
-        const exec = this.options.executor ?? this.dispatcher.executeCapability.bind(this.dispatcher);
-        const result = await exec(pkg, capability.id, input, ctx);
+        const result = await executeGatewayCommand(this.dispatcher, this.options.executor, pkg, capability.id, input, ctx);
         if (!result.ok) return { isError: true, content: [text(JSON.stringify(result, null, 2))] };
         if (result.dryRun || ctx.dryRun) {
           return { content: [text(JSON.stringify(result, null, 2))] };

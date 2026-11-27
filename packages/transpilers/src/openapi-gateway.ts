@@ -5,7 +5,7 @@ import { errorMessage, validateCapabilityInput, validateCapabilityOutput, valida
 import { parseJsonObject } from "./commands.js";
 import { indexGatewayCatalog } from "./gateway-catalog.js";
 import { openApiDocument } from "./exporters.js";
-import type { GatewayOptions } from "./mcp-gateway.js";
+import { executeGatewayCommand, type GatewayOptions } from "./gateway-execution.js";
 
 export interface OpenApiGatewayOptions extends GatewayOptions { qualifyOperationNames?: boolean; bearerToken?: string }
 export interface OpenApiHttpListener { url: string; specUrl: string; port: number; close(): Promise<void> }
@@ -141,8 +141,7 @@ export class OpenApiGatewayServer {
     const context = this.options.context;
     const signal = context?.signal ? AbortSignal.any([context.signal, controller.signal]) : controller.signal;
     signal.throwIfAborted();
-    const exec = this.options.executor ?? this.dispatcher.executeCapability.bind(this.dispatcher);
-    const result = await exec(pkg, capability.id, input, { ...context, signal, dryRun,
+    const result = await executeGatewayCommand(this.dispatcher, this.options.executor, pkg, capability.id, input, { ...context, signal, dryRun,
       resolvePackage: id => catalog.byId.get(id) ?? context?.resolvePackage?.(id) });
     if (!result.ok) return json(res, failureStatus(result), { ok: false, error: result.error ?? "Capability failed" });
     if (!dryRun && capability.outputSchema?.type === "object") validateCapabilityOutput(capability, result.output);
