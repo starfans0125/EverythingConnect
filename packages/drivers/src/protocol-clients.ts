@@ -93,6 +93,7 @@ export async function connectAcp(config: AcpEndpoint, ctx: DriverExecutionContex
   const child = spawn(config.command, config.args ?? [], {
     cwd, stdio: ["pipe", "pipe", "ignore"], shell: false, detached: process.platform !== "win32", windowsHide: true,
   });
+  const closed = new Promise<void>(resolve => child.once("close", () => resolve()));
   const advertised = new Map<string, AvailableCommand[]>();
   let indicateCommands: (() => void) | undefined;
   type Capture = { updates: SessionUpdate[]; bytes: number; overflow: AbortController };
@@ -126,12 +127,17 @@ export async function connectAcp(config: AcpEndpoint, ctx: DriverExecutionContex
     killProcessGroupSafe(child);
   };
   // A helper can inherit stdout and keep the protocol pipe open after the agent exits.
-  child.once("exit", stopWorker);
-  const close = () => {
-    connection.close();
+  child.once("exit", () => {
     stopWorker();
+    child.stdin.destroy();
+    child.stdout.destroy();
+  });
+  const close = () => {
+    stopWorker();
+    connection.close();
+    return closed;
   };
-  void connection.closed.then(close, close);
+  void connection.closed.then(stopWorker, stopWorker);
   try {
     const initialization = await connection.agent.request<InitializeResponse, InitializeRequest>(AGENT_METHODS.initialize, {
       protocolVersion: PROTOCOL_VERSION, clientInfo, clientCapabilities: {},
@@ -172,7 +178,7 @@ export async function connectAcp(config: AcpEndpoint, ctx: DriverExecutionContex
         } finally { active = undefined; }
       },
     };
-  } catch (error) { close(); throw error; }
+  } catch (error) { await close(); throw error; }
 }
 
 export class AcpClientDriver {

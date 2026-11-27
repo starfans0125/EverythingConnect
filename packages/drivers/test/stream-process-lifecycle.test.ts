@@ -134,3 +134,23 @@ it.skipIf(process.platform === "win32").for(["close", "agent-exit", "cancel-setu
     }
   },
 );
+
+it("finishes closing the ACP process before releasing its working directory", async ctx => {
+  const dir = await scratch(ctx), agent = join(dir, "local-agent.mjs");
+  await writeFile(agent, [
+    'import { createInterface } from "node:readline";',
+    'for await (const line of createInterface({ input: process.stdin })) {',
+    '  const { id, method, params } = JSON.parse(line);',
+    '  if (id === undefined) continue;',
+    '  const result = method === "initialize" ? { protocolVersion: params.protocolVersion, agentCapabilities: {} } : { sessionId: String(process.pid) };',
+    '  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n");',
+    '}',
+  ].join("\n"));
+  const session = await connectAcp({ command: process.execPath, args: [agent], cwd: dir });
+  const pid = Number(session.sessionId);
+  try {
+    expect(alive(pid)).toBe(true);
+    await Promise.all([session.close(), session.close()]);
+    expect(alive(pid)).toBe(false);
+  } finally { await session.close(); }
+});
