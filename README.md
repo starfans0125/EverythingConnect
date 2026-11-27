@@ -134,6 +134,8 @@ OpenAPI 监听地址和规范 URL 由启动命令输出；`GET /openapi.json` �
 
 例如 `ec call reports save --retain-result --print-receipt-ref --json 2>ref.json`。在另一终端执行 `ec receipt-ref ref.json --wait 30000 --result --json` 即可等待该尝试。HTTP 客户端可以提交原调用正文到 `POST /api/call/receipt`，用 `X-EC-Receipt-Request` 传入本次请求的 UUID v4。受理后的响应采用两行 NDJSON，首行为带同一请求编号的引用，下一行为调用结果或含 `callError` 的终态错误。
 
+等待已选回执时，若截止时仍无法连接回执库，SDK 会返回 503 并带上已知的回执 ID。能够持续核对在途状态、但操作尚未结束时，等待超时返回 408。离线读取遇到 SQLite 临时占锁时会让出事件循环，并继续核对最初选中的文件。
+
 Studio 的「等待已有同键调用」也会显示已确认的原回执 ID。可以在调用完成前复制 ID、打开回执详情，或停止当前页面的等待。连接短暂中断时，页面会在原来的等待期限内按该回执继续读取。
 
 确认加入后，Studio 会把回执 ID 写入当前页的地址片段。刷新页面或在同一已登录的 Studio 地址打开「复制回执链接」，即可直接查看原回执。结果正文需要在详情里点击「读取原调用结果」。

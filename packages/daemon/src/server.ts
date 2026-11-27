@@ -96,6 +96,7 @@ const pinnedHistoryQuery = z.strictObject({
   expected: receiptIdentitySchema,
   waitMs: receiptWaitMs, includeResult: z.boolean().optional(), availableJobs: z.boolean().optional(),
 });
+const selectedHistoryQuery = z.strictObject({ reference: receiptReferenceSchema, includeResult: z.boolean().optional(), availableJobs: z.boolean().optional() });
 const receiptResultQuery = z.strictObject({ receiptId: z.string().min(1).max(128).optional(), byKey: receiptKeySchema.optional(),
   availableJobs: z.boolean().optional(), waitMs: receiptWaitMs.optional() })
   .refine(query => (query.receiptId !== undefined) !== (query.byKey !== undefined), "Choose a receipt ID or a scoped idempotency key");
@@ -353,10 +354,14 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       const selection = parseRequest(auditSelectionSchema, await requestJson(req));
       respond(res, 200, selectedAudit(this.safetyGuard.listAudit({ ...selection, limit: 1 })[0], selection)); return;
     }
+    if (method === "POST" && path === "/api/receipts/selected/wait") {
+      const { reference, waitMs, ...options } = parseRequest(selectedHistoryQuery.extend({ waitMs: receiptWaitMs }), await requestJson(req));
+      const result = await this.receiptStore.waitForHistory(reference.receipt.id, waitMs, context.signal ?? this.stop.signal,
+        { ...options, expected: reference.receipt });
+      sendHistoryReceipt(res, result); return;
+    }
     if (method === "POST" && path === "/api/receipts/selected") {
-      const { reference, includeResult, availableJobs } = parseRequest(z.strictObject({
-        reference: receiptReferenceSchema, includeResult: z.boolean().optional(), availableJobs: z.boolean().optional(),
-      }), await requestJson(req));
+      const { reference, includeResult, availableJobs } = parseRequest(selectedHistoryQuery, await requestJson(req));
       let receipt: TaskReceipt | undefined;
       try { receipt = this.receiptStore.get(reference.receipt.id, availableJobs, includeResult, true, reference.receipt); }
       catch (error) { if (sqliteBusy(error)) throw new DaemonRequestError(503, "Receipt storage is busy"); throw error; }

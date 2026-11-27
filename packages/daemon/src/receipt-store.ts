@@ -14,6 +14,7 @@ import { acquireReceiptOwner, receiptOwnerObserver, RetiredReceiptOutcomes, type
 import { DaemonRequestError, TaskReceiptError } from "./request-error.js";
 import { ReceiptJobWatches, type ReceiptDataVersion } from "./receipt-job-watch.js";
 import { ReceiptWriteWaits, type ReceiptWriteKind } from "./receipt-write-wait.js";
+import { retrySqliteBusy } from "./sqlite-retry.js";
 import { checkResultProof, receiptKeyScope, recordResultProof } from "./receipt-result-proof.js";
 import { ReceiptWatches } from "./receipt-watches.js";
 import { waitForTerminalReceipt } from "./receipt-wait.js";
@@ -491,8 +492,8 @@ const savedResultColumns = "CASE WHEN state='completed' AND octet_length(result_
   " THEN result_json END AS result_json, (state='completed' AND octet_length(result_json)>" + maxResultBytes + ") AS result_oversized";
 
 /** Read a consistent WAL snapshot, including older schemas, without running write-side recovery. */
-export function readReceiptHistory(path: string, query: ReceiptHistoryQuery, busyTimeoutMs = 3000): TaskReceipt[] {
-  const db = openReceiptReader(path, busyTimeoutMs);
+export function readReceiptHistory(path: string, query: ReceiptHistoryQuery, busyTimeoutMs = 3000, expectedFile?: ReceiptFileId): TaskReceipt[] {
+  const db = openReceiptReader(path, busyTimeoutMs, expectedFile);
   if (!db) return [];
   try { return readSnapshot(db, () => {
     const columns = new Set(db.prepare("PRAGMA table_info(task_receipts)").all().map(col => String(col.name)));
@@ -505,6 +506,18 @@ export function readReceiptHistory(path: string, query: ReceiptHistoryQuery, bus
     return selectHistory(db, query, projection.join(", "), path, () =>
       !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='receipt_jobs'").get(), columns.has("owner_id") && columns.has("owner_pid"), columns.has("result_json"));
   }); } finally { db.close(); }
+}
+
+export async function readReceiptHistoryWhenAvailable(path: string, query: ReceiptHistoryQuery, signal?: AbortSignal, timeoutMs = 3000): Promise<TaskReceipt[]> {
+  signal?.throwIfAborted();
+  const selected = inspectReceiptFiles(path);
+  if (!selected) return [];
+  try { return await retrySqliteBusy(() => readReceiptHistory(path, query, 0, selected), signal, timeoutMs); }
+  catch (error) {
+    signal?.throwIfAborted();
+    if (sqliteBusy(error)) throw new DaemonRequestError(503, "Receipt storage is busy");
+    throw error;
+  }
 }
 
 /**

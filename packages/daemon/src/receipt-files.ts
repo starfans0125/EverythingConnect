@@ -37,12 +37,13 @@ export function verifyReceiptConnection(db: DatabaseSync): void {
   if (source) verifyReceiptFile(source.path, source.id);
 }
 
-export function openReceiptReader(path: string, timeout = 0): DatabaseSync | undefined {
+export function openReceiptReader(path: string, timeout = 0, expected?: ReceiptFileId): DatabaseSync | undefined {
+  if (expected) verifyReceiptFile(path, expected);
   const selected = inspectReceiptFiles(path);
-  if (!selected) return;
+  if (!selected) { if (expected) throw new ReceiptDatabaseChanged(); return; }
   const { DatabaseSync: Sqlite } = require("node:sqlite") as typeof import("node:sqlite");
   const db = new Sqlite(path, { readOnly: true, timeout });
-  try { bindReceiptConnection(db, path, selected); return db; }
+  try { bindReceiptConnection(db, path, expected ?? selected); return db; }
   catch (error) { db.close(); throw error; }
 }
 

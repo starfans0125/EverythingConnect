@@ -30,7 +30,7 @@ import {
 } from "@everything-connect/transpilers";
 import { generateClientConfigs, type ClientConfigOptions } from "./client-configs.js";
 import { convertSchema, convertSoftware } from "./convert.js";
-import { readReceiptHistory, ReceiptStore, sqliteBusy, taskReceiptStates, type ReceiptKey } from "./receipt-store.js";
+import { readReceiptHistoryWhenAvailable, ReceiptStore, sqliteBusy, taskReceiptStates, type ReceiptKey } from "./receipt-store.js";
 import { TaskReceiptError } from "./request-error.js";
 import { observeJobSchema, observeRecordedJob } from "./observe-job.js";
 import { jobHistoryStates } from "./receipt-job-history.js";
@@ -1232,10 +1232,10 @@ export class EverythingConnectControlMcpServer {
         }
         const selector = req.receiptId ?? req.byKey;
         if (selector) {
-          const read = (target: string | ReceiptKey) => (req.includeResult ? this.receiptStore.get(target, req.availableJobs, true, true) :
+          const read = async (target: string | ReceiptKey) => (req.includeResult ? this.receiptStore.get(target, req.availableJobs, true, true) :
             req.availableJobs ? this.receiptStore.get(target, true) : this.receiptStore.get(target)) ?? (inspectDisk
-            ? readReceiptHistory(dbPath, { ...(typeof target === "string" ? { receiptId: target } : { byKey: target }), availableJobs: req.availableJobs, includeResult: req.includeResult, limit: 1 })[0] : undefined);
-          const receipt = req.waitMs === undefined ? read(selector) : await this.receiptStore.waitForHistory(selector, req.waitMs, signal,
+            ? (await readReceiptHistoryWhenAvailable(dbPath, { ...(typeof target === "string" ? { receiptId: target } : { byKey: target }), availableJobs: req.availableJobs, includeResult: req.includeResult, limit: 1 }, signal))[0] : undefined);
+          const receipt = req.waitMs === undefined ? await read(selector) : await this.receiptStore.waitForHistory(selector, req.waitMs, signal,
             { availableJobs: req.availableJobs, includeResult: req.includeResult, pathIfClosed: inspectDisk ? dbPath : undefined });
           if (!receipt) throw new Error(req.receiptId ? "Unknown receipt ID: " + req.receiptId : "Unknown receipt for this idempotency key");
           return jsonResult(receipt);
@@ -1243,7 +1243,7 @@ export class EverythingConnectControlMcpServer {
         const limit = req.limit ?? 20;
         const local = this.receiptStore.list(limit, req.state);
         if (!inspectDisk) return jsonResult({ receipts: local });
-        const saved = readReceiptHistory(dbPath, { limit, state: req.state });
+        const saved = await readReceiptHistoryWhenAvailable(dbPath, { limit, state: req.state }, signal);
         const merged = new Map([...saved, ...local].map(receipt => [receipt.id, receipt]));
         return jsonResult({ receipts: [...merged.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, limit) });
       }

@@ -2,6 +2,8 @@ import { createServer, type RequestListener } from "node:http";
 import { mkdtemp, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
 import { expect, it, type TestContext } from "vitest";
 import { callCapability, DaemonClient, receiptReference, ReceiptStore, SafetyGuard } from "../dist/index.js";
 import { DriverDispatcher } from "@everything-connect/drivers";
@@ -117,4 +119,37 @@ it("follows the previous failed attempt through a reviewed retry only for its ac
     await expect(client.getReceipt({ ...reference, receipt: { ...reference.receipt, idempotencyKey: "other" } }, { includeResult: true }))
       .rejects.toMatchObject({ status: 412, receiptId: original.id });
   } finally { store.close(); }
+});
+
+it("keeps cold reads responsive through an exclusive lock and cancels only one observer", async ctx => {
+  const { writer, state, open } = await fixture(ctx);
+  const saved = await writer.call({ ...target, retainResult: true }), ref = receiptReference((await writer.getReceipt(saved.receiptId!))!);
+  await writer.close();
+  const reader = open(state), lock = new DatabaseSync(join(state, "receipts.sqlite")), stop = new AbortController();
+  try {
+    lock.exec("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE");
+    const start = performance.now(), selected = reader.getReceipt(ref, { includeResult: true }), listed = reader.listReceipts(10);
+    const left = reader.getReceipt(ref, stop.signal).catch(e => e);
+    void selected.catch(() => {}); void listed.catch(() => {});
+    await delay(75); expect(performance.now() - start).toBeLessThan(1200);
+    stop.abort(new Error("observer left")); expect((await left).message).toBe("observer left");
+    lock.exec("ROLLBACK");
+    expect(await selected).toMatchObject({ id: ref.receipt.id, cachedResult: { output: "saved" } });
+    expect(await listed).toMatchObject([{ id: ref.receipt.id }]);
+    const remote = new DaemonClient({ stateDir: state, fallback: false });
+    try { await expect(remote.waitForReceipt(ref, { timeoutMs: 130 })).rejects.toMatchObject({ status: 503, receiptId: ref.receipt.id }); }
+    finally { await remote.close(); }
+  } finally { if (lock.isTransaction) lock.exec("ROLLBACK"); lock.close(); }
+});
+
+it("rejects a substitute instead of following it after a cold read has started waiting for the original file", async ctx => {
+  const { writer, state, open, swap } = await fixture(ctx);
+  const first = await writer.call({ ...target, idempotencyKey: "original" }); await writer.close();
+  const lock = new DatabaseSync(join(state, "receipts.sqlite"));
+  try {
+    lock.exec("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE");
+    const waiting = open(state).getReceipt(first.receiptId!).catch(e => e);
+    await delay(65); await swap(); lock.exec("ROLLBACK");
+    expect(await waiting).toMatchObject({ status: 503 });
+  } finally { if (lock.isTransaction) lock.exec("ROLLBACK"); lock.close(); }
 });
