@@ -164,6 +164,9 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [source, build]
+    concurrency:
+      group: publish-installers-${{ needs.source.outputs.version }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -188,19 +191,37 @@ jobs:
           VERSION: ${{ needs.source.outputs.version }}
         run: |
           TAG="v$VERSION"
-          REMOTE_TAG="$(git ls-remote --tags origin "refs/tags/$TAG")"
-          if [[ -n "$REMOTE_TAG" ]]; then
+          verify_tag() {
             git fetch --no-tags origin "refs/tags/$TAG"
             test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$SOURCE_COMMIT"
-            tag_args=(--verify-tag)
-          else
-            tag_args=(--target "$SOURCE_COMMIT")
+          }
+          remote_tag="$(git ls-remote --refs origin "refs/tags/$TAG")"
+          tag_args=(--target "$SOURCE_COMMIT")
+          if [[ -n "$remote_tag" ]]; then
+            verify_tag
+            tag_args+=(--verify-tag)
           fi
-
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber
-          else
-            gh release create "$TAG" release-assets/* \
-              --title "EverythingConnect ${TAG}" \
-              "${tag_args[@]}" --generate-notes
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --draft --title "EverythingConnect ${TAG}" "${tag_args[@]}" --generate-notes
           fi
+          metadata="$RUNNER_TEMP/release-metadata.json"
+          missing="$RUNNER_TEMP/missing-release-assets.txt"
+          read_release() {
+            gh release view "$TAG" --json isDraft,targetCommitish,assets > "$metadata"
+          }
+          read_release
+          if [[ -z "$remote_tag" ]]; then
+            test "$(jq -r .targetCommitish "$metadata")" = "$SOURCE_COMMIT"
+          fi
+          node scripts/verify-release-upload.mjs release-assets missing < "$metadata" > "$missing"
+          files=()
+          while IFS= read -r name; do files+=("release-assets/$name"); done < "$missing"
+          if (( ${#files[@]} )); then gh release upload "$TAG" "${files[@]}"; fi
+          read_release
+          node scripts/verify-release-upload.mjs release-assets complete < "$metadata"
+          if [[ "$(jq -r .isDraft "$metadata")" == true ]]; then
+            gh release edit "$TAG" --draft=false
+          fi
+          verify_tag
+          read_release
+          node scripts/verify-release-upload.mjs release-assets public < "$metadata"
