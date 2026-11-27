@@ -2,9 +2,9 @@ import { randomUUID } from "node:crypto";
 import { lstatSync, type BigIntStats } from "node:fs";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { AuditEntry, AuditFilter } from "./safety-guard.js";
-import { auditFileId, auditTransaction, openAuditFile, prepareAuditFile, verifyAuditFile } from "./audit-database.js";
-import { auditFileSpace, configureNewAuditFile, needsAuditCheckpoint, reclaimAuditPages, type AuditStorage } from "./audit-space.js";
-import { startAuditWalWorker } from "./audit-maintenance.js";
+import { auditFileId, auditTransaction, openAuditFile, prepareAuditFile, verifyAuditFile, type AuditFileId } from "./audit-database.js";
+import { auditFileSpace, configureNewAuditFile, needsAuditCheckpoint, reclaimAuditPages, type AuditCompaction, type AuditDatabase, type AuditStorage } from "./audit-space.js";
+import { compactInWorker, startAuditWalWorker, type AuditCompactRequest } from "./audit-maintenance.js";
 import { sqliteBusy } from "./receipt-files.js";
 import { retrySqliteBusy } from "./sqlite-retry.js";
 import { AuditCheckpoints, verifyAuditCheckpoint, type AuditCheckpoint, type AuditCheckpointView } from "./audit-checkpoint.js";
@@ -106,6 +106,30 @@ export function readAuditStorage(path: string): AuditStorage {
   if (!primary) return { format: "ec-audit-storage/1", storeId: null, primary: null, checkpoint: null };
   try { return storageSnapshot(primary.db, path, primary.info); }
   finally { primary.db.close(); }
+}
+
+export async function compactAuditStorage(path: string, database: AuditDatabase, signal?: AbortSignal,
+  expected?: { id: AuditFileId; storeId: string }): Promise<AuditCompaction> {
+  signal?.throwIfAborted();
+  if (expected) verifyAuditFile(path, expected.id);
+  const original = openSavedAudit(path);
+  const absent = (storeId: string | null): AuditCompaction =>
+    ({ format: "ec-audit-compaction/1", storeId, database, status: "absent", operation: "none", before: null, after: null,
+      summaries: { refreshed: 0, unverified: 0 } });
+  if (!original) {
+    if (expected) throw new Error("The selected primary audit database disappeared");
+    return absent(null);
+  }
+  let request: AuditCompactRequest;
+  try {
+    const storeId = inspectAuditStore(original.db)?.storeId ?? null;
+    if (expected && expected.storeId !== storeId) throw new Error("Audit store identity has changed");
+    const checkpoint = database === "checkpoint" && storeId ? new AuditCheckpoints(path + ".pending", storeId).storageFile()?.id : undefined;
+    verifyAuditFile(path, expected?.id ?? original.info);
+    if (database === "checkpoint" && !checkpoint) return absent(storeId);
+    request = { path, primary: auditFileId(original.info), storeId, database, checkpoint };
+  } finally { original.db.close(); }
+  return compactInWorker(request, signal);
 }
 
 export class AuditStore {
@@ -256,6 +280,10 @@ export class AuditStore {
   }
 
   storage(): AuditStorage { return storageSnapshot(this.db, this.path, this.info, this.storeId); }
+
+  compact(database: AuditDatabase, signal?: AbortSignal) {
+    return compactAuditStorage(this.path, database, signal, { id: this.info, storeId: this.storeId });
+  }
 
   load(): AuditEntry[] { return this.history().reverse(); }
 

@@ -12,6 +12,15 @@ export const auditStorageSchema = z.strictObject({
   format: z.literal("ec-audit-storage/1"), storeId: z.uuidv4().nullable(), primary: fileSpace.nullable(), checkpoint: fileSpace.nullable(),
 }).refine(s => (!s.storeId || !!s.primary) && (!s.checkpoint || !!s.storeId));
 export type AuditStorage = z.infer<typeof auditStorageSchema>;
+export const auditDatabaseSchema = z.enum(["primary", "checkpoint"]);
+export type AuditDatabase = z.infer<typeof auditDatabaseSchema>;
+export const auditCompactionSchema = z.strictObject({
+  format: z.literal("ec-audit-compaction/1"), database: auditDatabaseSchema, storeId: z.uuidv4().nullable(),
+  status: z.enum(["absent", "complete", "writer-busy", "checkpoint-busy"]),
+  operation: z.enum(["none", "incremental", "rebuilt"]), before: fileSpace.nullable(), after: fileSpace.nullable(),
+  summaries: z.strictObject({ refreshed: count, unverified: count }),
+}).refine(s => s.status === "absent" ? !s.before && !s.after && s.operation === "none" : !!s.before && !!s.after);
+export type AuditCompaction = z.infer<typeof auditCompactionSchema>;
 
 export function needsAuditCheckpoint(file: NonNullable<AuditStorage["primary"]>): boolean {
   const slack = file.databaseBytes - file.pageCount * file.pageSize;

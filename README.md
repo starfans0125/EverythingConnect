@@ -326,6 +326,7 @@ Control MCP 的 `ec_recover_toolkit` 和本地守护进程的 `POST /api/toolkit
 - `ec audit-storage --json` 可查询审计主库及其独立检查点的文件大小、WAL 大小和可复用页字节数。守护进程在线时使用其已打开的主库，退出后可从状态目录只读查询。SDK 使用 `getAuditStorage()`，HTTP 使用 `GET /api/audit/storage`。文件长度按读取时采样，`reusableBytes` 表示 SQLite 当前可以复用的整页。
 - 新建审计库采用增量空间回收。空闲页达到 1 MiB 且占库页数至少四分之一时，写入端分批回收，每次最多处理约 256 KiB。现有库沿用已有的 SQLite 模式。持有较早读取快照的连接可能延迟数据库文件实际缩小。
 - 守护进程会在后台将待归并的 WAL 写回原审计文件。长时间读取的快照可继续使用，读取结束后会重试。主库和独立检查点分别处理。
+- 手动回收可用 `ec audit-storage --compact primary --json` 或 `--compact checkpoint`。命令返回所选数据库回收前后的实测大小。写入或 WAL 归并遇到占用、摘要与原始记录校验不符时会以非零退出。旧库首次开启增量模式时会执行一次完整 `VACUUM`，需预留临时空间。SDK 使用 `compactAuditStorage("primary" | "checkpoint")`。[SQLite VACUUM 文档](https://www.sqlite.org/lang_vacuum.html)
 - 选中列表项后，`ec audit <审计ID> --if-revision <entryRevision> --json` 可读取当时看到的那份审计。SDK 的 `getAuditEntry({ auditId, receiptId, entryRevision })` 和 HTTP 的 `POST /api/audit/detail` 支持相同条件。版本已变化时返回 412，补记到主库时保持同一观察版本。
 - 在 Studio 的「任务回执」里点「查看调用审计」，可核对同一次调用的参数、证据和审计保存位置。审计流的「查看关联回执」可回到原任务。已派发写操作的外部结果无法确认时，审计详情会提示核对目标软件。
 - Studio 的审计流先加载摘要。展开一条记录时才读取该版本的参数、结果说明和证据，收起时释放正文。待审批操作按自己的审计 ID 单独读取参数，核对成功后方可批准。

@@ -3,7 +3,8 @@ import { EventEmitter } from "node:events";
 import { performance } from "node:perf_hooks";
 import { untilAborted, type DriverExecutionResult } from "@everything-connect/drivers";
 import { errorMessage, validateCapabilityInput, type Capability, type Evidence, type Inputs, type SafetyLevel } from "@everything-connect/ir";
-import { AuditStore, readAuditStorage } from "./audit-store.js";
+import { AuditStore, compactAuditStorage, readAuditStorage } from "./audit-store.js";
+import type { AuditCompaction, AuditDatabase } from "./audit-space.js";
 import { DaemonRequestError } from "./request-error.js";
 import { auditListItem, matchesAudit } from "./audit-history.js";
 import { approvalHeader, type AuditOverview } from "./audit-view.js";
@@ -103,6 +104,8 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
   private readonly maxPending: number;
   private readonly audit: (AuditEntry | undefined)[];
   private store?: AuditStore;
+  private readonly storageStop = new AbortController();
+  private readonly maintenance = new Set<Promise<AuditCompaction>>();
   private opening?: { path: string; ready: Promise<void>; stop: AbortController; waiters: number };
   private cursor = 0;
   private readonly pending = new Map<string, {
@@ -137,6 +140,16 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
   auditStorage(path: string) {
     try { return this.store?.path === path ? this.store.storage() : readAuditStorage(path); }
     catch (error) { throw new DaemonRequestError(503, "Cannot inspect audit storage: " + errorMessage(error)); }
+  }
+
+  async compactAudit(path: string, database: AuditDatabase, signal?: AbortSignal): Promise<AuditCompaction> {
+    const stop = signal ? AbortSignal.any([this.storageStop.signal, signal]) : this.storageStop.signal;
+    stop.throwIfAborted();
+    const job = this.store?.path === path ? this.store.compact(database, stop) : compactAuditStorage(path, database, stop);
+    this.maintenance.add(job);
+    try { return await job; }
+    catch (error) { stop.throwIfAborted(); throw new DaemonRequestError(503, "Cannot compact audit storage: " + errorMessage(error)); }
+    finally { this.maintenance.delete(job); }
   }
 
   async openAuditWhenAvailable(path: string, signal?: AbortSignal): Promise<void> {
@@ -337,10 +350,11 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
   close(): Promise<void> {
     if (this.closing) return this.closing;
     this.closed = true;
+    this.storageStop.abort(new Error("Safety guard is closed"));
     const opening = this.opening;
     opening?.stop.abort(new Error("Safety guard is closed"));
     const idle = this.active ? new Promise<void>(resolve => { this.onIdle = resolve; }) : Promise.resolve();
-    this.closing = Promise.all([idle, opening?.ready.catch(() => undefined)]).then(async () => {
+    this.closing = Promise.all([idle, opening?.ready.catch(() => undefined), Promise.allSettled(this.maintenance)]).then(async () => {
       this.onIdle = undefined;
       try { await this.store?.closeWhenIdle(); } finally { this.store = undefined; }
     });

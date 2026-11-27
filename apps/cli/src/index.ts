@@ -1133,7 +1133,21 @@ async function inspectReceipt(client: DaemonClient, selector: string | ReceiptKe
 
 program.command("audit-storage").description("Inspect audit database files and reusable SQLite pages")
   .option("--json", "Print structured storage measurements")
-  .action((options: { json?: boolean }) => withInterrupts(signal => useClient(async client => {
+  .addOption(new Option("--compact <database>", "Reclaim free pages in one audit database and checkpoint its WAL").choices(["primary", "checkpoint"]))
+  .action((options: { json?: boolean; compact?: "primary" | "checkpoint" }) => withInterrupts(signal => useClient(async client => {
+    if (options.compact) {
+      const result = await client.compactAuditStorage(options.compact, signal);
+      if (options.json) json(result);
+      else {
+        output(result.database + "  " + result.status + "  " + result.operation);
+        if (result.before && result.after) output("database " + result.before.databaseBytes + " -> " + result.after.databaseBytes +
+          " B  reusable " + result.before.reusableBytes + " -> " + result.after.reusableBytes +
+          " B  WAL " + result.before.walBytes + " -> " + result.after.walBytes + " B");
+        if (result.summaries.unverified) output(result.summaries.unverified + " audit summaries could not be verified");
+      }
+      if (result.status === "writer-busy" || result.status === "checkpoint-busy" || result.summaries.unverified) process.exitCode = 1;
+      return;
+    }
     const view = await client.getAuditStorage(signal);
     if (options.json) { json(view); return; }
     if (!view.primary) { output("No audit database"); return; }

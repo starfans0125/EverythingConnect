@@ -25,7 +25,7 @@ const summarySignature = (store: string, id: string, order: bigint, bodySeal: st
 const invalidate = "CREATE TRIGGER pending_summary_changed AFTER UPDATE OF entry,id,ordering,seal ON pending_audits BEGIN UPDATE pending_summaries SET version=-1 WHERE id IN (OLD.id,NEW.id); END";
 const invalidateRemoval = "CREATE TRIGGER pending_summary_removed AFTER DELETE ON pending_audits BEGIN DELETE FROM pending_summaries WHERE id=OLD.id; END";
 
-function summaryVersion(db: DatabaseSync): number | undefined {
+export function checkpointSummaryVersion(db: DatabaseSync): number | undefined {
   const triggers = db.prepare("SELECT (SELECT sql FROM sqlite_schema WHERE name='pending_summary_changed') AS edited," +
     "(SELECT sql FROM sqlite_schema WHERE name='pending_summary_removed') AS removed").get();
   if (triggers?.edited === invalidate && triggers.removed === invalidateRemoval) return Number(db.prepare("PRAGMA schema_version").get()!.schema_version);
@@ -36,6 +36,12 @@ export function verifyAuditCheckpoint(row: AuditCheckpoint): AuditEntry {
   const entry = JSON.parse(row.encoded) as AuditEntry;
   if (!entry || entry.id !== row.id) throw new Error("Audit checkpoint ID mismatch for " + row.id);
   return entry;
+}
+
+export function matchesCheckpointProjection(row: AuditCheckpoint, header: string, summary: string, summarySeal: string): boolean {
+  return header === headerSignature(row.storeId, row.id, row.order, row.seal) &&
+    summarySeal === summarySignature(row.storeId, row.id, row.order, row.seal, summary) &&
+    summary === JSON.stringify(auditListItem(verifyAuditCheckpoint(row)));
 }
 
 export function inspectAuditCheckpoint(db: DatabaseSync, storeId: string): boolean {
@@ -105,7 +111,7 @@ export class AuditCheckpoints {
           "summary TEXT NOT NULL,seal TEXT NOT NULL,version INTEGER NOT NULL) STRICT, WITHOUT ROWID");
         for (const trigger of [invalidate, invalidateRemoval]) db.exec(trigger.replace("CREATE TRIGGER", "CREATE TRIGGER IF NOT EXISTS"));
         if (orderNewEntry) orderNewEntry(this.view(db).heads(1)[0]?.order ?? 0n);
-        const version = summaryVersion(db) ?? -1;
+        const version = checkpointSummaryVersion(db) ?? -1;
         const add = db.prepare("INSERT INTO pending_audits VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING");
         const confirm = db.prepare("SELECT 1 FROM pending_audits WHERE id=? AND ordering=? AND seal=? AND entry=?");
         const addHeader = db.prepare("INSERT INTO pending_headers VALUES (?,?) ON CONFLICT(id) DO NOTHING");
@@ -161,10 +167,15 @@ export class AuditCheckpoints {
     return this.read(db => db ? db.prepare("SELECT id FROM pending_audits WHERE id>? ORDER BY id LIMIT ?").all(after, limit).map(row => String(row.id)) : []);
   }
 
-  storage() { return this.read(db => db ? auditFileSpace(db, this.path) : null); }
+  storageFile() {
+    return this.read((db, info) => db && info ? { id: auditFileId(info), space: auditFileSpace(db, this.path) } : undefined);
+  }
+
+  storage() { return this.storageFile()?.space ?? null; }
 
   walTarget() {
-    return this.read((db, info) => db && info && needsAuditCheckpoint(auditFileSpace(db, this.path)) ? auditFileId(info) : undefined);
+    const file = this.storageFile();
+    return file && needsAuditCheckpoint(file.space) ? file.id : undefined;
   }
 
   reclaimPages(verifyPrimary: () => void): boolean {
@@ -198,7 +209,7 @@ export class AuditCheckpoints {
       ? db.prepare("SELECT summary,seal,version FROM pending_summaries WHERE id=?") : undefined;
     const verifiedHeads = new Map<string, { order: bigint; seal: string }>();
     projection?.setReadBigInts(true);
-    const version = projection && summaryVersion(db);
+    const version = projection && checkpointSummaryVersion(db);
     heads.setReadBigInts(true); one.setReadBigInts(true);
     const get = (id: string) => {
       const row = one.get(id);

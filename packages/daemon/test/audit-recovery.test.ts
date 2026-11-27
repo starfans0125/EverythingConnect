@@ -172,6 +172,9 @@ it("authenticates storage inspection and rejects inconsistent page measurements"
   expect(view.primary).not.toBeNull(); expect(view.checkpoint).toBeNull();
   const denied = await fetch(daemon.url + "/api/audit/storage");
   expect(denied.status).toBe(401); await denied.text();
+  const compact = await fetch(daemon.url + "/api/audit/storage/compact", { method: "POST",
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify({ database: "primary" }) });
+  expect(compact.status).toBe(401); await compact.text();
   vi.spyOn(daemon.safetyGuard, "auditStorage").mockReturnValueOnce({ ...view, primary: { ...view.primary!, freePages: view.primary!.pageCount + 1 } });
   await expect(client.getAuditStorage()).rejects.toMatchObject({ status: 502 });
 });
