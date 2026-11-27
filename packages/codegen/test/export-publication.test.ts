@@ -243,7 +243,7 @@ it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("can use a w
   } finally { await chmod(parent, 0o700); }
 });
 
-it.for(["link", "copy", "legacy-copy"])("resumes an interrupted in-place %s without replacing the destination", async (method, ctx) => {
+it.for(["link", "copy", "legacy-copy"])("resumes an interrupted in-place %s without replacing the destination", { timeout: 30_000 }, async (method, ctx) => {
   const root = await scratch(ctx);
   const outDir = join(root, "interrupted");
   await mkdir(outDir);

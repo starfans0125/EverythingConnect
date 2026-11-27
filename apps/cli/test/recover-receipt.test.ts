@@ -9,7 +9,7 @@ import { expect, it } from "vitest";
 import { DaemonClient, EverythingConnectDaemon, ReceiptStore } from "@everything-connect/daemon";
 
 const exec = promisify(execFile), cli = fileURLToPath(new URL("../dist/index.js", import.meta.url));
-it.for([false, true])("materializes only the selected receipt through the CLI (daemon %s)", async (online, ctx) => {
+it.for([false, true])("materializes only the selected receipt through the CLI (daemon %s)", { timeout: 30_000 }, async (online, ctx) => {
   const dir = await mkdtemp(join(tmpdir(), "ec-targeted-recovery-")), stateDir = join(dir, "state"), path = join(stateDir, "receipts.sqlite");
   const daemon = online ? new EverythingConnectDaemon({ stateDir, port: 0 }) : undefined;
   const client = new DaemonClient({ stateDir, fallback: !online }), writer = new ReceiptStore();

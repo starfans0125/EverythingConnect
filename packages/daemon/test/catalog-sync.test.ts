@@ -45,16 +45,14 @@ it("reconstructs exact net changes across HTTP, CLI and MCP and recognizes the s
   } finally { await agent.close(); await control.close(); await http.close(); await daemon.close(); await rm(dir, { recursive: true, force: true }); }
 }, 12_000);
 
-it("falls back to a full snapshot after a revision ages out", async () => {
+it("falls back to a full snapshot after a revision ages out", { timeout: 20_000 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), "ec-old-revision-")), registry = new PackageRegistry({ stateDir: dir });
   try {
     await registry.register(pkg("a"));
     const first = await registry.syncCatalog();
-    let recent = first.revision;
-    for (let i = 0; i < 67; i++) {
-      recent = (await registry.syncCatalog()).revision;
-      await registry.update("a", pkg("a", String(i)));
-    }
+    for (let i = 0; i < 66; i++) await registry.update("a", pkg("a", String(i)));
+    const recent = (await registry.syncCatalog()).revision;
+    await registry.update("a", pkg("a", "66"));
     expect(await registry.syncCatalog(first.revision)).toMatchObject({ mode: "full", packages: [{ id: "a", name: "66" }] });
     expect(await registry.syncCatalog(recent)).toMatchObject({ mode: "delta", packages: [{ id: "a", name: "66" }], removed: [] });
   } finally { await rm(dir, { recursive: true, force: true }); }

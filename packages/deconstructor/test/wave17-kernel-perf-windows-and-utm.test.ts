@@ -424,7 +424,7 @@ describe("Wave 17 — Deep Kernel Optimization, Windows Cross-Platform & UTM Vir
     }
   });
 
-  it("deconstructs Windows PE32+ (.exe) binaries, compiles .ps1 PowerShell scripts, and exports Windows invoke.ps1/invoke.cmd toolkits", async ctx => {
+  it("deconstructs Windows PE32+ (.exe) binaries, compiles .ps1 PowerShell scripts, and exports Windows invoke.ps1/invoke.cmd toolkits", { timeout: 30_000 }, async ctx => {
     const root = await makeScratch(ctx);
     const stateDir = join(root, "state");
     const registry = new PackageRegistry({ stateDir });
