@@ -137,3 +137,18 @@ it("settles overlapping OpenAPI binds before close returns and releases their po
     await expect(gateway.listen()).rejects.toThrow(/closed/i);
   } finally { await opening; await gateway.close(); }
 });
+
+it("rejects ambiguous OpenAPI inputs before custom execution", async () => {
+  let calls = 0;
+  const gateway = new OpenApiGatewayServer(fixture(), { executor: (_pkg, _id, input) => {
+    calls++; return { ok: true, durationMs: 0, output: input };
+  } });
+  try {
+    const listener = await gateway.listen();
+    const post = (body: string) => fetch(listener.url + "/capabilities/read", { method: "POST", headers: { "content-type": "application/json" }, body });
+    expect((await post('{"label":"weekly","\\u006cabel":"daily"}')).status).toBe(400);
+    expect(calls).toBe(0);
+    expect(await (await post('{"label":"weekly"}')).json()).toEqual({ label: "weekly" });
+    expect(calls).toBe(1);
+  } finally { await gateway.close(); }
+});

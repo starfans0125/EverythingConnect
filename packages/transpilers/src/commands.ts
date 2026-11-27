@@ -1,4 +1,4 @@
-import { validateConnectPackage, type ConnectPackage, type Inputs, type JsonSchema } from "@everything-connect/ir";
+import { parseJsonDocument, validateConnectPackage, type ConnectPackage, type Inputs, type JsonSchema } from "@everything-connect/ir";
 
 import { indexGatewayCatalog, type GatewayCommand, type GatewayProtocol } from "./gateway-catalog.js";
 export type { GatewayCommand } from "./gateway-catalog.js";
@@ -20,8 +20,8 @@ export function validateGatewayExposures(packages: readonly ConnectPackage[]): v
 function isObject(value: unknown): value is Inputs {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
-export function parseJsonObject(text: string): Inputs {
-  const value: unknown = JSON.parse(text);
+export function parseJsonObject(text: string | Uint8Array): Inputs {
+  const value = parseJsonDocument(text);
   if (!isObject(value)) throw new Error("Expected a JSON object");
   return value;
 }
@@ -63,7 +63,7 @@ function convert(text: string, rule: Inputs): unknown {
     if (!types.includes("string")) throw new Error("Boolean flags accept only true or false");
   }
   if (types.includes("object") || types.includes("array")) {
-    try { return JSON.parse(text) as unknown; }
+    try { return parseJsonDocument(text); }
     catch { if (!types.includes("string")) throw new Error("Expected a JSON flag value"); }
   }
   if (types.includes("null") && text === "null") return null;

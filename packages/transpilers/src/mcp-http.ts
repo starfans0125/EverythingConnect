@@ -1,3 +1,4 @@
+import { parseJsonDocument } from "@everything-connect/ir";
 import type { McpHttpListener } from "./mcp-gateway.js";
 import type { IncomingMessage } from "node:http";
 import { PendingHttpBinds } from "./http-binds.js";
@@ -5,8 +6,6 @@ import { PendingHttpBinds } from "./http-binds.js";
 export class McpHttpBodyError extends Error {
   constructor(readonly status: 400 | 413, message: string) { super(message); }
 }
-
-const decoder = new TextDecoder("utf-8", { fatal: true });
 
 export async function readMcpHttpBody(req: IncomingMessage, maxMiB: number): Promise<unknown> {
   const limit = maxMiB * 1024 * 1024;
@@ -24,7 +23,7 @@ export async function readMcpHttpBody(req: IncomingMessage, maxMiB: number): Pro
     if (bytes > limit) throw tooLarge();
     chunks.push(chunk);
   }
-  try { return JSON.parse(decoder.decode(chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, bytes))); }
+  try { return parseJsonDocument(chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, bytes)); }
   catch { throw new McpHttpBodyError(400, "Expected a valid UTF-8 JSON body"); }
 }
 

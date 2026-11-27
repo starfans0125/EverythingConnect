@@ -48,7 +48,7 @@ async function readBody(req: IncomingMessage) {
     chunks.push(buffer);
   }
   if (!size) return {};
-  return parseJsonObject(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, size)));
+  return parseJsonObject(chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, size));
 }
 
 function buildCatalog(packages: ConnectPackage | readonly ConnectPackage[], qualifyNames?: boolean) {

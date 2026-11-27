@@ -22,6 +22,11 @@ it("rejects invalid UTF-8 before registering a package and accepts a literal rep
     authorization: "Bearer " + token, "content-type": "application/json",
   }, body: new Uint8Array(bytes) });
   expect(response.status).toBe(400);
+  const duplicate = JSON.stringify(pkg).replace('"id":"labels"', '"id":"weekly","\\u0069d":"labels"');
+  const ambiguous = await fetch(daemon.url + "/api/packages", { method: "POST", headers: {
+    authorization: "Bearer " + token, "content-type": "application/json",
+  }, body: duplicate });
+  expect(ambiguous.status).toBe(400);
   expect(await client.listPackages()).toEqual([]);
   expect((await client.register(pkg)).name).toBe(pkg.name);
 });
@@ -60,6 +65,8 @@ it.each(["gateway", "control"] as const)("%s MCP HTTP checks encoding and size b
     const damaged = Buffer.from(valid);
     damaged[damaged.indexOf("读者")] = 0xff;
     expect((await post(damaged)).status).toBe(400);
+    const ambiguous = valid.toString().replace('"id":1', '"id":2,"id":1');
+    expect((await post(Buffer.from(ambiguous))).status).toBe(400);
     const limit = (control ? 2 : 1) * 1024 * 1024;
     const oversized = Buffer.alloc(limit + 1, " ");
     expect((await post(oversized)).status).toBe(413);

@@ -3,7 +3,7 @@ import { realpath, stat } from "node:fs/promises";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { extname, isAbsolute, relative, resolve, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
-import { decodeDocumentBytes } from "@everything-connect/ir";
+import { decodeDocumentBytes, parseJsonDocument } from "@everything-connect/ir";
 import { MAX_JSON_INPUT_BYTES } from "@everything-connect/transpilers";
 import { DaemonRequestError, hasCode } from "./registry.js";
 
@@ -38,7 +38,7 @@ export async function requestJson(request: IncomingMessage, allowEmpty = false):
   }
   if (allowEmpty && size === 0) return {};
   if (!isJson) throw new DaemonRequestError(415, "Expected application/json");
-  try { return parseJsonBytes(chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, size)); }
+  try { return parseJsonDocument(chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, size)); }
   catch { throw new DaemonRequestError(400, "Invalid JSON body"); }
 }
 
