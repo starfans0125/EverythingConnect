@@ -15,7 +15,40 @@ permissions:
   contents: write
 
 jobs:
+  source:
+    name: Select release source
+    runs-on: ubuntu-24.04
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+      version: ${{ steps.source.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: source
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          commit="$(git rev-parse HEAD)"
+          tag="${INPUT_TAG:-}"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tag="$GITHUB_REF_NAME"
+          elif [[ -n "$tag" ]]; then
+            git check-ref-format "refs/tags/$tag"
+            remote="$(git ls-remote --refs origin "refs/tags/$tag")"
+            if [[ -n "$remote" ]]; then
+              git fetch --depth=1 --no-tags origin "refs/tags/$tag"
+              commit="$(git rev-parse 'FETCH_HEAD^{commit}')"
+            fi
+          fi
+          version="$(git show "$commit:package.json" | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version")"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.+-]+)?$ || ( -n "$tag" && "$tag" != "v$version" ) ]]; then
+            echo "Release tag and package version must agree" >&2
+            exit 1
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: source
     name: Package ${{ matrix.label }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -42,6 +75,17 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+
+      - name: Checkout current archive verifier for a tagged rebuild
+        if: github.sha != needs.source.outputs.commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: .release-verifier
+          sparse-checkout: scripts
+          persist-credentials: false
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -98,7 +142,10 @@ jobs:
           pnpm run desktop:package:linux --skip-build --arch ${{ matrix.arch }} --out-dir dist-release
 
       - name: Run the CLI from the packaged archive
-        run: node scripts/smoke-release-cli.mjs dist-release
+        env:
+          VERIFIER: ${{ github.sha != needs.source.outputs.commit && '.release-verifier/scripts/smoke-release-cli.mjs' || 'scripts/smoke-release-cli.mjs' }}
+        shell: bash
+        run: node "$VERIFIER" dist-release
 
       - name: Upload platform release artifacts
         uses: actions/upload-artifact@v4
@@ -109,7 +156,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: [source, build]
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -123,35 +170,24 @@ jobs:
 
       - name: Verify all platform installers and generate checksums
         working-directory: release-assets
-        run: |
-          VERSION="$(node -p "require('../package.json').version")"
-          bash ../scripts/check-release-assets.sh "$VERSION"
+        env:
+          VERSION: ${{ needs.source.outputs.version }}
+        run: bash ../scripts/check-release-assets.sh "$VERSION"
 
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          INPUT_TAG: ${{ inputs.tag }}
+          SOURCE_COMMIT: ${{ needs.source.outputs.commit }}
+          VERSION: ${{ needs.source.outputs.version }}
         run: |
-          VERSION="$(node -p "require('./package.json').version")"
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            TAG="${GITHUB_REF_NAME}"
-          elif [[ -n "${INPUT_TAG}" ]]; then
-            TAG="${INPUT_TAG}"
-          else
-            TAG="v${VERSION}"
-          fi
-
-          if [[ "$TAG" != "v${VERSION}" ]]; then
-            echo "Tag $TAG does not match the built version v${VERSION}" >&2
-            exit 1
-          fi
+          TAG="v$VERSION"
           REMOTE_TAG="$(git ls-remote --tags origin "refs/tags/$TAG")"
           if [[ -n "$REMOTE_TAG" ]]; then
             git fetch --no-tags origin "refs/tags/$TAG"
-            test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$(git rev-parse HEAD)"
+            test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$SOURCE_COMMIT"
             tag_args=(--verify-tag)
           else
-            tag_args=(--target "$(git rev-parse HEAD)")
+            tag_args=(--target "$SOURCE_COMMIT")
           fi
 
           if gh release view "$TAG" >/dev/null 2>&1; then

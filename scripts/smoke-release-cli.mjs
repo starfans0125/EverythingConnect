@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-const { version } = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
+const { version } = JSON.parse(await readFile(resolve("package.json"), "utf8"));
 const assets = resolve(process.argv[2] ?? "dist-release");
 const stage = await mkdtemp(join(tmpdir(), "ec release "));
 try {
@@ -43,5 +43,11 @@ try {
   assert.match(result.configFingerprint, /^[a-f0-9]{64}$/);
   console.log(`Verified archived CLI ${version} on ${process.platform} ${process.arch}`);
 } finally {
-  await rm(stage, { recursive: true, force: true });
+  // The Windows loader can briefly retain the executable after the launcher exits.
+  try {
+    await rm(stage, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  } catch (error) {
+    if (process.platform !== "win32" || !["EBUSY", "EPERM"].includes(error.code)) throw error;
+    console.warn(`Windows still holds a file in the temporary smoke directory: ${stage}`);
+  }
 }
