@@ -1,3 +1,4 @@
+import manifest from "../package.json" with { type: "json" };
 import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -18,7 +19,7 @@ export interface GatewayOptions { executor?: CapabilityExecutor; context?: Drive
 export interface McpGatewayOptions extends GatewayOptions { qualifyToolNames?: boolean }
 export interface McpHttpListener { url: string; close(): Promise<void> }
 export interface McpHttpOptions { port?: number; path?: string; maxSessions?: number }
-const serverInfo = { name: "everything-connect", version: "0.1.0" };
+const serverInfo = { name: "everything-connect", version: manifest.version };
 const text = (text: string) => ({ type: "text" as const, text });
 const toolError = (message: string): CallToolResult => ({ isError: true, content: [text(message)] });
 

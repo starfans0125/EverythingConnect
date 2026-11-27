@@ -63,6 +63,9 @@ jobs:
           pnpm run build
           pnpm run typecheck
 
+      - name: Verify compiler and SQLite write behavior on this platform
+        run: pnpm exec vitest run packages/ir/test/template-rendering.test.ts packages/ir/test/structured-document.test.ts packages/drivers/test/sqlite-write.test.ts
+
       - name: Package macOS installers (.dmg, .zip)
         if: matrix.platform == 'macos'
         run: |
@@ -115,11 +118,11 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Verify all platform installers and generate checksums
         working-directory: release-assets
         run: |
-          sha256sum * > SHA256SUMS.txt
-          ls -lh
+          VERSION="$(node -p "require('../package.json').version")"
+          bash ../scripts/check-release-assets.sh "$VERSION"
 
       - name: Create or update GitHub Release
         env:
@@ -135,10 +138,20 @@ jobs:
             TAG="v${VERSION}"
           fi
 
+          if [[ "$TAG" != "v${VERSION}" ]]; then
+            echo "Tag $TAG does not match the built version v${VERSION}" >&2
+            exit 1
+          fi
+          REMOTE_TAG="$(git ls-remote --tags origin "refs/tags/$TAG")"
+          if [[ -n "$REMOTE_TAG" ]]; then
+            git fetch --no-tags origin "refs/tags/$TAG"
+            test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$(git rev-parse HEAD)"
+          fi
+
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber
           else
             gh release create "$TAG" release-assets/* \
               --title "EverythingConnect ${TAG}" \
-              --generate-notes
+              --target "$(git rev-parse HEAD)" --generate-notes
           fi

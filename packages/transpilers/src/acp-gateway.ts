@@ -1,3 +1,4 @@
+import manifest from "../package.json" with { type: "json" };
 import { randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { Readable, Writable } from "node:stream";
@@ -82,7 +83,7 @@ export class AcpGatewayAgent {
     const app = agent()
       .onRequest(AGENT_METHODS.initialize, () => ({
         protocolVersion: PROTOCOL_VERSION,
-        agentInfo: { name: "everything-connect", version: "1.0.0" },
+        agentInfo: { name: "everything-connect", version: manifest.version },
         agentCapabilities: { loadSession: false, sessionCapabilities: { close: {} } },
         authMethods: [],
       }))

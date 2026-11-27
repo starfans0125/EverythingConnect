@@ -1,3 +1,4 @@
+import manifest from "../package.json" with { type: "json" };
 import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -126,7 +127,7 @@ fi
     try {
       const init = await acpClient.agent.request(AGENT_METHODS.initialize,
         { protocolVersion: PROTOCOL_VERSION, clientCapabilities: {} }, requestOptions());
-      expect(init).toMatchObject({ protocolVersion: PROTOCOL_VERSION, agentInfo: { name: "everything-connect" } });
+      expect(init).toMatchObject({ protocolVersion: PROTOCOL_VERSION, agentInfo: { name: "everything-connect", version: manifest.version } });
       const session = await acpClient.agent.request(AGENT_METHODS.session_new, { cwd: root, mcpServers: [] }, requestOptions());
       const prompt = async (text: string) => {
         const start = updates.length;

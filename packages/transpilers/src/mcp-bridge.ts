@@ -1,3 +1,4 @@
+import manifest from "../package.json" with { type: "json" };
 import { connectMcp } from "@everything-connect/drivers";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -10,7 +11,7 @@ export async function startMcpStdioBridge(endpoint: string): Promise<{ closed: P
     throw new Error("The MCP bridge requires a local http://127.0.0.1:<port> endpoint");
   }
   const upstream = await connectMcp({ transport: "http", endpoint: url.href }, { timeoutMs: 5000 });
-  const server = new Server({ name: "everything-connect-bridge", version: "0.1.0" }, {
+  const server = new Server({ name: "everything-connect-bridge", version: manifest.version }, {
     capabilities: { tools: { listChanged: true } },
   });
   let ended!: () => void;

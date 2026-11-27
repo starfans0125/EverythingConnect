@@ -1,3 +1,4 @@
+import manifest from "../package.json" with { type: "json" };
 import { spawn } from "node:child_process";
 import { resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
@@ -15,7 +16,7 @@ import { deadline, killProcessGroupSafe, MAX_OUTPUT_BYTES, untilAborted, withSes
 
 export type McpEndpoint = Pick<Binding<"mcp-client">, "transport" | "endpoint" | "args" | "env">;
 export interface McpSession extends DriverSession { client: Client }
-const clientInfo = { name: "everything-connect", version: "0.1.0" };
+const clientInfo = { name: "everything-connect", version: manifest.version };
 
 export async function connectMcp(config: McpEndpoint, ctx: DriverExecutionContext = {},
   signal = deadline(ctx)): Promise<McpSession> {

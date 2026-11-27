@@ -1,4 +1,4 @@
-// EverythingConnect v0.5.0 Technical Manual — Chapters 01–05 (Bilingual ZH / EN)
+// EverythingConnect v0.5.1 Technical Manual — Chapters 01–05 (Bilingual ZH / EN)
 window.EC_DOCS_PART_1 = [
   {
     slug: 'overview',
@@ -6,8 +6,8 @@ window.EC_DOCS_PART_1 = [
     group: 'start',
     titleZh: '手册导览与系统架构',
     titleEn: 'Manual Index & Architecture',
-    summaryZh: 'EverythingConnect v0.5.0 的核心设计原则、零 LLM 确定性数据流、Monorepo 模块职责以及按任务划分的章节导航。',
-    summaryEn: 'Core principles, zero-LLM deterministic pipeline, monorepo package boundaries, and task-oriented navigation for EverythingConnect v0.5.0.',
+    summaryZh: 'EverythingConnect v0.5.1 的核心设计原则、零 LLM 确定性数据流、Monorepo 模块职责以及按任务划分的章节导航。',
+    summaryEn: 'Core principles, zero-LLM deterministic pipeline, monorepo package boundaries, and task-oriented navigation for EverythingConnect v0.5.1.',
     bodyZh: `
       <div class="doc-index-grid">
         <a class="doc-index-card" href="?doc=quickstart" data-doc-jump="quickstart">
@@ -158,11 +158,11 @@ window.EC_DOCS_PART_1 = [
     group: 'start',
     titleZh: '安装、启动与源码构建',
     titleEn: 'Install, Start & Build from Source',
-    summaryZh: '选择 v0.5.0 官方发布包，启动 Studio、使用内置 CLI，或按需从该版本源码构建。',
-    summaryEn: 'Choose a v0.5.0 release package, start Studio, use the bundled CLI, or build from the tagged source.',
+    summaryZh: '选择 v0.5.1 官方发布包，启动 Studio、使用内置 CLI，或按需从该版本源码构建。',
+    summaryEn: 'Choose a v0.5.1 release package, start Studio, use the bundled CLI, or build from the tagged source.',
     bodyZh: `
-      <h2 id="release-install">下载安装 v0.5.0</h2>
-      <p>从 <a href="https://github.com/jiangxingfan1-coder/EverythingConnect/releases/tag/v0.5.0">GitHub Releases</a> 获取对应平台的文件。下载后可与同一版本的 <a href="https://github.com/jiangxingfan1-coder/EverythingConnect/releases/download/v0.5.0/SHA256SUMS.txt"><code>SHA256SUMS.txt</code></a> 比对。发布包含桌面 Studio、守护进程和 CLI。</p>
+      <h2 id="release-install">下载安装 v0.5.1</h2>
+      <p>从 <a href="https://github.com/jiangxingfan1-coder/EverythingConnect/releases/tag/v0.5.1">GitHub Releases</a> 获取对应平台的文件。下载后可与同一版本的 <a href="https://github.com/jiangxingfan1-coder/EverythingConnect/releases/download/v0.5.1/SHA256SUMS.txt"><code>SHA256SUMS.txt</code></a> 比对。发布包含桌面 Studio、守护进程和 CLI。</p>
       <div class="doc-table-wrap"><table class="doc-table">
         <thead><tr><th>平台</th><th>选择</th></tr></thead>
         <tbody>
@@ -175,7 +175,7 @@ window.EC_DOCS_PART_1 = [
       <p>打开桌面应用，它会连接同一状态目录下的守护进程，或启动内置实例。macOS 默认使用 <code>~/.econnect</code>。将 App 放到「应用程序」后，可在当前终端加入内置 CLI 的路径。</p>
       <div class="doc-code"><div class="doc-code-bar"><span>Shell · macOS</span><button type="button" class="btn-sm" data-doc-copy>复制</button></div><pre><code>export PATH="/Applications/EverythingConnect.app/Contents/Resources/bin:$PATH"
 ec --version</code></pre></div>
-      <p>输出应为 <code>0.5.0</code>。Windows 包含 <code>bin/ec.cmd</code>，Linux 包含 <code>bin/ec</code>。让 CLI 与 Studio 使用同一个状态目录即可共享连接包和回执。</p>
+      <p>输出应为 <code>0.5.1</code>。Windows 包含 <code>bin/ec.cmd</code>，Linux 包含 <code>bin/ec</code>。让 CLI 与 Studio 使用同一个状态目录即可共享连接包和回执。</p>
 
       <h2 id="prerequisites">源码构建的环境要求</h2>
       <ul>
@@ -185,7 +185,7 @@ ec --version</code></pre></div>
       </ul>
 
       <h2 id="full-build-test">macOS 构建、打包与测试</h2>
-      <p>以下命令在 <a href="https://github.com/jiangxingfan1-coder/EverythingConnect/tree/v0.5.0"><code>v0.5.0</code> 源码</a>的根目录运行。</p>
+      <p>以下命令在 <a href="https://github.com/jiangxingfan1-coder/EverythingConnect/tree/v0.5.1"><code>v0.5.1</code> 源码</a>的根目录运行。</p>
       <div class="doc-code"><div class="doc-code-bar"><span>Shell · 仓库根目录</span><button type="button" class="btn-sm" data-doc-copy>复制</button></div><pre><code>pnpm install --frozen-lockfile
 pnpm run build
 pnpm run desktop:bundle
@@ -216,8 +216,8 @@ source &lt;(ec completion bash)
 ec completion fish | source</code></pre></div>
     `,
     bodyEn: `
-      <h2 id="release-install">Download and install v0.5.0</h2>
-      <p>Get the package for your platform from <a href="https://github.com/jiangxingfan1-coder/EverythingConnect/releases/tag/v0.5.0">GitHub Releases</a>. The matching <a href="https://github.com/jiangxingfan1-coder/EverythingConnect/releases/download/v0.5.0/SHA256SUMS.txt"><code>SHA256SUMS.txt</code></a> contains the download checksums. Release packages bundle Studio, the daemon, and the CLI.</p>
+      <h2 id="release-install">Download and install v0.5.1</h2>
+      <p>Get the package for your platform from <a href="https://github.com/jiangxingfan1-coder/EverythingConnect/releases/tag/v0.5.1">GitHub Releases</a>. The matching <a href="https://github.com/jiangxingfan1-coder/EverythingConnect/releases/download/v0.5.1/SHA256SUMS.txt"><code>SHA256SUMS.txt</code></a> contains the download checksums. Release packages bundle Studio, the daemon, and the CLI.</p>
       <div class="doc-table-wrap"><table class="doc-table">
         <thead><tr><th>Platform</th><th>Package</th></tr></thead>
         <tbody>
@@ -230,7 +230,7 @@ ec completion fish | source</code></pre></div>
       <p>Open the app to connect to a daemon in the same state directory or start the bundled one. macOS defaults to <code>~/.econnect</code>. After moving the app to Applications, add the bundled CLI to your current shell path.</p>
       <div class="doc-code"><div class="doc-code-bar"><span>Shell · macOS</span><button type="button" class="btn-sm" data-doc-copy>Copy</button></div><pre><code>export PATH="/Applications/EverythingConnect.app/Contents/Resources/bin:$PATH"
 ec --version</code></pre></div>
-      <p>Expect <code>0.5.0</code>. Windows bundles <code>bin/ec.cmd</code> and Linux bundles <code>bin/ec</code>. Use the same state directory in Studio and the CLI to share packages and receipts.</p>
+      <p>Expect <code>0.5.1</code>. Windows bundles <code>bin/ec.cmd</code> and Linux bundles <code>bin/ec</code>. Use the same state directory in Studio and the CLI to share packages and receipts.</p>
 
       <h2 id="prerequisites">Source build requirements</h2>
       <ul>
@@ -240,7 +240,7 @@ ec --version</code></pre></div>
       </ul>
 
       <h2 id="full-build-test">Build, bundle, and test on macOS</h2>
-      <p>Run these commands at the root of the <a href="https://github.com/jiangxingfan1-coder/EverythingConnect/tree/v0.5.0"><code>v0.5.0</code> source tree</a>.</p>
+      <p>Run these commands at the root of the <a href="https://github.com/jiangxingfan1-coder/EverythingConnect/tree/v0.5.1"><code>v0.5.1</code> source tree</a>.</p>
       <div class="doc-code"><div class="doc-code-bar"><span>Shell · Repository Root</span><button type="button" class="btn-sm" data-doc-copy>Copy</button></div><pre><code>pnpm install --frozen-lockfile
 pnpm run build
 pnpm run desktop:bundle
