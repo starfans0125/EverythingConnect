@@ -22,11 +22,11 @@ import {
   type AxNode, type DriverExecutionContext,
 } from "@everything-connect/drivers";
 import {
-  errorMessage, parseConnectPackage, serializeConnectPackage, validateCapabilityInput, validateConnectPackage,
+  errorMessage, parseConnectPackage, validateCapabilityInput, validateConnectPackage,
   type ConnectPackage, type Inputs, type SafetyLevel,
 } from "@everything-connect/ir";
 import {
-  exportSkillMarkdown, exportToolsManualMarkdown, gatewayCommands, listHubTemplates, McpHttpBodyError, McpHttpListeners, readMcpHttpBody,
+  mcpPackageDocuments, gatewayCommands, listHubTemplates, McpHttpBodyError, McpHttpListeners, readMcpHttpBody,
   type GatewayCommand, type McpHttpListener, type McpHttpOptions,
 } from "@everything-connect/transpilers";
 import { generateClientConfigs, type ClientConfigOptions } from "./client-configs.js";
@@ -848,7 +848,7 @@ function convertedCatalog(packages: readonly ConnectPackage[], toolMode: Control
   const selected = packages.filter(pkg => pkg.exposedProtocols.mcp);
   const commands = gatewayCommands(selected, "mcp", true);
   const allTools = new Map<string, { entry: GatewayCommand; tool: Tool }>();
-  const resources = new Map<string, { resource: Resource; content: string }>();
+  const { resources } = mcpPackageDocuments(selected, "tools");
 
   for (const [name, entry] of commands) {
     if (controlToolNames.has(name)) continue;
@@ -881,16 +881,6 @@ function convertedCatalog(packages: readonly ConnectPackage[], toolMode: Control
     }
   }
 
-  for (const pkg of selected) {
-    const base = "econnect://packages/" + pkg.id;
-    const add = (key: string, title: string, mimeType: string, content: string) => {
-      const uri = base + "/" + key;
-      resources.set(uri, { resource: { uri, name: pkg.id + "/" + key, title: pkg.name + " " + title, mimeType }, content });
-    };
-    add("ir", "ConnectIR", "application/json", serializeConnectPackage(pkg));
-    add("skill", "SKILL.md", "text/markdown", exportSkillMarkdown(pkg));
-    add("tools", "TOOLS.md", "text/markdown", exportToolsManualMarkdown(pkg));
-  }
   return {
     allTools,
     visibleTools,
@@ -1463,7 +1453,7 @@ export class EverythingConnectControlMcpServer {
       }
       const entry = this.converted.resources.get(uri);
       if (!entry) throw new McpError(ErrorCode.InvalidParams, "Unknown resource URI");
-      return { contents: [{ uri, mimeType: entry.resource.mimeType, text: entry.content }] };
+      return { contents: [{ uri, mimeType: entry.resource.mimeType, text: entry.read() }] };
     });
 
     server.setRequestHandler(ListPromptsRequestSchema, () => ({ prompts: [this.controlPrompt().prompt] }));

@@ -145,3 +145,28 @@ it("ranks the full catalog before rendering matches and refreshes search on edit
   await rm(f.path("z"));
   expect(await search()).toMatchObject({ matches: [{ packageId: "a" }] });
 });
+
+it("reads control package documents from the active catalog generation", async ctx => {
+  const f = await fixture(ctx);
+  const source = JSON.parse(document("notes", "before"));
+  await writeFile(f.path("notes"), JSON.stringify(source));
+  await f.start();
+  const base = "econnect://packages/notes/";
+  const read = async (key: string) => {
+    const value = (await f.client.readResource({ uri: base + key })).contents[0];
+    if (!("text" in value)) throw new Error("Expected text");
+    return value.text;
+  };
+  expect((await f.client.listResources()).resources.filter(r => r.uri.startsWith(base)).map(r => r.uri))
+    .toEqual(["ir", "skill", "tools"].map(k => base + k));
+  expect(JSON.parse(await read("ir")).capabilities[0].id).toBe("before");
+  expect(await read("skill")).toContain("before");
+  expect(await read("tools")).toContain("before");
+  source.capabilities[0].id = "after";
+  await writeFile(f.path("notes"), JSON.stringify(source));
+  const updated = await read("tools");
+  expect(updated).toContain("after");
+  expect(updated).not.toContain("notes.before");
+  await rm(f.path("notes"));
+  await expect(read("tools")).rejects.toThrow(/Unknown resource/);
+});
