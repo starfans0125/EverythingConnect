@@ -231,9 +231,7 @@ export function resolveInputPath(params: Record<string, unknown>, rawPath: strin
   return { found: current !== undefined, value: current };
 }
 
-const escapedOpenSentinel = "\0EC_OPEN_BRACE\0";
-const escapedCloseSentinel = "\0EC_CLOSE_BRACE\0";
-const templateExprToken = /\{\{\s*([A-Za-z0-9_.-]+(?:\s*\?\?\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s{}]+))?)\s*\}\}/g;
+const templateExprToken = /\\(\{\{|\}\})|\{\{\s*([A-Za-z0-9_.-]+(?:\s*\?\?\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s{}]+))?)\s*\}\}/g;
 const wholeExprToken = /^\{\{\s*([A-Za-z0-9_.-]+(?:\s*\?\?\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s{}]+))?)\s*\}\}$/;
 const wholeOptionalToken = /^\{\{\?\s*([A-Za-z0-9_.-]+)\s*\}\}$/;
 
@@ -250,18 +248,14 @@ export function interpolateTemplateString(
   params: Record<string, unknown>,
   encode: (value: unknown, key: string) => string,
 ): string {
-  const hasEscapes = template.includes("\\{{") || template.includes("\\}}");
-  const prepared = hasEscapes
-    ? template.replaceAll("\\{{", escapedOpenSentinel).replaceAll("\\}}", escapedCloseSentinel)
-    : template;
-  const rendered = prepared.replace(templateExprToken, (_, expr: string) => {
+  return template.replace(templateExprToken, (_, literal: string | undefined, expr: string) => {
+    if (literal) return literal;
     const parsed = parseTemplateExpr(expr);
-    const val = evaluateTemplateExpr(params, expr);
-    return encode(val, parsed.path);
+    const resolved = resolveInputPath(params, parsed.path);
+    if (resolved.found) return encode(resolved.value, parsed.path);
+    if (parsed.hasFallback) return encode(parsed.fallback, parsed.path);
+    throw new Error("Missing template parameter: " + parsed.path);
   });
-  return hasEscapes
-    ? rendered.replaceAll(escapedOpenSentinel, "{{").replaceAll(escapedCloseSentinel, "}}")
-    : rendered;
 }
 
 function isEcDirective(obj: Record<string, unknown>): obj is { $ec: string; default?: unknown } {
