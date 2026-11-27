@@ -1,6 +1,8 @@
 import { validateConnectPackage } from "@everything-connect/ir";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { expect, it } from "vitest";
-import { OpenApiGatewayServer } from "../dist/index.js";
+import { McpGatewayServer, OpenApiGatewayServer } from "../dist/index.js";
 
 const fixture = () => validateConnectPackage({
   irVersion: "1.0", sourceType: "custom", id: "records", name: "Records", version: "1.0.0", description: "",
@@ -42,4 +44,35 @@ it("keeps executor changes to root and resolved definitions local to one request
     expect(external.name).toBe("External");
     expect(await (await fetch(specUrl)).text()).toBe(original);
   } finally { await gateway.close(); }
+});
+
+it("serves MCP documents and package-specific prompts from the active snapshot", async () => {
+  const first = fixture(), second = { ...fixture(), id: "other" };
+  const gateway = new McpGatewayServer([first, second]);
+  const client = new Client({ name: "catalog-reader", version: "1" });
+  try {
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await gateway.connect(b);
+    await client.connect(a);
+    const uri = "econnect://packages/records/ir";
+    const read = async () => {
+      const resource = (await client.readResource({ uri })).contents[0];
+      if (!("text" in resource)) throw new Error("Expected a text resource");
+      return resource.text;
+    };
+    const guidance = async () => {
+      const content = (await client.getPrompt({ name: "use-records" })).messages[0].content;
+      if (content.type !== "text") throw new Error("Expected a text prompt");
+      return JSON.parse(content.text);
+    };
+    expect((await client.listResources()).resources).toHaveLength(6);
+    first.name = "Edited after publication";
+    expect(JSON.parse(await read()).name).toBe("Records");
+    expect((await guidance()).tools.map((row: { tool: string }) => row.tool)).toEqual(["records.read"]);
+    await read();
+    gateway.updatePackages([first]);
+    expect(JSON.parse(await read()).name).toBe(first.name);
+    expect((await guidance()).tools.map((row: { tool: string }) => row.tool)).toEqual(["read"]);
+    await expect(client.readResource({ uri: "econnect://packages/other/ir" })).rejects.toThrow(/unknown resource/i);
+  } finally { await client.close(); await gateway.close(); }
 });
