@@ -59,19 +59,16 @@ it("round-trips a CLI through MCP and ACP SDKs, re-ingests both, and dispatches 
   const mcpClient = new McpClient({ name: "protocol-mesh-test", version: "1.0.0" });
   let gateway: McpGatewayServer | undefined;
   try {
-    const binary = join(root, "fixture");
-    const marker = binary + ".executed";
-    await writeFile(binary, `#!/bin/sh
-if [ "$1" = "--help" ]; then
-  printf '%s\\n' 'Usage: fixture <command>' '' 'Commands:' '  cmd  Print arguments' '  guarded  Write a temporary marker'
-elif [ "$2" = "--help" ]; then
-  printf '%s\\n' "Usage: fixture $1 --flag <VALUE>" '' 'Options:' '  --flag <VALUE>  Value to print'
-else
-  [ "$1" != guarded ] || printf '%s' "$3" > "$0.executed"
-  printf '%s\\n' "$@"
-fi
-`, { mode: 0o700 });
-    const ingested = await ingestCli(binary, { id: "fixture" });
+    const entryFile = join(root, "fixture {{label}}.mjs");
+    const marker = entryFile + ".executed";
+    await writeFile(entryFile, [
+      'import { writeFileSync } from "node:fs";',
+      'const args = process.argv.slice(2);',
+      'if (args[0] === "--help") console.log("Usage: fixture <command>\\n\\nCommands:\\n  cmd  Print arguments\\n  guarded  Write a temporary marker");',
+      'else if (args[1] === "--help") console.log("Usage: fixture " + args[0] + " --flag <VALUE>\\n\\nOptions:\\n  --flag <VALUE>  Value to print");',
+      'else { if (args[0] === "guarded") writeFileSync(process.argv[1] + ".executed", args[2]); console.log(args.join("\\n")); }',
+    ].join("\n"));
+    const ingested = await ingestCli(process.execPath, { id: "fixture", entryFile });
     expect(ingested.capabilities.map(cap => [cap.id, cap.safetyLevel])).toEqual([
       ["cmd", "destructive"], ["guarded", "destructive"],
     ]);

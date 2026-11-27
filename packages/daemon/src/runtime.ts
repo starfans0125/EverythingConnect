@@ -33,7 +33,7 @@ const options = { id: text.optional(), register: z.boolean().optional(), cwd: te
 const argv = z.array(z.string()).max(1024).optional();
 const env = z.record(z.string(), z.string()).optional();
 export const ingestSchema = z.discriminatedUnion("kind", [
-  z.strictObject({ ...options, kind: z.literal("cli"), binary: text, discoverSubcommands: z.boolean().optional() }),
+  z.strictObject({ ...options, kind: z.literal("cli"), binary: text, entryFile: filePath.optional(), discoverSubcommands: z.boolean().optional() }),
   z.strictObject({ ...options, kind: z.literal("mcp"), transport: z.enum(["stdio", "http"]), endpoint: text, args: argv, env }),
   z.strictObject({ ...options, kind: z.literal("acp"), command: text, args: argv }),
   z.strictObject({ ...options, kind: z.literal("openapi"), fileOrUrl: text, baseUrl: z.url({ protocol: /^https?$/ }).optional() }),
@@ -563,7 +563,7 @@ export async function ingestPackage(registry: PackageRegistry, value: IngestRequ
   let pkg: ConnectPackage;
   try {
     switch (job.kind) {
-      case "cli": pkg = await ingestCli(job.binary, { ...common, discoverSubcommands: job.discoverSubcommands }); break;
+      case "cli": pkg = await ingestCli(job.binary, { ...common, entryFile: job.entryFile, discoverSubcommands: job.discoverSubcommands }); break;
       case "mcp": pkg = await ingestMcp({ ...common, transport: job.transport, endpoint: job.endpoint, args: job.args, env: job.env }); break;
       case "acp": pkg = await ingestAcp({ ...common, command: job.command, args: job.args }); break;
       case "openapi": {

@@ -83,9 +83,10 @@ const ingestResult = (request: IngestRequest) => useClient(async client => json(
 const ingest = program.command("ingest").description("Build an IR package from an existing protocol surface");
 
 ingest.command("cli <binary>").description("Discover capabilities from CLI help")
+  .option("--entry-file <file>", "Pass a local CLI script to the interpreter", localPath)
   .addOption(idOption()).option("--no-subcommands", "Do not probe subcommand help").addOption(saveOption())
-  .action((binary: string, options: { id?: string; subcommands: boolean; save?: boolean }) =>
-    ingestResult({ kind: "cli", binary: absoluteCommand(binary), discoverSubcommands: options.subcommands, id: options.id, register: options.save, cwd }));
+  .action((binary: string, options: { id?: string; entryFile?: string; subcommands: boolean; save?: boolean }) =>
+    ingestResult({ kind: "cli", binary: absoluteCommand(binary), entryFile: options.entryFile, discoverSubcommands: options.subcommands, id: options.id, register: options.save, cwd }));
 
 ingest.command("mcp").description("Discover an MCP server's advertised tools")
   .addOption(new Option("--transport <transport>", "MCP transport").choices(["stdio", "http"]).makeOptionMandatory())

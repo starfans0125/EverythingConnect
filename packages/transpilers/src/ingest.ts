@@ -1,4 +1,5 @@
-import { basename, resolve } from "node:path";
+import { stat } from "node:fs/promises";
+import { basename, resolve, sep } from "node:path";
 import { connectAcp, connectMcp, deadline, runFile, type AcpEndpoint, type McpEndpoint } from "@everything-connect/drivers";
 import { capabilityId, emptyInput, validateConnectPackage, JsonSchemaObjectSchema,
   type Capability, type ConnectPackage, type Evidence, type JsonSchema, type SafetyLevel } from "@everything-connect/ir";
@@ -240,6 +241,8 @@ function coerceDefault(raw: string, type: string): string | number | boolean | u
 }
 
 export interface CliIngestOptions extends PackageIdentity {
+  /** A local script passed as the interpreter's first argument for discovery and invocation. */
+  entryFile?: string;
   discoverSubcommands?: boolean; maxSubcommands?: number; maxDepth?: number; inferSafety?: boolean;
   cwd?: string; timeoutMs?: number; signal?: AbortSignal;
 }
@@ -250,7 +253,12 @@ export async function ingestCli(binary: string, options: CliIngestOptions = {}):
   const maxDepth = options.maxDepth ?? 2;
   if (!Number.isInteger(maxDepth) || maxDepth < 1 || maxDepth > 4) throw new Error("Invalid subcommand depth limit");
   const cwd = options.cwd ? resolve(options.cwd) : undefined;
-  const command = binary.includes("/") ? resolve(cwd ?? process.cwd(), binary) : binary;
+  const command = binary.includes("/") || binary.includes(sep) ? resolve(cwd ?? process.cwd(), binary) : binary;
+  const entry = options.entryFile === undefined ? undefined : resolve(cwd ?? process.cwd(), options.entryFile);
+  if (entry && !(await stat(entry)).isFile()) throw new Error("Expected a regular CLI entry file: " + entry);
+  const source = entry ?? command, name = basename(entry ?? binary);
+  // The path is a literal even when its spelling contains ConnectIR template delimiters.
+  const entryTemplate = entry ? [entry.replaceAll("{{", "\\{{").replaceAll("}}", "\\}}")] : [];
   const env = { ...process.env, NO_COLOR: "1", LC_ALL: "C", GIT_PAGER: "cat", PAGER: "cat" };
 
   const collect = async (args: string[]): Promise<{ help: Help; locator: string; fingerprint: string }> => {
@@ -262,7 +270,7 @@ export async function ingestCli(binary: string, options: CliIngestOptions = {}):
     let lastError = "";
     for (const probeArgs of probes) {
       options.signal?.throwIfAborted();
-      const result = await runFile(command, probeArgs, {
+      const result = await runFile(command, entry ? [entry, ...probeArgs] : probeArgs, {
         ...options, cwd, timeoutMs: options.timeoutMs ?? 6000, maxBuffer: 512 * 1024,
         env, includeStderr: true,
       });
@@ -273,7 +281,7 @@ export async function ingestCli(binary: string, options: CliIngestOptions = {}):
       }
       if (result.error) lastError = result.error;
     }
-    throw new Error("No parseable help from " + [command, ...args].join(" ") + (lastError ? ": " + lastError : ""));
+    throw new Error("No parseable help from " + [source, ...args].join(" ") + (lastError ? ": " + lastError : ""));
   };
 
   const root = await collect([]);
@@ -317,12 +325,12 @@ export async function ingestCli(binary: string, options: CliIngestOptions = {}):
     const description = help.description || fallbackDescription || help.usage;
     return {
       id: args.length ? args.map(part => capabilityId(part)).join("-") : "run",
-      name: [basename(binary), ...args].join(" "),
+      name: [name, ...args].join(" "),
       description,
       safetyLevel: options.inferSafety ? inferCliSafetyLevel(args, description) : "destructive",
       inputSchema: { type: "object", properties, required: [...required], additionalProperties: false, "x-ec-operands": operands },
-      binding: { type: "exec", binary: command, argsTemplate: [...args, "{{...flags}}", "{{...operands}}"], cwd },
-      evidence: [protocolEvidence(command, locator, help.usage || undefined)],
+      binding: { type: "exec", binary: command, argsTemplate: [...entryTemplate, ...args, "{{...flags}}", "{{...operands}}"], cwd },
+      evidence: [protocolEvidence(source, locator, help.usage || undefined)],
     };
   };
 
@@ -376,11 +384,11 @@ export async function ingestCli(binary: string, options: CliIngestOptions = {}):
     capabilities.unshift(build([], root.help, root.locator, undefined, !root.help.commands.length));
   }
   if (!capabilities.length || diagnostics.length) capabilities.push({
-    id: "help", name: basename(binary) + " help", description: "Print CLI help.", safetyLevel: "read-only",
-    inputSchema: emptyInput, binding: { type: "exec", binary: command, argsTemplate: [root.locator.split(" ")[0] || "--help"], cwd },
-    evidence: [protocolEvidence(command, root.locator, diagnostics.join("; ") || undefined)],
+    id: "help", name: name + " help", description: "Print CLI help.", safetyLevel: "read-only",
+    inputSchema: emptyInput, binding: { type: "exec", binary: command, argsTemplate: [...entryTemplate, root.locator.split(" ")[0] || "--help"], cwd },
+    evidence: [protocolEvidence(source, root.locator, diagnostics.join("; ") || undefined)],
   });
-  return labeledPackage("cli", options, basename(binary), capabilities);
+  return labeledPackage("cli", options, name, capabilities);
 }
 
 export type McpIngestConfig = McpEndpoint & PackageIdentity & { cwd?: string; timeoutMs?: number; signal?: AbortSignal };

@@ -56,15 +56,15 @@ const jsonTool = (value: unknown) => {
 
 it("round-trips a real CLI through MCP, ACP and a live authenticated OpenAPI listener", async context => {
   const root = await scratch(context);
-  const executable = join(root, "fixture");
-  await writeFile(executable, [
-    "#!/bin/sh", "case \"$1:$2\" in",
-    "  --help:) printf '%s\\n' 'Usage: fixture <command>' 'Commands:' '  show  Show a value' ;;",
-    "  show:--help) printf '%s\\n' 'Usage: fixture show --label <VALUE>' 'Options:' '  --label <VALUE>  Value to show' ;;",
-    "  show:--label) printf '{\"label\":\"%s\"}\\n' \"$3\" ;;",
-    "  *) exit 2 ;;", "esac", "",
-  ].join("\n"), { mode: 0o700 });
-  const cli = await ingestCli(executable, { id: "fixture" });
+  const entryFile = join(root, "fixture.mjs");
+  await writeFile(entryFile, [
+    'const [command, flag, value] = process.argv.slice(2);',
+    'if (command === "--help") console.log("Usage: fixture <command>\\nCommands:\\n  show  Show a value");',
+    'else if (command === "show" && flag === "--help") console.log("Usage: fixture show --label <VALUE>\\nOptions:\\n  --label <VALUE>  Value to show");',
+    'else if (command === "show" && flag === "--label") console.log(JSON.stringify({ label: value }));',
+    'else process.exitCode = 2;',
+  ].join("\n"));
+  const cli = await ingestCli(process.execPath, { id: "fixture", entryFile });
   const original = cli.capabilities.find(cap => cap.id === "show")!;
   const value = validateConnectPackage({ ...cli, exposedProtocols: { ...cli.exposedProtocols, openapi: true },
     capabilities: [{ ...original, safetyLevel: "read-only", inputSchema: { ...original.inputSchema,
