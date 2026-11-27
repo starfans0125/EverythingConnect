@@ -53,6 +53,8 @@ export interface DaemonClientOptions extends StateOptions {
   driverContext?: Pick<DriverExecutionContext, "axProbeBinaryPath" | "visionOcrBinaryPath" | "cwd" | "timeoutMs">;
 }
 
+export interface JoinedCallReceipt { receiptId: string; receiptState: "accepted" | "dispatched" }
+
 export class DaemonUnavailableError extends Error {
   constructor(cause?: unknown) { super("EverythingConnect daemon is not running", { cause }); }
 }
@@ -421,14 +423,34 @@ export class DaemonClient {
     }
   }
 
-  async call(body: CallRequest, signal?: AbortSignal): Promise<CallResult> {
+  call(body: CallRequest, signal?: AbortSignal): Promise<CallResult> {
+    return this.performCall(body, signal);
+  }
+
+  /** Starts one call. Only an acknowledged match publishes a receipt before the result settles. */
+  callWithJoinReceipt(body: CallRequest & { idempotencyKey: string; joinWaitMs: number }, signal?: AbortSignal) {
+    let announce!: (notice: JoinedCallReceipt | undefined) => void;
+    const joinedReceipt = new Promise<JoinedCallReceipt | undefined>(resolve => { announce = resolve; });
+    const result = this.performCall(body, signal, announce);
+    void result.then(() => announce(undefined), () => announce(undefined));
+    return { joinedReceipt, result };
+  }
+
+  private async performCall(body: CallRequest, signal?: AbortSignal, announce?: (notice: JoinedCallReceipt) => void): Promise<CallResult> {
     const joining = body.joinWaitMs !== undefined;
+    if (announce && (!joining || !body.idempotencyKey)) throw new DaemonRequestError(400, "A join receipt requires an idempotency key and a wait duration");
     if (joining) body = parseRequest(callSchema, body);
     let selected = false;
+    let localStore: ReceiptStore | undefined;
     const response = await this.apply<CallResult | { joinReceipt: unknown }>("/api/call", { method: "POST", body, signal,
       ...(joining && { joinHeader: "1", onStatus: status => { selected = status === 202; } }),
     }, async () => {
       const stop = this.getSignal(signal), store = await this.ensureLocalReceiptStore(body.idempotencyKey !== undefined || body.retainResult === true, stop);
+      if (announce) {
+        const result = await callCapability(this.registry, this.dispatcher, this.guard, body, { ...this.options.driverContext, signal: stop }, store, true);
+        if ("joinReceipt" in result) { selected = true; localStore = store; }
+        return result;
+      }
       return callCapability(this.registry, this.dispatcher, this.guard, body, { ...this.options.driverContext, signal: stop }, store);
     });
     if (!response || typeof response !== "object") throw new DaemonRequestError(502, "Invalid call response");
@@ -436,7 +458,10 @@ export class DaemonClient {
     const parsed = callJoinSelection.safeParse(selected && "joinReceipt" in response && response.joinReceipt);
     if (!parsed.success || parsed.data.protocol !== (body.protocol ?? "http")) throw new DaemonRequestError(502, "Invalid call join acknowledgement");
     const { approveDestructive: _approval, forceRetryUnknown: _force, retryOf: _retry, ...follow } = body;
-    const selection = parsed.data, header = encodeCallJoin(selection);
+    const selection = parsed.data;
+    announce?.({ receiptId: selection.receiptId, receiptState: selection.state });
+    if (localStore) return followCall(this.registry, localStore, selection, follow, this.getSignal(signal));
+    const header = encodeCallJoin(selection);
     return waitForCallResult(selection, body.joinWaitMs!, this.timeout, this.getSignal(signal), async (waitMs, stop) => {
       const query = { ...follow, joinWaitMs: waitMs };
       try {

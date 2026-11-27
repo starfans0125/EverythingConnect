@@ -129,6 +129,28 @@ it("does not resubmit a new call after its connection closes before any join rec
   expect((await direct.getReceipt(key))?.state).toBe("unknown");
 });
 
+it.for([true, false])("announces the matching receipt before completion and permits an independent handoff (HTTP %s)", async (http, ctx) => {
+  let received!: () => void, finish!: () => void;
+  const entered = new Promise<void>(r => { received = r; });
+  const { direct, daemon, client, requests } = await setup(ctx, (_req, res) => { finish = () => res.end("report"); received(); }, false, false);
+  const body = { ...key, joinWaitMs: 2000 }, first = direct.callWithJoinReceipt(body);
+  await entered;
+  if (http) await daemon.start();
+  const reader = http ? client : direct, stop = new AbortController();
+  const waiting = reader.callWithJoinReceipt(body, stop.signal);
+  const notice = await waiting.joinedReceipt, active = await reader.getReceipt(key);
+  expect(notice).toEqual({ receiptId: active!.id, receiptState: "dispatched" });
+  stop.abort(new Error("reader left")); await expect(waiting.result).rejects.toBeInstanceOf(Error);
+  finish(); const original = await first.result;
+  expect(await first.joinedReceipt).toBeUndefined();
+  expect(await reader.getReceipt(notice!.receiptId, { includeResult: true })).toMatchObject({ cachedResult: { output: "report", auditId: original.auditId } });
+  const cached = reader.callWithJoinReceipt(body); expect(await cached.joinedReceipt).toBeUndefined();
+  expect(await cached.result).toMatchObject({ receiptId: active!.id, deduplicated: true });
+  const conflict = reader.callWithJoinReceipt({ ...body, args: { changed: true } });
+  expect(await conflict.joinedReceipt).toBeUndefined(); await expect(conflict.result).rejects.toMatchObject({ status: 409 });
+  expect(requests()).toBe(1);
+});
+
 it("keeps uncertain results reserved and rejects legacy or unkeyed joins that cannot establish request identity", async ctx => {
   const { client, daemon, requests } = await setup(ctx, (_req, res) => res.writeHead(503).end());
   const uncertain = await client.call(key); expect(uncertain.receiptState).toBe("unknown");

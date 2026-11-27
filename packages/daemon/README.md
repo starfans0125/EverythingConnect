@@ -22,6 +22,12 @@ JSON `joinReceipt` in `X-EC-Call-Join`. Omit approval and retry options on this
 read. Each follow requires authentication and checks the original receipt,
 arguments and current capability exposure before returning its result.
 
+SDK callers can use `const { joinedReceipt, result } = client.callWithJoinReceipt(request, signal)`.
+Both promises describe a single call. An acknowledged active match resolves
+`joinedReceipt` immediately with its `receiptId` and `receiptState`. If the call
+settles without an active acknowledgement, including on older daemons, this
+promise resolves to `undefined`. Await `result` for the outcome or error.
+
 `ec mcp --read-only` exposes task history through `ec_get_receipt`. Pass a
 `receiptId` to inspect one call, or `{"state":"unknown","limit":20}` to find
 calls whose outcome needs checking. Results include this session's receipts and

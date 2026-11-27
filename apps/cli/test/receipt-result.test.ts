@@ -26,6 +26,8 @@ it("waits for an original keyed call through the CLI and reads its verified outp
     exposedProtocols: { cli: true, mcp: false, acp: false }, capabilities: [{ id: "create", name: "Create", description: "", inputSchema: { type: "object" },
       safetyLevel: "mutating", evidence: [], binding: { type: "http", method: "POST", urlTemplate: "http://127.0.0.1:" + addr.port + "/create" } }] });
   const key = { packageId: "reports", capabilityId: "create", idempotencyKey: "one" };
+  const invalid = await run("call-once", "unused", "reports", "create", "--print-join-receipt").catch(error => error);
+  expect(invalid.code).toBe(1); expect(invalid.stderr).toContain("--print-join-receipt requires --join"); expect(calls).toBe(0);
   const original = reader.call(key); void original.catch(() => {}); await started;
   const first = (await reader.getReceipt(key))!;
   const unauthenticated = await fetch(daemon.url + "/api/receipts/result", { method: "POST", body: JSON.stringify({ receiptId: first.id }) });
@@ -35,9 +37,12 @@ it("waits for an original keyed call through the CLI and reads its verified outp
   const observed = vi.spyOn(daemon.receiptStore, "get");
   const waiting = run("receipt-key", "one", "reports", "create", "--wait", "3000", "--result"); void waiting.catch(() => {});
   const following = vi.spyOn(daemon.receiptStore, "waitForExecution");
-  const joined = run("call-once", "one", "reports", "create", "--join", "3000"); void joined.catch(() => {});
+  const joined = run("call-once", "one", "reports", "create", "--join", "3000", "--print-join-receipt"); void joined.catch(() => {});
+  let notice = "";
+  joined.child.stderr!.on("data", chunk => { notice += String(chunk); });
   await expect.poll(() => observed.mock.calls.some(args => args[2] === true)).toBe(true);
   await expect.poll(() => following.mock.calls.length).toBe(1);
+  await expect.poll(() => notice.trim()).toBe(JSON.stringify({ receiptId: first.id, receiptState: "dispatched" }));
   complete!(); expect((await original).receiptId).toBe(first.id);
   expect(JSON.parse((await joined).stdout)).toMatchObject({ ok: true, receiptId: first.id, joined: true, deduplicated: true, output: { pages: 0 } });
   expect(JSON.parse((await waiting).stdout)).toMatchObject({ id: first.id, resultAvailable: true, resultEvidence: "verified", cachedResult: { ok: true, output: { pages: 0 } } });

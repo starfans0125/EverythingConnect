@@ -1,4 +1,4 @@
-export { DaemonClient, DaemonUnavailableError, type DaemonClientOptions } from "./client.js";
+export { DaemonClient, DaemonUnavailableError, type DaemonClientOptions, type JoinedCallReceipt } from "./client.js";
 export { TaskReceiptError } from "./request-error.js";
 export { summarizeAudit } from "./audit-history.js";
 export type { InstallationPage, InstallationPageQuery, ToolkitInstallation } from "./toolkit-installations.js";

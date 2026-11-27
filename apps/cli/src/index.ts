@@ -576,6 +576,7 @@ const call = new CapabilityCommand("call").description("Execute a capability, or
 const callOnce = new CapabilityCommand("call-once").description("Execute a capability with a persistent idempotency key")
   .argument("<key>", "Stable identifier for this logical request")
   .option("--join <ms>", "Wait for the original matching attempt if it already exists", integer("Join timeout", 1, 2_147_483_647))
+  .option("--print-join-receipt", "Print the acknowledged in-flight receipt to stderr as one JSON line")
   .option("--retry-of <receiptId>", "Retry the reviewed attempt once, using the same key and arguments")
   .option("--force-retry-unknown", "Allow the first unscoped retry after verifying an uncertain outcome");
 for (const command of [call, callOnce]) {
@@ -587,8 +588,9 @@ for (const command of [call, callOnce]) {
   program.addCommand(command);
 }
 
-type CallOptions = { inputJson?: string; dryRun?: boolean; yes?: boolean; json?: boolean; forceRetryUnknown?: boolean; retryOf?: string; join?: number; retainResult?: boolean };
+type CallOptions = { inputJson?: string; dryRun?: boolean; yes?: boolean; json?: boolean; forceRetryUnknown?: boolean; retryOf?: string; join?: number; printJoinReceipt?: boolean; retainResult?: boolean };
 const runCall = async (id: string, capabilityId: string, flags: string[], options: CallOptions, idempotencyKey?: string) => {
+  if (options.printJoinReceipt && options.join === undefined) throw new Error("--print-join-receipt requires --join <ms>");
   const status = await withCliSignals(signal => useClient(async client => {
     const { resolvePackage } = await packageCatalog(client, signal);
     const pkg = requirePackage(resolvePackage(id), id);
@@ -598,11 +600,16 @@ const runCall = async (id: string, capabilityId: string, flags: string[], option
       ...(options.inputJson === undefined ? {} : await readCliJsonObject(options.inputJson, signal)),
       ...parseFlagArguments(flags, cap.inputSchema),
     };
-    const result = await client.call({
-      packageId: id, capabilityId, args, dryRun: options.dryRun, approveDestructive: options.yes, protocol: "cli",
+    const request = {
+      packageId: id, capabilityId, args, dryRun: options.dryRun, approveDestructive: options.yes, protocol: "cli" as const,
       expectedCapability: fingerprintCapability(cap, pkg, resolvePackage),
       idempotencyKey, forceRetryUnknown: options.forceRetryUnknown, retryOf: options.retryOf, joinWaitMs: options.join, retainResult: options.retainResult,
-    }, signal).catch(error => {
+    };
+    const attempt = options.printJoinReceipt && idempotencyKey !== undefined && options.join !== undefined
+      ? client.callWithJoinReceipt({ ...request, idempotencyKey, joinWaitMs: options.join }, signal) : undefined;
+    const notice = attempt && await attempt.joinedReceipt;
+    if (notice) process.stderr.write(JSON.stringify(notice) + "\n");
+    const result = await (attempt?.result ?? client.call(request, signal)).catch(error => {
       if (options.json && error instanceof DaemonRequestError && (options.join || options.retainResult || error instanceof TaskReceiptError)) {
         json({ ok: false, status: error.status, error: error.message,
           ...(error instanceof TaskReceiptError && { receiptId: error.receiptId, receiptState: error.receiptState, auditId: error.auditId }) });
@@ -618,7 +625,7 @@ const runCall = async (id: string, capabilityId: string, flags: string[], option
     else if (typeof result.output === "string") output(result.output);
     else json(result.output);
     if (!options.json && result.jobMonitorWarning) process.stderr.write(result.jobMonitorWarning + "\n");
-    if (!options.json && result.joined) process.stderr.write("Joined original task receipt " + result.receiptId + "\n");
+    if (!options.json && result.joined && !notice) process.stderr.write("Joined original task receipt " + result.receiptId + "\n");
     if (!options.json && result.receiptStorage === "session") process.stderr.write("Task receipt " + result.receiptId + " is held in this session only\n");
     if (!options.json && result.ok && options.retainResult) process.stderr.write((result.resultRetained ? "Result saved in receipt " : "Call completed without a retained result in receipt ") + result.receiptId + "\n");
     return result.ok && (!options.retainResult || result.resultRetained === true) ? 0 : 1;
