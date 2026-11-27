@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, readdir, readlink, rm, stat, symlink, utimes } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, readlink, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -64,6 +64,29 @@ it.skipIf(process.platform !== "darwin")("installs and replaces only its own sig
 
   await install();
   await verify();
+  expect(await readdir(applications)).toEqual([appName]);
+
+  const beforeInterrupt = await stat(destination), hook = join(root, "cancel-copy.mjs"), closed = join(root, "copy-closed");
+  await writeFile(hook, `
+    import processes from "node:child_process";
+    import { writeFileSync } from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const spawn = processes.spawn;
+    processes.spawn = (file, ...args) => {
+      const child = spawn(file, ...args);
+      if (file === "/usr/bin/ditto") {
+        child.once("close", () => writeFileSync(process.env.EC_TEST_COPY_CLOSED, "closed"));
+        child.once("spawn", () => process.kill(process.pid, "SIGTERM"));
+      }
+      return child;
+    };
+    syncBuiltinESMExports();
+  `);
+  await expect(exec(process.execPath, ["--import", hook, installer, "--skip-bundle"], {
+    env: { ...env, EC_TEST_COPY_CLOSED: closed }, timeout: 20_000,
+  })).rejects.toMatchObject({ code: 143 });
+  expect(await readFile(closed, "utf8")).toBe("closed");
+  expect((await stat(destination)).ino).toBe(beforeInterrupt.ino);
   expect(await readdir(applications)).toEqual([appName]);
 
   await utimes(destination, 1, 1);
