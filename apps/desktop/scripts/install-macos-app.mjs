@@ -3,7 +3,7 @@ import { mkdir, realpath, utimes } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { macBundleIdentity, manageMacBundleStage, stageOptions, withMacBundleStage } from "./macos-bundle-publication.mjs";
+import { macBundleIdentity, macPublicationHelp, manageMacBundleStage, stageOptions, withMacBundleStage } from "./macos-bundle-publication.mjs";
 import { bundleGeneration, fileIdentity, inspectPath, sameGeneration, withPinnedBundleName } from "./macos-bundle-generation.mjs";
 
 const appName = "EverythingConnect.app";
@@ -76,8 +76,10 @@ async function withVerifiedSource(signal, installFrom) {
 }
 
 async function install(signal) {
+  const { values } = parseArgs({ options: { dir: { type: "string" }, "skip-bundle": { type: "boolean" },
+    help: { type: "boolean", short: "h" }, ...stageOptions } });
+  if (values.help) { process.stdout.write(macPublicationHelp("install")); return; }
   if (process.platform !== "darwin") throw new Error("desktop:install requires macOS");
-  const { values } = parseArgs({ options: { dir: { type: "string" }, "skip-bundle": { type: "boolean" }, ...stageOptions } });
   const directory = values.dir ?? process.env.EC_INSTALL_APPLICATIONS_DIR ?? systemApplications;
   if (!directory.trim()) throw new Error("Applications directory must not be empty");
   const managed = await manageMacBundleStage(join(resolve(directory), appName), ".EverythingConnect.install-", values, signal);

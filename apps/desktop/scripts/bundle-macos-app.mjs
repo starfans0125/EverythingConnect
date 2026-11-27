@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { manageMacBundleStage, stageOptions, withMacBundleStage } from "./macos-bundle-publication.mjs";
+import { macPublicationHelp, manageMacBundleStage, stageOptions, withMacBundleStage } from "./macos-bundle-publication.mjs";
 
 const workspace = await realpath(fileURLToPath(new URL("../../../", import.meta.url)));
 const desktop = join(workspace, "apps/desktop");
@@ -97,9 +97,10 @@ const launcher = [
 ].join("\n");
 
 async function build() {
+  const { values } = parseArgs({ options: { help: { type: "boolean", short: "h" }, ...stageOptions } });
+  if (values.help) { process.stdout.write(macPublicationHelp("bundle")); return; }
   if (process.platform !== "darwin") throw new Error("desktop:bundle requires macOS");
-  const { values } = parseArgs({ options: stageOptions });
-  if (Object.keys(values).length) {
+  if (Object.keys(stageOptions).some(key => values[key] !== undefined)) {
     const target = await realpath(release).catch(error => { if (error.code !== "ENOENT") throw error; });
     if (target && !withinWorkspace(target)) throw new Error("Release directory is outside the workspace");
     process.stdout.write(JSON.stringify(await manageMacBundleStage(bundle, ".bundle-", values), null, 2) + "\n");

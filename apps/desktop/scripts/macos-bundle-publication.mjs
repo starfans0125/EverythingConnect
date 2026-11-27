@@ -221,6 +221,22 @@ export async function pruneMacBundleStage(destination, prefix, name, signal) {
 export const stageOptions = { "list-stages": { type: "boolean" }, "resume-stage": { type: "string" },
   "restore-previous": { type: "string" }, "prune-stage": { type: "string" } };
 
+export function macPublicationHelp(command) {
+  const install = command === "install";
+  return [
+    "pnpm run desktop:" + command + (install ? " [--dir <directory>] [--skip-bundle]" : ""),
+    "pnpm run desktop:" + command + (install ? " [--dir <directory>]" : "") + " <stage operation>",
+    ...(install ? ["", "  --dir <directory>          Set the Applications directory (default /Applications).",
+      "  --skip-bundle              Install the existing signed release."] : []),
+    "", "Stage operations",
+    "  --list-stages              Inspect stage names and states as JSON.",
+    "  --resume-stage <name>      Make the recorded new app visible.",
+    "  --restore-previous <name>  Make the recorded previous app visible.",
+    "  --prune-stage <name>       Keep the visible app and remove the reviewed stage.",
+    "", "Use one stage operation at a time. A stopped prune can be continued with the original name.", "",
+  ].join("\n");
+}
+
 export function manageMacBundleStage(destination, prefix, values, signal) {
   const actions = Object.keys(stageOptions).filter(key => values[key] !== undefined);
   if (!actions.length) return;
