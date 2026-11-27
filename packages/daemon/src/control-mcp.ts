@@ -26,7 +26,7 @@ import {
   type ConnectPackage, type Inputs, type SafetyLevel,
 } from "@everything-connect/ir";
 import {
-  exportSkillMarkdown, exportToolsManualMarkdown, gatewayCommands, listHubTemplates,
+  exportSkillMarkdown, exportToolsManualMarkdown, gatewayCommands, listHubTemplates, McpHttpBodyError, readMcpHttpBody,
   type GatewayCommand, type McpHttpListener, type McpHttpOptions,
 } from "@everything-connect/transpilers";
 import { generateClientConfigs, type ClientConfigOptions } from "./client-configs.js";
@@ -925,19 +925,6 @@ function convertedCatalog(packages: readonly ConnectPackage[], toolMode: Control
   };
 }
 
-async function incomingJson(req: IncomingMessage): Promise<unknown> {
-  const limit = 2 * 1024 * 1024;
-  const chunks: Buffer[] = [];
-  let bytes = 0;
-  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
-    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    bytes += buffer.length;
-    if (bytes > limit) { req.resume(); throw new Error("MCP request exceeds 2 MiB"); }
-    chunks.push(buffer);
-  }
-  return JSON.parse(Buffer.concat(chunks, bytes).toString("utf8"));
-}
-
 function httpError(res: ServerResponse, status: number, message: string): void {
   if (res.headersSent) { res.end(); return; }
   res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
@@ -1602,8 +1589,8 @@ export class EverythingConnectControlMcpServer {
         if (!/^application\/json(?:\s*;|$)/i.test(req.headers["content-type"] ?? "")) {
           req.resume(); httpError(res, 415, "Expected application/json"); return;
         }
-        try { body = await incomingJson(req); }
-        catch (error) { httpError(res, 400, errorMessage(error)); return; }
+        try { body = await readMcpHttpBody(req, 2); }
+        catch (error) { httpError(res, error instanceof McpHttpBodyError ? error.status : 400, errorMessage(error)); return; }
       }
       const id = req.headers["mcp-session-id"];
       if (id !== undefined) {

@@ -10,6 +10,7 @@ import { CallToolRequestSchema, ErrorCode, GetPromptRequestSchema, ListPromptsRe
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { DriverDispatcher, DriverSessionManager } from "@everything-connect/drivers";
 import { errorMessage, serializeConnectPackage, validateCapabilityInput, validateConnectPackage, type ConnectPackage } from "@everything-connect/ir";
+import { McpHttpBodyError, readMcpHttpBody } from "./mcp-http.js";
 import { indexGatewayCatalog, type GatewayCommand } from "./gateway-catalog.js";
 import { executeGatewayCommand, type GatewayOptions } from "./gateway-execution.js";
 import { exportSkillMarkdown } from "./exporters.js";
@@ -73,18 +74,6 @@ function advertised({ name, capability }: GatewayCommand): Tool {
     annotations: { readOnlyHint: capability.safetyLevel === "read-only", destructiveHint: capability.safetyLevel === "destructive" } };
 }
 
-async function incomingJson(req: IncomingMessage): Promise<unknown> {
-  const limit = 1024 * 1024;
-  const chunks: Buffer[] = [];
-  let bytes = 0;
-  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
-    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    bytes += buffer.length;
-    if (bytes > limit) { req.resume(); throw new Error("MCP request exceeds 1 MiB"); }
-    chunks.push(buffer);
-  }
-  return JSON.parse(Buffer.concat(chunks, bytes).toString("utf8"));
-}
 function httpError(res: ServerResponse, status: number, message: string): void {
   if (res.headersSent) { res.end(); return; }
   res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
@@ -190,8 +179,8 @@ export class McpGatewayServer {
         if (!/^application\/json(?:\s*;|$)/i.test(req.headers["content-type"] ?? "")) {
           req.resume(); httpError(res, 415, "Expected application/json"); return;
         }
-        try { body = await incomingJson(req); }
-        catch (error) { httpError(res, 400, errorMessage(error)); return; }
+        try { body = await readMcpHttpBody(req, 1); }
+        catch (error) { httpError(res, error instanceof McpHttpBodyError ? error.status : 400, errorMessage(error)); return; }
       }
       const id = req.headers["mcp-session-id"];
       if (id !== undefined) {
