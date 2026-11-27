@@ -28,6 +28,11 @@ Both promises describe a single call. An acknowledged active match resolves
 settles without an active acknowledgement, including on older daemons, this
 promise resolves to `undefined`. Await `result` for the outcome or error.
 
+When several callers wait on the same receipt through the authenticated result
+endpoint or Control MCP, matching history reads share a database observer.
+`receiptWaitLoad` in `GET /api/health` reports subscriptions, groups and
+database version readers. Each caller retains its own deadline and result options.
+
 `ec mcp --read-only` exposes task history through `ec_get_receipt`. Pass a
 `receiptId` to inspect one call, or `{"state":"unknown","limit":20}` to find
 calls whose outcome needs checking. Results include this session's receipts and

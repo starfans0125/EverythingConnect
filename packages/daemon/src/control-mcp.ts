@@ -31,7 +31,6 @@ import {
 import { generateClientConfigs, type ClientConfigOptions } from "./client-configs.js";
 import { convertSchema, convertSoftware } from "./convert.js";
 import { readReceiptHistory, ReceiptStore, sqliteBusy, taskReceiptStates, type ReceiptKey } from "./receipt-store.js";
-import { waitForTerminalReceipt } from "./receipt-wait.js";
 import { TaskReceiptError } from "./request-error.js";
 import { observeJobSchema, observeRecordedJob } from "./observe-job.js";
 import { jobHistoryStates } from "./receipt-job-history.js";
@@ -1229,9 +1228,9 @@ export class EverythingConnectControlMcpServer {
         if (selector) {
           const read = (target: string | ReceiptKey) => (req.includeResult ? this.receiptStore.get(target, req.availableJobs, true, true) :
             req.availableJobs ? this.receiptStore.get(target, true) : this.receiptStore.get(target)) ?? (inspectDisk
-            ? readReceiptHistory(dbPath, { ...(typeof target === "string" ? { receiptId: target } : { byKey: target }), availableJobs: req.availableJobs, includeResult: req.includeResult, limit: 1 },
-              req.waitMs === undefined ? 3000 : 0)[0] : undefined);
-          const receipt = req.waitMs === undefined ? read(selector) : await waitForTerminalReceipt(selector, req.waitMs, signal, read);
+            ? readReceiptHistory(dbPath, { ...(typeof target === "string" ? { receiptId: target } : { byKey: target }), availableJobs: req.availableJobs, includeResult: req.includeResult, limit: 1 })[0] : undefined);
+          const receipt = req.waitMs === undefined ? read(selector) : await this.receiptStore.waitForHistory(selector, req.waitMs, signal,
+            { availableJobs: req.availableJobs, includeResult: req.includeResult, pathIfClosed: inspectDisk ? dbPath : undefined });
           if (!receipt) throw new Error(req.receiptId ? "Unknown receipt ID: " + req.receiptId : "Unknown receipt for this idempotency key");
           return jsonResult(receipt);
         }

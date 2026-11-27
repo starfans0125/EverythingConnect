@@ -14,6 +14,7 @@ import { ReceiptJobWatches, type ReceiptDataVersion } from "./receipt-job-watch.
 import { ReceiptWriteWaits, type ReceiptWriteKind } from "./receipt-write-wait.js";
 import { checkResultProof, receiptKeyScope, recordResultProof } from "./receipt-result-proof.js";
 import { ReceiptWatches } from "./receipt-watches.js";
+import { sameReceipt, waitForTerminalReceipt, type ReceiptIdentity } from "./receipt-wait.js";
 import { jobHistoryPage, parseJobHistory, type JobHistoryPage } from "./receipt-job-history.js";
 import { handleHistoryPage, parseHandleHistory, readRecordedHandle, type JobHandlePage } from "./receipt-handle-history.js";
 import { handleHistoryIndexes, historyIndexSql, monitorHistoryIndexes, receiptOrderIndex } from "./job-history-indexes.js";
@@ -65,8 +66,6 @@ export interface TaskReceipt {
   createdAt: string;
   updatedAt: string;
 }
-
-type ReceiptIdentity = Pick<TaskReceipt, "id" | "packageId" | "capabilityId" | "protocol" | "dryRun" | "idempotencyKey" | "requestFingerprint" | "createdAt">;
 
 type ReceiptInput = Pick<TaskReceipt, "packageId" | "capabilityId" | "protocol">
   & Partial<Pick<TaskReceipt, "id" | "dryRun" | "idempotencyKey" | "requestFingerprint">> & { retainResult?: boolean };
@@ -503,6 +502,7 @@ export class ReceiptStore {
   private readonly memoryMonitors = new Map<string, Map<string, MonitorRow>>();
   private readonly jobWatches = new ReceiptJobWatches(sqliteBusy, openReceiptDataVersion);
   private readonly resultWatches = new ReceiptWatches<TaskReceipt>(sqliteBusy, openReceiptDataVersion, () => undefined, "Receipt store closed while waiting for the call outcome");
+  private readonly historyWatches = new ReceiptWatches<TaskReceipt>(sqliteBusy, openReceiptDataVersion, receipt => receipt.state, "Receipt store closed while waiting for task history");
   private readonly writeWaits = new ReceiptWriteWaits(() => {
     const db = this.db;
     if (!db) throw new Error("Receipt storage is no longer open");
@@ -998,10 +998,7 @@ export class ReceiptStore {
       const lookup = () => this.readForReplay(original.id, original.requestFingerprint, false);
       const current = readOnlyPath ? readJoinedReceiptFile(readOnlyPath, original.id, original.requestFingerprint)
         : this.db ? withoutBusyWait(this.db, lookup) : lookup();
-      const releasedKey = current?.idempotencyKey === undefined && (current?.state === "failed" || current?.state === "cancelled" || current?.state === "unknown");
-      if (!current || current.id !== original.id || current.packageId !== original.packageId || current.capabilityId !== original.capabilityId ||
-          current.protocol !== original.protocol || current.dryRun !== original.dryRun || current.createdAt !== original.createdAt ||
-          current.requestFingerprint !== original.requestFingerprint || (!releasedKey && current.idempotencyKey !== original.idempotencyKey)) {
+      if (!current || !sameReceipt(original, current)) {
         throw new TaskReceiptError(503, "Cannot verify the original receipt while joining the call", original.id);
       }
       return current;
@@ -1024,6 +1021,27 @@ export class ReceiptStore {
       if (error instanceof DaemonRequestError) throw error;
       throw new TaskReceiptError(503, "Could not follow the original task receipt", original.id);
     }
+  }
+
+  /** Each reader selects its own original attempt. Subsequent reads share an exact identity and the requested detail options. */
+  waitForHistory(selector: string | ReceiptKey, timeoutMs: number, signal: AbortSignal,
+    { availableJobs = false, includeResult = false, pathIfClosed }: { availableJobs?: boolean; includeResult?: boolean; pathIfClosed?: string } = {}): Promise<TaskReceipt> {
+    const read = (target: string | ReceiptKey) => {
+      const current = this.get(target, availableJobs, includeResult, true);
+      if (current || !pathIfClosed || this.filePath === pathIfClosed) return current;
+      return readReceiptHistory(pathIfClosed, { ...(typeof target === "string" ? { receiptId: target } : { byKey: target }), availableJobs, includeResult, limit: 1 }, 0)[0];
+    };
+    return waitForTerminalReceipt(selector, timeoutMs, signal, read, (previous, stop) => {
+      const target = previous?.id ?? selector;
+      const path = this.db || (previous && this.memory.has(previous.id)) ? this.filePath : pathIfClosed;
+      const lookup = typeof selector === "string" ? [selector] : [selector.packageId, selector.capabilityId, selector.idempotencyKey];
+      const key = JSON.stringify([path, availableJobs, includeResult, previous ? identityValues(previous) : lookup]);
+      return this.historyWatches.next(path, key, previous && { revision: previous.state }, () => {
+        const current = read(target);
+        if (previous && current && !sameReceipt(previous, current)) throw new TaskReceiptError(503, "Cannot verify the original task receipt", previous.id);
+        return current;
+      }, stop);
+    });
   }
 
   /** Parallel leaves of one call share the committed transition, with independent admission and cancellation. */
@@ -1142,6 +1160,8 @@ export class ReceiptStore {
     const load = this.resultWatches.load();
     return { subscribers: load.subscriptions, receipts: load.groups, versionReaders: load.versionReaders };
   }
+
+  getHistoryWaitLoad() { return this.historyWatches.load(); }
 
   /** Add optional query indexes to an existing writable store, outside the daemon's request thread. */
   prepareJobHistoryIndexes(): Promise<boolean> {
@@ -1544,6 +1564,7 @@ export class ReceiptStore {
 
   close(): void {
     this.resultWatches.close();
+    this.historyWatches.close();
     this.opening?.waits.close(); this.opening = undefined;
     this.writeWaits.close();
     this.indexUpgrade?.stop(); this.indexUpgrade = undefined;

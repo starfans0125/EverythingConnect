@@ -20,7 +20,6 @@ import { claimDiscovery, newToken, socketPath } from "./discovery.js";
 import { closeServer, listen, requestJson, resolveStudioRoot, respond, serveStatic } from "./http.js";
 import { callJoinHeader, decodeCallJoin } from "./call-join.js";
 import { ReceiptStore, sqliteBusy } from "./receipt-store.js";
-import { waitForTerminalReceipt } from "./receipt-wait.js";
 import type { JobWaitLoad } from "./receipt-job-watch.js";
 import type { ReceiptWriteLoad } from "./receipt-write-wait.js";
 import { TaskReceiptError } from "./request-error.js";
@@ -73,6 +72,7 @@ export interface DaemonHealth {
   jobWaitLoad?: JobWaitLoad;
   receiptWriteLoad?: ReceiptWriteLoad;
   callJoinLoad?: ReturnType<ReceiptStore["getCallJoinLoad"]>;
+  receiptWaitLoad?: ReturnType<ReceiptStore["getHistoryWaitLoad"]>;
   jobHistoryIndexIssue?: string;
   mcpEndpoint?: string;
   openapiEndpoint?: string;
@@ -223,6 +223,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       activeApprovals: this.safetyGuard.activeApprovals, driverLoad: this.dispatcher.getLoad(), jobWaitLoad: this.receiptStore.getJobWaitLoad(),
       receiptWriteLoad: this.receiptStore.getReceiptWriteLoad(),
       callJoinLoad: this.receiptStore.getCallJoinLoad(),
+      receiptWaitLoad: this.receiptStore.getHistoryWaitLoad(),
       ...(this.jobHistoryIndexIssue && { jobHistoryIndexIssue: this.jobHistoryIndexIssue }),
       ...(this.endpoint ? { mcpEndpoint: this.endpoint } : {}),
       ...(this.openapiEndpoint ? { openapiEndpoint: this.openapiEndpoint } : {}),
@@ -330,12 +331,13 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       const read = (selector: typeof target) => {
         try { return this.receiptStore.get(selector, query.availableJobs, true, true); }
         catch (error) {
-          if (query.waitMs === undefined && sqliteBusy(error)) throw new DaemonRequestError(503, "Receipt storage is busy");
+          if (sqliteBusy(error)) throw new DaemonRequestError(503, "Receipt storage is busy");
           throw error;
         }
       };
       context.signal?.throwIfAborted();
-      const receipt = query.waitMs === undefined ? read(target) : await waitForTerminalReceipt(target, query.waitMs, context.signal ?? this.stop.signal, read);
+      const receipt = query.waitMs === undefined ? read(target) : await this.receiptStore.waitForHistory(target, query.waitMs,
+        context.signal ?? this.stop.signal, { availableJobs: query.availableJobs, includeResult: true });
       if (!receipt) throw new DaemonRequestError(404, "Unknown task receipt");
       respond(res, 200, receipt); return;
     }
