@@ -22,6 +22,20 @@ function json(res: ServerResponse, status: number, output: unknown): void {
   res.end(text);
 }
 
+function matchesEntityTag(header: string | undefined, tag: string): boolean {
+  if (!header) return false;
+  if (header.trim() === "*") return true;
+  // An opaque tag can contain a comma. Parse list members before comparing weakly.
+  const member = /[ \t]*(?:(?:W\/)?("[\x21\x23-\x7e\x80-\xff]*")[ \t]*)?(?:,|$)/gy;
+  let matched = false;
+  while (member.lastIndex < header.length) {
+    const item = member.exec(header);
+    if (!item) return false;
+    if (item[1] === tag) matched = true;
+  }
+  return matched;
+}
+
 async function readBody(req: IncomingMessage) {
   if (Number(req.headers["content-length"]) > bodyLimit) { req.resume(); throw new HttpError(413, "Request exceeds 1 MiB"); }
   let size = 0;
@@ -57,6 +71,7 @@ export class OpenApiGatewayServer {
   private readonly authDigest?: Buffer;
   private catalog: ReturnType<typeof buildCatalog>;
   private closing?: Promise<void>;
+  private cachedSpec?: { base: string; body: Buffer; tag: string };
 
   constructor(packages: ConnectPackage | readonly ConnectPackage[], private readonly options: OpenApiGatewayOptions = {}) {
     if (options.bearerToken !== undefined) {
@@ -69,11 +84,31 @@ export class OpenApiGatewayServer {
   updatePackages(packages: ConnectPackage | readonly ConnectPackage[]): void {
     if (this.closing) throw new Error("OpenAPI gateway is closed");
     this.catalog = buildCatalog(packages, this.options.qualifyOperationNames);
+    this.cachedSpec = undefined;
   }
 
   spec(baseUrl?: string) {
     return openApiDocument([...this.catalog.commands.values()], this.catalog.exposed,
       { serverUrl: baseUrl, bearerAuth: Boolean(this.authDigest) });
+  }
+
+  private serveSpec(req: IncomingMessage, res: ServerResponse, base: string): void {
+    let doc = this.cachedSpec;
+    if (doc?.base !== base) {
+      const body = Buffer.from(JSON.stringify(this.spec(base)));
+      doc = { base, body, tag: '"' + createHash("sha256").update(body).digest("hex") + '"' };
+      if (body.length <= 8 * 1024 * 1024) this.cachedSpec = doc;
+    }
+    res.setHeader("etag", doc.tag);
+    res.setHeader("cache-control", "private, no-cache");
+    res.setHeader("x-content-type-options", "nosniff");
+    if (matchesEntityTag(req.headers["if-none-match"], doc.tag)) {
+      res.writeHead(304);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json; charset=utf-8", "content-length": doc.body.length });
+    res.end(req.method === "HEAD" ? undefined : doc.body);
   }
 
   async listen(options?: { port?: number }): Promise<OpenApiHttpListener> {
@@ -122,7 +157,7 @@ export class OpenApiGatewayServer {
     const url = new URL(req.url, base);
     const catalog = this.catalog;
     if (req.method === "GET" && url.pathname === "/health") return json(res, 200, { ok: true, operations: catalog.commands.size });
-    if (req.method === "GET" && url.pathname === "/openapi.json") return json(res, 200, this.spec(base));
+    if (url.pathname === "/openapi.json" && (req.method === "GET" || req.method === "HEAD")) return this.serveSpec(req, res, base);
     const route = /^\/capabilities\/([A-Za-z0-9_.-]+)$/.exec(url.pathname);
     const command = route && catalog.commands.get(route[1]);
     if (!command || req.method !== "POST") throw new HttpError(404, "Unknown OpenAPI route");
@@ -149,6 +184,7 @@ export class OpenApiGatewayServer {
   }
 
   close(): Promise<void> {
+    this.cachedSpec = undefined;
     return this.closing ??= Promise.all([...this.listeners].map(listener => listener.close()).concat(this.dispatcher.close())).then(() => undefined);
   }
 }

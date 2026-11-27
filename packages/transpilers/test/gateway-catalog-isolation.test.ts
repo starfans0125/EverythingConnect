@@ -76,3 +76,45 @@ it("serves MCP documents and package-specific prompts from the active snapshot",
     await expect(client.readResource({ uri: "econnect://packages/other/ir" })).rejects.toThrow(/unknown resource/i);
   } finally { await client.close(); await gateway.close(); }
 });
+
+it("validates authenticated OpenAPI reads against the document for this listener and catalog", async () => {
+  const root = fixture();
+  root.name = "记录";
+  const gateway = new OpenApiGatewayServer(root, { bearerToken: "spec-reader" });
+  try {
+    const first = await gateway.listen(), second = await gateway.listen();
+    const headers = { authorization: "Bearer spec-reader" };
+    const get = (url: string, tag?: string, method = "GET") => fetch(url, {
+      method, headers: { ...headers, ...(tag ? { "if-none-match": tag } : {}) },
+    });
+    const fresh = await get(first.specUrl);
+    const tag = fresh.headers.get("etag")!;
+    const body = await fresh.text();
+    expect(tag).toMatch(/^"[a-f0-9]{64}"$/);
+    expect(JSON.parse(body).servers).toEqual([{ url: first.url }]);
+    const head = await get(first.specUrl, undefined, "HEAD");
+    expect(head.headers.get("content-length")).toBe(String(Buffer.byteLength(body)));
+    expect(await head.text()).toBe("");
+    for (const match of [tag, "W/" + tag, '"old,version", W/' + tag, "*"]) {
+      const unchanged = await get(first.specUrl, match);
+      expect(unchanged.status).toBe(304);
+      expect(unchanged.headers.get("etag")).toBe(tag);
+      expect(await unchanged.text()).toBe("");
+    }
+    expect((await get(first.specUrl, tag, "HEAD")).status).toBe(304);
+    expect((await get(first.specUrl, tag + ", invalid")).status).toBe(200);
+    const unauthorized = await fetch(first.specUrl, { headers: { "if-none-match": "*" } });
+    expect(unauthorized.status).toBe(401);
+    expect(unauthorized.headers.has("etag")).toBe(false);
+    const other = await get(second.specUrl, tag);
+    expect(other.status).toBe(200);
+    expect(await other.json()).toMatchObject({ servers: [{ url: second.url }] });
+    expect(() => gateway.updatePackages([root, root])).toThrow(/Duplicate/);
+    expect((await get(first.specUrl, tag)).status).toBe(304);
+    gateway.updatePackages([]);
+    const changed = await get(first.specUrl, tag);
+    expect(changed.status).toBe(200);
+    expect(changed.headers.get("etag")).not.toBe(tag);
+    expect(await changed.json()).toHaveProperty("paths", {});
+  } finally { await gateway.close(); }
+});
