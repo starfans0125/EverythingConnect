@@ -49,6 +49,16 @@ try {
   assert.equal(result.migratedFrom, "1.0");
   assert.equal(result.package.irVersion, "2.0");
   assert.match(result.configFingerprint, /^[a-f0-9]{64}$/);
+  const canonical = "compiled-smoke.json";
+  run(["compile", "smoke.json", "--out", canonical]);
+  const check = () => run(["compile", "smoke.json", "--out", canonical, "--check", "--json"]);
+  const verified = JSON.parse(check());
+  assert.equal(verified.status, "current");
+  assert.equal(verified.configFingerprint, result.configFingerprint);
+  const edited = (await readFile(join(bundle, canonical), "utf8")).replace("Smoke", "Drift");
+  await writeFile(join(bundle, canonical), edited);
+  assert.throws(check, error => error.status === 1 && JSON.parse(error.stdout).status === "outdated");
+  assert.equal(await readFile(join(bundle, canonical), "utf8"), edited);
   run(["register", "smoke.json"]);
   const call = JSON.parse(run(["call", "smoke", "rows", "--retain-result", "--persist-local-audit", "--json"]));
   assert.equal(call.ok, true);
@@ -80,7 +90,7 @@ try {
   const script = JSON.parse(run(["ingest", "cli", process.execPath, "--entry-file", entry, "--id", "report", "--no-subcommands", "--save"]));
   assert.equal(script.capabilities[0].safetyLevel, "destructive");
   assert.deepEqual(JSON.parse(run(["call", "report", "run", "--name", "weekly", "--yes", "--json"])).output, { name: "weekly" });
-  console.log(`Verified archived CLI, native output decoding, script entry, OpenAPI export, SQLite receipt and audit revision ${version} on ${process.platform} ${process.arch}`);
+  console.log(`Verified archived CLI, canonical output checks, native output decoding, script entry, OpenAPI export, SQLite receipt and audit revision ${version} on ${process.platform} ${process.arch}`);
 } finally {
   // The Windows loader can briefly retain the executable after the launcher exits.
   try {
