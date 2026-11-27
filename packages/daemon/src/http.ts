@@ -1,5 +1,5 @@
-import { createReadStream } from "node:fs";
-import { realpath, stat } from "node:fs/promises";
+import { constants } from "node:fs";
+import { open, realpath, stat } from "node:fs/promises";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { extname, isAbsolute, relative, resolve, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -67,15 +67,28 @@ const contentTypes: Record<string, string> = {
   ".ico": "image/x-icon", ".woff": "font/woff", ".woff2": "font/woff2", ".wasm": "application/wasm",
 };
 async function staticFile(root: string, name: string) {
-  const path = await realpath(resolve(root, name)).catch(error => {
-    if (hasCode(error, "ENOENT", "ENOTDIR")) return undefined;
-    throw error;
-  });
-  if (!path) return;
-  const rel = relative(root, path);
-  if (!rel || isAbsolute(rel) || rel.split(sep).some(part => part.startsWith("."))) return;
-  const info = await stat(path);
-  if (info.isFile()) return { path, size: info.size, rel };
+  const requested = resolve(root, name);
+  const missing = (error: unknown) => { if (!hasCode(error, "ENOENT", "ENOTDIR")) throw error; };
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const path = await realpath(requested).catch(missing);
+    if (!path) return;
+    const rel = relative(root, path);
+    if (!rel || isAbsolute(rel) || rel.split(sep).some(part => part.startsWith("."))) return;
+    const expected = await stat(path, { bigint: true }).catch(missing);
+    if (!expected?.isFile()) return;
+    const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(error => {
+      if (!hasCode(error, "ELOOP", "ENOENT", "ENOTDIR")) throw error;
+    });
+    if (!handle) continue;
+    try {
+      const info = await handle.stat({ bigint: true });
+      if (info.isFile() && info.dev === expected.dev && info.ino === expected.ino && await realpath(requested).catch(missing) === path) {
+        return { path, handle, info };
+      }
+    } catch (error) { await handle.close(); throw error; }
+    await handle.close();
+  }
+  throw new DaemonRequestError(503, "Studio asset changed during open");
 }
 
 export async function resolveStudioRoot(directory: string): Promise<string | undefined> {
@@ -83,25 +96,36 @@ export async function resolveStudioRoot(directory: string): Promise<string | und
     if (hasCode(error, "ENOENT", "ENOTDIR")) return undefined;
     throw error;
   });
-  return root && await staticFile(root, "index.html") ? root : undefined;
+  if (!root) return;
+  const index = await staticFile(root, "index.html");
+  if (!index) return;
+  await index.handle.close();
+  return root;
 }
 
 export async function serveStatic(root: string, request: IncomingMessage, response: ServerResponse, url: URL): Promise<boolean> {
   if (request.method !== "GET" && request.method !== "HEAD") return false;
-  const path = decodeURIComponent(url.pathname);
+  let path: string;
+  try { path = decodeURIComponent(url.pathname); }
+  catch { throw new DaemonRequestError(400, "Invalid Studio asset URL"); }
   if (/[%\\\0]/.test(path) || path.split("/").some(part => part.startsWith("."))) return false;
   const name = path === "/" ? "index.html" : path.slice(1);
   const file = await staticFile(root, name) ?? (!extname(name) && !path.startsWith("/assets/") &&
     (request.headers.accept ?? "").includes("text/html") ? await staticFile(root, "index.html") : undefined);
   if (!file) return false;
-  response.writeHead(200, {
-    "Content-Type": contentTypes[extname(file.path)] ?? "application/octet-stream",
-    "Content-Length": file.size, "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
-    "Cache-Control": "no-cache",
-    "Content-Security-Policy": "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; " +
-      "style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' " + url.origin.replace(/^http/, "ws"),
-  });
-  if (request.method === "HEAD") response.end();
-  else await pipeline(createReadStream(file.path), response);
+  try {
+    response.writeHead(200, {
+      "Content-Type": contentTypes[extname(file.path)] ?? "application/octet-stream",
+      "Content-Length": file.info.size.toString(), "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
+      "Cache-Control": "no-cache",
+      "Content-Security-Policy": "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; " +
+        "style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' " + url.origin.replace(/^http/, "ws"),
+    });
+    if (request.method === "HEAD" || !file.info.size) response.end();
+    else {
+      const body = file.handle.createReadStream({ end: Number(file.info.size) - 1, autoClose: false });
+      try { await pipeline(body, response); } finally { body.destroy(); }
+    }
+  } finally { await file.handle.close(); }
   return true;
 }
