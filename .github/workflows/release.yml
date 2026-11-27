@@ -119,6 +119,8 @@ jobs:
           packages/codegen/test/zero-install-toolkit.test.ts packages/transpilers/test/protocol-mesh.test.ts
           packages/transpilers/test/gateway-catalog-isolation.test.ts apps/cli/test/ir-file-input.test.ts
           packages/daemon/test/spec-file.test.ts packages/daemon/test/control-catalog.test.ts packages/daemon/test/registry-snapshot.test.ts
+          packages/daemon/test/discovery.test.ts packages/daemon/test/studio-assets.test.ts
+          apps/cli/test/daemon-health.test.ts apps/desktop/test/release-upload.test.ts
 
       - name: Package macOS installers (.dmg, .zip)
         if: matrix.platform == 'macos'
@@ -206,8 +208,9 @@ jobs:
           fi
           metadata="$RUNNER_TEMP/release-metadata.json"
           missing="$RUNNER_TEMP/missing-release-assets.txt"
+          release_id="$(gh release view "$TAG" --json databaseId --jq .databaseId)"
           read_release() {
-            gh release view "$TAG" --json isDraft,targetCommitish,assets > "$metadata"
+            gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" --jq '{isDraft:.draft,targetCommitish:.target_commitish,assets:.assets}' > "$metadata"
           }
           read_release
           if [[ -z "$remote_tag" ]]; then

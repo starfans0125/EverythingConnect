@@ -1,6 +1,6 @@
 {
   "name": "everything-connect-monorepo",
-  "version": "0.5.8",
+  "version": "0.5.9",
   "private": true,
   "license": "Apache-2.0",
   "description": "Universal deterministic protocol mesh (CLI <-> MCP <-> ACP) and progressive closed-source software deconstructor",

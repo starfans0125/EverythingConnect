@@ -177,7 +177,7 @@
       const bodyHtml = pick(ch.bodyZh, ch.bodyEn);
       articleEl.innerHTML = `
         <div class="prose-kicker">
-          <span>v0.5.8</span>
+          <span>v0.5.9</span>
           <span>·</span>
           <span>${esc(ch.num)}</span>
           <span>·</span>

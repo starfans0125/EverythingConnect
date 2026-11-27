@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -93,7 +94,26 @@ try {
   const script = JSON.parse(run(["ingest", "cli", process.execPath, "--entry-file", entry, "--id", "report", "--no-subcommands", "--save"]));
   assert.equal(script.capabilities[0].safetyLevel, "destructive");
   assert.deepEqual(JSON.parse(run(["call", "report", "run", "--name", "weekly", "--yes", "--json"])).output, { name: "weekly" });
-  console.log(`Verified archived CLI, canonical output checks, native output decoding, script entry, OpenAPI export, SQLite receipt and audit revision ${version} on ${process.platform} ${process.arch}`);
+  const resources = process.platform === "darwin" ? join(stage, "EverythingConnect.app/Contents/Resources") : join(bundle, "resources");
+  const binary = process.platform === "darwin" ? join(resources, "../MacOS/EverythingConnect") :
+    join(bundle, process.platform === "win32" ? "EverythingConnect.exe" : "EverythingConnect");
+  const daemon = spawn(binary, [join(resources, "app/cli/index.js"), "serve", "daemon", "--port", "0"], {
+    cwd: bundle, env: { ...env, ELECTRON_RUN_AS_NODE: "1" }, stdio: "ignore", windowsHide: true,
+  });
+  const closed = new Promise(resolveClosed => daemon.once("close", resolveClosed));
+  try {
+    await once(daemon, "spawn");
+    const live = JSON.parse(run(["health", "--wait-ms", "15000", "--json"]));
+    assert.equal(live.status, "online");
+    assert.equal(live.health.pid, daemon.pid);
+    assert.equal(live.health.packageCount, 2);
+  } finally {
+    if (daemon.pid && daemon.exitCode === null && !daemon.signalCode) daemon.kill();
+    const force = setTimeout(() => daemon.kill("SIGKILL"), 5000);
+    try { await closed; } finally { clearTimeout(force); }
+  }
+  assert.throws(() => run(["health", "--json"]), error => error.status === 1 && JSON.parse(error.stdout).status === "offline");
+  console.log(`Verified packaged daemon readiness and shutdown, archived CLI, canonical output checks, native output decoding, script entry, OpenAPI export, SQLite receipt and audit revision ${version} on ${process.platform} ${process.arch}`);
 } finally {
   // The Windows loader can briefly retain the executable after the launcher exits.
   try {
