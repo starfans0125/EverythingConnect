@@ -124,3 +124,24 @@ it("lists resource descriptors without materializing the overview or copying ful
   f.registry.listPackageSummaries()[0].exposedProtocols.mcp = false;
   expect(f.registry.get("notes")?.exposedProtocols.mcp).toBe(true);
 });
+
+it("ranks the full catalog before rendering matches and refreshes search on edits", async ctx => {
+  const f = await fixture(ctx);
+  const first = JSON.parse(document("a"));
+  const pinned = { ...JSON.parse(document("z")), pinned: true, exposedProtocols: { cli: true, mcp: false, acp: false } };
+  pinned.capabilities[0].inputSchema = { type: "object", properties: { label: { const: "verified" } }, required: ["label"] };
+  await writeFile(f.path("a"), JSON.stringify(first)); await writeFile(f.path("z"), JSON.stringify(pinned));
+  await f.start();
+  const list = vi.spyOn(f.registry, "list");
+  const search = async () => {
+    const reply = await f.client.callTool({ name: "ec_search_capabilities", arguments: { query: "读取", limit: 1 } });
+    const item = reply.content;
+    if (!Array.isArray(item) || item[0]?.type !== "text" || reply.isError) throw new Error("Expected search results");
+    return JSON.parse(item[0].text);
+  };
+  expect(await search()).toMatchObject({ matchCount: 1, matches: [{ mcpToolName: "z.read", callExample: { args: { label: "verified" } } }] });
+  expect(await search()).toMatchObject({ matches: [{ packageId: "z" }] });
+  expect(list).not.toHaveBeenCalled();
+  await rm(f.path("z"));
+  expect(await search()).toMatchObject({ matches: [{ packageId: "a" }] });
+});

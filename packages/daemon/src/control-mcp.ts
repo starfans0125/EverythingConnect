@@ -799,23 +799,11 @@ function searchCapabilities(
       if (tok.includes(cn)) for (const s of syns) tokens.add(s);
     }
   }
-  const scored: Array<{
-    score: number;
-    packageId: string;
-    packageName: string;
-    pinned: boolean;
-    capabilityId: string;
-    mcpToolName: string;
-    name: string;
-    description: string;
-    driver: string;
-    safetyLevel: SafetyLevel;
-    inputSchema: unknown;
-    callExample: { packageId: string; capabilityId: string; args: Record<string, unknown> };
-  }> = [];
+  const scored: { score: number; pkg: ConnectPackage; cap: ConnectPackage["capabilities"][number] }[] = [];
 
   for (const pkg of packages) {
     if (filters.packageId && pkg.id !== filters.packageId) continue;
+    const pkgLower = tokens.size ? (pkg.id + " " + pkg.name).toLowerCase() : "";
     for (const cap of pkg.capabilities) {
       if (filters.driver && cap.binding.type !== filters.driver) continue;
       if (filters.safetyLevel && cap.safetyLevel !== filters.safetyLevel) continue;
@@ -824,7 +812,6 @@ function searchCapabilities(
       if (tokens.size > 0) {
         let matched = 0;
         const idLower = cap.id.toLowerCase();
-        const pkgLower = (pkg.id + " " + pkg.name).toLowerCase();
         const nameLower = cap.name.toLowerCase();
         const descLower = (cap.description ?? "").toLowerCase();
         const driverLower = cap.binding.type.toLowerCase();
@@ -843,30 +830,18 @@ function searchCapabilities(
         }
         if (matched === 0) continue;
       }
-      const sample = synthesizeCapabilityInput(cap.inputSchema);
-      scored.push({
-        score,
-        packageId: pkg.id,
-        packageName: pkg.name,
-        pinned: pkg.pinned === true,
-        capabilityId: cap.id,
-        mcpToolName: `${pkg.id}.${cap.id}`,
-        name: cap.name,
-        description: cap.description,
-        driver: cap.binding.type,
-        safetyLevel: cap.safetyLevel,
-        inputSchema: cap.inputSchema,
-        callExample: {
-          packageId: pkg.id,
-          capabilityId: cap.id,
-          args: sample.ok ? sample.input : {},
-        },
-      });
+      scored.push({ score, pkg, cap });
     }
   }
 
-  scored.sort((a, b) => b.score - a.score || a.packageId.localeCompare(b.packageId) || a.capabilityId.localeCompare(b.capabilityId));
-  return scored.slice(0, filters.limit ?? 20);
+  scored.sort((a, b) => b.score - a.score || a.pkg.id.localeCompare(b.pkg.id) || a.cap.id.localeCompare(b.cap.id));
+  return scored.slice(0, filters.limit ?? 20).map(({ score, pkg, cap }) => {
+    const sample = synthesizeCapabilityInput(cap.inputSchema);
+    return { score, packageId: pkg.id, packageName: pkg.name, pinned: pkg.pinned === true, capabilityId: cap.id,
+      mcpToolName: pkg.id + "." + cap.id, name: cap.name, description: cap.description, driver: cap.binding.type,
+      safetyLevel: cap.safetyLevel, inputSchema: cap.inputSchema,
+      callExample: { packageId: pkg.id, capabilityId: cap.id, args: sample.ok ? sample.input : {} } };
+  });
 }
 
 function convertedCatalog(packages: readonly ConnectPackage[], toolMode: ControlToolMode, maxFlatTools: number) {
@@ -950,6 +925,7 @@ export class EverythingConnectControlMcpServer {
   private readonly storeLifetime = new AbortController();
   private readonly onCatalogChanged = () => this.refreshConvertedCatalog(true);
   private convertedVersion?: string;
+  private searchPackages?: ConnectPackage[];
 
   constructor(private readonly options: ControlMcpOptions = {}) {
     this.registry = options.registry ?? new PackageRegistry({ ...options, validateSnapshot: validateExposures });
@@ -1008,10 +984,10 @@ export class EverythingConnectControlMcpServer {
   private refreshConvertedCatalog(notify: boolean): void {
     const version = this.registry.catalogVersion + ":" + this.registry.observation.state;
     if (version === this.convertedVersion) return;
+    const packages = this.exposeConverted && !this.registry.needsRefresh ? this.registry.list() : undefined;
+    this.converted = convertedCatalog(packages ?? [], this.toolMode, this.maxFlatTools);
+    this.searchPackages = packages;
     this.convertedVersion = version;
-    this.converted = this.exposeConverted && !this.registry.needsRefresh
-      ? convertedCatalog(this.registry.list(), this.toolMode, this.maxFlatTools)
-      : convertedCatalog([], this.toolMode, this.maxFlatTools);
     if (!notify || this.stopped) return;
     for (const server of this.servers) {
       if (server.getClientVersion()) {
@@ -1172,7 +1148,7 @@ export class EverythingConnectControlMcpServer {
       }
       case "ec_search_capabilities": {
         const req = parseRequest(searchCapabilitiesInput, args);
-        const matches = searchCapabilities(this.registry.list(), req);
+        const matches = searchCapabilities(this.searchPackages ??= this.registry.list(), req);
         return jsonResult({
           totalPackages: this.registry.size,
           routerActive: this.converted.routerActive,
