@@ -1,5 +1,5 @@
 import { createServer, type RequestListener } from "node:http";
-import { mkdtemp, rename, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rename, rm, symlink, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -10,9 +10,15 @@ import { DriverDispatcher } from "@everything-connect/drivers";
 
 const target = { packageId: "reports", capabilityId: "save" };
 
-async function fixture(ctx: TestContext, handle: RequestListener = (_req, res) => res.end("saved"), persistLocalAudit = false) {
+async function fixture(ctx: TestContext, handle: RequestListener = (_req, res) => res.end("saved"), persistLocalAudit = false, redirectParent = process.platform === "win32") {
   const root = await mkdtemp(join(tmpdir(), "ec-receipt-location-"));
-  const state = join(root, "current"), other = join(root, "ready"), archive = join(root, "previous");
+  const current = join(root, "current"), ready = join(root, "ready"), previous = join(root, "previous");
+  const state = join(current, "state"), other = join(ready, "state"), archive = join(previous, "state");
+  if (redirectParent) {
+    // Windows locks open database files. Switch the parent junction while both physical stores remain usable.
+    await mkdir(previous);
+    await symlink(previous, current, "junction");
+  }
   const clients: DaemonClient[] = [];
   function open(stateDir: string) { const c = new DaemonClient({ stateDir, persistLocalAudit }); clients.push(c); return c; }
   let writes = 0;
@@ -29,12 +35,20 @@ async function fixture(ctx: TestContext, handle: RequestListener = (_req, res) =
   const writer = open(state), replacement = open(other);
   await writer.register(pkg); await replacement.register(pkg);
   const prepared = await replacement.call({ ...target, idempotencyKey: "prepared" }); await replacement.close();
-  const swap = async () => { await rename(state, archive); await rename(other, state); };
+  const swap = async () => {
+    if (redirectParent) {
+      await unlink(current);
+      await symlink(ready, current, "junction");
+    } else {
+      await rename(current, previous);
+      await rename(ready, current);
+    }
+  };
   return { writer, state, archive, open, swap, prepared, writes: () => writes };
 }
 
-it("refuses stale replay and new dispatch after replacing a direct client's receipt directory", async ctx => {
-  const { writer, state, archive, open, swap, prepared, writes } = await fixture(ctx);
+it.for(process.platform === "win32" ? [true] : [false, true])("refuses stale replay and new dispatch after replacing a receipt directory (redirect parent %s)", async (redirect, ctx) => {
+  const { writer, state, archive, open, swap, prepared, writes } = await fixture(ctx, undefined, false, redirect);
   const previous = await writer.call({ ...target, idempotencyKey: "previous" });
   await swap();
   for (const call of [{ ...target, idempotencyKey: "previous" }, { ...target, idempotencyKey: "fresh" }, target, { ...target, retainResult: true }]) {

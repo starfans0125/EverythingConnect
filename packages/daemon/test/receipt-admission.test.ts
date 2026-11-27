@@ -1,4 +1,5 @@
 import { createServer, type RequestListener } from "node:http";
+import { renameSync } from "node:fs";
 import { access, mkdtemp, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -170,12 +171,15 @@ it("returns a storage error for an expired cold unkeyed call instead of deliveri
 it("shares cold opens, honors individual withdrawal and refuses a replaced database", async ctx => {
   const dir = await mkdtemp(join(tmpdir(), "ec-original-receipt-open-")), path = join(dir, "receipts.sqlite"), store = new ReceiptStore();
   store.open(path); store.close(); const blocker = new DatabaseSync(path);
-  ctx.onTestFinished(async () => { if (blocker.isTransaction) blocker.exec("ROLLBACK"); blocker.close(); store.close(); await rm(dir, { recursive: true, force: true }); });
+  ctx.onTestFinished(async () => { if (blocker.isOpen) blocker.close(); store.close(); await rm(dir, { recursive: true, force: true }); });
   blocker.exec("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE");
   const stop = new AbortController(), cancelled = store.openWhenAvailable(path, { signal: stop.signal }).catch(error => error);
   const original = store.openWhenAvailable(path).catch(error => error);
   expect(store.getReceiptWriteLoad().opens).toBe(2); stop.abort(new Error("reader left")); expect((await cancelled).message).toBe("reader left");
-  expect(store.getReceiptWriteLoad().opens).toBe(1); await rename(path, join(dir, "original.sqlite"));
+  expect(store.getReceiptWriteLoad().opens).toBe(1);
+  // Switch files before the next open probe, including on hosts that disallow renaming an open database.
+  if (process.platform === "win32") blocker.close();
+  renameSync(path, join(dir, "original.sqlite"));
   const replacement = new DatabaseSync(path); replacement.exec("CREATE TABLE other(id INTEGER)"); replacement.close();
   expect(await original).toMatchObject({ status: 503 }); expect(store.getReceiptWriteLoad().opens).toBe(0);
   const read = new DatabaseSync(path, { readOnly: true });
