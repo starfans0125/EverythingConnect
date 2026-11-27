@@ -19,3 +19,19 @@ it("commits SQLite writes only after the full statement and returned rows succee
   try { expect(reader.prepare("SELECT id FROM notes").all()).toEqual([{ id: 0 }]); }
   finally { reader.close(); }
 });
+
+it("honors cancellation after a long SQLite step and before publishing its write", async ctx => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-sqlite-cancel-"));
+  ctx.onTestFinished(() => rm(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, "metrics.sqlite"), driver = new SqliteDriver();
+  const reader = new DatabaseSync(dbPath);
+  try {
+    reader.exec("CREATE TABLE totals(total INTEGER)");
+    const controller = new AbortController();
+    setImmediate(() => controller.abort(new Error("reader left")));
+    await expect(driver.execute({ type: "sqlite", mode: "read-write", dbPath,
+      sql: "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<500000) INSERT INTO totals SELECT sum(i) FROM n"
+    }, {}, { signal: controller.signal })).rejects.toThrow("reader left");
+    expect(reader.prepare("SELECT total FROM totals").all()).toEqual([]);
+  } finally { reader.close(); }
+});

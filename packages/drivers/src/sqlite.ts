@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import { setImmediate as yieldToLoop } from "node:timers/promises";
 import { createRequire } from "node:module";
 import type { DatabaseSync, SQLInputValue, SQLOutputValue } from "node:sqlite";
 import { inputValue, type Binding, type Inputs, type JsonSchema } from "@everything-connect/ir";
@@ -120,6 +121,7 @@ export class SqliteDriver {
   async execute(binding: Binding<"sqlite">, input: Inputs, ctx: DriverExecutionContext = {}, schema?: JsonSchema): Promise<DriverOutcome> {
     const signal = deadline(ctx);
     signal.throwIfAborted();
+    let yieldAt = performance.now() + 8;
     const { sql } = binding;
     if (sql.includes("\0")) throw new Error("SQLite statements cannot contain NUL");
     const dbPath = binding.dbPath === ":memory:" ? binding.dbPath : resolve(ctx.cwd ?? process.cwd(), binding.dbPath);
@@ -134,13 +136,18 @@ export class SqliteDriver {
       statement.setReadBigInts(true);
       // SQLite can retain earlier row changes after OR FAIL or when a RETURNING cursor is abandoned.
       // Keep them provisional until the result has been fully consumed and checked.
-      if (writes) db.exec("BEGIN");
+      const transactional = writes;
+      if (transactional) db.exec("BEGIN");
       let output: unknown;
       if (statement.columns().length) {
         const rows = [];
         let bytes = 2; // JSON array brackets
         const cursor = named ? statement.iterate(named) : statement.iterate(...positional);
         for (const row of cursor) {
+          if (performance.now() >= yieldAt) {
+            await yieldToLoop();
+            yieldAt = performance.now() + 8;
+          }
           signal.throwIfAborted();
           const clean = Object.fromEntries(Object.entries(row).map(([key, value]) => [key, jsonValue(value)]));
           bytes += Buffer.byteLength(JSON.stringify(clean)) + (rows.length ? 1 : 0);
@@ -153,7 +160,10 @@ export class SqliteDriver {
         const result = named ? statement.run(named) : statement.run(...positional);
         output = { changes: jsonValue(result.changes), lastInsertRowid: jsonValue(result.lastInsertRowid) };
       }
-      if (writes) db.exec("COMMIT");
+      // A single native step may have consumed the entire slice before returning the first row.
+      if (performance.now() >= yieldAt) await yieldToLoop();
+      signal.throwIfAborted();
+      if (transactional) db.exec("COMMIT");
       return { ok: true, output };
     } finally { db.close(); }
   }
