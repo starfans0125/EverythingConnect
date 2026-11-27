@@ -74,6 +74,7 @@ export interface DaemonHealth {
   quarantinedCount: number;
   registryObservation?: PackageRegistry["observation"];
   activeApprovals: number;
+  eventSubscribers?: number;
   driverLoad?: DriverLoad;
   resultCache?: ReturnType<DriverDispatcher["getResultCacheStats"]>;
   jobWaitLoad?: JobWaitLoad;
@@ -239,7 +240,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       ok: true, pid: process.pid, uptimeMs: Math.floor(performance.now() - this.startedAt),
       packageCount: this.registry.size, quarantinedCount: this.registry.quarantinedCount,
       registryObservation: this.registry.observation,
-      activeApprovals: this.safetyGuard.activeApprovals, driverLoad: this.dispatcher.getLoad(), resultCache: this.dispatcher.getResultCacheStats(),
+      activeApprovals: this.safetyGuard.activeApprovals, eventSubscribers: this.sockets.clients.size, driverLoad: this.dispatcher.getLoad(), resultCache: this.dispatcher.getResultCacheStats(),
       jobWaitLoad: this.receiptStore.getJobWaitLoad(),
       receiptWriteLoad: this.receiptStore.getReceiptWriteLoad(),
       callJoinLoad: this.receiptStore.getCallJoinLoad(),

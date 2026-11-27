@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import manifest from "../package.json" with { type: "json" };
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { createReadStream } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { delimiter, isAbsolute, resolve } from "node:path";
@@ -507,6 +508,19 @@ program.command("link").description("Preview or install registered packages in a
       for (const path of result.unchanged) output("Unchanged: " + path);
       for (const warning of result.warnings) output("Warning: " + warning);
     }));
+
+program.command("events").description("Stream live daemon events as JSON Lines")
+  .option("--state-dir <dir>", "Registry and daemon state directory (defaults to ECONNECT_HOME)", localPath)
+  .option("--type <eventType>", "Only emit events with this exact type")
+  .option("--limit <count>", "Exit after this many matching events", integer("Event limit", 1, 2_147_483_647))
+  .action((options: { stateDir?: string; type?: string; limit?: number }) => withInterrupts(signal => useClient(async client => {
+    let count = 0;
+    for await (const event of client.events(signal)) {
+      if (options.type !== undefined && event.type !== options.type) continue;
+      if (!process.stdout.write(JSON.stringify(event) + "\n")) await once(process.stdout, "drain", { signal });
+      if (++count === options.limit) break;
+    }
+  }, { stateDir: options.stateDir })));
 
 program.command("list").description("List registered packages").option("--json", "Print JSON")
   .option("--sync", "Print a versioned catalog snapshot as JSON")

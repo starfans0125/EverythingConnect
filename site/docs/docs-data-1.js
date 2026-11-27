@@ -422,6 +422,7 @@ pnpm --silent ec list --since &lt;catalogDigest&gt;</code></pre></div>
         <tbody>
           <tr><td>注册/检视/开关</td><td class="wrap-code"><code>ec register &lt;ir&gt; [--replace] [--if-revision &lt;rev&gt;]</code> · <code>ec inspect &lt;id&gt; [--revision]</code> · <code>ec toggle &lt;id&gt; --mcp on --acp on --openapi on</code></td></tr>
           <tr><td>列表与增量同步</td><td class="wrap-code"><code>ec list [--sync | --since &lt;digest&gt;]</code> · <code>ec unregister &lt;id&gt; [--if-revision &lt;rev&gt;]</code></td></tr>
+          <tr><td>订阅实时事件</td><td><code>ec events --state-dir ./team-state --type package:updated --limit 3</code> 从正在运行的守护进程读取后续三条匹配事件，每行一个 JSON 对象。</td></tr>
           <tr><td>证据漂移体检</td><td class="wrap-code"><code>pnpm ec doctor [id] [--json]</code>（状态为 <code>broken</code> 时退出码 1）</td></tr>
           <tr><td>验证能力契约</td><td class="wrap-code"><code>pnpm ec verify [id] [--live-read-only] [--json]</code>（仅 <code>failed</code> 退出码 1）</td></tr>
           <tr><td>宿主项目装配</td><td class="wrap-code"><code>pnpm ec link --dir &lt;project&gt; [--targets mcp-json cursor zed skills] [--pkg &lt;ids...&gt;] [--apply] [--overwrite]</code></td></tr>
@@ -479,6 +480,7 @@ pnpm --silent ec list --since &lt;catalogDigest&gt;</code></pre></div>
         <tbody>
           <tr><td>Manage packages</td><td class="wrap-code"><code>ec register &lt;ir&gt; [--replace] [--if-revision &lt;rev&gt;]</code> · <code>ec inspect &lt;id&gt; [--revision]</code> · <code>ec toggle &lt;id&gt; --mcp on --acp on --openapi on</code></td></tr>
           <tr><td>Sync & diagnose</td><td class="wrap-code"><code>ec list [--sync | --since &lt;digest&gt;]</code> · <code>ec doctor [id] [--json]</code> · <code>ec verify [id] [--live-read-only] [--json]</code></td></tr>
+          <tr><td>Stream events</td><td><code>ec events --state-dir ./team-state --type package:updated --limit 3</code> reads the next three matching events from a running daemon, one JSON object per line.</td></tr>
           <tr><td>Host linking</td><td class="wrap-code"><code>ec link --dir &lt;project&gt; [--targets mcp-json cursor zed skills] [--apply] [--overwrite]</code></td></tr>
         </tbody>
       </table></div>
