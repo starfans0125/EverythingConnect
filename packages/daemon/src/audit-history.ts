@@ -1,16 +1,21 @@
-import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { verifyAuditCheckpoint, type AuditCheckpointView } from "./audit-checkpoint.js";
 import type { PreparedAudit } from "./audit-store.js";
 import type { AuditEntry, AuditFilter, AuditSnapshot } from "./safety-guard.js";
 
-import { approvalHeader, auditContentJson, auditFields as fields, matchesAudit, summarizeAudit, type AuditListItem, type AuditOverview } from "./audit-view.js";
-import { auditProofLayout, readPrimaryObservation, type AuditProofLayout, type PrimaryObservation } from "./audit-primary-proof.js";
+import { approvalHeader, auditFields as fields, matchesAudit, type AuditListItem, type AuditOverview } from "./audit-view.js";
+import { auditListItem, auditProofLayout, readPrimaryObservation, readPrimarySummary, type AuditProofLayout, type PrimaryObservation } from "./audit-primary-proof.js";
 export { matchesAudit, summarizeAudit } from "./audit-view.js";
 
-export function auditListItem(entry: AuditEntry): AuditListItem {
-  return { ...summarizeAudit(entry), entryRevision: createHash("sha256").update(auditContentJson(entry)).digest("hex") };
+export { auditListItem } from "./audit-primary-proof.js";
+export interface AuditProjection<T> {
+  compact: boolean;
+  primary: (row: PrimaryObservation, storeId: string | undefined) => T;
+  project: (entry: AuditEntry) => T;
 }
+export const fullAudit: AuditProjection<AuditEntry> = { compact: false, primary: readPrimaryObservation, project: entry => entry };
+export const compactAudit: AuditProjection<AuditListItem> = { compact: true, primary: readPrimarySummary, project: auditListItem };
+
 export function summarizeAuditSnapshot(snapshot: AuditSnapshot, filter: AuditFilter): AuditOverview {
   const receipts = new Map(snapshot.entries.map(entry => [entry.id, entry.receiptId]));
   return { format: "ec-audit-overview/1", entries: snapshot.entries.map(auditListItem),
@@ -18,7 +23,7 @@ export function summarizeAuditSnapshot(snapshot: AuditSnapshot, filter: AuditFil
     ...(snapshot.notificationIssue && { notificationIssue: snapshot.notificationIssue }) };
 }
 
-type Item = { order: bigint; id: string; item: AuditEntry };
+type Item<T> = { order: bigint; id: string; item: T };
 const newest = (a: { order: bigint; id: string }, b: { order: bigint; id: string }) =>
   a.order > b.order ? -1 : a.order < b.order ? 1 : a.id === b.id ? 0 : a.id > b.id ? -1 : 1;
 
@@ -34,26 +39,31 @@ function selection(table: string, column: string, filter: AuditFilter, lower?: b
   return { sql: "SELECT sequence FROM " + table + (terms.length ? " WHERE " + terms.join(" AND ") : ""), params };
 }
 
-export function primaryEntries(db: DatabaseSync, filter: AuditFilter, limit: number, lower: bigint | undefined,
-  storeId: string | undefined, layout: AuditProofLayout, floor: bigint): Item[] {
+export function primaryEntries<T>(db: DatabaseSync, filter: AuditFilter, limit: number, lower: bigint | undefined,
+  storeId: string | undefined, layout: AuditProofLayout, floor: bigint, projection: AuditProjection<T>): Item<T>[] {
   if (!limit) return [];
   const data = selection("audit_entries", "entry", filter, lower);
   // Look up both the current and originally recorded identity. A moved or missing row cannot turn into an empty lookup.
   const proof = layout.proofs ? selection("audit_primary_proofs", "summary", filter, lower, floor) : undefined;
   const selected = data.sql + (proof ? " UNION " + proof.sql : "") + " ORDER BY sequence DESC LIMIT ?";
-  const query = db.prepare("WITH selected AS (" + selected + ") SELECT s.sequence,e.entry," +
+  const compact = projection.compact && layout.proofs && layout.marker && layout.projectionVersion !== undefined;
+  // Any SQL edit invalidates the token. A schema change also forces a full verification for older tokens.
+  const trusted = compact ? "t.version=" + layout.projectionVersion + " AND t.seal=p.seal AND e.audit_seal=p.seal" : "0";
+  const query = db.prepare("WITH selected AS (" + selected + ") SELECT s.sequence,(" + trusted + ") AS projected," +
+    (compact ? "CASE WHEN " + trusted + " THEN NULL ELSE e.entry END" : "e.entry") + " AS entry," +
     (layout.marker ? "e.audit_seal" : "NULL") + " AS marker," + (proof ? "p.summary,p.body_hash,p.seal" : "NULL AS summary,NULL AS body_hash,NULL AS seal") +
     " FROM selected s LEFT JOIN audit_entries e ON e.sequence=s.sequence" +
-    (proof ? " LEFT JOIN audit_primary_proofs p ON p.sequence=s.sequence" : "") + " ORDER BY s.sequence DESC");
+    (proof ? " LEFT JOIN audit_primary_proofs p ON p.sequence=s.sequence" : "") +
+    (compact ? " LEFT JOIN audit_projection_tokens t ON t.sequence=s.sequence" : "") + " ORDER BY s.sequence DESC");
   query.setReadBigInts(true);
   return query.all(...data.params, ...(proof?.params ?? []), limit).map(row => ({
-    order: row.sequence as bigint, id: "", item: readPrimaryObservation(row as unknown as PrimaryObservation, storeId),
+    order: row.sequence as bigint, id: "", item: projection.primary(row as unknown as PrimaryObservation, storeId),
   }));
 }
 
 /** Rank the retained history before applying the user's filter. Only materialize candidate payloads. */
-export function auditHistoryView(db: DatabaseSync, capacity: number, floor: bigint, pending: AuditCheckpointView | undefined,
-  memory: ReadonlyMap<string, PreparedAudit>, filter: AuditFilter, storeId?: string): AuditEntry[] {
+export function auditHistoryView<T>(db: DatabaseSync, capacity: number, floor: bigint, pending: AuditCheckpointView | undefined,
+  memory: ReadonlyMap<string, PreparedAudit>, filter: AuditFilter, storeId: string | undefined, projection: AuditProjection<T>): T[] {
   const limit = Math.min(capacity, Math.max(0, filter.limit ?? capacity));
   if (!limit || filter.status === "pending-approval") return [];
   const layout = auditProofLayout(db);
@@ -67,7 +77,7 @@ export function auditHistoryView(db: DatabaseSync, capacity: number, floor: bigi
       const boundary = db.prepare(ranksSql + " LIMIT 1 OFFSET ?");
       boundary.setReadBigInts(true); lower = boundary.get(...rankParams, capacity - 1)?.sequence as bigint | undefined;
     }
-    return primaryEntries(db, filter, limit, lower, storeId, layout, floor).map(r => r.item);
+    return primaryEntries(db, filter, limit, lower, storeId, layout, floor, projection).map(r => r.item);
   }
   type Extra = { order: bigint; id: string; source: "writer-checkpoint" | "session" };
   const extras = new Map<string, Extra>();
@@ -106,24 +116,32 @@ export function auditHistoryView(db: DatabaseSync, capacity: number, floor: bigi
   const kept = ranks.sort(newest).slice(0, capacity);
   let lower: bigint | undefined;
   for (const row of kept) if (!row.extra) lower = row.order;
-  const items = lower !== undefined ? primaryEntries(db, filter, limit, lower, storeId, layout, floor) : [];
+  const items = lower !== undefined ? primaryEntries(db, filter, limit, lower, storeId, layout, floor, projection) : [];
   let extraCount = 0;
   for (const { extra } of kept) {
     if (!extra || (filter.auditId && filter.auditId !== extra.id)) continue;
     const item = extra.source === "session" ? JSON.parse(memory.get(extra.id)!.encoded) as AuditEntry : verifyAuditCheckpoint(pending!.get(extra.id)!);
     if (matchesAudit(item, filter)) {
-      items.push({ order: extra.order, id: extra.id, item: { ...item, auditSource: extra.source } });
+      items.push({ order: extra.order, id: extra.id, item: projection.project({ ...item, auditSource: extra.source }) });
       if (++extraCount === limit) break;
     }
   }
   return items.sort(newest).slice(0, limit).map(row => row.item);
 }
 
-export function mergeAuditSnapshot(session: AuditSnapshot, saved: AuditEntry[], limit?: number): AuditSnapshot {
-  if (!session.entries.length) return { ...session, entries: saved };
+function mergeAuditRows<T extends Pick<AuditEntry, "id" | "timestamp" | "durationMs" | "completedAt">>(session: T[], saved: T[], limit?: number): T[] {
+  if (!session.length) return saved;
   if (!saved.length) return session;
   const ids = new Set(saved.map(entry => entry.id));
-  const finished = (entry: AuditEntry) => entry.completedAt ? Date.parse(entry.completedAt) : Date.parse(entry.timestamp) + entry.durationMs;
-  const entries = [...saved, ...session.entries.filter(entry => !ids.has(entry.id))].sort((a, b) => finished(b) - finished(a));
-  return { ...session, entries: entries.slice(0, limit) };
+  const finished = (entry: T) => entry.completedAt ? Date.parse(entry.completedAt) : Date.parse(entry.timestamp) + entry.durationMs;
+  const entries = [...saved, ...session.filter(entry => !ids.has(entry.id))].sort((a, b) => finished(b) - finished(a));
+  return entries.slice(0, limit);
+}
+
+export function mergeAuditSnapshot(session: AuditSnapshot, saved: AuditEntry[], limit?: number): AuditSnapshot {
+  return { ...session, entries: mergeAuditRows(session.entries, saved, limit) };
+}
+
+export function mergeAuditOverview(session: AuditOverview, saved: AuditListItem[], limit?: number): AuditOverview {
+  return { ...session, entries: mergeAuditRows(session.entries, saved, limit) };
 }

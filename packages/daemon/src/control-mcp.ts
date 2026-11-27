@@ -34,8 +34,8 @@ import { readReceiptHistory, ReceiptStore, sqliteBusy, taskReceiptStates, type R
 import { TaskReceiptError } from "./request-error.js";
 import { observeJobSchema, observeRecordedJob } from "./observe-job.js";
 import { jobHistoryStates } from "./receipt-job-history.js";
-import { readAuditHistory } from "./audit-store.js";
-import { mergeAuditSnapshot, summarizeAudit } from "./audit-history.js";
+import { readAuditSummaries } from "./audit-store.js";
+import { mergeAuditOverview } from "./audit-history.js";
 import { DaemonRequestError, PackageRegistry, packageRevision, type StateOptions } from "./registry.js";
 import {
   backupInstallation, callCapability, doctorPackage, doctorPackages, exportPackage, exposureSchema, findCapabilityOrThrow,
@@ -1208,9 +1208,9 @@ export class EverythingConnectControlMcpServer {
         const selector = parseRequest(z.strictObject({ auditId: z.string().min(1).max(128).optional(), receiptId: z.string().min(1).max(128).optional() })
           .refine(q => !!(q.auditId || q.receiptId), "Provide an audit or receipt ID"), args);
         const filter = { ...selector, limit: 20 };
-        const saved = readAuditHistory(this.options.auditDbPath ?? join(this.registry.stateDir, "audit.sqlite"), filter);
-        const snapshot = mergeAuditSnapshot({ entries: this.guard.listAudit(filter), pendingApprovals: [] }, saved, filter.limit);
-        return jsonResult({ entries: snapshot.entries.map(summarizeAudit) });
+        const saved = readAuditSummaries(this.options.auditDbPath ?? join(this.registry.stateDir, "audit.sqlite"), filter);
+        const view = mergeAuditOverview(this.guard.auditOverview(filter), saved, filter.limit);
+        return jsonResult({ entries: view.entries });
       }
       case "ec_recover_task_receipt": {
         this.assertWritable(name);

@@ -132,16 +132,24 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
   }
 
   listAudit(filter: AuditFilter = {}): AuditEntry[] {
+    return this.auditRows(filter, entry => structuredClone(entry), (store, query) => store.history(query));
+  }
+
+  listAuditSummaries(filter: AuditFilter = {}) {
+    return this.auditRows(filter, auditListItem, (store, query) => store.summaries(query));
+  }
+
+  private auditRows<T>(filter: AuditFilter, project: (entry: AuditEntry) => T, read: (store: AuditStore, query: AuditFilter) => T[]): T[] {
     const limit = filter.limit ?? this.audit.length + this.pending.size;
-    const entries = structuredClone([...this.pending.values()].reverse().map(p => p.audit).filter(e => matchesAudit(e, filter)).slice(0, limit));
+    const entries = [...this.pending.values()].reverse().map(p => p.audit).filter(e => matchesAudit(e, filter)).slice(0, limit).map(project);
     if (entries.length >= limit) return entries;
     if (this.store) {
-      try { return entries.concat(this.store.history({ ...filter, limit: limit - entries.length })); }
+      try { return entries.concat(read(this.store, { ...filter, limit: limit - entries.length })); }
       catch (error) { throw new DaemonRequestError(503, "Cannot read audit history: " + errorMessage(error)); }
     }
     for (let i = 1; i <= this.audit.length && entries.length < limit; i++) {
       const entry = this.audit[(this.cursor - i + this.audit.length) % this.audit.length];
-      if (entry && matchesAudit(entry, filter)) entries.push({ ...structuredClone(entry), auditSource: "session" });
+      if (entry && matchesAudit(entry, filter)) entries.push(project({ ...entry, auditSource: "session" }));
     }
     return entries;
   }
@@ -165,7 +173,7 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
   }
 
   auditOverview(filter?: AuditFilter): AuditOverview {
-    return { format: "ec-audit-overview/1", entries: this.listAudit(filter).map(auditListItem),
+    return { format: "ec-audit-overview/1", entries: this.listAuditSummaries(filter),
       pendingApprovals: this.approvalsFor(filter).map(({ summary, audit }) => approvalHeader(summary, audit.receiptId)),
       ...(this.notificationIssue && { notificationIssue: { ...this.notificationIssue } }) };
   }

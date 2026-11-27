@@ -2,8 +2,8 @@ import { chmod, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { expect, it, type TestContext } from "vitest";
-import { AuditStore, readAuditHistory } from "../src/audit-store.js";
+import { expect, it, vi, type TestContext } from "vitest";
+import { AuditStore, readAuditHistory, readAuditSummaries } from "../src/audit-store.js";
 import type { AuditEntry } from "../dist/index.js";
 
 const entry = (id: string): AuditEntry => ({ id, timestamp: new Date().toISOString(), packageId: "notes", capabilityId: "save", protocol: "cli",
@@ -214,4 +214,32 @@ it("rejects a missing primary witness and removes both copies at the normal rete
     db.prepare("UPDATE audit_entries SET audit_seal=NULL WHERE json_extract(entry,'$.id')='third'").run();
     expect(() => readAuditHistory(path, { auditId: "third" })).toThrow(/verify the retained audit/);
   } finally { store.close(); db.close(); }
+});
+
+it("reads a sealed overview without decoding its body and fully rechecks changed or older rows", async ctx => {
+  const path = join(await temporary(ctx), "audit.sqlite"), store = new AuditStore(path, 4), db = new DatabaseSync(path);
+  try {
+    const report = { ...entry("report"), args: { text: "r".repeat(300_000) } }, encoded = JSON.stringify(report);
+    store.append(report);
+    const parse = vi.spyOn(JSON, "parse");
+    try {
+      const [brief] = readAuditSummaries(path, { auditId: report.id });
+      expect(brief).toMatchObject({ id: report.id, entryRevision: expect.stringMatching(/^[a-f0-9]{64}$/) });
+      expect(brief).not.toHaveProperty("args");
+      expect(parse.mock.calls.some(([text]) => text === encoded)).toBe(false);
+    } finally { parse.mockRestore(); }
+    const change = db.prepare("UPDATE audit_entries SET entry=? WHERE json_extract(entry,'$.id')=?");
+    change.run(JSON.stringify({ ...report, resultSummary: "changed" }), report.id);
+    expect(() => readAuditSummaries(path, { auditId: report.id })).toThrow(/verify the retained audit/);
+    change.run(encoded, report.id);
+    expect(store.summaries()[0].id).toBe(report.id);
+    expect(db.prepare("SELECT count(*) AS n FROM audit_projection_tokens").get()?.n).toBe(0);
+    const second = entry("second"); store.append(second);
+    const sql = String(db.prepare("SELECT sql FROM sqlite_schema WHERE name='audit_invalidate_projection'").get()!.sql);
+    db.exec("DROP TRIGGER audit_invalidate_projection");
+    change.run(JSON.stringify({ ...second, resultSummary: "changed before trigger returned" }), second.id);
+    db.exec(sql);
+    expect(() => readAuditSummaries(path, { auditId: second.id })).toThrow(/verify the retained audit/);
+    expect(readAuditSummaries(path, { auditId: report.id })).toHaveLength(1);
+  } finally { db.close(); store.close(); }
 });

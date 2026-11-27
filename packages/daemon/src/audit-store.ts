@@ -4,7 +4,7 @@ import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { AuditEntry, AuditFilter } from "./safety-guard.js";
 import { auditTransaction, openAuditFile, verifyAuditFile } from "./audit-database.js";
 import { AuditCheckpoints, verifyAuditCheckpoint, type AuditCheckpoint, type AuditCheckpointView } from "./audit-checkpoint.js";
-import { auditHistoryView, primaryEntries } from "./audit-history.js";
+import { auditHistoryView, compactAudit, fullAudit, primaryEntries, type AuditProjection } from "./audit-history.js";
 import { auditProofLayout, ensureAuditProofs, writeAuditProof } from "./audit-primary-proof.js";
 
 const auditFormat = 0x45434131; // ECA1
@@ -48,14 +48,14 @@ function retention(db: DatabaseSync): number | undefined {
   return n;
 }
 
-function snapshot(db: DatabaseSync, path: string, info: BigIntStats, storeId: string | undefined, capacity: number | undefined,
-  checkpoints: AuditCheckpoints | undefined, memory: ReadonlyMap<string, PreparedAudit>, filter: AuditFilter): AuditEntry[] {
+function snapshot<T>(db: DatabaseSync, path: string, info: BigIntStats, storeId: string | undefined, capacity: number | undefined,
+  checkpoints: AuditCheckpoints | undefined, memory: ReadonlyMap<string, PreparedAudit>, filter: AuditFilter, projection: AuditProjection<T>): T[] {
   const read = (view?: AuditCheckpointView) => {
     db.exec("BEGIN");
     try {
       const meta = storeId ? metadata(db) : undefined;
       if (meta?.storeId !== storeId) throw new AuditConflict("Audit store identity has changed");
-      const result = auditHistoryView(db, capacity ?? retention(db) ?? 10_000, meta?.floor ?? 0n, view, memory, filter, storeId);
+      const result = auditHistoryView(db, capacity ?? retention(db) ?? 10_000, meta?.floor ?? 0n, view, memory, filter, storeId, projection);
       verifyAuditFile(path, info); return result;
     } finally { db.exec("END"); }
   };
@@ -63,7 +63,7 @@ function snapshot(db: DatabaseSync, path: string, info: BigIntStats, storeId: st
   return checkpoints ? checkpoints.snapshot(read) : read();
 }
 
-export function readAuditHistory(path: string, filter: AuditFilter = {}): AuditEntry[] {
+function readSavedAudit<T>(path: string, filter: AuditFilter, projection: AuditProjection<T>): T[] {
   const primary = openAuditFile(path, "read");
   if (!primary) {
     if (lstatSync(path + ".pending", { throwIfNoEntry: false })) throw new Error("Audit checkpoint directory exists without its primary history");
@@ -72,9 +72,12 @@ export function readAuditHistory(path: string, filter: AuditFilter = {}): AuditE
   try {
     const meta = inspectAuditStore(primary.db);
     const checkpoints = meta ? new AuditCheckpoints(path + ".pending", meta.storeId, 10_000) : undefined;
-    return snapshot(primary.db, path, primary.info, meta?.storeId, undefined, checkpoints, new Map(), filter);
+    return snapshot(primary.db, path, primary.info, meta?.storeId, undefined, checkpoints, new Map(), filter, projection);
   } finally { primary.db.close(); }
 }
+
+export function readAuditHistory(path: string, filter: AuditFilter = {}) { return readSavedAudit(path, filter, fullAudit); }
+export function readAuditSummaries(path: string, filter: AuditFilter = {}) { return readSavedAudit(path, filter, compactAudit); }
 
 export class AuditStore {
   private readonly db: DatabaseSync;
@@ -153,7 +156,11 @@ export class AuditStore {
   }
 
   history(filter: AuditFilter = {}): AuditEntry[] {
-    return snapshot(this.db, this.path, this.info, this.storeId, this.capacity, this.checkpoints, this.volatile, filter);
+    return snapshot(this.db, this.path, this.info, this.storeId, this.capacity, this.checkpoints, this.volatile, filter, fullAudit);
+  }
+
+  summaries(filter: AuditFilter = {}) {
+    return snapshot(this.db, this.path, this.info, this.storeId, this.capacity, this.checkpoints, this.volatile, filter, compactAudit);
   }
 
   load(): AuditEntry[] { return this.history().reverse(); }
@@ -172,8 +179,7 @@ export class AuditStore {
     auditTransaction(this.db, () => {
       const meta = metadata(this.db);
       if (meta.storeId !== this.storeId) throw new AuditConflict("Audit store identity has changed");
-      ensureAuditProofs(this.db);
-      const layout = { marker: true, proofs: true };
+      const layout = ensureAuditProofs(this.db);
       const owner = this.db.prepare("SELECT 1 FROM audit_primary_proofs WHERE json_valid(summary) AND json_extract(summary,'$.id')=? AND sequence>?");
       const occupied = this.db.prepare("SELECT 1 FROM audit_entries WHERE sequence=?");
       const confirm = this.db.prepare("SELECT 1 FROM audit_entries WHERE sequence=? AND entry=? AND " + keyMatch);
@@ -182,7 +188,7 @@ export class AuditStore {
         const existing = this.existing.get(record.encoded, record.id)?.identical;
         if (existing !== null && existing !== undefined) {
           if (existing !== 1) throw new AuditConflict("A different audit entry already owns ID " + record.id);
-          if (!primaryEntries(this.db, { auditId: record.id }, 1, undefined, this.storeId, layout, meta.floor).length) throw new AuditConflict("Missing primary audit " + record.id);
+          if (!primaryEntries(this.db, { auditId: record.id }, 1, undefined, this.storeId, layout, meta.floor, fullAudit).length) throw new AuditConflict("Missing primary audit " + record.id);
           continue;
         }
         if (owner.get(record.id, meta.floor)) throw new AuditConflict("Cannot verify the primary row for audit " + record.id);
@@ -192,7 +198,7 @@ export class AuditStore {
         if (slot > maxSequence) throw new Error("Audit sequence range exhausted");
         if (this.insert.run(slot, record.encoded).changes !== 1) throw new Error("Audit insert was not confirmed");
         if (!confirm.get(slot, record.encoded, record.id)) throw new Error("Stored audit entry does not match the observed call");
-        writeAuditProof(this.db, this.storeId, record.id, slot, record.encoded);
+        writeAuditProof(this.db, this.storeId, record.id, slot, record.encoded, layout);
         if (slot > this.order) this.order = slot;
       }
       this.prune();
@@ -230,7 +236,7 @@ export class AuditStore {
       if (meta.storeId !== this.storeId) throw new AuditConflict("Audit store identity has changed");
       return this.checkpoints.release(tokens, record => {
         const match = this.existing.get(record.encoded, record.id)?.identical;
-        if (match === 1) return primaryEntries(this.db, { auditId: record.id }, 1, undefined, this.storeId, auditProofLayout(this.db), meta.floor).length === 1;
+        if (match === 1) return primaryEntries(this.db, { auditId: record.id }, 1, undefined, this.storeId, auditProofLayout(this.db), meta.floor, fullAudit).length === 1;
         return match === null && record.order <= meta.floor;
       }, verifyPrimary);
     });
