@@ -35,3 +35,12 @@ it("honors cancellation after a long SQLite step and before publishing its write
     expect(reader.prepare("SELECT total FROM totals").all()).toEqual([]);
   } finally { reader.close(); }
 });
+
+it("preserves binary cells and charges the full serialized row against the output limit", async () => {
+  const read = (sql: string) => new SqliteDriver().execute({ type: "sqlite", dbPath: ":memory:", sql }, {});
+  expect((await read("SELECT x'00ff01' AS image, x'' AS empty, '✓' AS label")).output).toEqual([{
+    image: { encoding: "base64", data: "AP8B" }, empty: { encoding: "base64", data: "" }, label: "✓",
+  }]);
+  await expect(read("SELECT zeroblob(7*1024*1024) AS image")).rejects.toThrow(/output budget/);
+  await expect(read("SELECT zeroblob(3*1024*1024) AS a, zeroblob(3*1024*1024) AS b")).rejects.toThrow(/output budget/);
+});

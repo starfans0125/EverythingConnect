@@ -72,11 +72,32 @@ function bindValue(value: unknown): SQLInputValue {
   throw new Error("SQLite parameters must be strings, finite numbers, booleans, or null");
 }
 
-function jsonValue(value: SQLOutputValue): string | number | null | { encoding: string; data: string } {
+function jsonScalar(value: Exclude<SQLOutputValue, Uint8Array>): string | number | null {
   if (typeof value === "bigint") return Number.isSafeInteger(Number(value)) ? Number(value) : value.toString();
-  if (value instanceof Uint8Array) return { encoding: "base64", data: Buffer.from(value).toString("base64") };
   if (typeof value === "number" && !Number.isFinite(value)) return String(value);
   return value;
+}
+
+const blobEnvelopeBytes = Buffer.byteLength(JSON.stringify({ encoding: "base64", data: "" }));
+const outputLimit = () => new Error("SQLite result exceeds the output budget");
+
+function decodeRow(row: Record<string, SQLOutputValue>, remaining: number) {
+  let bytes = 2; // Object braces.
+  const fields = Object.entries(row).map(([name, value], index) => {
+    bytes += Buffer.byteLength(JSON.stringify(name)) + 1 + (index ? 1 : 0);
+    if (value instanceof Uint8Array) {
+      bytes += blobEnvelopeBytes + 4 * Math.ceil(value.byteLength / 3);
+      if (bytes > remaining) throw outputLimit();
+      const data = Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString("base64");
+      return [name, { encoding: "base64", data }];
+    }
+    const scalar = jsonScalar(value);
+    if (typeof scalar === "string" && scalar.length > remaining - bytes) throw outputLimit();
+    bytes += Buffer.byteLength(JSON.stringify(scalar));
+    if (bytes > remaining) throw outputLimit();
+    return [name, scalar];
+  });
+  return { value: Object.fromEntries(fields), bytes };
 }
 
 function lookupSqliteParam(input: Inputs, key: string, schema?: JsonSchema): unknown {
@@ -149,16 +170,17 @@ export class SqliteDriver {
             yieldAt = performance.now() + 8;
           }
           signal.throwIfAborted();
-          const clean = Object.fromEntries(Object.entries(row).map(([key, value]) => [key, jsonValue(value)]));
-          bytes += Buffer.byteLength(JSON.stringify(clean)) + (rows.length ? 1 : 0);
-          if (rows.length >= 10_000 || bytes > MAX_OUTPUT_BYTES) throw new Error("SQLite result exceeds the output budget");
-          rows.push(clean);
+          if (rows.length >= 10_000) throw outputLimit();
+          if (rows.length) bytes++;
+          const decoded = decodeRow(row, MAX_OUTPUT_BYTES - bytes);
+          bytes += decoded.bytes;
+          rows.push(decoded.value);
         }
         output = rows;
       } else {
         if (readOnly) throw new Error("A read-only SQLite binding must return rows");
         const result = named ? statement.run(named) : statement.run(...positional);
-        output = { changes: jsonValue(result.changes), lastInsertRowid: jsonValue(result.lastInsertRowid) };
+        output = { changes: jsonScalar(result.changes), lastInsertRowid: jsonScalar(result.lastInsertRowid) };
       }
       // A single native step may have consumed the entire slice before returning the first row.
       if (performance.now() >= yieldAt) await yieldToLoop();
