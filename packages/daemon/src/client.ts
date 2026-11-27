@@ -11,7 +11,7 @@ import {
 } from "@everything-connect/transpilers";
 import { generateClientConfigs, type ClientConfigOptions } from "./client-configs.js";
 import { processExists, readDiscovery, socketPath, type DiscoveryRecord } from "./discovery.js";
-import { maxRequestBytes } from "./http.js";
+import { maxRequestBytes, parseJsonBytes } from "./http.js";
 import { boundedReceiptLimit, readReceiptHistoryWhenAvailable, ReceiptStore, sqliteBusy, type ReceiptHistoryQuery, type ReceiptKey, type TaskReceipt, type TaskReceiptState } from "./receipt-store.js";
 import { receiptWaitHeader, waitForTerminalReceipt } from "./receipt-wait.js";
 import { matchesReceiptView, receiptIdentity, type ReceiptIdentity, type ReceiptReference } from "./receipt-identity.js";
@@ -195,7 +195,7 @@ export class DaemonClient {
         });
         response.on("end", () => {
           try {
-            const text = Buffer.concat(chunks, size).toString("utf8");
+            const bytes = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, size);
             const status = response.statusCode ?? 500;
             if (status < 200 || status >= 300) {
               let message = "Daemon request failed (HTTP " + status + ")";
@@ -205,7 +205,7 @@ export class DaemonClient {
               let receiptState: TaskReceiptState | undefined;
               let receiptStoreUnavailable: true | undefined;
               try {
-                const data = JSON.parse(text);
+                const data = parseJsonBytes(bytes) as Record<string, unknown> | null;
                 if (typeof data?.error === "string") message = data.error;
                 if (typeof data?.affectedInstallationId === "string" && installationIdPattern.test(data.affectedInstallationId)) affected = data.affectedInstallationId;
                 if (typeof data?.receiptId === "string" && data.receiptId.length > 0 && data.receiptId.length <= 128) {
@@ -217,7 +217,9 @@ export class DaemonClient {
               } catch { /* No API error body. */ }
               reject(receipt ? new TaskReceiptError(status, message, receipt, receiptState, auditId, receiptStoreUnavailable) : new DaemonRequestError(status, message, affected));
             } else {
-              const value = options.text ? text : JSON.parse(text);
+              let value: unknown;
+              try { value = options.text ? bytes.toString("utf8") : parseJsonBytes(bytes); }
+              catch { throw new DaemonRequestError(502, "Daemon returned invalid UTF-8 JSON"); }
               options.onStatus?.(status, response.headers, record.port); done(value as T);
             }
           } catch (error) { reject(error); }

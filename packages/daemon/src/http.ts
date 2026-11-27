@@ -7,6 +7,12 @@ import { MAX_JSON_INPUT_BYTES } from "@everything-connect/transpilers";
 import { DaemonRequestError, hasCode } from "./registry.js";
 
 export const maxRequestBytes = MAX_JSON_INPUT_BYTES;
+const utf8 = new TextDecoder("utf-8", { fatal: true });
+
+export function parseJsonBytes(bytes: Uint8Array): unknown {
+  return JSON.parse(utf8.decode(bytes));
+}
+
 export function respond(response: ServerResponse, status: number, value: unknown, format = "application/json"): void {
   const body = format === "application/json" ? JSON.stringify(value) : String(value);
   response.writeHead(status, {
@@ -32,7 +38,7 @@ export async function requestJson(request: IncomingMessage, allowEmpty = false):
   }
   if (allowEmpty && size === 0) return {};
   if (!isJson) throw new DaemonRequestError(415, "Expected application/json");
-  try { return JSON.parse(Buffer.concat(chunks, size).toString("utf8")); }
+  try { return parseJsonBytes(chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, size)); }
   catch { throw new DaemonRequestError(400, "Invalid JSON body"); }
 }
 
