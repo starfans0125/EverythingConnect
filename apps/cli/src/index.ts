@@ -17,6 +17,7 @@ import { startSelfHostMcpServer } from "@everything-connect/deconstructor/self-h
 import { compileConnectPackage, errorMessage, parseConnectPackage, type ConnectPackage } from "@everything-connect/ir";
 import { stringifyStructuredDocument } from "@everything-connect/ir/document";
 import { AcpGatewayAgent, McpGatewayServer, OpenApiGatewayServer, parseFlagArguments, readCliJsonObject, readCliJsonStream, startMcpStdioBridge, withCliSignals } from "@everything-connect/transpilers";
+import { checkCompileOutput } from "./compile-output.js";
 import { completionScript, completionShells, type CompletionShell } from "./completion.js";
 
 const program = new Command().name("ec").description("Discover, inspect and connect local capabilities across CLI, MCP, ACP and OpenAPI.")
@@ -926,12 +927,21 @@ program.command("toolkit <targetOrPkgId>").description("Convert or select a pack
 
 program.command("compile <irFile>").description("Validate, migrate (1.0 -> 2.0), and canonically compile a ConnectIR JSON/YAML file offline")
   .option("--out <file>", "Write canonical ConnectIR v2.0 output to a file")
+  .option("--check", "Compare --out (or the input file) with canonical output; exit 1 for missing or outdated output")
   .option("--yaml", "Emit the compiled package as YAML to stdout or --out")
   .option("--json", "Print compiler metadata and canonical package as JSON")
-  .action(async (irFile: string, options: { out?: string; yaml?: boolean; json?: boolean }) => {
+  .action(async (irFile: string, options: { out?: string; check?: boolean; yaml?: boolean; json?: boolean }) => {
     const raw = await readFile(resolve(irFile));
     const compiled = compileConnectPackage(raw);
     const serialize = () => stringifyStructuredDocument(compiled.package, options.yaml ? "yaml" : "json");
+    if (options.check) {
+      const path = resolve(options.out ?? irFile);
+      const status = await checkCompileOutput(path, Buffer.from(serialize()));
+      if (options.json) json({ status, path, format: options.yaml ? "yaml" : "json", configFingerprint: compiled.configFingerprint });
+      else output(status + "  " + path);
+      if (status !== "current") process.exitCode = 1;
+      return;
+    }
     if (options.out) {
       const { writeFile } = await import("node:fs/promises");
       await writeFile(resolve(options.out), serialize(), { encoding: "utf8", mode: 0o600 });
