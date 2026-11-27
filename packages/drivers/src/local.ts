@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { inputValue, interpolateArgs, interpolateString, scalarText,
   type Binding, type Capability, type Inputs, type JsonSchema } from "@everything-connect/ir";
 import { deadline, runFile, untilAborted, type DriverExecutionContext, type DriverOutcome } from "./core.js";
+import { protectBatchInvocation } from "./batch-script.js";
 import { javascriptWithInputs } from "./network.js";
 import { MachOInspectorDriverPlugin, PeInspectorDriverPlugin } from "./l4-plugins.js";
 
@@ -13,8 +14,8 @@ export class ExecDriver {
   async execute(binding: Binding<"exec">, input: Inputs, ctx: DriverExecutionContext, schema?: JsonSchema): Promise<DriverOutcome> {
     const tempParam = binding.tempDirUrlParam;
     if (tempParam && Object.hasOwn(input, tempParam)) throw new Error("Reserved temporary directory parameter: " + tempParam);
-    const render = (tempUrl: string) => interpolateArgs(binding.argsTemplate,
-      tempParam ? { ...input, [tempParam]: tempUrl } : input, schema);
+    const render = (tempUrl: string) => protectBatchInvocation(interpolateArgs(binding.argsTemplate,
+      tempParam ? { ...input, [tempParam]: tempUrl } : input, schema));
     const args = render("file:///EC_TEMP_DIR");
     const binBase = basename(binding.binary);
     const isPosixShell = /^(?:ba|da|z|k|tc|c|fi)?sh$/i.test(binBase) &&

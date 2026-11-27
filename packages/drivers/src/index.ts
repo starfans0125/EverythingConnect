@@ -22,6 +22,7 @@ import { JsonlProcessDriver, PtyTerminalDriver } from "./streaming.js";
 
 export * from "./core.js";
 export * from "./local.js";
+export { batchScriptLauncher } from "./batch-script.js";
 export * from "./l4-plugins.js";
 export * from "./network.js";
 export * from "./protocol-clients.js";

@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { batchScriptLauncher } from "@everything-connect/drivers";
 import { basename, extname, resolve } from "node:path";
 import {
   capabilityId, emptyInput, escapeTemplateLiteral, isSafePathKey, validateConnectPackage,
@@ -551,7 +552,7 @@ export async function ingestScriptFile(scriptPath: string, options: { id?: strin
     prefixArgs = [
       "--input-type=commonjs",
       "-e",
-      "const{spawnSync}=require('node:child_process');const r=spawnSync(process.argv[1],process.argv.slice(2),{stdio:'inherit',shell:process.platform==='win32',windowsHide:true});process.exit(r.status??1);",
+      batchScriptLauncher,
       "--",
       fullPath,
     ];

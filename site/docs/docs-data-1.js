@@ -407,6 +407,7 @@ pnpm --silent ec list --since &lt;catalogDigest&gt;</code></pre></div>
         <tbody>
           <tr><td>导入 CLI</td><td class="wrap-code"><code>pnpm ec ingest cli /usr/bin/sw_vers --id macos-version --save</code><br><code>ec ingest cli node --entry-file ./tools/report.mjs --id report --save</code></td></tr>
           <tr><td>导入归档</td><td><code>ec convert report.zip --json</code> 返回本次的 <code>archiveDirectory</code>。旧连接包和导出工具包可能仍会读取其中的文件。</td></tr>
+          <tr><td>Windows 批处理参数</td><td>生成的 <code>.bat</code> 和 <code>.cmd</code> 调用支持普通文件路径、Unicode 和带空格的参数。需要传递引号、百分号或自由文本时，请使用 <code>.ps1</code>、Node 脚本或原生 CLI。</td></tr>
           <tr><td>导入 MCP</td><td class="wrap-code"><code>pnpm ec ingest mcp --transport http --endpoint &lt;url&gt; --save</code>（stdio 可加 <code>--args</code>）</td></tr>
           <tr><td>导入 ACP</td><td class="wrap-code"><code>pnpm ec ingest acp --command &lt;bin&gt; --args &lt;arg&gt; --save</code></td></tr>
           <tr><td>导入 OpenAPI</td><td class="wrap-code"><code>pnpm ec ingest openapi &lt;file-or-url&gt; --save</code></td></tr>
@@ -469,6 +470,7 @@ pnpm --silent ec list --since &lt;catalogDigest&gt;</code></pre></div>
         <tbody>
           <tr><td>Ingest CLI / MCP / ACP / OpenAPI</td><td class="wrap-code"><code>ec ingest cli &lt;bin&gt; --save</code> · <code>ec ingest cli node --entry-file ./tools/report.mjs --id report --save</code> · <code>ec ingest mcp --transport http|stdio --endpoint ... --save</code> · <code>ec ingest acp --command ... --save</code> · <code>ec ingest openapi &lt;file|url&gt; --save</code></td></tr>
           <tr><td>Convert an archive</td><td><code>ec convert report.zip --json</code> returns its <code>archiveDirectory</code>. Earlier packages and exported toolkits may still read files from their own extraction directories.</td></tr>
+          <tr><td>Windows batch arguments</td><td>Generated <code>.bat</code> and <code>.cmd</code> calls accept ordinary paths, Unicode and arguments with spaces. Use a PowerShell script, Node script or native executable for quotes, percent signs and free-form text.</td></tr>
           <tr><td>Deconstruct & CDP</td><td class="wrap-code"><code>ec deconstruct &lt;app|asar&gt; [--sqlite ...] [--plist ...] [--save] --json</code> · <code>ec cdp-capture --port 9222 --duration 5000 --json</code></td></tr>
           <tr><td>ConnectHub</td><td class="wrap-code"><code>ec hub list --json</code> · <code>ec hub install &lt;recipe&gt; [--cwd|--db-path|--vault-dir] [--id ...]</code></td></tr>
         </tbody>
