@@ -116,7 +116,8 @@ async function build() {
   if (installedVersion !== (await manifest(electron)).version || installedVersion !== desktopPackage.devDependencies.electron) {
     throw new Error("Local Electron template does not match the locked Electron version");
   }
-  run("/usr/bin/lipo", ["-verify_arch", process.arch, templateBinary]);
+  const lipoArch = process.arch === "x64" ? "x86_64" : process.arch;
+  run("/usr/bin/lipo", [templateBinary, "-verify_arch", lipoArch]);
   await mkdir(release, { recursive: true });
   const releaseRoot = await realpath(release);
   if (!withinWorkspace(releaseRoot)) throw new Error("Release directory is outside the workspace");
