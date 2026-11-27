@@ -170,3 +170,16 @@ it("reads control package documents from the active catalog generation", async c
   await rm(f.path("notes"));
   await expect(read("tools")).rejects.toThrow(/Unknown resource/);
 });
+
+it("quarantines ambiguous on-disk JSON until field names are unique", async ctx => {
+  const f = await fixture(ctx);
+  const valid = document("records");
+  const ambiguous = valid.replace('"name":"records"', '"name":"records","\\u006eame":"another"');
+  await writeFile(f.path("records"), ambiguous);
+  await f.start();
+  expect(await f.tools()).not.toContain("records.read");
+  expect(f.registry.listQuarantined()).toMatchObject([{ filename: "records.json", reason: expect.stringMatching(/duplicate/i) }]);
+  await writeFile(f.path("records"), valid);
+  expect(await f.tools()).toContain("records.read");
+  expect(f.registry.listQuarantined()).toEqual([]);
+});

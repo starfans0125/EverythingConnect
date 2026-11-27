@@ -27,3 +27,13 @@ it("preserves escaped text and duplicate-key checks for BOM and CRLF documents",
     expect(() => parseStructuredDocument(prefix + '{\r\n  "a": 1,\r\n  "a": 2\r\n}\r\n')).toThrow();
   }
 });
+
+it("checks decoded field names within each JSON object while preserving native number and string values", () => {
+  const text = JSON.stringify([{ 'a"b': "},[{: \"x\":1", nested: { "a\\b": 1 } }, { 'a"b': "🚉" }], null, 4);
+  expect(parseStructuredDocument(" \t" + text)).toEqual(JSON.parse(text));
+  expect(Object.is((parseStructuredDocument('{ "n": -0 }') as { n: number }).n, -0)).toBe(true);
+  for (const body of ['{"a":1,"\\u0061":2}', '{"🚉":1,"\\ud83d\\ude89":2}', '{"x":[{"n":1,"n":2}]}']) {
+    expect(() => parseStructuredDocument(body)).toThrow(/duplicate/i);
+  }
+  expect(parseStructuredDocument("{notes: [one, two]}")).toEqual({ notes: ["one", "two"] });
+});

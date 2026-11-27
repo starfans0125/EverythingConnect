@@ -8,7 +8,7 @@ import {
   resolveInputPath, sha256Hex, validateJsonStructure,
 } from "./syntax.js";
 
-export { decodeDocumentBytes, parseStructuredDocument } from "./document.js";
+export { decodeDocumentBytes, parseJsonDocument, parseStructuredDocument } from "./document.js";
 export * from "./syntax.js";
 export * from "./migrate.js";
 
