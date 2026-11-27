@@ -19,6 +19,7 @@ import { generateClientConfigs, type ClientConfigOptions } from "./client-config
 import { claimDiscovery, newToken, socketPath } from "./discovery.js";
 import { closeServer, listen, requestJson, resolveStudioRoot, respond, serveStatic } from "./http.js";
 import { callJoinHeader, decodeCallJoin } from "./call-join.js";
+import { callReceiptHeader, callReceiptMediaType } from "./call-receipt.js";
 import { ReceiptStore, sqliteBusy, type TaskReceipt } from "./receipt-store.js";
 import { receiptWaitHeader } from "./receipt-wait.js";
 import { receiptIdentitySchema, receiptReferenceSchema } from "./receipt-identity.js";
@@ -540,12 +541,32 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       if (path === "/api/cdp/synthesize") {
         respond(res, 200, await previewCdpTraffic(parseRequest(cdpPreviewSchema, await requestJson(req)), context.signal)); return;
       }
-      if (path === "/api/call" || path === "/api/call/follow") {
+      if (path === "/api/call" || path === "/api/call/follow" || path === "/api/call/receipt") {
         const request = parseRequest(callSchema, await requestJson(req));
         if (auth === "studio" && (request.approveDestructive || (request.protocol && !["studio", "http"].includes(request.protocol)))) {
           throw new DaemonRequestError(403, "Studio must resolve a pending approval to confirm a destructive call");
         }
         const body: CallRequest = { ...request, protocol: request.protocol ?? (auth === "studio" ? "studio" : "http") };
+        if (path === "/api/call/receipt") {
+          const requestId = parseRequest(z.uuidv4(), req.headers[callReceiptHeader]);
+          let receiptId: string | undefined;
+          try {
+            const result = await callCapability(this.registry, this.dispatcher, this.safetyGuard, body, context, this.receiptStore, (reference, source) => {
+              context.signal?.throwIfAborted();
+              const frame = JSON.stringify({ format: "ec-call-admission/1", requestId, source, reference });
+              res.writeHead(200, { "Content-Type": callReceiptMediaType, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
+              res.write(frame + "\n");
+              receiptId = reference.receipt.id;
+            });
+            res.end(JSON.stringify(result) + "\n");
+          } catch (error) {
+            if (!receiptId || !res.headersSent) throw error;
+            if (!res.destroyed) res.end(JSON.stringify({ callError: { status: error instanceof DaemonRequestError ? error.status : 500,
+              message: errorMessage(error), receiptId, ...(error instanceof TaskReceiptError && { receiptId: error.receiptId, receiptState: error.receiptState,
+                auditId: error.auditId, receiptStoreUnavailable: error.receiptStoreUnavailable }) } }) + "\n");
+          }
+          return;
+        }
         if (path === "/api/call/follow") {
           const selection = decodeCallJoin(req.headers[callJoinHeader]);
           respond(res, 200, await followCall(this.registry, this.receiptStore, selection, body, context.signal ?? this.stop.signal)); return;

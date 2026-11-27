@@ -585,13 +585,14 @@ for (const command of [call, callOnce]) {
   command.argument("<pkgId>").argument("<capabilityId>").argument("[extraFlags...]").allowUnknownOption()
     .option("--input-json <json>", "Provide a JSON object, or - to read UTF-8 JSON from stdin")
     .option("--retain-result", "Persist an eligible successful result for later receipt lookup")
+    .addOption(new Option("--print-receipt-ref", "Print the committed receipt reference to stderr before the result").conflicts("printJoinReceipt"))
     .option("--persist-local-audit", "Keep the audit, including inputs, for a new call executed without a daemon")
     .option("--dry-run", "Preview without executing").option("--yes", "Approve this destructive call once")
     .option("--json", "Print the full driver result as JSON");
   program.addCommand(command);
 }
 
-type CallOptions = { inputJson?: string; dryRun?: boolean; yes?: boolean; json?: boolean; forceRetryUnknown?: boolean; retryOf?: string; join?: number; printJoinReceipt?: boolean; retainResult?: boolean; persistLocalAudit?: boolean };
+type CallOptions = { inputJson?: string; dryRun?: boolean; yes?: boolean; json?: boolean; forceRetryUnknown?: boolean; retryOf?: string; join?: number; printJoinReceipt?: boolean; printReceiptRef?: boolean; retainResult?: boolean; persistLocalAudit?: boolean };
 const runCall = async (id: string, capabilityId: string, flags: string[], options: CallOptions, idempotencyKey?: string) => {
   if (options.printJoinReceipt && options.join === undefined) throw new Error("--print-join-receipt requires --join <ms>");
   const status = await withCliSignals(signal => useClient(async client => {
@@ -610,17 +611,22 @@ const runCall = async (id: string, capabilityId: string, flags: string[], option
     };
     const attempt = options.printJoinReceipt && idempotencyKey !== undefined && options.join !== undefined
       ? client.callWithJoinReceipt({ ...request, idempotencyKey, joinWaitMs: options.join }, signal) : undefined;
+    const tracked = options.printReceiptRef ? client.callWithReceipt(request, signal) : undefined;
+    if (tracked) { const reference = await tracked.receipt; if (reference) process.stderr.write(JSON.stringify(reference) + "\n"); }
     const notice = attempt && await attempt.joinedReceipt;
     if (notice) process.stderr.write(JSON.stringify(notice) + "\n");
-    const result = await (attempt?.result ?? client.call(request, signal)).catch(error => {
-      if (options.json && error instanceof DaemonRequestError && (options.join || options.retainResult || options.persistLocalAudit || error instanceof TaskReceiptError)) {
-        json({ ok: false, status: error.status, error: error.message,
+    let result: Awaited<ReturnType<DaemonClient["call"]>>;
+    try { result = await (tracked?.result ?? attempt?.result ?? client.call(request, signal)); }
+    catch (error) {
+      if (options.json && (options.printReceiptRef || (error instanceof DaemonRequestError && (options.join || options.retainResult || options.persistLocalAudit || error instanceof TaskReceiptError)))) {
+        json({ ok: false, ...(error instanceof DaemonRequestError && { status: error.status }), error: errorMessage(error),
           ...(error instanceof TaskReceiptError && { receiptId: error.receiptId, receiptState: error.receiptState, auditId: error.auditId,
             receiptStoreUnavailable: error.receiptStoreUnavailable }) });
+        if (options.printReceiptRef) return 1;
       }
       if (!options.json && error instanceof TaskReceiptError && error.receiptStoreUnavailable) process.stderr.write("Inspect receipt " + error.receiptId + " in its original state directory.\n");
       throw error;
-    });
+    }
     if (options.json) json(result);
     else if (!result.ok) {
       process.stderr.write((result.error ?? "Capability call failed") + "\n");

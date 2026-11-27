@@ -130,6 +130,10 @@ OpenAPI 监听地址和规范 URL 由启动命令输出；`GET /openapi.json` �
 
 用 `ec receipt <回执ID> --reference` 或 `ec receipt-key <键> <包ID> <能力ID> --reference` 导出一次调用的 JSON 引用。它包含回执 ID、创建时间、协议和已记录的请求指纹等身份字段。另一进程可用 `ec receipt-ref ref.json --wait 30000 --result --json` 查询原尝试，也可传入 `-` 从标准输入读取。SDK 的 `getReceipt` 和 `waitForReceipt` 接受 `receiptReference(receipt)`。服务在读取正文前核对身份，初次查询出现同 ID 的不同记录时返回 412。
 
+给 `ec call` 或 `ec call-once` 加上 `--print-receipt-ref`，持久回执受理后即向标准错误输出一行引用。最终结果仍在标准输出，`--retain-result` 可另外保留正文。SDK 的 `callWithReceipt(request)` 返回 `{ receipt, result }` 两个 Promise。受理前失败时 `receipt` 为 `undefined`。受理后若连接中断，可将已收到的引用交给另一进程读取原状态。请求继续沿用原有的断线取消和审批策略。
+
+例如 `ec call reports save --retain-result --print-receipt-ref --json 2>ref.json`。在另一终端执行 `ec receipt-ref ref.json --wait 30000 --result --json` 即可等待该尝试。HTTP 客户端可以提交原调用正文到 `POST /api/call/receipt`，用 `X-EC-Receipt-Request` 传入本次请求的 UUID v4。受理后的响应采用两行 NDJSON，首行为带同一请求编号的引用，下一行为调用结果或含 `callError` 的终态错误。
+
 Studio 的「等待已有同键调用」也会显示已确认的原回执 ID。可以在调用完成前复制 ID、打开回执详情，或停止当前页面的等待。连接短暂中断时，页面会在原来的等待期限内按该回执继续读取。
 
 确认加入后，Studio 会把回执 ID 写入当前页的地址片段。刷新页面或在同一已登录的 Studio 地址打开「复制回执链接」，即可直接查看原回执。结果正文需要在详情里点击「读取原调用结果」。

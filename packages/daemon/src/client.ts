@@ -1,9 +1,10 @@
 import { request as httpRequest, type IncomingHttpHeaders } from "node:http";
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { WebSocket } from "ws";
 import { synthesizeCapabilityInput, type PackageHealthReport, type PackageVerificationReport } from "@everything-connect/deconstructor";
 import { DriverDispatcher, type DriverExecutionContext } from "@everything-connect/drivers";
-import { errorMessage, type ConnectPackage } from "@everything-connect/ir";
+import { canonicalJson, errorMessage, sha256Hex, type ConnectPackage } from "@everything-connect/ir";
 import {
   exportOpenApiSpec, exportSkillMarkdown, exportToolsManualMarkdown, listHubTemplates,
   type HostProjectLinkPlan, type HostProjectLinkResult, type HubTemplate,
@@ -16,6 +17,7 @@ import { receiptWaitHeader, waitForTerminalReceipt } from "./receipt-wait.js";
 import { matchesReceiptView, receiptIdentity, receiptReferenceSchema, type ReceiptIdentity, type ReceiptReference } from "./receipt-identity.js";
 import { studioReceiptFragment } from "./studio-receipt.js";
 import { acknowledgedCall, callJoinHeader, encodeCallJoin, observedCallRequest } from "./call-join.js";
+import { callReceiptHeader, callReceiptMediaType, readCallReceiptStream } from "./call-receipt.js";
 import { maxReceiptWaitSlice, waitForCallResult, waitForRecordedOutcome } from "./client-receipt-wait.js";
 import type { JobHistoryQuery, JobHistoryPage } from "./receipt-job-history.js";
 import type { JobHandleQuery, JobHandlePage } from "./receipt-handle-history.js";
@@ -85,6 +87,7 @@ interface RemoteRequest {
   signal?: AbortSignal;
   text?: boolean;
   joinHeader?: string;
+  admission?: { id: string; call: CallRequest; announce: (reference: ReceiptReference) => void; expectedFingerprint?: string };
   onStatus?: (status: number, headers: IncomingHttpHeaders, port: number) => void;
 }
 const idPath = (section: string, id: string) => "/api/" + section + "/" + encodeURIComponent(id);
@@ -166,10 +169,19 @@ export class DaemonClient {
           Host: socket ? "localhost" : "127.0.0.1:" + record.port,
           Authorization: "Bearer " + record.token,
           ...(options.joinHeader && { [callJoinHeader]: options.joinHeader }),
+          ...(options.admission && { [callReceiptHeader]: options.admission.id }),
           ...(body !== undefined ? { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) } : {}),
         },
       }, response => {
         connected = true;
+        if (options.admission && response.statusCode === 200) {
+          const { id, call, announce, expectedFingerprint } = options.admission;
+          if (response.headers["content-type"]?.split(";")[0] !== callReceiptMediaType) {
+            reject(new DaemonRequestError(502, "The daemon did not acknowledge the call receipt stream")); response.destroy(); return;
+          }
+          void readCallReceiptStream(response, id, call, announce, expectedFingerprint).then(value => done(value as T), error => { reject(error); response.destroy(); });
+          return;
+        }
         const chunks: Buffer[] = [];
         let size = 0;
         response.on("error", reject);
@@ -490,6 +502,38 @@ export class DaemonClient {
 
   call(body: CallRequest, signal?: AbortSignal): Promise<CallResult> {
     return this.performCall(body, signal);
+  }
+
+  /** Return the committed reference while the original foreground request is still running. */
+  callWithReceipt(body: CallRequest, signal?: AbortSignal) {
+    let deliver!: (value: ReceiptReference | undefined) => void;
+    const receipt = new Promise<ReceiptReference | undefined>(resolve => { deliver = resolve; });
+    let selected: ReceiptReference | undefined;
+    const announce = (reference: ReceiptReference) => { selected = reference; deliver(structuredClone(reference)); };
+    const result = (async () => {
+      const request = parseRequest(callSchema, body), id = randomUUID();
+      const expectedFingerprint = request.expectedCapability ? sha256Hex(canonicalJson({
+        fingerprint: request.expectedCapability, dryRun: !!request.dryRun, args: request.args ?? {},
+      })) : undefined;
+      try {
+        const value = await this.apply<CallResult>("/api/call/receipt", { method: "POST", body: request, signal, admission: { id, call: request, announce, expectedFingerprint } }, async () => {
+          const stop = this.getSignal(signal), store = await this.ensureLocalReceiptStore(true, stop);
+          return callCapability(this.registry, this.dispatcher, this.guard, request, { ...this.options.driverContext, signal: stop }, store, announce);
+        });
+        if (!selected || value?.receiptId !== selected.receipt.id) throw new DaemonRequestError(502, "Missing the original admission for this call");
+        return value;
+      } catch (error) {
+        this.getSignal(signal).throwIfAborted();
+        if (selected && !(error instanceof TaskReceiptError)) throw new TaskReceiptError(error instanceof DaemonRequestError ? error.status : 503,
+          errorMessage(error), selected.receipt.id);
+        if (!selected && error instanceof DaemonRequestError && error.status === 404 && error.message === "Unknown API route or method") {
+          throw new DaemonRequestError(501, "The running daemon does not support early call receipts");
+        }
+        throw error;
+      }
+    })();
+    void result.then(() => deliver(undefined), () => deliver(undefined));
+    return { receipt, result };
   }
 
   /** Starts one call. Only an acknowledged match publishes a receipt before the result settles. */

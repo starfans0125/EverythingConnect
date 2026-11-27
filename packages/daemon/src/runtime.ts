@@ -24,6 +24,8 @@ import { TaskReceiptError } from "./request-error.js";
 import { jobRootRevision } from "./receipt-job-monitors.js";
 import { assertPackageId, checkPackage, DaemonRequestError, PackageRegistry, type QuarantinedPackage } from "./registry.js";
 import { AuditAdmissionError, AuditPersistenceError, SafetyGuard } from "./safety-guard.js";
+import { receiptReference } from "./receipt-identity.js";
+import type { AdmissionObserver } from "./call-receipt.js";
 
 const text = z.string().min(1);
 const filePath = z.string().min(1).max(4096).refine(value => value.trim().length > 0 && !value.includes("\0"), "Expected a local path");
@@ -305,7 +307,7 @@ export function findCapabilityOrThrow(pkg: ConnectPackage, capabilityId: string)
   throw new DaemonRequestError(404, "Unknown capability: " + capabilityId + hint);
 }
 
-function callTarget(registry: PackageRegistry, request: CallRequest) {
+function callTarget(registry: PackageRegistry, request: CallRequest, fingerprintRequired = false) {
   const protocol = request.protocol ?? "http";
   const pkg = requirePackage(registry, request.packageId);
   const capability = findCapabilityOrThrow(pkg, request.capabilityId);
@@ -318,7 +320,7 @@ function callTarget(registry: PackageRegistry, request: CallRequest) {
     protocol === "http" || protocol === "studio" || Boolean(value.exposedProtocols[protocol]);
   if (!exposed(pkg)) throw new DaemonRequestError(403, protocol.toUpperCase() + " exposure is disabled for " + pkg.id);
 
-  const requestFingerprint = request.idempotencyKey || request.retainResult ? sha256Hex(canonicalJson({
+  const requestFingerprint = fingerprintRequired || request.idempotencyKey || request.retainResult ? sha256Hex(canonicalJson({
     fingerprint, dryRun: Boolean(request.dryRun), args: request.args ?? {},
   })) : undefined;
   let checkedVersion = registry.catalogVersion;
@@ -389,24 +391,26 @@ export async function followCall(registry: PackageRegistry, store: ReceiptStore,
 }
 
 export function callCapability(registry: PackageRegistry, dispatcher: DriverDispatcher, guard: SafetyGuard,
-  request: CallRequest, context?: DriverExecutionContext, receiptStore?: ReceiptStore): Promise<CallResult>;
+  request: CallRequest, context?: DriverExecutionContext, receiptStore?: ReceiptStore, onAdmission?: AdmissionObserver): Promise<CallResult>;
 export function callCapability(registry: PackageRegistry, dispatcher: DriverDispatcher, guard: SafetyGuard,
   request: CallRequest, context: DriverExecutionContext, receiptStore: ReceiptStore, selectJoin: true): Promise<CallResult | { joinReceipt: CallJoinSelection }>;
 export async function callCapability(registry: PackageRegistry, dispatcher: DriverDispatcher, guard: SafetyGuard,
-  request: CallRequest, context: DriverExecutionContext = {}, receiptStore?: ReceiptStore, selectJoin = false): Promise<CallResult | { joinReceipt: CallJoinSelection }> {
+  request: CallRequest, context: DriverExecutionContext = {}, receiptStore?: ReceiptStore, observe?: true | AdmissionObserver): Promise<CallResult | { joinReceipt: CallJoinSelection }> {
   request = parseRequest(callSchema, request);
+  const onAdmission = typeof observe === "function" ? observe : undefined;
   if (registry.needsRefresh) await registry.refresh();
   if (request.forceRetryUnknown && !request.idempotencyKey) throw new DaemonRequestError(400, "forceRetryUnknown requires an idempotency key");
   if (request.retryOf !== undefined && !request.idempotencyKey) throw new DaemonRequestError(400, "retryOf requires an idempotency key");
   if (request.joinWaitMs !== undefined && !request.idempotencyKey) throw new DaemonRequestError(400, "joinWaitMs requires an idempotency key");
-  const { protocol, pkg, capability, fingerprint, requestFingerprint, currentPackage, resolvePackage } = callTarget(registry, request);
+  const { protocol, pkg, capability, fingerprint, requestFingerprint, currentPackage, resolvePackage } = callTarget(registry, request, !!onAdmission);
+  if (onAdmission && (!receiptStore || receiptStore.sessionOnly)) throw new DaemonRequestError(503, "An admission reference requires persistent task receipts");
   if (request.idempotencyKey && !receiptStore) throw new DaemonRequestError(503, "Idempotent calls require a receipt store");
   if (request.retainResult && (!receiptStore || receiptStore.sessionOnly)) throw new DaemonRequestError(503, "Saving a call result requires a persistent receipt store");
   let claim: ReturnType<ReceiptStore["claim"]> | undefined;
   try {
     claim = await receiptStore?.reserveExecution({
       packageId: pkg.id, capabilityId: capability.id, protocol, dryRun: request.dryRun,
-      idempotencyKey: request.idempotencyKey, requestFingerprint, retainResult: request.retainResult,
+      idempotencyKey: request.idempotencyKey, requestFingerprint, retainResult: request.retainResult, durable: !!onAdmission,
     }, request.forceRetryUnknown, request.retryOf, context.signal, async () => {
       await registry.refresh(); context.signal?.throwIfAborted();
       if (!currentPackage()) throw new DaemonRequestError(409, "Capability changed while waiting to reserve a task receipt");
@@ -422,10 +426,14 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
     if (prior.requestFingerprint && prior.requestFingerprint !== requestFingerprint) {
       throw new TaskReceiptError(409, "Idempotency key '" + request.idempotencyKey + "' was already used with different arguments or capability definition", prior.id, prior.state);
     }
+    if (onAdmission) {
+      if (!prior.requestFingerprint) throw new TaskReceiptError(409, "The original receipt has no request fingerprint for handoff", prior.id, prior.state);
+      onAdmission(receiptReference({ ...prior, idempotencyKey: request.idempotencyKey }), "matched");
+    }
     if (request.joinWaitMs !== undefined) {
       if (!prior.requestFingerprint) throw new TaskReceiptError(409, "The original receipt has no request fingerprint for joining", prior.id, prior.state);
       if (prior.state === "accepted" || prior.state === "dispatched") {
-        if (selectJoin) return { joinReceipt: {
+        if (observe === true) return { joinReceipt: {
           version: 1, receiptId: prior.id, createdAt: prior.createdAt, state: prior.state, writerProtocol: prior.protocol,
           protocol, sessionStrategy: pkg.sessionStrategy, requestFingerprint: prior.requestFingerprint,
         } };
@@ -438,7 +446,7 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
   }
 
   const receipt = claim?.receipt;
-  const dispatch = receipt && receiptStore?.prepareDispatch(receipt, request.retainResult);
+  const dispatch = receipt && receiptStore?.prepareDispatch(receipt, request.retainResult || !!onAdmission);
   let resultRetained: boolean | undefined;
   let dispatchedWrite = false;
   const recordOutcome = async (outcome: ReceiptOutcome) => {
@@ -446,7 +454,7 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
     try {
       const phase = dispatch?.confirmed ? "dispatched" : "accepted";
       if (request.retainResult) resultRetained = await receiptStore.finishExecution(receipt, phase, outcome, { waitForWriter: true, reportRetention: true });
-      else await receiptStore.finishExecution(receipt, phase, outcome, { waitForWriter: true });
+      else await receiptStore.finishExecution(receipt, phase, outcome, { waitForWriter: true, durable: !!onAdmission });
     } catch (error) {
       throw new TaskReceiptError(503, "Could not record " + outcome.state + " for task receipt " + receipt.id + ": " + errorMessage(error), receipt.id,
         undefined, undefined, receiptStore.locationUnavailable || undefined);
@@ -456,6 +464,10 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
   const classifyOutcome = (result: DriverExecutionResult): ReceiptOutcome["state"] => result.ok ? "completed" :
     dispatchedWrite || result.errorKind === "job_unknown" ? "unknown" : result.errorKind === "cancelled" ? "cancelled" : "failed";
   try {
+    if (onAdmission && receipt) {
+      context.signal?.throwIfAborted(); receiptStore!.verifyLocation();
+      onAdmission(receiptReference(receipt), "created");
+    }
     const result = await guard.execute({
       packageId: pkg.id, capability, args: request.args ?? {}, protocol, dryRun: request.dryRun,
       approveOnce: request.approveDestructive, signal: context.signal, isCurrent: () => !!currentPackage(), receiptId: receipt?.id,

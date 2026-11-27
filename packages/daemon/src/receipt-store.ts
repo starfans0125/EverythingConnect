@@ -71,7 +71,7 @@ export interface TaskReceipt {
 }
 
 type ReceiptInput = Pick<TaskReceipt, "packageId" | "capabilityId" | "protocol">
-  & Partial<Pick<TaskReceipt, "id" | "dryRun" | "idempotencyKey" | "requestFingerprint">> & { retainResult?: boolean };
+  & Partial<Pick<TaskReceipt, "id" | "dryRun" | "idempotencyKey" | "requestFingerprint">> & { retainResult?: boolean; durable?: boolean };
 
 interface ReceiptRow {
   id: string;
@@ -930,7 +930,7 @@ export class ReceiptStore {
     };
     if (this.db) {
       const db = this.db, path = this.filePath;
-      this.setWriteDurability(!!receipt.idempotencyKey || input.retainResult === true);
+      this.setWriteDurability(!!receipt.idempotencyKey || input.retainResult === true || input.durable === true);
       const insert = () => {
         if (path && !this.lease) this.acquireOwner(path, db);
         receiptInserter(db)(receipt, this.ownerId);
@@ -1379,8 +1379,8 @@ export class ReceiptStore {
   }
 
   finishExecution(receipt: TaskReceipt, phase: DispatchPhase, outcome: ReceiptOutcome, options: { waitForWriter?: boolean; reportRetention: true }): boolean | Promise<boolean>;
-  finishExecution(receipt: TaskReceipt, phase: DispatchPhase, outcome: ReceiptOutcome, options?: { waitForWriter?: boolean }): void | Promise<void>;
-  finishExecution(receipt: TaskReceipt, phase: DispatchPhase, outcome: ReceiptOutcome, options: { waitForWriter?: boolean; reportRetention?: boolean } = {}): boolean | void | Promise<boolean | void> {
+  finishExecution(receipt: TaskReceipt, phase: DispatchPhase, outcome: ReceiptOutcome, options?: { waitForWriter?: boolean; durable?: boolean }): void | Promise<void>;
+  finishExecution(receipt: TaskReceipt, phase: DispatchPhase, outcome: ReceiptOutcome, options: { waitForWriter?: boolean; reportRetention?: boolean; durable?: boolean } = {}): boolean | void | Promise<boolean | void> {
     if (!this.db) {
       if (this.finish(receipt.id, outcome)?.state !== outcome.state) throw new Error("Stored receipt does not match the execution outcome");
       return options.reportRetention ? this.memory.get(receipt.id)?.cachedResult !== undefined : undefined;
@@ -1391,7 +1391,7 @@ export class ReceiptStore {
     try {
       if (options.waitForWriter) db.exec("PRAGMA busy_timeout = 0");
       try {
-        if (options.reportRetention) this.setWriteDurability(true); else this.setReceiptDurability(receipt.id);
+        if (options.reportRetention || options.durable) this.setWriteDurability(true); else this.setReceiptDurability(receipt.id);
         if (!writeOutcome(db, receipt.id, this.ownerId, value, phase, receipt)) {
           ownsPhase = !!receiptStatement(db, "SELECT 1 FROM task_receipts WHERE id=? AND owner_id=? AND state=?").get(receipt.id, this.ownerId, phase);
           throw new Error("Could not confirm the task receipt transition");
