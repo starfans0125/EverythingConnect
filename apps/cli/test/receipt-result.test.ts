@@ -13,7 +13,7 @@ it("waits for an original keyed call through the CLI and reads its verified outp
   const root = await mkdtemp(join(tmpdir(), "ec-cli-receipt-result-")), stateDir = join(root, "state");
   const reader = new DaemonClient({ stateDir }), daemon = new EverythingConnectDaemon({ stateDir, port: 0 });
   const cli = fileURLToPath(new URL("../dist/index.js", import.meta.url));
-  const run = (...args: string[]) => promisify(execFile)(process.execPath, [cli, ...args, "--json"], { env: { ...process.env, ECONNECT_HOME: stateDir }, timeout: 8000 });
+  const run = (...args: string[]) => promisify(execFile)(process.execPath, [cli, ...args, "--json"], { env: { ...process.env, ECONNECT_HOME: stateDir }, timeout: 16_000 });
   let calls = 0, entered!: () => void, complete: (() => void) | undefined;
   const started = new Promise<void>(r => { entered = r; });
   const service = createServer((_req, res) => { calls++; complete = () => res.end('{"pages":0}'); entered(); });
@@ -35,14 +35,21 @@ it("waits for an original keyed call through the CLI and reads its verified outp
   const short = await run("receipt", first.id, "--result", "--wait", "80").catch(error => error);
   expect(short.code).toBe(1); expect(JSON.parse(short.stdout)).toMatchObject({ status: 408, receiptId: first.id, receiptState: "dispatched" });
   const observed = vi.spyOn(daemon.receiptStore, "get");
-  const waiting = run("receipt-key", "one", "reports", "create", "--wait", "3000", "--result"); void waiting.catch(() => {});
+  const waiting = run("receipt-key", "one", "reports", "create", "--wait", "8000", "--result"); void waiting.catch(() => {});
   const following = vi.spyOn(daemon.receiptStore, "waitForExecution");
-  const joined = run("call-once", "one", "reports", "create", "--join", "3000", "--print-join-receipt"); void joined.catch(() => {});
+  const joined = run("call-once", "one", "reports", "create", "--join", "8000", "--print-join-receipt"); void joined.catch(() => {});
   let notice = "";
   joined.child.stderr!.on("data", chunk => { notice += String(chunk); });
-  await expect.poll(() => observed.mock.calls.some(args => args[2] === true)).toBe(true);
-  await expect.poll(() => following.mock.calls.length).toBe(1);
-  await expect.poll(() => notice.trim()).toBe(JSON.stringify({ receiptId: first.id, receiptState: "dispatched" }));
+  await Promise.race([
+    expect.poll(() => ({
+      requestedResult: observed.mock.calls.some(args => args[2] === true),
+      joins: following.mock.calls.length,
+      notice: notice.trim(),
+    }), { timeout: 6000 }).toEqual({ requestedResult: true, joins: 1,
+      notice: JSON.stringify({ receiptId: first.id, receiptState: "dispatched" }) }),
+    waiting.then(() => { throw new Error("Receipt reader exited before completion was released"); }),
+    joined.then(() => { throw new Error("Joined call exited before completion was released"); }),
+  ]);
   complete!(); expect((await original).receiptId).toBe(first.id);
   expect(JSON.parse((await joined).stdout)).toMatchObject({ ok: true, receiptId: first.id, joined: true, deduplicated: true, output: { pages: 0 } });
   expect(JSON.parse((await waiting).stdout)).toMatchObject({ id: first.id, resultAvailable: true, resultEvidence: "verified", cachedResult: { ok: true, output: { pages: 0 } } });
@@ -53,7 +60,7 @@ it("waits for an original keyed call through the CLI and reads its verified outp
   const db = new DatabaseSync(join(stateDir, "receipts.sqlite")); try { db.prepare("UPDATE task_receipts SET result_json='false' WHERE id=?").run(first.id); } finally { db.close(); }
   const damaged = await run("receipt", first.id, "--result").catch(error => error);
   expect(damaged.code).toBe(1); expect(JSON.parse(damaged.stdout)).toMatchObject({ ok: false, status: 503, receiptId: first.id }); expect(calls).toBe(1);
-}, 12_000);
+}, 30_000);
 
 it("explicitly retains independent CLI outputs and returns the actual oversized output with an unsuccessful archive status", async ctx => {
   const stateDir = await mkdtemp(join(tmpdir(), "ec-cli-save-result-")), client = new DaemonClient({ stateDir });

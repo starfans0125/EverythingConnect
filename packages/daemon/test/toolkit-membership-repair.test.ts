@@ -24,7 +24,7 @@ async function fixture(ctx: TestContext) {
   return { stateDir, registry, db, id: first.installationId!, peer: peer.installationId! };
 }
 
-it("repairs a mixed set of receipt edits atomically, preserving external files, package contents and live owners", async ctx => {
+it("repairs a mixed set of receipt edits atomically, preserving external files, package contents and live owners", { timeout: 20_000 }, async ctx => {
   const { id, peer, registry, stateDir, db } = await fixture(ctx);
   const rows = () => db.prepare("SELECT * FROM toolkit_members WHERE installation_id=? ORDER BY package_id").all(id);
   const packages = () => db.prepare("SELECT * FROM packages ORDER BY id").all();

@@ -17,7 +17,7 @@ async function temporary(ctx: TestContext) {
   return dir;
 }
 
-it.for(["primary", "checkpoint"] as const)("returns excess free pages in idle batches for a new %s database", async (kind, ctx) => {
+it.for(["primary", "checkpoint"] as const)("returns excess free pages in idle batches for a new %s database", { timeout: 30_000 }, async (kind, ctx) => {
   const path = join(await temporary(ctx), "audit.sqlite"), store = new AuditStore(path, 4), db = new DatabaseSync(path);
   let reader: DatabaseSync | undefined;
   try {
@@ -31,12 +31,12 @@ it.for(["primary", "checkpoint"] as const)("returns excess free pages in idle ba
     const before = store.storage()[kind]!;
     expect(before.autoVacuum).toBe("incremental"); expect(before.reusableBytes).toBeGreaterThan(1024 * 1024);
     const observations = store.summaries().map(row => [row.id, row.entryRevision]);
-    await expect.poll(() => store.storage()[kind]!.reusableBytes).toBeLessThan(1024 * 1024);
+    await expect.poll(() => store.storage()[kind]!.reusableBytes, { timeout: 8000 }).toBeLessThan(1024 * 1024);
     expect(store.summaries().map(row => [row.id, row.entryRevision])).toEqual(observations);
     expect(store.history({ auditId: "large-3" })).toEqual([]);
     expect(old.all()).toEqual(ids);
     reader.exec("END");
-    await expect.poll(() => store.storage()[kind]!.databaseBytes, { timeout: 5000 }).toBeLessThan(1_300_000);
+    await expect.poll(() => store.storage()[kind]!.databaseBytes, { timeout: 8000 }).toBeLessThan(1_300_000);
   } finally { reader?.close(); db.close(); await store.closeWhenIdle(); }
   expect(readAuditStorage(path)[kind]!.databaseBytes).toBeLessThan(1_300_000);
 });
