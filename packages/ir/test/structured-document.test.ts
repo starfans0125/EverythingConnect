@@ -18,3 +18,12 @@ it("retains strict duplicate-key and alias handling for noncanonical JSON and YA
   expect(parseStructuredDocument('{ "items": [1, 2] }')).toEqual({ items: [1, 2] });
   expect(parseStructuredDocument("items:\n  - one\n  - two")).toEqual({ items: ["one", "two"] });
 });
+
+it("preserves escaped text and duplicate-key checks for BOM and CRLF documents", () => {
+  const value = { note: "one\r\ntwo", title: "记录" };
+  const document = stringifyStructuredDocument(value, "json").replaceAll("\n", "\r\n");
+  for (const prefix of ["", "\ufeff"]) {
+    expect(parseStructuredDocument(prefix + document)).toEqual(value);
+    expect(() => parseStructuredDocument(prefix + '{\r\n  "a": 1,\r\n  "a": 2\r\n}\r\n')).toThrow();
+  }
+});

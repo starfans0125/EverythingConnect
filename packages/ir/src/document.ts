@@ -1,10 +1,13 @@
 import { parseDocument, stringify } from "yaml";
 
 export function parseStructuredDocument(source: string): unknown {
-  if (source.startsWith("{") || source.startsWith("[")) {
+  const json = source.charCodeAt(0) === 0xfeff ? source.slice(1) : source;
+  if (json.startsWith("{") || json.startsWith("[")) {
     try {
-      const value: unknown = JSON.parse(source);
-      const body = source.endsWith("\n") ? source.slice(0, -1) : source;
+      const value: unknown = JSON.parse(json);
+      // Literal line breaks cannot occur inside a valid JSON string.
+      const normalized = json.includes("\r") ? json.replaceAll("\r\n", "\n") : json;
+      const body = normalized.endsWith("\n") ? normalized.slice(0, -1) : normalized;
       // Our serializers cannot emit duplicate keys. A byte-for-byte round trip proves no keys were discarded.
       if (JSON.stringify(value, null, body.includes("\n") ? 2 : undefined) === body) return value;
     } catch { /* Other JSON spellings and YAML flow documents use the strict YAML parser below. */ }
