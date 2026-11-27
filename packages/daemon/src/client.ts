@@ -3,9 +3,10 @@ import { request as httpRequest, type IncomingHttpHeaders } from "node:http";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { on } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
 import { WebSocket, type RawData } from "ws";
 import { synthesizeCapabilityInput, type PackageHealthReport, type PackageVerificationReport } from "@everything-connect/deconstructor";
-import { DriverDispatcher, type DriverExecutionContext } from "@everything-connect/drivers";
+import { DriverDispatcher, untilAborted, type DriverExecutionContext } from "@everything-connect/drivers";
 import { canonicalJson, errorMessage, sha256Hex, type ConnectPackage } from "@everything-connect/ir";
 import {
   exportOpenApiSpec, exportSkillMarkdown, exportToolsManualMarkdown, listHubTemplates,
@@ -64,6 +65,7 @@ export interface DaemonClientOptions extends StateOptions {
   driverContext?: Pick<DriverExecutionContext, "axProbeBinaryPath" | "visionOcrBinaryPath" | "cwd" | "timeoutMs">;
 }
 
+export type DaemonReadiness = { status: "online"; health: DaemonHealth } | { status: "offline" | "starting" | "unresponsive" };
 export interface JoinedCallReceipt { receiptId: string; receiptState: "accepted" | "dispatched" }
 export interface ReceiptLookupOptions { signal?: AbortSignal; availableJobs?: boolean; includeResult?: boolean; expected?: ReceiptIdentity }
 export type ReceiptSelector = string | ReceiptKey | ReceiptReference;
@@ -260,10 +262,44 @@ export class DaemonClient {
     }
   }
 
-  async health(): Promise<DaemonHealth | null> {
-    try { return await this.request<DaemonHealth>("/api/health"); }
+  async health(signal?: AbortSignal): Promise<DaemonHealth | null> {
+    try { return await this.request<DaemonHealth>("/api/health", { signal }); }
     catch (error) {
       if (error instanceof DaemonUnavailableError) return null;
+      throw error;
+    }
+  }
+
+  /** Probe the actual daemon without starting a process or opening local storage. */
+  async readiness(waitMs = 0, signal?: AbortSignal): Promise<DaemonReadiness> {
+    if (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 2_147_483_647) throw new Error("Invalid daemon readiness wait");
+    const caller = this.getSignal(signal);
+    caller.throwIfAborted();
+    const budget = AbortSignal.timeout(waitMs || Math.min(3000, this.timeout));
+    const stop = AbortSignal.any([caller, budget]);
+    let status: "offline" | "starting" | "unresponsive" = "unresponsive";
+    try {
+      for (let interval = 25; ; interval = Math.min(250, interval * 2)) {
+        status = "unresponsive";
+        try {
+          const health = await untilAborted(this.health(stop), stop);
+          if (health !== null) {
+            if (health.ok !== true || !Number.isSafeInteger(health.pid) || health.pid <= 0) throw new DaemonRequestError(502, "Invalid daemon health response");
+            return { status: "online", health };
+          }
+          status = "offline";
+        } catch (error) {
+          stop.throwIfAborted();
+          if (error instanceof DaemonStartingError) status = "starting";
+          else if (!hasCode(error, "ECONNRESET", "EPIPE") &&
+              !(error instanceof Error && error.cause instanceof Error && error.cause.name === "TimeoutError")) throw error;
+        }
+        if (!waitMs) return { status };
+        await delay(interval, undefined, { signal: stop });
+      }
+    } catch (error) {
+      caller.throwIfAborted();
+      if (budget.aborted) return { status };
       throw error;
     }
   }

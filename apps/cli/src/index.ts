@@ -1122,6 +1122,17 @@ program.command("check-package <dir>").description("Verify SHA-256 integrity, ex
     else output(`OK ${result.packageId} (irVersion=${result.irVersion}, files=${result.filesChecked}, sha256=${result.configFingerprint})`);
   }));
 
+program.command("health").description("Check whether the local daemon responds")
+  .option("--state-dir <dir>", "Daemon state directory (defaults to ECONNECT_HOME)")
+  .option("--wait-ms <ms>", "Wait for startup within this deadline", integer("Wait", 0, 2_147_483_647), 0)
+  .option("--json", "Print the connection status and online daemon health")
+  .action((options: { stateDir?: string; waitMs: number; json?: boolean }) => withInterrupts(signal => useClient(async client => {
+    const result = await client.readiness(options.waitMs, signal);
+    if (options.json) json(result);
+    else output(result.status === "online" ? "online  pid=" + result.health.pid + "  packages=" + result.health.packageCount : result.status);
+    if (result.status !== "online") process.exitCode = 1;
+  }, { stateDir: options.stateDir })));
+
 program.command("kernel").description("Inspect ConnectIR kernel runtime, native AX/OCR probes, and registry quarantine health")
   .option("--json", "Print JSON")
   .action((options: { json?: boolean }) => useClient(async client => {

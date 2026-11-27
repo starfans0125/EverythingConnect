@@ -1,4 +1,4 @@
-export { DaemonClient, DaemonUnavailableError, type DaemonClientOptions, type JoinedCallReceipt, type ReceiptLookupOptions, type ReceiptSelector } from "./client.js";
+export { DaemonClient, DaemonUnavailableError, type DaemonClientOptions, type DaemonReadiness, type JoinedCallReceipt, type ReceiptLookupOptions, type ReceiptSelector } from "./client.js";
 export { TaskReceiptError } from "./request-error.js";
 export { studioReceiptFragment, isStudioView } from "./studio-receipt.js";
 export { receiptIdentity, receiptReference, type ReceiptIdentity, type ReceiptReference } from "./receipt-identity.js";
