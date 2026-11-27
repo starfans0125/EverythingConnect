@@ -1,9 +1,11 @@
 import { spawn } from "node:child_process";
-import { mkdir, realpath, utimes } from "node:fs/promises";
+import { constants } from "node:fs";
+import { mkdir, open, realpath, utimes } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { macBundleIdentity, manageMacBundleStage, stageOptions, withMacBundleStage } from "./macos-bundle-publication.mjs";
+import { bundleGeneration, fileIdentity, inspectPath, sameGeneration } from "./macos-bundle-generation.mjs";
 
 const appName = "EverythingConnect.app";
 const systemApplications = "/Applications";
@@ -31,6 +33,28 @@ function verifySignature(bundle, signal) {
   return run("/usr/bin/codesign", ["--verify", "--deep", "--strict", bundle], signal);
 }
 
+async function withVerifiedSource(signal, installFrom) {
+  const identity = await macBundleIdentity(source, "Expected a built EverythingConnect bundle at ");
+  if (!identity) throw new Error("Missing built app: " + source);
+  const directory = await open(source, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    const first = await directory.stat({ bigint: true });
+    const changed = () => new Error("Source app changed during installation: " + source);
+    if (fileIdentity(first) !== identity) throw changed();
+    const original = await bundleGeneration(source, identity, signal);
+    await verifySignature(source, signal);
+    async function checkName() {
+      if (fileIdentity(await inspectPath(source)) !== identity || (await directory.stat({ bigint: true })).ctimeNs !== first.ctimeNs) throw changed();
+    }
+    await checkName();
+    return await installFrom(async () => {
+      await checkName();
+      if (!sameGeneration(await bundleGeneration(source, identity, signal), original)) throw changed();
+      await checkName();
+    });
+  } finally { await directory.close(); }
+}
+
 async function install(signal) {
   if (process.platform !== "darwin") throw new Error("desktop:install requires macOS");
   const { values } = parseArgs({ options: { dir: { type: "string" }, "skip-bundle": { type: "boolean" }, ...stageOptions } });
@@ -45,17 +69,17 @@ async function install(signal) {
   // Let an independent bundle publication finish its own staging before leaving installation.
   if (!values["skip-bundle"]) await run(process.execPath, [bundler]);
   signal.throwIfAborted();
-  if (!await macBundleIdentity(source, "Expected a built EverythingConnect bundle at ")) throw new Error("Missing built app: " + source);
-  await verifySignature(source, signal);
-
-  await mkdir(directory, { recursive: true });
-  const targetDir = await realpath(directory);
+  const targetDir = await withVerifiedSource(signal, async recheck => {
+    await mkdir(directory, { recursive: true });
+    const target = await realpath(directory);
+    await withMacBundleStage(join(target, appName), ".EverythingConnect.install-", async candidate => {
+      await run("/usr/bin/ditto", [source, candidate], signal);
+      await recheck(); await verifySignature(candidate, signal);
+      const now = new Date(); await utimes(candidate, now, now);
+    }, signal);
+    return target;
+  });
   const destination = join(targetDir, appName);
-  await withMacBundleStage(destination, ".EverythingConnect.install-", async candidate => {
-    await run("/usr/bin/ditto", [source, candidate], signal);
-    await verifySignature(candidate, signal);
-    const now = new Date(); await utimes(candidate, now, now);
-  }, signal);
   if (targetDir === await realpath(systemApplications)) await run(lsregister, ["-f", join(systemApplications, appName)]);
   process.stdout.write("Installed " + destination + "\n");
 }

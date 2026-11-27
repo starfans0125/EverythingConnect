@@ -41,24 +41,42 @@ async function cutHook(hook) {
     `);
 }
 
+async function signedApp(path, version, links = false) {
+  const contents = join(path, "Contents");
+  await mkdir(join(contents, "MacOS"), { recursive: true });
+  const metadata = plist.replace("</dict>", "<key>CFBundleExecutable</key><string>Fixture</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleVersion</key><string>" + version + "</string></dict>");
+  await writeFile(join(contents, "Info.plist"), metadata);
+  await copyFile("/usr/bin/true", join(contents, "MacOS/Fixture"));
+  if (links) {
+    const resources = join(contents, "Resources");
+    await mkdir(join(resources, "sub"), { recursive: true });
+    await writeFile(join(resources, "linked"), "same bytes");
+    await link(join(resources, "linked"), join(resources, "sub/deep-alias"));
+  }
+  await exec("/usr/bin/codesign", ["--force", "--sign", "-", path]);
+}
+
+async function installerFixture(ctx) {
+  const root = await mkdtemp(join(tmpdir(), "ec-source-install-"));
+  ctx.onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const source = join(root, "release", name), dest = join(root, "Applications", name), alternate = join(root, "other", name);
+  const scripts = join(root, "apps/desktop/scripts"), realScripts = new URL("../scripts/", import.meta.url);
+  await mkdir(scripts, { recursive: true });
+  for (const file of await readdir(realScripts)) {
+    if (file === "install-macos-app.mjs" || file.startsWith("macos-") && file.endsWith(".mjs")) await copyFile(new URL(file, realScripts), join(scripts, file));
+  }
+  const binary = "ec-publish-directory-darwin-" + process.arch, native = join(root, "packages/codegen/dist/native");
+  await mkdir(native, { recursive: true });
+  await copyFile(new URL("../../../packages/codegen/dist/native/" + binary, import.meta.url), join(native, binary));
+  await signedApp(source, "1"); await signedApp(alternate, "2"); await signedApp(dest, "0");
+  return { root, dest, source, alternate, installer: join(scripts, "install-macos-app.mjs") };
+}
+
 async function signedStage(ctx, cut = "before") {
   const root = await mkdtemp(join(tmpdir(), "ec-signed-recovery-"));
   ctx.onTestFinished(() => rm(root, { recursive: true, force: true }));
   const apps = join(root, "Applications"), dest = join(apps, name), source = join(root, "release", name);
-  for (const [path, version] of [[dest, "1"], [source, "2"]]) {
-    const contents = join(path, "Contents");
-    await mkdir(join(contents, "MacOS"), { recursive: true });
-    const metadata = plist.replace("</dict>", "<key>CFBundleExecutable</key><string>Fixture</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleVersion</key><string>" + version + "</string></dict>");
-    await writeFile(join(contents, "Info.plist"), metadata);
-    await copyFile("/usr/bin/true", join(contents, "MacOS/Fixture"));
-    if (path === dest) {
-      const resources = join(contents, "Resources");
-      await mkdir(join(resources, "sub"), { recursive: true });
-      await writeFile(join(resources, "linked"), "same bytes");
-      await link(join(resources, "linked"), join(resources, "sub/deep-alias"));
-    }
-    await exec("/usr/bin/codesign", ["--force", "--sign", "-", path]);
-  }
+  await signedApp(dest, "1", true); await signedApp(source, "2");
   const original = (await stat(dest, { bigint: true })).ino, hook = join(root, "cut.mjs");
   await cutHook(hook);
   await expect(exec(process.execPath, ["--import", hook, "--input-type=module", "-e", `
@@ -72,6 +90,31 @@ async function signedStage(ctx, cut = "before") {
 }
 
 describe.skipIf(process.platform !== "darwin")("macOS directory publication", () => {
+  it.for(["advance", "swap-back"])("rejects a signed release change during the actual installation copy (%s)", async (mode, ctx) => {
+    const { root, dest, source, alternate, installer } = await installerFixture(ctx);
+    const original = (await stat(dest, { bigint: true })).ino, hook = join(root, "change-source.mjs");
+    await writeFile(hook, `
+      import cp from "node:child_process";
+      import { renameSync } from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      const spawn = cp.spawn;
+      cp.spawn = (file, args, ...rest) => {
+        if (file !== "/usr/bin/ditto") return spawn(file, args, ...rest);
+        const source = args[0], other = process.env.EC_TEST_OTHER, saved = source + ".saved";
+        renameSync(source, saved); renameSync(other, source);
+        const child = spawn(file, args, ...rest);
+        if (process.env.EC_TEST_CHANGE === "swap-back") child.once("close", () => { renameSync(source, other); renameSync(saved, source); });
+        return child;
+      };
+      syncBuiltinESMExports();
+    `);
+    const directory = join(root, "Applications");
+    await expect(exec(process.execPath, ["--import", hook, installer, "--dir", directory, "--skip-bundle"], {
+      env: { ...process.env, EC_TEST_OTHER: alternate, EC_TEST_CHANGE: mode },
+    })).rejects.toMatchObject({ stderr: expect.stringContaining("Source app changed during installation") });
+    expect((await stat(dest, { bigint: true })).ino).toBe(original); expect(await readdir(directory)).toEqual([name]);
+    await exec("/usr/bin/codesign", ["--verify", "--deep", "--strict", source]);
+  });
   it.for(["before", "after"])("keeps a complete app visible when the publisher dies %s the commit", async (cut, ctx) => {
     const { root, apps, destination } = await fixture(ctx), hook = join(root, "cut.mjs");
     const original = (await stat(destination, { bigint: true })).ino;
