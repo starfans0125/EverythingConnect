@@ -1,4 +1,4 @@
-// EverythingConnect v0.5.2 Technical Manual — Chapters 06–10 (Bilingual ZH / EN)
+// EverythingConnect v0.5.3 Technical Manual — Chapters 06–10 (Bilingual ZH / EN)
 window.EC_DOCS_PART_2 = [
   {
     slug: 'deconstructor',
@@ -118,6 +118,8 @@ window.EC_DOCS_PART_2 = [
         <li><strong>OpenAPI 网关（<code>ec serve openapi [id|--all] --port 43902</code>）</strong>：默认仅监听环回地址，可用 <code>--token</code> 或 <code>EC_OPENAPI_TOKEN</code> 启用 Bearer 认证。<code>GET /openapi.json</code> 返回实时路由与 JSON Schema；调用走 <code>POST /capabilities/…</code>，附加请求头 <code>X-EC-Dry-Run: true</code> 即可执行无副作用预演；由守护进程托管时自动随注册表热刷新并写入 <code>audit.sqlite</code>（<code>GET /api/audit?protocol=openapi</code>）。</li>
       </ul>
 
+      <p>在 MCP、ACP 或 OpenAPI 网关启动命令中加入 <code>--state-dir &lt;dir&gt;</code>，可以为当前宿主选择独立的连接包与回执目录。例如 <code>ec serve acp --all --state-dir ./team-state</code>。</p>
+
       <h2 id="host-linker">宿主项目装配（<code>ec link</code>）</h2>
       <p><code>ec link --dir &lt;project&gt;</code> 面向已存在的宿主项目目录，默认预览全部四个目标，仅加 <code>--apply</code> 后才写入：</p>
       <div class="doc-table-wrap"><table class="doc-table">
@@ -158,6 +160,8 @@ window.EC_DOCS_PART_2 = [
         <li><strong>OpenAPI (<code>ec serve openapi [id|--all] --port 43902</code>)</strong>: Loopback-only by default with optional Bearer token (<code>--token</code> / <code>EC_OPENAPI_TOKEN</code>). Serves <code>GET /openapi.json</code>, accepts <code>POST /capabilities/…</code> and <code>X-EC-Dry-Run: true</code>, and writes to <code>audit.sqlite</code> when hosted by the daemon.</li>
       </ul>
 
+      <p>Pass <code>--state-dir &lt;dir&gt;</code> to an MCP, ACP or OpenAPI gateway to use a separate registry and receipt directory for that host. For example, run <code>ec serve acp --all --state-dir ./team-state</code>.</p>
+
       <h2 id="host-linker">Host Project Linking (<code>ec link</code>)</h2>
       <p>Previews by default and writes only with <code>--apply</code> across 4 targets: <code>.mcp.json</code>, <code>.cursor/mcp.json</code>, <code>.zed/settings.json</code>, and <code>skills/&lt;id&gt;/SKILL.md</code>. Preserves unrelated JSON keys, requires <code>--overwrite</code> to replace managed entries, and refuses stale plans or symlinked targets.</p>
 
@@ -172,8 +176,8 @@ window.EC_DOCS_PART_2 = [
     group: 'ops',
     titleZh: '持久回执、幂等键与 SQLite 审计',
     titleEn: 'Durable Receipts, Idempotency & Audit',
-    summaryZh: 'v0.5.2 的调用回执、结果留存、按引用交接、异步任务、核对后重试与本地审计。',
-    summaryEn: 'Call receipts, result retention, handoff by reference, async jobs, reviewed retries, and the local audit log in v0.5.2.',
+    summaryZh: 'v0.5.3 的调用回执、结果留存、按引用交接、异步任务、核对后重试与本地审计。',
+    summaryEn: 'Call receipts, result retention, handoff by reference, async jobs, reviewed retries, and the local audit log in v0.5.3.',
     bodyZh: `
       <h2 id="call-once">幂等调用（<code>call-once</code>）与缓存规则</h2>
       <p><code>ec call-once &lt;key&gt; &lt;id&gt; &lt;capability&gt;</code> 将幂等键按「连接包 + 能力」存入状态目录的 <code>receipts.sqlite</code>。守护进程与直接运行的 CLI 共享同一状态目录时，会准确识别同一次调用：</p>

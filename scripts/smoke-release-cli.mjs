@@ -37,12 +37,24 @@ try {
   assert.equal(run(["--version"]).trim(), version);
   await writeFile(join(bundle, "smoke.json"), JSON.stringify({ irVersion: "1.0", id: "smoke", name: "Smoke",
     version: "1", description: "", sourceType: "custom", sessionStrategy: "stateless",
-    exposedProtocols: { cli: true, mcp: false, acp: false }, capabilities: [] }));
+    exposedProtocols: { cli: true, mcp: false, acp: false }, capabilities: [{
+      id: "rows", name: "Rows", description: "", safetyLevel: "read-only", evidence: [],
+      inputSchema: { type: "object" }, binding: { type: "sqlite", dbPath: ":memory:", sql: "SELECT 42 AS value" },
+    }] }));
   const result = JSON.parse(run(["compile", "smoke.json", "--json"]));
   assert.equal(result.migratedFrom, "1.0");
   assert.equal(result.package.irVersion, "2.0");
   assert.match(result.configFingerprint, /^[a-f0-9]{64}$/);
-  console.log(`Verified archived CLI ${version} on ${process.platform} ${process.arch}`);
+  run(["register", "smoke.json"]);
+  const call = JSON.parse(run(["call", "smoke", "rows", "--retain-result", "--json"]));
+  assert.equal(call.ok, true);
+  assert.deepEqual(call.output, [{ value: 42 }]);
+  assert.match(call.receiptId, /^[a-f0-9-]+$/i);
+  const receipt = JSON.parse(run(["receipt", call.receiptId, "--result", "--json"]));
+  assert.equal(receipt.id, call.receiptId);
+  assert.equal(receipt.state, "completed");
+  assert.deepEqual(receipt.cachedResult.output, call.output);
+  console.log(`Verified archived CLI and SQLite receipt ${version} on ${process.platform} ${process.arch}`);
 } finally {
   // The Windows loader can briefly retain the executable after the launcher exits.
   try {
