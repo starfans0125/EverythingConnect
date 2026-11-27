@@ -149,6 +149,9 @@ jobs:
           if [[ -n "$REMOTE_TAG" ]]; then
             git fetch --no-tags origin "refs/tags/$TAG"
             test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$(git rev-parse HEAD)"
+            tag_args=(--verify-tag)
+          else
+            tag_args=(--target "$(git rev-parse HEAD)")
           fi
 
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -156,5 +159,5 @@ jobs:
           else
             gh release create "$TAG" release-assets/* \
               --title "EverythingConnect ${TAG}" \
-              --target "$(git rev-parse HEAD)" --generate-notes
+              "${tag_args[@]}" --generate-notes
           fi
