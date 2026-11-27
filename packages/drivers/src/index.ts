@@ -565,11 +565,19 @@ export class DriverDispatcher {
     if (!context.dryRun) collect(cap.evidence);
     let lastOutputIndex = -1;
     const marker = (reference: string) => "EC_PREVIEW(" + reference + ")";
-    const inheritedMarkers = new Set(inherited.map(marker));
-    const previewFor = (unresolved: Set<string>): PipelinePreview | undefined => context.dryRun ? {
-      stepOutput(reference) { unresolved.add(reference); return marker(reference); },
-      isPlaceholder(value) { return typeof value === "string" && inheritedMarkers.has(value); },
-    } : undefined;
+    const previewFor = (unresolved: Set<string>): PipelinePreview | undefined => {
+      if (!context.dryRun) return;
+      const markers = new Set(inherited.map(marker));
+      return {
+        stepOutput(reference) {
+          unresolved.add(reference);
+          const value = marker(reference);
+          markers.add(value);
+          return value;
+        },
+        isPlaceholder(value) { return typeof value === "string" && markers.has(value); },
+      };
+    };
 
     for (const wave of this.buildExecutionWaves(pkg, binding, context)) {
       const stop = wave.length > 1 ? new AbortController() : undefined;

@@ -4,7 +4,7 @@ import Ajv2020Import from "ajv/dist/2020.js";
 import addFormatsImport from "ajv-formats";
 import { parseStructuredDocument, stringifyStructuredDocument } from "./document.js";
 import {
-  canonicalJson, evaluateTemplateExpr, interpolateTemplateString, jsonPointerSchema, parseTemplateExpr, renderStructuredValue, renderTemplateString,
+  canonicalJson, evaluateTemplateExpr, interpolateTemplateString, jsonPointerSchema, renderStructuredValue, renderStructuredTemplate,
   resolveInputPath, sha256Hex, validateJsonStructure,
 } from "./syntax.js";
 
@@ -585,63 +585,11 @@ function lookupPipelinePath(reference: string, input: Inputs, stepOutputs: Reado
 }
 
 export function resolvePipelineValue(template: unknown, input: Inputs, stepOutputs: Readonly<Inputs>, preview?: PipelinePreview): unknown {
-  const lookup = (reference: string): unknown => {
+  return renderStructuredTemplate(template, reference => {
     const value = lookupPipelinePath(reference, input, stepOutputs, preview);
     assertSafeJsonKeys(value);
     return value;
-  };
-  const render = (value: unknown): unknown => {
-    if (typeof value === "string") {
-      const opt = optionalArgToken.exec(value);
-      if (opt) {
-        const val = lookupPipelinePath(opt[1], input, stepOutputs, preview);
-        if (val !== undefined) assertSafeJsonKeys(val);
-        return val;
-      }
-      const match = wholeToken.exec(value);
-      if (match) {
-        const expr = parseTemplateExpr(match[1]);
-        const result = lookup(expr.path);
-        if (result !== undefined) return result;
-        if (expr.hasFallback) return expr.fallback;
-        throw new Error("Missing pipeline template parameter: " + expr.path);
-      }
-      return renderTemplateString(value, lookup, scalarText);
-    }
-    if (Array.isArray(value)) return value.map(render).filter(item => item !== undefined);
-    if (value !== null && typeof value === "object") {
-      const rec = value as Record<string, unknown>;
-      if (typeof rec.$ec === "string" && Object.keys(rec).every(k => k === "$ec" || k === "default")) {
-        const val = lookupPipelinePath(rec.$ec, input, stepOutputs, preview);
-        if (val !== undefined) { assertSafeJsonKeys(val); return val; }
-        if (Object.hasOwn(rec, "default")) return rec.default;
-        throw new Error("Missing pipeline template parameter: " + rec.$ec);
-      }
-      if (typeof rec.$ecOptional === "string" && Object.keys(rec).length === 1) {
-        const val = lookupPipelinePath(rec.$ecOptional, input, stepOutputs, preview);
-        if (val !== undefined) assertSafeJsonKeys(val);
-        return val;
-      }
-      const out: Record<string, unknown> = {};
-      for (const [rawKey, child] of Object.entries(rec)) {
-        const isOpt = rawKey.startsWith("?") && rawKey.length > 1;
-        const cleanKey = isOpt ? rawKey.slice(1) : rawKey;
-        if (forbiddenPathKeys.has(cleanKey)) throw new Error("Unsafe pipeline template key: " + cleanKey);
-        if (isOpt && typeof child === "string" && wholeToken.test(child)) {
-          const expr = parseTemplateExpr(wholeToken.exec(child)![1]);
-          const val = lookup(expr.path);
-          if (val !== undefined) out[cleanKey] = val;
-          else if (expr.hasFallback) out[cleanKey] = expr.fallback;
-          continue;
-        }
-        const rendered = render(child);
-        if (rendered !== undefined) out[cleanKey] = rendered;
-      }
-      return out;
-    }
-    return value;
-  };
-  return render(template);
+  }, scalarText, value => preview?.isPlaceholder(value) === true);
 }
 
 export function resolvePipelineStepArgs(template: Binding<"pipeline">["steps"][number]["argsTemplate"],

@@ -292,23 +292,28 @@ export function renderStructuredValue(
   params: Record<string, unknown>,
   scalarFormatter: (value: unknown) => string,
 ): unknown {
+  return renderStructuredTemplate(template, key => resolveInputPath(params, key).value, scalarFormatter);
+}
+
+export function renderStructuredTemplate(template: unknown, lookup: (key: string) => unknown,
+  scalarFormatter: (value: unknown) => string, isPlaceholder?: (value: unknown) => boolean): unknown {
   function visit(node: unknown, optionalContext: boolean): unknown {
     if (typeof node === "string") {
       const optMatch = wholeOptionalToken.exec(node);
       if (optMatch) {
-        const res = resolveInputPath(params, optMatch[1]);
-        return res.found ? res.value : omittedSymbol;
+        const value = lookup(optMatch[1]);
+        return value !== undefined ? value : omittedSymbol;
       }
       const whole = wholeExprToken.exec(node);
       if (whole) {
         const parsed = parseTemplateExpr(whole[1]);
-        const res = resolveInputPath(params, parsed.path);
-        if (res.found) return res.value;
+        const value = lookup(parsed.path);
+        if (value !== undefined) return value;
         if (parsed.hasFallback) return parsed.fallback;
         if (optionalContext) return omittedSymbol;
         throw new Error("Missing template parameter: " + parsed.path);
       }
-      return interpolateTemplateString(node, params, value => scalarFormatter(value));
+      return renderTemplateString(node, lookup, scalarFormatter);
     }
     if (Array.isArray(node)) {
       const out: unknown[] = [];
@@ -316,15 +321,12 @@ export function renderStructuredValue(
         if (item !== null && typeof item === "object" && !Array.isArray(item)) {
           const rec = item as Record<string, unknown>;
           if (isEcSpreadDirective(rec)) {
-            const res = resolveInputPath(params, rec.$ecSpread);
-            if (!res.found || res.value === null) continue;
-            if (!Array.isArray(res.value)) throw new Error("$ecSpread parameter must be an array: " + rec.$ecSpread);
-            out.push(...res.value);
-            continue;
-          }
-          if (isEcOptionalDirective(rec)) {
-            const res = resolveInputPath(params, rec.$ecOptional);
-            if (res.found) out.push(res.value);
+            const value = lookup(rec.$ecSpread);
+            if (value == null) continue;
+            if (Array.isArray(value)) {
+              for (const element of value) out.push(element);
+            } else if (isPlaceholder?.(value)) out.push(value);
+            else throw new Error("$ecSpread parameter must be an array: " + rec.$ecSpread);
             continue;
           }
         }
@@ -336,15 +338,15 @@ export function renderStructuredValue(
     if (node !== null && typeof node === "object") {
       const rec = node as Record<string, unknown>;
       if (isEcDirective(rec)) {
-        const res = resolveInputPath(params, rec.$ec);
-        if (res.found) return res.value;
+        const value = lookup(rec.$ec);
+        if (value !== undefined) return value;
         if (Object.hasOwn(rec, "default")) return rec.default;
         if (optionalContext) return omittedSymbol;
         throw new Error("Missing template parameter: " + rec.$ec);
       }
       if (isEcOptionalDirective(rec)) {
-        const res = resolveInputPath(params, rec.$ecOptional);
-        return res.found ? res.value : omittedSymbol;
+        const value = lookup(rec.$ecOptional);
+        return value !== undefined ? value : omittedSymbol;
       }
       const out: Record<string, unknown> = {};
       for (const [rawKey, rawVal] of Object.entries(rec)) {
