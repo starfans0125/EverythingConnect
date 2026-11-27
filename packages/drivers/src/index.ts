@@ -14,6 +14,8 @@ import { abortKind, checkDeadline, deadline, deadlineElapsed, DEFAULT_TIMEOUT, D
 import { ExecDriver, OsAutomationDriver, ScriptHookDriver, L4HookDriver, L4PluginRegistry } from "./local.js";
 import { CdpDriver, HttpWsDriver } from "./network.js";
 import { prepareJobObservation, readPreparedJob } from "./http-job.js";
+import { PackageConcurrencyLimiter, type DriverLimits, type DriverLoad } from "./driver-load.js";
+export type { DriverLimits, DriverLoad } from "./driver-load.js";
 import { JobReads } from "./job-reads.js";
 import { AcpClientDriver, McpClientDriver } from "./protocol-clients.js";
 import { SqliteDriver } from "./sqlite.js";
@@ -54,68 +56,6 @@ function applyResponseProjection(outcome: DriverOutcome, cap: Capability): Drive
     projected = projected[0];
   }
   return { ...outcome, output: projected };
-}
-
-class PackageConcurrencyLimiter {
-  private readonly active = new Map<string, number>();
-  private readonly queues = new Map<string, Set<() => void>>();
-
-  constructor(private readonly maxPerPackage = 16, private readonly maxQueued = 256) {
-    if (!Number.isSafeInteger(maxPerPackage) || maxPerPackage < 1) throw new RangeError("maxConcurrentPerPackage must be a positive integer");
-    if (!Number.isSafeInteger(maxQueued) || maxQueued < 0) throw new RangeError("maxQueuedPerPackage must be a nonnegative integer");
-  }
-
-  load(): DriverLoad {
-    let active = 0, queued = 0;
-    for (const value of this.active.values()) active += value;
-    for (const queue of this.queues.values()) queued += queue.size;
-    return { active, queued, maxConcurrentPerPackage: this.maxPerPackage, maxQueuedPerPackage: this.maxQueued };
-  }
-
-  async run<T>(packageId: string, signal: AbortSignal | undefined, task: (queued: boolean) => Promise<T>, full: (message: string) => T): Promise<T> {
-    signal?.throwIfAborted();
-    const current = this.active.get(packageId) ?? 0;
-    if (current >= this.maxPerPackage) {
-      const queue = this.queues.get(packageId) ?? new Set<() => void>();
-      if (queue.size >= this.maxQueued) return full("Driver queue is full for package " + packageId);
-      await new Promise<void>((resolveWait, rejectWait) => {
-        const wake = () => {
-          signal?.removeEventListener("abort", onAbort);
-          resolveWait();
-        };
-        const onAbort = () => {
-          queue.delete(wake);
-          if (!queue.size) this.queues.delete(packageId);
-          rejectWait(signal?.reason);
-        };
-        queue.add(wake);
-        this.queues.set(packageId, queue);
-        if (signal) {
-          if (signal.aborted) onAbort();
-          else signal.addEventListener("abort", onAbort, { once: true });
-        }
-      });
-    } else {
-      this.active.set(packageId, current + 1);
-    }
-
-    try {
-      if (signal) checkDeadline(signal);
-      return await task(current >= this.maxPerPackage);
-    } finally {
-      const q = this.queues.get(packageId);
-      const next = q?.values().next().value;
-      if (q && next) {
-        q.delete(next);
-        if (!q.size) this.queues.delete(packageId);
-        next();
-      } else {
-        const rem = (this.active.get(packageId) ?? 1) - 1;
-        if (rem <= 0) this.active.delete(packageId);
-        else this.active.set(packageId, rem);
-      }
-    }
-  }
 }
 
 interface CachedOutcomeEntry {
@@ -164,18 +104,9 @@ function inferStepDependencies(
   return deps;
 }
 
-export interface DriverDispatcherOptions {
-  maxConcurrentPerPackage?: number;
-  maxQueuedPerPackage?: number;
+export interface DriverDispatcherOptions extends DriverLimits {
   maxResultCacheEntries?: number;
   maxResultCacheBytes?: number;
-}
-
-export interface DriverLoad {
-  active: number;
-  queued: number;
-  maxConcurrentPerPackage: number;
-  maxQueuedPerPackage: number;
 }
 
 export class DriverDispatcher {
@@ -208,7 +139,7 @@ export class DriverDispatcher {
 
   constructor(readonly plugins = new L4PluginRegistry(), options: DriverDispatcherOptions = {}) {
     this.hook = new L4HookDriver(plugins);
-    this.bulkhead = new PackageConcurrencyLimiter(options.maxConcurrentPerPackage, options.maxQueuedPerPackage);
+    this.bulkhead = new PackageConcurrencyLimiter(options);
     this.maxCacheBytes = options.maxResultCacheBytes ?? 32 * 1024 * 1024;
     if (!Number.isSafeInteger(this.maxCacheBytes) || this.maxCacheBytes < 0) {
       throw new RangeError("maxResultCacheBytes must be a nonnegative integer");

@@ -161,3 +161,29 @@ it("rejects an overdue synchronous admission before sending a write or using a p
     expect(writes).toBe(0);
   } finally { clock.mockRestore(); await driver.close(); server.closeAllConnections(); await new Promise<void>(r => server.close(() => r())); }
 });
+
+it("bounds total work, rotates waiting packages and removes cancelled work before dispatch", async () => {
+  const driver = new DriverDispatcher(undefined, { maxConcurrentTotal: 1, maxQueuedTotal: 4, maxConcurrentPerPackage: 1 });
+  const seen: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const run = (id: string, name: string, signal?: AbortSignal) => {
+    const pkg = validateConnectPackage({ irVersion: "2.0", id, name: id, version: "1", description: "", sourceType: "custom", sessionStrategy: "stateless",
+      exposedProtocols: { cli: true, acp: false, mcp: false }, capabilities: [{ id: "read", name: "Read", description: "",
+        evidence: [], safetyLevel: "read-only", inputSchema: { type: "object" }, binding: { type: "sqlite", dbPath: ":memory:", sql: "SELECT 1" } }] });
+    return driver.executeCapability(pkg, "read", {}, { signal, beforeDriverStart: async ({ queued }) => {
+      seen.push(name + (queued ? "/queued" : "")); if (name === "a1") await gate;
+    } });
+  };
+  try {
+    const first = run("a", "a1"); await expect.poll(() => seen).toEqual(["a1"]);
+    const stop = new AbortController();
+    const waiting = [run("a", "a2"), run("a", "a3"), run("b", "b1"), run("c", "c1", stop.signal)];
+    expect(driver.getLoad()).toMatchObject({ active: 1, queued: 4, maxConcurrentTotal: 1, maxQueuedTotal: 4 });
+    expect(await run("d", "rejected")).toMatchObject({ ok: false, errorKind: "queue_full" });
+    stop.abort(); await waiting[3]; expect(driver.getLoad().queued).toBe(3);
+    release(); await Promise.all([first, ...waiting]);
+    expect(seen).toEqual(["a1", "a2/queued", "b1/queued", "a3/queued"]);
+    expect(driver.getLoad()).toMatchObject({ active: 0, queued: 0 });
+  } finally { release(); await driver.close(); }
+});

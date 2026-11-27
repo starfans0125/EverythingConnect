@@ -688,6 +688,7 @@ const serve = program.command("serve").description("Run an EverythingConnect ser
 interface ServeOptions {
   port: number; stateDir?: string; unixSocket?: boolean; mcpPort?: number; openapiPort?: number; destructivePolicy?: DestructivePolicy;
   studioDist?: string; open?: boolean; receipt?: string; maxConcurrentPerPackage?: number; maxQueuedPerPackage?: number;
+  maxConcurrentTotal?: number; maxQueuedTotal?: number;
 }
 
 function daemonOptions(command: Command): Command {
@@ -696,6 +697,8 @@ function daemonOptions(command: Command): Command {
     .option("--unix-socket", "Also listen on the state directory's daemon.sock")
     .option("--mcp-port <port>", "Enable a dedicated loopback MCP HTTP endpoint", port)
     .option("--openapi-port <port>", "Enable a dedicated loopback OpenAPI endpoint", port)
+    .option("--max-concurrent-total <count>", "Active leaf drivers across packages (default at least 64)", integer("Total concurrency", 1, Number.MAX_SAFE_INTEGER))
+    .option("--max-queued-total <count>", "Waiting leaf drivers across packages (default at least 1024)", integer("Total queue capacity", 0, Number.MAX_SAFE_INTEGER))
     .option("--max-concurrent-per-package <count>", "Active leaf drivers per package (default 16)", integer("Concurrency", 1, Number.MAX_SAFE_INTEGER))
     .option("--max-queued-per-package <count>", "Waiting drivers per package (default 256)", integer("Queue capacity", 0, Number.MAX_SAFE_INTEGER))
     .addOption(new Option("--destructive-policy <mode>", "Set destructive capability policy").choices(["prompt", "allow", "deny"]));
@@ -722,7 +725,8 @@ function runDaemon(options: ServeOptions, studio = false) {
   const fragment = options.receipt === undefined ? "" : studioReceiptFragment(options.receipt);
   const daemon = new EverythingConnectDaemon({
     port: options.port, stateDir: options.stateDir, unixSocket: options.unixSocket,
-    driverLimits: { maxConcurrentPerPackage: options.maxConcurrentPerPackage, maxQueuedPerPackage: options.maxQueuedPerPackage },
+    driverLimits: { maxConcurrentPerPackage: options.maxConcurrentPerPackage, maxQueuedPerPackage: options.maxQueuedPerPackage,
+      maxConcurrentTotal: options.maxConcurrentTotal, maxQueuedTotal: options.maxQueuedTotal },
     mcp: options.mcpPort === undefined ? (studio ? { port: 0 } : undefined) : { port: options.mcpPort },
     openapi: options.openapiPort === undefined && !studio ? undefined : { port: options.openapiPort ?? 0 },
     destructivePolicy: options.destructivePolicy, studioDistDir: options.studioDist, cliLaunch,
