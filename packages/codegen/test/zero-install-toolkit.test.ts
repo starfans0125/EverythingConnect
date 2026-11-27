@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -109,9 +110,19 @@ describe("Zero-Install Standalone Protocol Toolkit & AI Manual Verification", ()
       expect(geminiTools[0].functionDeclarations[0].name).toBe("greet");
       expect(JSON.stringify(geminiTools)).not.toContain("additionalProperties");
 
-      // 3. Cold-process POSIX Shell wrapper (`./scripts/invoke.sh`)
-      const shOut = JSON.parse((await run("./scripts/invoke.sh", ["greet", '{"who":"ShellAgent","repeat":2}'], { cwd: toolkitDir })).stdout);
-      expect(shOut).toMatchObject({ ok: true, output: { greeting: "Hello ShellAgent! Hello ShellAgent!" } });
+      // Run the native shell wrapper with a quoted, non-ASCII argument.
+      const who = 'Shell "来宾"', payload = { who, repeat: 2 };
+      const env = { ...process.env, NODE_BINARY: process.execPath, EC_TEST_JSON: JSON.stringify(payload) };
+      const shell = process.platform === "win32"
+        ? await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+          "& ./scripts/invoke.ps1 greet $env:EC_TEST_JSON"], { cwd: toolkitDir, env })
+        : await run("./scripts/invoke.sh", ["greet", env.EC_TEST_JSON], { cwd: toolkitDir, env });
+      expect(JSON.parse(shell.stdout)).toMatchObject({ ok: true, output: { greeting: `Hello ${who}! Hello ${who}!` } });
+      if (process.platform === "win32") {
+        const sdk = await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+          ". ./scripts/invoke.ps1; $r = Invoke-EcCapability greet (ConvertFrom-Json $env:EC_TEST_JSON); $r.output.greeting"], { cwd: toolkitDir, env });
+        expect(sdk.stdout.trim()).toBe(`Hello ${who}! Hello ${who}!`);
+      }
 
       // 4. Cold-process Python 3 CLI & programmatic import (`./scripts/invoke.py`)
       const pyCliOut = JSON.parse((await run("python3", [
@@ -166,6 +177,7 @@ describe("Zero-Install Standalone Protocol Toolkit & AI Manual Verification", ()
         cwd: toolkitDir,
         stdio: ["ignore", "pipe", "pipe"],
       });
+      const gatewayClosed = once(oaChild, "close");
       try {
         const gatewayUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
           let buf = "";
@@ -196,6 +208,7 @@ describe("Zero-Install Standalone Protocol Toolkit & AI Manual Verification", ()
         expect(callBody.greeting).toBe("Hello OpenApiZeroInstall!");
       } finally {
         oaChild.kill("SIGTERM");
+        await gatewayClosed;
       }
     } finally {
       await rm(root, { recursive: true, force: true });
