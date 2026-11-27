@@ -168,3 +168,25 @@ it("reclaims expired entries without displacing older live results", async () =>
     driver.clearResultCache(); expect(driver.getResultCacheStats()).toMatchObject({ entries: 0, bytes: 0 });
   } finally { await driver.close(); }
 });
+
+it("keeps a slow earlier read from overwriting a newer observation of the same key", async () => {
+  let hold!: (response: ServerResponse) => void, requests = 0;
+  const started = new Promise<ServerResponse>(done => { hold = done; });
+  const server = createServer((_req, res) => {
+    res.setHeader("content-type", "application/json");
+    if (++requests === 1) hold(res); else res.end('{"revision":"new"}');
+  });
+  const driver = new DriverDispatcher();
+  try {
+    await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+    const addr = server.address(); if (!addr || typeof addr === "string") throw new Error("Missing test listener");
+    const pkg = reader("reports", { type: "http", method: "GET", urlTemplate: "http://127.0.0.1:" + addr.port });
+    const read = () => driver.executeCapability(pkg, "read");
+    const slow = read(), reply = await started;
+    expect(await read()).toMatchObject({ ok: true, output: { revision: "new" } });
+    reply.end('{"revision":"old"}');
+    expect(await slow).toMatchObject({ ok: true, output: { revision: "old" } });
+    expect(await read()).toMatchObject({ cacheHit: true, output: { revision: "new" } });
+    expect(requests).toBe(2);
+  } finally { await driver.close(); server.closeAllConnections(); await new Promise<void>(done => server.close(() => done())); }
+});

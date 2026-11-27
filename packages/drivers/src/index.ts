@@ -126,7 +126,7 @@ export class DriverDispatcher {
   private readonly bulkhead: PackageConcurrencyLimiter;
   private readonly resultCache = new Map<string, CachedOutcomeEntry>();
   private readonly jobReads = new JobReads();
-  private cacheGeneration = 0;
+  private readonly cacheFills = new Map<string, symbol>();
   private readonly cachePoolIds = new WeakMap<DriverSessionManager, string>();
   private readonly maxCacheEntries: number;
   private readonly maxCacheBytes: number;
@@ -154,7 +154,7 @@ export class DriverDispatcher {
     this.cancelExpiry();
     this.resultCache.clear();
     this.cacheBytes = 0;
-    this.cacheGeneration++;
+    this.cacheFills.clear();
   }
 
   getResultCacheStats() {
@@ -297,8 +297,9 @@ export class DriverDispatcher {
     return { ...structuredClone(deserialize(hit.payload)), cacheHit: true };
   }
 
-  private storeCachedOutcome(generation: number, key: string, ttlMs: number, outcome: DriverOutcome & { evidenceUsed?: Evidence[] }): void {
-    if (generation !== this.cacheGeneration || !outcome.ok) return;
+  private storeCachedOutcome(fill: { key: string; token: symbol }, ttlMs: number, outcome: DriverOutcome & { evidenceUsed?: Evidence[] }): void {
+    const { key, token } = fill;
+    if (this.cacheFills.get(key) !== token || !outcome.ok) return;
     try {
       const payload = serialize(outcome);
       const bytes = payload.byteLength + Buffer.byteLength(key);
@@ -319,12 +320,12 @@ export class DriverDispatcher {
     unresolved: readonly string[] = [], jobSteps: string[] = []): Promise<DriverOutcome & { evidenceUsed?: Evidence[]; cacheHit?: boolean }> {
     const binding = cap.binding;
     let mayHaveWritten = false;
+    let fill: { key: string; token: symbol } | undefined;
     try {
       const input = unresolved.length ? args as Inputs : validateCapabilityInput(cap, args);
       const canCache = this.maxCacheEntries > 0 && this.maxCacheBytes > 0 && !context.dryRun && !context.bypassCache && !context.signal?.aborted;
       const ttlMs = canCache && !unresolved.length && cap.safetyLevel === "read-only"
         ? (cap.cacheTtlMs ?? 0) : 0;
-      const generation = this.cacheGeneration;
       const cacheKey = ttlMs > 0 ? this.resultCacheKey(pkg, cap, input, context) : undefined;
       if (cacheKey) {
         const cached = this.lookupCachedOutcome(cacheKey);
@@ -332,11 +333,14 @@ export class DriverDispatcher {
           if (context.signal) checkDeadline(context.signal);
           return cached;
         }
+        // A later read of this key owns the next fill, even when the earlier response arrives last.
+        fill = { key: cacheKey, token: Symbol() };
+        this.cacheFills.set(cacheKey, fill.token);
       }
 
       if (binding.type === "pipeline") {
         const pipeOut = await this.pipeline(pkg, cap, binding, input, context, unresolved, jobSteps);
-        if (cacheKey) this.storeCachedOutcome(generation, cacheKey, ttlMs, pipeOut);
+        if (fill) this.storeCachedOutcome(fill, ttlMs, pipeOut);
         return pipeOut;
       }
 
@@ -404,7 +408,7 @@ export class DriverDispatcher {
         outcome = applyResponseProjection(outcome, cap);
       }
       const enriched = { ...outcome, evidenceUsed: outcome.ok && !context.dryRun ? cap.evidence : undefined };
-      if (cacheKey) this.storeCachedOutcome(generation, cacheKey, ttlMs, enriched);
+      if (fill) this.storeCachedOutcome(fill, ttlMs, enriched);
       return enriched;
     } catch (error) {
       if (error instanceof DriverAdmissionError) return { ok: false, output: null, errorKind: "admission_rejected", error: error.message };
@@ -420,6 +424,7 @@ export class DriverDispatcher {
     } finally {
       // Separate packages can share a database, service or working directory. A failed driver can
       // also have changed its target. Drop earlier and in-flight reads once a write settles.
+      if (fill && this.cacheFills.get(fill.key) === fill.token) this.cacheFills.delete(fill.key);
       if (mayHaveWritten) this.clearResultCache();
     }
   }
