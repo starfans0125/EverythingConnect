@@ -77,7 +77,7 @@ export function matchesAuditOverview(value: unknown, filter: AuditFilter): value
       Object.keys(view).some(k => !["format", "entries", "pendingApprovals", "notificationIssue"].includes(k)) || view.entries.length > (filter.limit ?? 10_256)) return false;
   const issue = view.notificationIssue;
   if (issue !== undefined && (!object(issue) || Object.keys(issue).some(k => !["event", "count", "lastAt"].includes(k)) ||
-      !["call:finished", "audit:updated"].includes(issue.event) || !Number.isSafeInteger(issue.count) || issue.count < 1 || !text(issue.lastAt))) return false;
+      !["call:started", "call:finished", "audit:updated", "approval:pending", "approval:resolved"].includes(issue.event) || !Number.isSafeInteger(issue.count) || issue.count < 1 || !text(issue.lastAt))) return false;
   return view.entries.every(item => object(item) && Object.keys(item).every(k => keys.has(k)) &&
     validAuditHeader(item) && Number.isSafeInteger(item.evidenceCount) && item.evidenceCount >= 0 &&
     typeof item.entryRevision === "string" && /^[a-f0-9]{64}$/.test(item.entryRevision) && matchesAudit(item, filter)) &&

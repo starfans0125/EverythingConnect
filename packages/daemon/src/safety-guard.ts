@@ -52,7 +52,7 @@ export interface PendingApproval {
 }
 
 export type ApprovalSummary = Omit<PendingApproval, "resolve"> & { receiptId?: string };
-interface AuditNotificationIssue { event: "call:finished" | "audit:updated"; count: number; lastAt: string }
+interface AuditNotificationIssue { event: keyof SafetyEvents; count: number; lastAt: string }
 export interface AuditSnapshot { entries: AuditEntry[]; pendingApprovals: ApprovalSummary[]; notificationIssue?: AuditNotificationIssue }
 type CallSummary = Pick<AuditEntry, "id" | "receiptId" | "timestamp" | "packageId" | "capabilityId" | "protocol" | "safetyLevel" | "dryRun">;
 export type AuditedResult = DriverExecutionResult & { auditId: string; auditSource?: "writer-checkpoint" };
@@ -239,11 +239,11 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
       ...(this.notificationIssue && { notificationIssue: { ...this.notificationIssue } }) };
   }
 
-  private notify<K extends "call:finished" | "audit:updated">(name: K, event: SafetyEvents[K][0]): void {
+  private notify<K extends keyof SafetyEvents>(name: K, event: SafetyEvents[K][0]): void {
     const failed = () => { this.notificationIssue = { event: name, count: (this.notificationIssue?.count ?? 0) + 1, lastAt: new Date().toISOString() }; };
     for (const listener of this.rawListeners(name)) {
       try {
-        const delivery = Reflect.apply(listener, this, [event]);
+        const delivery = Reflect.apply(listener, this, [{ ...event }]);
         if (delivery && typeof delivery.then === "function") void Promise.resolve(delivery).catch(failed);
       } catch { failed(); }
     }
@@ -274,14 +274,14 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
         clearTimeout(timer);
         signal?.removeEventListener("abort", onAbort);
         resolve({ approved, reason });
-        this.emit("approval:resolved", { ...details, approved, reason });
+        this.notify("approval:resolved", { ...details, approved, reason });
       };
       const onAbort = () => settle(false, "Request cancelled");
       const timer = setTimeout(() => settle(false, "Approval timed out"), this.timeout);
       this.pending.set(id, { summary: { ...details, args }, audit: { ...audit, status: "pending-approval", resultSummary: "Awaiting approval" }, settle, isCurrent });
       if (signal?.aborted) { onAbort(); return; }
       signal?.addEventListener("abort", onAbort, { once: true });
-      this.emit("approval:pending", details);
+      this.notify("approval:pending", details);
     });
   }
 
@@ -311,7 +311,7 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
       audit.status = "blocked";
       return failure(reason);
     };
-    this.emit("call:started", meta);
+    this.notify("call:started", meta);
     let result: DriverExecutionResult;
     try {
       result = await (async () => {

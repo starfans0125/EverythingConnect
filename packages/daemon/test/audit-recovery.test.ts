@@ -209,3 +209,22 @@ it("isolates failed completion observers and still notifies later listeners of t
   expect(await client.call(key)).toMatchObject({ auditId: result.auditId, receiptId: result.receiptId, deduplicated: true });
   expect(writes).toEqual(["/save"]); expect(delivered).toHaveLength(1);
 });
+
+it("keeps approval decisions, identities and later observers intact when lifecycle listeners fail", async ctx => {
+  const { daemon, client, writes } = await fixture(ctx, "prompt");
+  const guard = daemon.safetyGuard;
+  guard.once("call:started", event => { event.id = "changed"; throw new Error("observer failed"); });
+  guard.once("approval:pending", async event => { event.id = "changed"; throw new Error("observer rejected"); });
+  guard.once("approval:resolved", () => { throw new Error("observer failed after decision"); });
+  const pending = once(guard, "approval:pending");
+  const result = client.call({ packageId: "notes", capabilityId: "delete" });
+  void result.catch(() => {});
+  const [request] = await pending;
+  expect(request.id).not.toBe("changed");
+  expect(writes).toEqual([]);
+  expect(guard.resolveApproval(request.id, false)).toBe(true);
+  expect(await result).toMatchObject({ ok: false, auditId: request.id });
+  expect(guard.activeApprovals).toBe(0);
+  expect(writes).toEqual([]);
+  expect((await client.getAuditOverview()).notificationIssue).toMatchObject({ event: "approval:resolved", count: 3 });
+});
