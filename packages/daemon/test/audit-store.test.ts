@@ -6,6 +6,8 @@ import { expect, it, vi, type TestContext } from "vitest";
 import { AuditStore, readAuditHistory, readAuditStorage, readAuditSummaries } from "../src/audit-store.js";
 import type { AuditEntry } from "../dist/index.js";
 import { SafetyGuard } from "../src/safety-guard.js";
+import { auditFileIdentity, auditFileId } from "../src/audit-database.js";
+import { startAuditWalWorker } from "../src/audit-maintenance.js";
 
 const entry = (id: string): AuditEntry => ({ id, timestamp: new Date().toISOString(), packageId: "notes", capabilityId: "save", protocol: "cli",
   safetyLevel: "mutating", args: {}, dryRun: false, status: "completed", durationMs: 1, resultSummary: "saved", evidenceUsed: [] });
@@ -17,9 +19,14 @@ async function temporary(ctx: TestContext) {
 
 it.for(["primary", "checkpoint"] as const)("returns excess free pages in idle batches for a new %s database", async (kind, ctx) => {
   const path = join(await temporary(ctx), "audit.sqlite"), store = new AuditStore(path, 4), db = new DatabaseSync(path);
+  let reader: DatabaseSync | undefined;
   try {
     if (kind === "checkpoint") db.exec("CREATE TRIGGER hold BEFORE INSERT ON audit_entries BEGIN SELECT RAISE(IGNORE); END");
     for (let i = 0; i < 4; i++) store.append({ ...entry("large-" + i), args: { body: "a".repeat(600_000) } });
+    reader = new DatabaseSync(kind === "primary" ? path : join(path + ".pending", store.storeId + ".sqlite"));
+    reader.exec("PRAGMA wal_checkpoint(TRUNCATE); BEGIN");
+    const old = reader.prepare("SELECT json_extract(entry,'$.id') AS id FROM " + (kind === "primary" ? "audit_entries" : "pending_audits") + " ORDER BY id");
+    const ids = old.all(); expect(ids).toHaveLength(4);
     for (let i = 0; i < 4; i++) store.append(entry("small-" + i));
     const before = store.storage()[kind]!;
     expect(before.autoVacuum).toBe("incremental"); expect(before.reusableBytes).toBeGreaterThan(1024 * 1024);
@@ -27,8 +34,21 @@ it.for(["primary", "checkpoint"] as const)("returns excess free pages in idle ba
     await expect.poll(() => store.storage()[kind]!.reusableBytes).toBeLessThan(1024 * 1024);
     expect(store.summaries().map(row => [row.id, row.entryRevision])).toEqual(observations);
     expect(store.history({ auditId: "large-3" })).toEqual([]);
-  } finally { db.close(); store.close(); }
+    expect(old.all()).toEqual(ids);
+    reader.exec("END");
+    await expect.poll(() => store.storage()[kind]!.databaseBytes, { timeout: 5000 }).toBeLessThan(1_300_000);
+  } finally { reader?.close(); db.close(); await store.closeWhenIdle(); }
   expect(readAuditStorage(path)[kind]!.databaseBytes).toBeLessThan(1_300_000);
+});
+
+it("refuses to checkpoint a different database placed at the recorded path", async ctx => {
+  const dir = await temporary(ctx), path = join(dir, "reports % ? #.sqlite"), store = new AuditStore(path, 4);
+  const request = { path, storeId: store.storeId, primary: auditFileId(auditFileIdentity(path)!) };
+  store.close(); await rename(path, path + ".original");
+  const other = new DatabaseSync(path); other.exec("CREATE TABLE notes(title TEXT); INSERT INTO notes VALUES ('preserved')"); other.close();
+  await chmod(path, 0o600); const preserved = await readFile(path);
+  await expect(startAuditWalWorker(request).done).rejects.toThrow(/replaced/);
+  expect(await readFile(path)).toEqual(preserved);
 });
 
 it("upgrades original histories in place and preserves entries across old and new writers", async ctx => {

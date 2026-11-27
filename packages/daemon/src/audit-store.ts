@@ -2,8 +2,9 @@ import { randomUUID } from "node:crypto";
 import { lstatSync, type BigIntStats } from "node:fs";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { AuditEntry, AuditFilter } from "./safety-guard.js";
-import { auditTransaction, openAuditFile, prepareAuditFile, verifyAuditFile } from "./audit-database.js";
-import { auditFileSpace, configureNewAuditFile, reclaimAuditPages, type AuditStorage } from "./audit-space.js";
+import { auditFileId, auditTransaction, openAuditFile, prepareAuditFile, verifyAuditFile } from "./audit-database.js";
+import { auditFileSpace, configureNewAuditFile, needsAuditCheckpoint, reclaimAuditPages, type AuditStorage } from "./audit-space.js";
+import { startAuditWalWorker } from "./audit-maintenance.js";
 import { sqliteBusy } from "./receipt-files.js";
 import { retrySqliteBusy } from "./sqlite-retry.js";
 import { AuditCheckpoints, verifyAuditCheckpoint, type AuditCheckpoint, type AuditCheckpointView } from "./audit-checkpoint.js";
@@ -122,6 +123,8 @@ export class AuditStore {
   private lastCapacity: number;
   private timer?: NodeJS.Timeout;
   private spaceTimer?: NodeJS.Timeout;
+  private readonly walWorkers = new Map<"primary" | "checkpoint", ReturnType<typeof startAuditWalWorker>>();
+  private closing = false;
   private after = "";
 
   static async openWhenAvailable(path: string, capacity: number | undefined, updated?: () => void, signal?: AbortSignal): Promise<AuditStore> {
@@ -220,12 +223,28 @@ export class AuditStore {
   }
 
   private scheduleSpaceCheck(delay = 250): void {
-    if (this.spaceTimer) return;
+    if (this.spaceTimer || this.closing) return;
     this.spaceTimer = setTimeout(() => {
       this.spaceTimer = undefined;
       const { more, busy } = this.reclaimSpace();
       if (more || busy) this.scheduleSpaceCheck(more ? 25 : Math.min(5000, delay * 2));
+      else this.checkWalFiles();
     }, delay).unref();
+  }
+
+  private checkWalFiles(): void {
+    for (const kind of ["primary", "checkpoint"] as const) {
+      if (this.walWorkers.has(kind)) continue;
+      try {
+        verifyAuditFile(this.path, this.info);
+        if (metadata(this.db).storeId !== this.storeId) return;
+        const checkpoint = kind === "checkpoint" ? this.checkpoints.walTarget() : undefined;
+        if (kind === "checkpoint" ? !checkpoint : !needsAuditCheckpoint(auditFileSpace(this.db, this.path))) continue;
+        const worker = startAuditWalWorker({ path: this.path, primary: auditFileId(this.info), storeId: this.storeId, checkpoint });
+        this.walWorkers.set(kind, worker);
+        void worker.done.then(() => { this.walWorkers.delete(kind); this.scheduleSpaceCheck(); }, () => this.walWorkers.delete(kind));
+      } catch { /* Future pruning rechecks optional maintenance separately for each database. */ }
+    }
   }
 
   history(filter: AuditFilter = {}): AuditEntry[] {
@@ -386,7 +405,14 @@ export class AuditStore {
     }, delay).unref();
   }
 
+  async closeWhenIdle(): Promise<void> {
+    const finished = Promise.allSettled([...this.walWorkers.values()].map(worker => worker.done));
+    try { this.close(); } finally { await finished; }
+  }
+
   close(): void {
+    this.closing = true;
+    for (const worker of this.walWorkers.values()) worker.stop();
     clearTimeout(this.timer); this.timer = undefined;
     try {
       if (!this.volatile.size) return;

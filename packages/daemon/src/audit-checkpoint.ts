@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync } from "node:fs";
+import { lstatSync, mkdirSync, type BigIntStats } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { auditTransaction, openAuditFile, verifyAuditFile } from "./audit-database.js";
-import { auditFileSpace, auditReclaimBatch, configureNewAuditFile, reclaimAuditPages } from "./audit-space.js";
+import { auditFileId, auditTransaction, openAuditFile, verifyAuditFile } from "./audit-database.js";
+import { auditFileSpace, auditReclaimBatch, configureNewAuditFile, needsAuditCheckpoint, reclaimAuditPages } from "./audit-space.js";
 import type { PreparedAudit } from "./audit-store.js";
 import type { AuditEntry } from "./safety-guard.js";
 import { auditListItem } from "./audit-primary-proof.js";
@@ -38,6 +38,14 @@ export function verifyAuditCheckpoint(row: AuditCheckpoint): AuditEntry {
   return entry;
 }
 
+export function inspectAuditCheckpoint(db: DatabaseSync, storeId: string): boolean {
+  const app = db.prepare("PRAGMA application_id").get()?.application_id, version = db.prepare("PRAGMA user_version").get()?.user_version;
+  if (app === 0 && version === 0 && !db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1").get()) return false;
+  if (app !== journalFormat || version !== 1) throw new Error("Unrecognized pending audit database");
+  if (db.prepare("SELECT store_id FROM pending_meta WHERE singleton=1").get()?.store_id !== storeId) throw new Error("Pending audits belong to a different primary history");
+  return true;
+}
+
 /** The private journal belongs to one primary history. It is created only after a primary append fails. */
 export class AuditCheckpoints {
   readonly path: string;
@@ -60,13 +68,7 @@ export class AuditCheckpoints {
   }
 
   private inspect(db: DatabaseSync): boolean {
-    const app = db.prepare("PRAGMA application_id").get()?.application_id, version = db.prepare("PRAGMA user_version").get()?.user_version;
-    if (app === 0 && version === 0 && !db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1").get()) return false;
-    if (app !== journalFormat || version !== 1) throw new Error("Unrecognized pending audit database");
-    if (db.prepare("SELECT store_id FROM pending_meta WHERE singleton=1").get()?.store_id !== this.storeId) {
-      throw new Error("Pending audits belong to a different primary history");
-    }
-    return true;
+    return inspectAuditCheckpoint(db, this.storeId);
   }
 
   put(record: PreparedAudit, orderNewEntry?: (latest: bigint) => void): boolean {
@@ -142,7 +144,7 @@ export class AuditCheckpoints {
     } finally { db.close(); }
   }
 
-  private read<T>(read: (db?: DatabaseSync) => T): T {
+  private read<T>(read: (db?: DatabaseSync, info?: BigIntStats) => T): T {
     if (!this.available()) return read();
     const opened = openAuditFile(this.path, "read");
     if (!opened) return read();
@@ -150,7 +152,7 @@ export class AuditCheckpoints {
     try {
       db.exec("BEGIN");
       if (!this.inspect(db)) return read();
-      const value = read(db);
+      const value = read(db, info);
       verifyAuditFile(this.path, info); return value;
     } finally { db.close(); }
   }
@@ -160,6 +162,10 @@ export class AuditCheckpoints {
   }
 
   storage() { return this.read(db => db ? auditFileSpace(db, this.path) : null); }
+
+  walTarget() {
+    return this.read((db, info) => db && info && needsAuditCheckpoint(auditFileSpace(db, this.path)) ? auditFileId(info) : undefined);
+  }
 
   reclaimPages(verifyPrimary: () => void): boolean {
     if (!this.available()) return false;

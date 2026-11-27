@@ -1,9 +1,12 @@
 import { closeSync, constants, lstatSync, mkdirSync, openSync, type BigIntStats } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname } from "node:path";
+import { pathToFileURL } from "node:url";
 import type { DatabaseSync } from "node:sqlite";
 
 const require = createRequire(import.meta.url);
+export type AuditFileId = Pick<BigIntStats, "dev" | "ino" | "birthtimeNs">;
+export function auditFileId({ dev, ino, birthtimeNs }: AuditFileId): AuditFileId { return { dev, ino, birthtimeNs }; }
 export function auditFileIdentity(path: string): BigIntStats | undefined {
   const info = lstatSync(path, { bigint: true, throwIfNoEntry: false });
   if (info && (!info.isFile() || info.nlink !== 1n || (process.getuid && (info.uid !== BigInt(process.getuid()) || (info.mode & 0o077n))))) {
@@ -12,12 +15,12 @@ export function auditFileIdentity(path: string): BigIntStats | undefined {
   return info;
 }
 
-export function verifyAuditFile(path: string, original: BigIntStats): void {
+export function verifyAuditFile(path: string, original: AuditFileId): void {
   const current = auditFileIdentity(path);
   if (!current || current.dev !== original.dev || current.ino !== original.ino || current.birthtimeNs !== original.birthtimeNs) throw new Error("Audit database was replaced: " + path);
 }
 
-export function prepareAuditFile(path: string, mode: "create" | "write" | "read", expected?: BigIntStats) {
+export function prepareAuditFile(path: string, mode: "create" | "write" | "read", expected?: AuditFileId) {
   let info = auditFileIdentity(path);
   if (expected && (info?.dev !== expected.dev || info.ino !== expected.ino || info.birthtimeNs !== expected.birthtimeNs)) throw new Error("Audit database was replaced: " + path);
   for (const suffix of ["-wal", "-shm", "-journal"]) {
@@ -34,11 +37,13 @@ export function prepareAuditFile(path: string, mode: "create" | "write" | "read"
   return info;
 }
 
-export function openAuditFile(path: string, mode: "create" | "write" | "read", timeout = 0, expected?: BigIntStats) {
+export function openAuditFile(path: string, mode: "create" | "write" | "read", timeout = 0, expected?: AuditFileId) {
   const info = prepareAuditFile(path, mode, expected);
   if (!info) return;
   const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
-  const db = new DatabaseSync(path, { readOnly: mode === "read", timeout });
+  const url = pathToFileURL(path);
+  if (mode === "write") url.searchParams.set("mode", "rw");
+  const db = new DatabaseSync(mode === "write" ? url.href : path, { readOnly: mode === "read", timeout });
   try {
     db.exec("PRAGMA trusted_schema=OFF");
     verifyAuditFile(path, info);

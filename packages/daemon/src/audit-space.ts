@@ -13,6 +13,11 @@ export const auditStorageSchema = z.strictObject({
 }).refine(s => (!s.storeId || !!s.primary) && (!s.checkpoint || !!s.storeId));
 export type AuditStorage = z.infer<typeof auditStorageSchema>;
 
+export function needsAuditCheckpoint(file: NonNullable<AuditStorage["primary"]>): boolean {
+  const slack = file.databaseBytes - file.pageCount * file.pageSize;
+  return file.walBytes > 0 && (slack >= 1024 * 1024 || file.walBytes > 4 * 1024 * 1024);
+}
+
 export function configureNewAuditFile(db: DatabaseSync): void {
   if (db.prepare("PRAGMA page_count").get()?.page_count === 0) db.exec("PRAGMA auto_vacuum=INCREMENTAL");
 }

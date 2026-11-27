@@ -24,7 +24,7 @@
     }
   },
   "scripts": {
-    "build": "tsup src/index.ts src/audit-view.ts src/call-join.ts src/studio-receipt.ts src/job-history-index-worker.ts --format esm --dts --clean",
+    "build": "tsup src/index.ts src/audit-view.ts src/call-join.ts src/studio-receipt.ts src/job-history-index-worker.ts src/audit-maintenance-worker.ts --format esm --dts --clean",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

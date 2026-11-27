@@ -340,9 +340,9 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
     const opening = this.opening;
     opening?.stop.abort(new Error("Safety guard is closed"));
     const idle = this.active ? new Promise<void>(resolve => { this.onIdle = resolve; }) : Promise.resolve();
-    this.closing = Promise.all([idle, opening?.ready.catch(() => undefined)]).then(() => {
+    this.closing = Promise.all([idle, opening?.ready.catch(() => undefined)]).then(async () => {
       this.onIdle = undefined;
-      try { this.store?.close(); } finally { this.store = undefined; }
+      try { await this.store?.closeWhenIdle(); } finally { this.store = undefined; }
     });
     for (const request of this.pending.values()) request.settle(false, "Safety guard is closed");
     return this.closing;
