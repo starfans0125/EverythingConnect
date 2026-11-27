@@ -11,6 +11,8 @@ import { MobiusMark } from "./MobiusMark.js";
 import { PackageMatrixView, PackageOverlay, useMatrixActions, type PackageDialog } from "./PackageMatrixView.js";
 import { HostLinker } from "./Phase3PackageTools.js";
 import { ApprovalDecision, PlaygroundAuditView, type PlaySelection } from "./PlaygroundAuditView.js";
+import { ReceiptInspector } from "./ReceiptInspector.js";
+import { clearReceiptAddress, receiptInFragment } from "./receipt-location.js";
 import { StatusMenu } from "./StatusMenu.js";
 import { useTheme } from "./theme.js";
 import { TopologyMeshView } from "./TopologyMeshView.js";
@@ -48,8 +50,9 @@ export default function App() {
   const matrix = useMatrixActions(studio);
   const [theme, setTheme] = useTheme();
   const [commandOpen, setCommandOpen] = useState(false);
-  const [tab, setTab] = useState<Tab>("connect");
-  const [visited, setVisited] = useState<ReadonlySet<Tab>>(() => new Set(["connect"]));
+  const [linkedReceipt, setLinkedReceipt] = useState(() => receiptInFragment(window.location.hash));
+  const [tab, setTab] = useState<Tab>(linkedReceipt ? "play" : "connect");
+  const [visited, setVisited] = useState<ReadonlySet<Tab>>(() => new Set([tab]));
   const [dialog, setDialog] = useState<PackageDialog>();
   const [draft, setDraft] = useState<ConnectPackage>();
   const [selection, select] = useState<PlaySelection>();
@@ -58,6 +61,19 @@ export default function App() {
   const main = useRef<HTMLElement>(null);
   const viewed = dialog && (studio.packages.find(pkg => pkg.id === dialog.packageId) ?? (draft?.id === dialog.packageId ? draft : undefined));
   const currentTab = tabs.find(view => view.id === tab)!;
+
+  useEffect(() => {
+    const followAddress = () => {
+      const id = receiptInFragment(window.location.hash);
+      setLinkedReceipt(id);
+      if (id) {
+        setVisited(previous => previous.has("play") ? previous : new Set([...previous, "play"]));
+        setTab("play");
+      }
+    };
+    window.addEventListener("hashchange", followAddress);
+    return () => window.removeEventListener("hashchange", followAddress);
+  }, []);
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
@@ -232,6 +248,10 @@ export default function App() {
         />
       )}
       {matrix.showHost && <HostLinker packages={studio.packages} close={() => matrix.setShowHost(false)} />}
+      {linkedReceipt && <ReceiptInspector key={linkedReceipt} initial={linkedReceipt} close={() => {
+        clearReceiptAddress(linkedReceipt);
+        setLinkedReceipt(undefined);
+      }} />}
       {commandOpen && (
         <CommandMenu
           studio={studio}

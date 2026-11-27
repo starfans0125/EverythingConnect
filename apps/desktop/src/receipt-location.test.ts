@@ -1,0 +1,19 @@
+import { afterEach, expect, it, vi } from "vitest";
+import { clearReceiptAddress, receiptInFragment, receiptLink, rememberReceipt } from "./receipt-location.js";
+
+afterEach(() => vi.unstubAllGlobals());
+
+it("creates an ID-only link and restores a legacy ID containing Unicode and reserved URL characters", () => {
+  const id = "月报/1 + #%?", replaceState = vi.fn(), origin = "http://127.0.0.1:33001";
+  const location = new URL(origin + "/?private=old#unrelated");
+  vi.stubGlobal("window", { location, history: { state: { tab: 1 }, replaceState } });
+  const url = new URL(receiptLink(id)!);
+  expect([url.origin, url.pathname, url.search, receiptInFragment(url.hash)]).toEqual([origin, "/", "", id]);
+  rememberReceipt(id); expect(replaceState).toHaveBeenCalledWith({ tab: 1 }, "", url.href);
+  location.hash = url.hash; clearReceiptAddress("other"); expect(replaceState).toHaveBeenCalledTimes(1);
+  clearReceiptAddress(id); expect(replaceState).toHaveBeenLastCalledWith({ tab: 1 }, "", "/");
+});
+
+it.for(["#other=one", "#receipt=", "#receipt=%", "#receipt=a%0Db", "#receipt=" + "a".repeat(129)])("ignores an invalid receipt fragment", hash => {
+  expect(receiptInFragment(hash)).toBeUndefined();
+});

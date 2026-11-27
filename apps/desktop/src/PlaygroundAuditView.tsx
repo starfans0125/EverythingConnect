@@ -6,6 +6,7 @@ import { ApiError, json, message, type AuditFilter, type CallResult } from "./ap
 import { PipelineOutput } from "./Phase3PackageTools.js";
 import { ReceiptInspector, type ReceiptTarget } from "./ReceiptInspector.js";
 import { studioCall } from "./studio-call.js";
+import { receiptLink, rememberReceipt } from "./receipt-location.js";
 import { auditLabels, CallAuditEntry } from "./CallAuditView.js";
 import { Badge, CopyButton, DriverBadge, Empty, EvidenceList, PageHead, safetyLabels, safetyTone, time } from "./ui.js";
 import type { Studio } from "./useStudio.js";
@@ -51,6 +52,7 @@ function CapabilityForm({ pkg, cap, update }: { pkg: ConnectPackage; cap: Capabi
   const [busy, setBusy] = useState(false);
   const observer = useRef<AbortController>(undefined);
   const [joined, setJoined] = useState<JoinedCallReceipt>();
+  const joinedLink = joined && receiptLink(joined.receiptId);
   useEffect(() => () => { observer.current?.abort(); observer.current = undefined; }, []);
   const [problem, setProblem] = useState("");
   const [errorReceipt, setErrorReceipt] = useState<string>();
@@ -101,7 +103,9 @@ function CapabilityForm({ pkg, cap, update }: { pkg: ConnectPackage; cap: Capabi
     const body: CallRequest = { packageId: pkg.id, capabilityId: cap.id, args: data, dryRun, idempotencyKey: idempotencyKey || undefined,
       retryOf: retryId.trim() || undefined, joinWaitMs: validKey && join ? 30000 : undefined, retainResult: retainResult || undefined };
     try {
-      const result = await studioCall(body, active.signal, setJoined);
+      const result = await studioCall(body, active.signal, receipt => {
+        rememberReceipt(receipt.receiptId); setJoined(receipt);
+      });
       if (!active.signal.aborted) setOutcome(result);
     } catch (error) {
       if (!active.signal.aborted) { setProblem(message(error)); if (error instanceof ApiError) setErrorReceipt(error.receiptId); }
@@ -164,6 +168,7 @@ function CapabilityForm({ pkg, cap, update }: { pkg: ConnectPackage; cap: Capabi
       <code className="break-text">{joined.receiptId}</code>
       <div className="row wrap"><button type="button" className="button compact" onClick={() => inspect(joined.receiptId)}>查看原回执</button>
         <CopyButton value={joined.receiptId} label="复制回执 ID" className="button compact" />
+        {joinedLink && <CopyButton value={joinedLink} label="复制回执链接" className="button compact" />}
         {busy && <button type="button" className="button compact" onClick={() => observer.current?.abort()}>停止等待</button>}</div>
     </div> : <p className="muted">{busy ? "等待守护进程返回结果…" : "尚无调用输出。"}</p>}</section>
     {receiptTarget && <ReceiptInspector initial={receiptTarget} close={() => inspect(undefined)} review={!busy && validKey ? {

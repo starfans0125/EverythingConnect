@@ -7,6 +7,7 @@ import { ReceiptAudit } from "./CallAuditView.js";
 import { ReceiptJobs, RemoteJob } from "./ReceiptJobs.js";
 import { JobHistory } from "./JobHistory.js";
 import { ReceiptResult } from "./ReceiptResult.js";
+import { receiptLink } from "./receipt-location.js";
 
 export type ReceiptTarget = string | ReceiptKey;
 interface RetrySelection { scope: ReceiptKey; choose: (receipt: TaskReceipt) => void }
@@ -46,6 +47,11 @@ function ReceiptDetail({ target, select, review }: { target: ReceiptTarget; sele
       try {
         const next = await api<TaskReceipt>(path, { signal: controller.signal });
         if (controller.signal.aborted) return;
+        if (!next || typeof next.id !== "string" || !Object.hasOwn(states, next.state) ||
+            (typeof current === "string" ? next.id !== current : next.packageId !== current.packageId ||
+              next.capabilityId !== current.capabilityId || next.idempotencyKey !== current.idempotencyKey)) {
+          throw new ApiError(502, "收到的回执与当前查询不匹配。");
+        }
         pinned.current = next.id;
         setReceipt(next); setProblem("");
         setRecoveryId(next.outcomeSource ? next.id : undefined);
@@ -57,8 +63,10 @@ function ReceiptDetail({ target, select, review }: { target: ReceiptTarget; sele
         }
       } catch (error) {
         if (controller.signal.aborted) return;
+        setReceipt(undefined);
         setProblem(error instanceof ApiError && error.status === 404 ? "尚未找到对应的任务回执。" : message(error));
-        setRecoveryId(error instanceof ApiError && error.status === 503 ? error.receiptId : undefined);
+        setRecoveryId(error instanceof ApiError && error.status === 503 &&
+          (typeof current !== "string" || error.receiptId === current) ? error.receiptId : undefined);
       }
     }
     void read();
@@ -79,6 +87,7 @@ function ReceiptDetail({ target, select, review }: { target: ReceiptTarget; sele
   const retryable = receipt && ["unknown", "failed", "cancelled"].includes(receipt.state);
   const canChoose = retryable && !receipt.jobEvidenceIssues?.length && review && receipt.idempotencyKey === review.scope.idempotencyKey &&
     receipt.packageId === review.scope.packageId && receipt.capabilityId === review.scope.capabilityId && !receipt.retriedBy;
+  const link = receipt && receiptLink(receipt.id);
   if (auditOpen && receipt) return <ReceiptAudit id={receipt.id} back={() => setAuditOpen(false)} />;
   if (resultOpen && receipt) return <ReceiptResult original={receipt} back={() => setResultOpen(false)} />;
   if (job && receipt) return <RemoteJob receiptId={receipt.id} monitor={job} back={() => setJob(undefined)} />;
@@ -101,6 +110,7 @@ function ReceiptDetail({ target, select, review }: { target: ReceiptTarget; sele
         {receipt.durationMs !== undefined && <><dt>耗时</dt><dd>{Math.round(receipt.durationMs)} ms</dd></>}</dl>
       <div className="row wrap">
         <CopyButton value={receipt.id} label="复制回执 ID" className="button compact" />
+        {link && <CopyButton value={link} label="复制回执链接" className="button compact" />}
         <button type="button" className="button compact" disabled={recovering} onClick={() => setResultOpen(true)}>读取原调用结果</button>
         <button type="button" className="button compact" disabled={recovering} onClick={() => setAuditOpen(true)}>查看调用审计</button>
         {receipt.retryOf && <button type="button" className="button compact" onClick={() => select(receipt.retryOf!)}>上一次尝试</button>}
