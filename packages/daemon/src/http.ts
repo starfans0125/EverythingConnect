@@ -1,10 +1,11 @@
+import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { open, realpath, stat } from "node:fs/promises";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { extname, isAbsolute, relative, resolve, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { decodeDocumentBytes, parseJsonDocument } from "@everything-connect/ir";
-import { MAX_JSON_INPUT_BYTES } from "@everything-connect/transpilers";
+import { matchesEntityTag, MAX_JSON_INPUT_BYTES } from "@everything-connect/transpilers";
 import { DaemonRequestError, hasCode } from "./registry.js";
 
 export const maxRequestBytes = MAX_JSON_INPUT_BYTES;
@@ -114,14 +115,18 @@ export async function serveStatic(root: string, request: IncomingMessage, respon
     (request.headers.accept ?? "").includes("text/html") ? await staticFile(root, "index.html") : undefined);
   if (!file) return false;
   try {
-    response.writeHead(200, {
-      "Content-Type": contentTypes[extname(file.path)] ?? "application/octet-stream",
-      "Content-Length": file.info.size.toString(), "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
+    const { dev, ino, size, mtimeNs, ctimeNs, birthtimeNs } = file.info;
+    const identity = [dev, ino, size, mtimeNs, ctimeNs, birthtimeNs].join(":");
+    const tag = 'W/"' + createHash("sha256").update(identity).digest("hex") + '"';
+    const unchanged = matchesEntityTag(request.headers["if-none-match"], tag);
+    response.writeHead(unchanged ? 304 : 200, {
+      ETag: tag, "Content-Type": contentTypes[extname(file.path)] ?? "application/octet-stream",
+      ...(!unchanged && { "Content-Length": size.toString() }), "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
       "Cache-Control": "no-cache",
       "Content-Security-Policy": "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; " +
         "style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' " + url.origin.replace(/^http/, "ws"),
     });
-    if (request.method === "HEAD" || !file.info.size) response.end();
+    if (unchanged || request.method === "HEAD" || !size) response.end();
     else {
       const body = file.handle.createReadStream({ end: Number(file.info.size) - 1, autoClose: false });
       try { await pipeline(body, response); } finally { body.destroy(); }

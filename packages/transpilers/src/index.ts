@@ -5,6 +5,7 @@ export * from "./commands.js";
 export * from "./cli-io.js";
 export * from "./mcp-gateway.js";
 export * from "./mcp-http.js";
+export { matchesEntityTag } from "./http-validators.js";
 export * from "./mcp-documents.js";
 export * from "./mcp-bridge.js";
 export * from "./acp-gateway.js";

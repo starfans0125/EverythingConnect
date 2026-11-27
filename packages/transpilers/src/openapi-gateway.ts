@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { DriverDispatcher, type DriverExecutionResult } from "@everything-connect/drivers";
 import { errorMessage, validateCapabilityInput, validateCapabilityOutput, validateConnectPackage, type ConnectPackage } from "@everything-connect/ir";
 import { parseJsonObject } from "./commands.js";
+import { matchesEntityTag } from "./http-validators.js";
 import { PendingHttpBinds } from "./http-binds.js";
 import { indexGatewayCatalog } from "./gateway-catalog.js";
 import { openApiDocument } from "./exporters.js";
@@ -21,20 +22,6 @@ function json(res: ServerResponse, status: number, output: unknown): void {
   res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store",
     "x-content-type-options": "nosniff" });
   res.end(text);
-}
-
-function matchesEntityTag(header: string | undefined, tag: string): boolean {
-  if (!header) return false;
-  if (header.trim() === "*") return true;
-  // An opaque tag can contain a comma. Parse list members before comparing weakly.
-  const member = /[ \t]*(?:(?:W\/)?("[\x21\x23-\x7e\x80-\xff]*")[ \t]*)?(?:,|$)/gy;
-  let matched = false;
-  while (member.lastIndex < header.length) {
-    const item = member.exec(header);
-    if (!item) return false;
-    if (item[1] === tag) matched = true;
-  }
-  return matched;
 }
 
 async function readBody(req: IncomingMessage) {
