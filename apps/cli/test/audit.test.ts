@@ -24,11 +24,13 @@ it("queries verified audit metadata and exact details through the daemon and aft
   db.exec("CREATE TRIGGER hold BEFORE INSERT ON audit_entries BEGIN SELECT RAISE(IGNORE); END");
   const result = await client.call({ packageId: "sample", capabilityId: "version", idempotencyKey: "one", args: { note: "private fixture value" } });
   expect(result).toMatchObject({ ok: true, auditSource: "writer-checkpoint" });
+  let selectedRevision = "";
   for (const online of [true, false]) {
     if (!online) await daemon.close();
     const rows = await read("--receipt", result.receiptId!, "--package", "sample", "--capability", "version", "--limit", "1");
     expect(rows).toMatchObject([{ id: result.auditId, receiptId: result.receiptId, auditSource: "writer-checkpoint" }]);
     expect(rows[0]).not.toHaveProperty("args"); expect(rows[0]).not.toHaveProperty("evidenceUsed");
+    selectedRevision ||= rows[0].entryRevision; expect(rows[0].entryRevision).toBe(selectedRevision);
     expect(await read(result.auditId!, "--if-revision", rows[0].entryRevision)).toMatchObject({ receiptId: result.receiptId, args: { note: "private fixture value" } });
     await expect(invoke(result.auditId!, "--if-revision", "0".repeat(64))).rejects.toMatchObject({ stderr: expect.stringContaining("observation has changed") });
     await expect(invoke(result.auditId!, "--receipt", "different")).rejects.toMatchObject({ stderr: expect.stringContaining("No retained audit") });
@@ -38,5 +40,5 @@ it("queries verified audit metadata and exact details through the daemon and aft
   const fresh = new EverythingConnectDaemon({ stateDir, port: 0 });
   try { await fresh.start(); await expect.poll(() => db.prepare("SELECT count(*) AS n FROM audit_entries").get()?.n).toBe(1); }
   finally { await fresh.close(); }
-  expect(await read(result.auditId!)).not.toHaveProperty("auditSource");
+  expect(await read(result.auditId!, "--if-revision", selectedRevision)).not.toHaveProperty("auditSource");
 }, 15_000);

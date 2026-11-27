@@ -5,17 +5,30 @@ import type { DatabaseSync } from "node:sqlite";
 import { auditTransaction, openAuditFile, verifyAuditFile } from "./audit-database.js";
 import type { PreparedAudit } from "./audit-store.js";
 import type { AuditEntry } from "./safety-guard.js";
+import { auditListItem } from "./audit-primary-proof.js";
+import type { AuditListItem } from "./audit-view.js";
 
 const journalFormat = 0x45435031; // ECP1
 export interface AuditCheckpoint extends PreparedAudit { seal: string }
 export interface AuditCheckpointView {
   heads(limit: number): { id: string; order: bigint }[];
   get(id: string): AuditCheckpoint | undefined;
+  summary(id: string): { item: AuditListItem; clean: boolean } | undefined;
 }
 const signature = (record: PreparedAudit) => createHash("sha256").update(JSON.stringify([record.storeId, record.id, String(record.order)]))
   .update("\0").update(record.encoded).digest("hex");
 const headerSignature = (store: string, id: string, order: bigint, seal: string) =>
   createHash("sha256").update(JSON.stringify([store, id, String(order), seal])).digest("hex");
+const summarySignature = (store: string, id: string, order: bigint, bodySeal: string, summary: string) =>
+  createHash("sha256").update(JSON.stringify(["audit-checkpoint-summary/1", store, id, String(order), bodySeal, summary])).digest("hex");
+const invalidate = "CREATE TRIGGER pending_summary_changed AFTER UPDATE OF entry,id,ordering,seal ON pending_audits BEGIN UPDATE pending_summaries SET version=-1 WHERE id IN (OLD.id,NEW.id); END";
+const invalidateRemoval = "CREATE TRIGGER pending_summary_removed AFTER DELETE ON pending_audits BEGIN DELETE FROM pending_summaries WHERE id=OLD.id; END";
+
+function summaryVersion(db: DatabaseSync): number | undefined {
+  const triggers = db.prepare("SELECT (SELECT sql FROM sqlite_schema WHERE name='pending_summary_changed') AS edited," +
+    "(SELECT sql FROM sqlite_schema WHERE name='pending_summary_removed') AS removed").get();
+  if (triggers?.edited === invalidate && triggers.removed === invalidateRemoval) return Number(db.prepare("PRAGMA schema_version").get()!.schema_version);
+}
 
 export function verifyAuditCheckpoint(row: AuditCheckpoint): AuditEntry {
   if (signature(row) !== row.seal) throw new Error("Audit checkpoint digest mismatch for " + row.id);
@@ -76,15 +89,21 @@ export class AuditCheckpoints {
         if (!this.inspect(db)) {
           db.exec(`CREATE TABLE pending_meta(singleton INTEGER PRIMARY KEY CHECK(singleton=1),store_id TEXT NOT NULL) STRICT;
             CREATE TABLE pending_audits(id TEXT PRIMARY KEY,ordering INTEGER NOT NULL,entry TEXT NOT NULL,seal TEXT NOT NULL) STRICT, WITHOUT ROWID;
-            CREATE INDEX pending_audit_order ON pending_audits(ordering DESC,id DESC);
+            CREATE INDEX pending_audit_order ON pending_audits(ordering DESC,id DESC,seal);
             PRAGMA application_id=${journalFormat}; PRAGMA user_version=1`);
           db.prepare("INSERT INTO pending_meta VALUES(1,?)").run(this.storeId);
         }
         db.exec("CREATE TABLE IF NOT EXISTS pending_headers(id TEXT PRIMARY KEY REFERENCES pending_audits(id) ON DELETE CASCADE,seal TEXT NOT NULL) STRICT, WITHOUT ROWID");
+        db.exec("CREATE TABLE IF NOT EXISTS pending_summaries(id TEXT PRIMARY KEY REFERENCES pending_audits(id) ON DELETE CASCADE," +
+          "summary TEXT NOT NULL,seal TEXT NOT NULL,version INTEGER NOT NULL) STRICT, WITHOUT ROWID");
+        for (const trigger of [invalidate, invalidateRemoval]) db.exec(trigger.replace("CREATE TRIGGER", "CREATE TRIGGER IF NOT EXISTS"));
+        const version = summaryVersion(db) ?? -1;
         const add = db.prepare("INSERT INTO pending_audits VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING");
         const confirm = db.prepare("SELECT 1 FROM pending_audits WHERE id=? AND ordering=? AND seal=? AND entry=?");
         const addHeader = db.prepare("INSERT INTO pending_headers VALUES (?,?) ON CONFLICT(id) DO NOTHING");
         const confirmHeader = db.prepare("SELECT 1 FROM pending_headers WHERE id=? AND seal=?");
+        const projection = db.prepare("INSERT INTO pending_summaries VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET version=excluded.version " +
+          "WHERE pending_summaries.seal=excluded.seal AND pending_summaries.summary=excluded.summary");
         for (const record of records) {
           const seal = signature(record);
           add.run(record.id, record.order, record.encoded, seal);
@@ -92,6 +111,11 @@ export class AuditCheckpoints {
           const header = headerSignature(this.storeId, record.id, record.order, seal);
           addHeader.run(record.id, header);
           if (!confirmHeader.get(record.id, header)) throw new Error("Audit checkpoint header conflicts with the original");
+          const summary = JSON.stringify(auditListItem(JSON.parse(record.encoded) as AuditEntry));
+          if (projection.run(record.id, summary, summarySignature(this.storeId, record.id, record.order, seal, summary), version).changes !== 1) {
+            throw new Error("Audit checkpoint summary conflicts with the original");
+          }
+          if (!confirm.get(record.id, record.order, seal, record.encoded)) throw new Error("Audit checkpoint changed while recording its summary");
         }
         const older = db.prepare("SELECT ordering,id FROM pending_audits ORDER BY ordering DESC,id DESC LIMIT 1 OFFSET ?");
         older.setReadBigInts(true);
@@ -132,16 +156,28 @@ export class AuditCheckpoints {
       const heads = db.prepare("SELECT p.id,p.ordering AS 'order',p.seal," + (hasHeaders ? "h.seal" : "NULL") + " AS header FROM pending_audits p " +
         (hasHeaders ? "LEFT JOIN pending_headers h ON h.id=p.id " : "") + "ORDER BY p.ordering DESC,p.id DESC LIMIT ?");
       const one = db.prepare("SELECT id,ordering AS 'order',entry AS encoded,seal FROM pending_audits WHERE id=?");
+      const projection = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pending_summaries'").get()
+        ? db.prepare("SELECT summary,seal,version FROM pending_summaries WHERE id=?") : undefined;
+      const verifiedHeads = new Map<string, { order: bigint; seal: string }>();
+      projection?.setReadBigInts(true);
+      const version = projection && summaryVersion(db);
       heads.setReadBigInts(true); one.setReadBigInts(true);
       const get = (id: string) => {
         const row = one.get(id);
         return row && { ...row, storeId: this.storeId } as unknown as AuditCheckpoint;
       };
-      return read({ get, heads: limit => heads.all(limit).map(row => {
+      return read({ get, summary: id => {
+        const row = projection?.get(id), head = verifiedHeads.get(id);
+        if (!row || !head) return;
+        if (row.seal !== summarySignature(this.storeId, id, head.order, head.seal, String(row.summary))) {
+          return { item: auditListItem(verifyAuditCheckpoint(get(id)!)), clean: true };
+        }
+        return { item: JSON.parse(String(row.summary)) as AuditListItem, clean: version !== undefined && row.version === BigInt(version) };
+      }, heads: limit => heads.all(limit).map(row => {
         const id = String(row.id), order = row.order as bigint;
         if (row.header === null) verifyAuditCheckpoint(get(id)!); // Older checkpoint records have only a full-payload seal.
         else if (row.header !== headerSignature(this.storeId, id, order, String(row.seal))) throw new Error("Audit checkpoint header mismatch for " + id);
-        return { id, order };
+        verifiedHeads.set(id, { order, seal: String(row.seal) }); return { id, order };
       }) });
     });
   }

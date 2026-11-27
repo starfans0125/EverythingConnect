@@ -243,3 +243,39 @@ it("reads a sealed overview without decoding its body and fully rechecks changed
     expect(readAuditSummaries(path, { auditId: report.id })).toHaveLength(1);
   } finally { db.close(); store.close(); }
 });
+
+it("keeps a healthy receipt query available when another checkpoint body is unreadable", async ctx => {
+  const path = join(await temporary(ctx), "audit.sqlite"), store = new AuditStore(path, 4), primary = new DatabaseSync(path);
+  primary.exec("CREATE TRIGGER hold BEFORE INSERT ON audit_entries BEGIN SELECT RAISE(IGNORE); END");
+  const wanted = { ...entry("wanted"), receiptId: "report-receipt" }, other = { ...entry("other"), receiptId: "other-receipt" };
+  store.append(wanted); store.append(other);
+  const journal = new DatabaseSync(join(path + ".pending", store.storeId + ".sqlite"));
+  try {
+    journal.prepare("UPDATE pending_audits SET entry='{}' WHERE id=?").run(other.id);
+    expect(readAuditSummaries(path, { receiptId: wanted.receiptId })).toMatchObject([{ id: wanted.id }]);
+    expect(readAuditHistory(path, { receiptId: wanted.receiptId })).toMatchObject([{ id: wanted.id }]);
+    expect(() => readAuditSummaries(path, { receiptId: other.receiptId })).toThrow(/digest/);
+    journal.prepare("UPDATE pending_audits SET entry=? WHERE id=?").run(JSON.stringify({ ...other, receiptId: "misfiled" }), other.id);
+    expect(() => readAuditHistory(path, { receiptId: "misfiled" })).toThrow(/digest/);
+  } finally { journal.close(); primary.close(); store.close(); }
+});
+
+it("projects checkpoint metadata from its verified head and falls back to the original when the projection is damaged", async ctx => {
+  const path = join(await temporary(ctx), "audit.sqlite"), store = new AuditStore(path, 4), primary = new DatabaseSync(path);
+  primary.exec("CREATE TRIGGER hold BEFORE INSERT ON audit_entries BEGIN SELECT RAISE(IGNORE); END");
+  const record = { ...entry("notes"), receiptId: "task", args: { note: "n".repeat(300_000) } }, raw = JSON.stringify(record);
+  store.append(record); store.close();
+  const journal = new DatabaseSync(join(path + ".pending", store.storeId + ".sqlite"));
+  try {
+    const parse = vi.spyOn(JSON, "parse");
+    let revision: string;
+    try {
+      const [brief] = readAuditSummaries(path, { receiptId: record.receiptId });
+      expect(brief).toMatchObject({ id: record.id, auditSource: "writer-checkpoint" }); revision = brief.entryRevision;
+      expect(parse.mock.calls.some(([text]) => text === raw)).toBe(false);
+    } finally { parse.mockRestore(); }
+    journal.prepare("UPDATE pending_summaries SET summary='{}' WHERE id=?").run(record.id);
+    expect(readAuditSummaries(path, { auditId: record.id })).toMatchObject([{ id: record.id, entryRevision: revision }]);
+    expect(primary.prepare("SELECT count(*) AS n FROM audit_entries").get()?.n).toBe(0);
+  } finally { journal.close(); primary.close(); }
+});
