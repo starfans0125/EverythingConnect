@@ -37,6 +37,11 @@ The CLI and SDK first select a receipt, then post its immutable identity to
 `includeResult` for the saved body. Clients of an older daemon continue polling
 the selected ID through its history API.
 
+An SDK reader that already has a receipt can use
+`client.getReceipt(original.id, { expected: original, includeResult: true })`
+to check the returned identity against its earlier snapshot. Studio applies the
+same check before displaying or copying a saved result.
+
 `ec mcp --read-only` exposes task history through `ec_get_receipt`. Pass a
 `receiptId` to inspect one call, or `{"state":"unknown","limit":20}` to find
 calls whose outcome needs checking. Results include this session's receipts and

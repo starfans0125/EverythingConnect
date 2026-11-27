@@ -1,3 +1,5 @@
+export { matchesReceiptView, receiptIdentity, type ReceiptIdentity } from "./receipt-identity.js";
+
 const prefix = "#receipt=";
 const validId = (id: string) => typeof id === "string" && id.length > 0 && id.length <= 128 && !!id.trim() && !/[\x00-\x1f\x7f]/.test(id);
 

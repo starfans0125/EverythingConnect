@@ -14,7 +14,8 @@ import { ReceiptJobWatches, type ReceiptDataVersion } from "./receipt-job-watch.
 import { ReceiptWriteWaits, type ReceiptWriteKind } from "./receipt-write-wait.js";
 import { checkResultProof, receiptKeyScope, recordResultProof } from "./receipt-result-proof.js";
 import { ReceiptWatches } from "./receipt-watches.js";
-import { sameReceipt, waitForTerminalReceipt, type ReceiptIdentity } from "./receipt-wait.js";
+import { waitForTerminalReceipt } from "./receipt-wait.js";
+import { sameReceipt, taskReceiptStates, type ReceiptIdentity } from "./receipt-identity.js";
 import { jobHistoryPage, parseJobHistory, type JobHistoryPage } from "./receipt-job-history.js";
 import { handleHistoryPage, parseHandleHistory, readRecordedHandle, type JobHandlePage } from "./receipt-handle-history.js";
 import { handleHistoryIndexes, historyIndexSql, monitorHistoryIndexes, receiptOrderIndex } from "./job-history-indexes.js";
@@ -35,7 +36,7 @@ function receiptStatement(db: DatabaseSync, sql: string): StatementSync {
   return statement;
 }
 
-export const taskReceiptStates = ["accepted", "dispatched", "completed", "failed", "cancelled", "unknown"] as const;
+export { taskReceiptStates };
 export type TaskReceiptState = typeof taskReceiptStates[number];
 
 export interface TaskReceipt {

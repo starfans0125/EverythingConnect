@@ -3,10 +3,33 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { expect, it } from "vitest";
-import { DaemonClient, ReceiptStore } from "../dist/index.js";
+import { expect, it, vi } from "vitest";
+import { DaemonClient, EverythingConnectDaemon, ReceiptStore } from "../dist/index.js";
 
 const input = { packageId: "report", capabilityId: "read", protocol: "cli" };
+it("binds explicit result views to their selector and original identity before delivery", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-result-view-")), daemon = new EverythingConnectDaemon({ stateDir: dir, port: 0 });
+  const client = new DaemonClient({ stateDir: dir });
+  try {
+    await daemon.start(); const store = daemon.receiptStore;
+    const first = store.claim({ ...input, idempotencyKey: "first", requestFingerprint: "first" }).receipt;
+    const second = store.claim({ ...input, idempotencyKey: "second", requestFingerprint: "second" }).receipt;
+    store.finish(first.id, { state: "completed", cachedResult: false });
+    store.finish(second.id, { state: "completed", cachedResult: { pages: 2 } });
+    const valid = store.get(first.id, false, true)!, other = store.get(second.id, false, true)!;
+    const get = vi.spyOn(store, "get");
+    get.mockReturnValueOnce(other);
+    await expect(client.getReceipt(first.id, { includeResult: true })).rejects.toMatchObject({ status: 502, receiptId: first.id });
+    get.mockReturnValueOnce({ ...valid, requestFingerprint: "replaced" });
+    await expect(client.getReceipt(first.id, { includeResult: true, expected: first })).rejects.toMatchObject({ status: 502, receiptId: first.id });
+    const { cachedResult: _body, ...missing } = valid;
+    get.mockReturnValueOnce(missing);
+    await expect(client.getReceipt(first.id, { includeResult: true })).rejects.toMatchObject({ status: 502 });
+    get.mockReturnValueOnce(valid);
+    await expect(client.getReceipt(first.id)).rejects.toMatchObject({ status: 502 });
+    expect(await client.getReceipt(first.id, { includeResult: true, expected: first })).toMatchObject({ cachedResult: false });
+  } finally { await client.close(); await daemon.close(); await rm(dir, { recursive: true, force: true }); }
+});
 it.for(["disk", "memory"])("returns the exact retained JSON only when explicitly requested in %s", async (kind, ctx) => {
   const dir = await mkdtemp(join(tmpdir(), "ec-saved-result-")), path = join(dir, "receipts.sqlite"), store = new ReceiptStore();
   ctx.onTestFinished(async () => { store.close(); await rm(dir, { recursive: true, force: true }); });

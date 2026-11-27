@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { TaskReceipt } from "@everything-connect/daemon";
+import { matchesReceiptView } from "@everything-connect/daemon/studio-receipt";
 import { api, ApiError, json, message } from "./api.js";
 import { CopyButton } from "./ui.js";
 
@@ -23,14 +24,16 @@ export function ReceiptResult({ original, back }: { original: TaskReceipt; back:
     try {
       const next = await api<TaskReceipt>("receipts/result", { method: "POST", signal: controller.signal,
         body: { receiptId: id, availableJobs: true, ...(wait && { waitMs: 30000 }) } });
-      if (!controller.signal.aborted) setReceipt(next);
+      if (controller.signal.aborted) return;
+      if (!matchesReceiptView(id, next, true, original)) throw new ApiError(502, "回执身份或结果记录与本次请求不符。");
+      setReceipt(next);
     } catch (error) {
       if (!controller.signal.aborted) {
         if (wait && error instanceof ApiError && error.status === 408) setNotice("本次等待已到期。");
         else setProblem(message(error));
       }
     } finally { if (active.current === controller) { active.current = undefined; setBusy(undefined); } }
-  }, [id]);
+  }, [id, original]);
   useEffect(() => {
     void read(false);
     return () => { active.current?.abort(); active.current = undefined; };

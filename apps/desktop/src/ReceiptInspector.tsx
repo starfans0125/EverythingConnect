@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, ChevronRight, RefreshCw } from "lucide-react";
 import type { JobMonitorSummary, ReceiptKey, TaskReceipt, TaskReceiptState } from "@everything-connect/daemon";
+import { matchesReceiptView, receiptIdentity, type ReceiptIdentity } from "@everything-connect/daemon/studio-receipt";
 import { api, ApiError, message, route } from "./api.js";
 import { Badge, CopyButton, DialogSurface } from "./ui.js";
 import { ReceiptAudit } from "./CallAuditView.js";
@@ -24,7 +25,7 @@ function StateBadge({ state }: { state: TaskReceiptState }) {
 }
 
 function ReceiptDetail({ target, select, review }: { target: ReceiptTarget; select: (id: string) => void; review?: RetrySelection }) {
-  const pinned = useRef<string>(undefined);
+  const pinned = useRef<ReceiptIdentity>(undefined);
   const readRequest = useRef<AbortController>(undefined), recoveryRequest = useRef<AbortController>(undefined);
   const [receipt, setReceipt] = useState<TaskReceipt>();
   const [problem, setProblem] = useState("");
@@ -42,17 +43,15 @@ function ReceiptDetail({ target, select, review }: { target: ReceiptTarget; sele
     let timer: ReturnType<typeof setTimeout> | undefined;
     let checkpointInterval = 1000;
     async function read() {
-      const current = pinned.current ?? target;
+      const current = pinned.current?.id ?? target;
       const path = typeof current === "string" ? route("receipts", current) + "?availableJobs=true" : "receipt-lookup?" + new URLSearchParams({ ...current, availableJobs: "true" });
       try {
         const next = await api<TaskReceipt>(path, { signal: controller.signal });
         if (controller.signal.aborted) return;
-        if (!next || typeof next.id !== "string" || !Object.hasOwn(states, next.state) ||
-            (typeof current === "string" ? next.id !== current : next.packageId !== current.packageId ||
-              next.capabilityId !== current.capabilityId || next.idempotencyKey !== current.idempotencyKey)) {
+        if (!matchesReceiptView(current, next, false, pinned.current)) {
           throw new ApiError(502, "收到的回执与当前查询不匹配。");
         }
-        pinned.current = next.id;
+        pinned.current ??= receiptIdentity(next);
         setReceipt(next); setProblem("");
         setRecoveryId(next.outcomeSource ? next.id : undefined);
         if (!next.outcomeSource) setRecoveryProblem("");
@@ -80,7 +79,8 @@ function ReceiptDetail({ target, select, review }: { target: ReceiptTarget; sele
     try {
       const stored = await api<TaskReceipt>("receipts/recover", { method: "POST", body: { receiptId: recoveryId }, signal: controller.signal });
       if (controller.signal.aborted) return;
-      pinned.current = stored.id; setReceipt(stored); setProblem(""); setRecoveryId(undefined); setPrimaryConfirmed(true);
+      if (!matchesReceiptView(recoveryId, stored, false, pinned.current)) throw new ApiError(502, "补记返回的回执与当前查询不匹配。");
+      pinned.current ??= receiptIdentity(stored); setReceipt(stored); setProblem(""); setRecoveryId(undefined); setPrimaryConfirmed(true);
     } catch (error) { if (!controller.signal.aborted) setRecoveryProblem(message(error)); }
     finally { recoveryRequest.current = undefined; if (!controller.signal.aborted) setRecovering(false); }
   }

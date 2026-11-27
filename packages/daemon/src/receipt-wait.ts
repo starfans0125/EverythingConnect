@@ -2,22 +2,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { untilAborted } from "@everything-connect/drivers";
 import { DaemonRequestError, TaskReceiptError } from "./request-error.js";
 import { sqliteBusy } from "./receipt-files.js";
+import { sameReceipt } from "./receipt-identity.js";
 import type { ReceiptKey, TaskReceipt } from "./receipt-store.js";
 
 export const receiptWaitHeader = "x-ec-receipt-wait";
-export type ReceiptIdentity = Pick<TaskReceipt, "id" | "packageId" | "capabilityId" | "protocol" | "dryRun" | "idempotencyKey" | "requestFingerprint" | "createdAt">;
-
-export function receiptIdentity({ id, packageId, capabilityId, protocol, dryRun, idempotencyKey, requestFingerprint, createdAt }: ReceiptIdentity): ReceiptIdentity {
-  return { id, packageId, capabilityId, protocol, dryRun, idempotencyKey, requestFingerprint, createdAt };
-}
-
-export function sameReceipt(original: ReceiptIdentity, current: TaskReceipt): boolean {
-  const released = current.idempotencyKey === undefined && (current.state === "failed" || current.state === "cancelled" || current.state === "unknown");
-  return current.id === original.id && current.packageId === original.packageId && current.capabilityId === original.capabilityId &&
-    current.protocol === original.protocol && current.dryRun === original.dryRun && current.createdAt === original.createdAt &&
-    current.requestFingerprint === original.requestFingerprint && (released || current.idempotencyKey === original.idempotencyKey);
-}
-
 export async function waitForTerminalReceipt(
   selector: string | ReceiptKey, timeoutMs: number, signal: AbortSignal,
   read: (target: string | ReceiptKey, signal: AbortSignal) => TaskReceipt | undefined | Promise<TaskReceipt | undefined>,
