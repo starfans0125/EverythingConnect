@@ -3,12 +3,14 @@ import type { ObservedJob, ObserveJobRequest } from "./observe-job.js";
 import { DaemonRequestError, TaskReceiptError } from "./request-error.js";
 import type { CallResult } from "./runtime.js";
 
+export const maxReceiptWaitSlice = (transportTimeout: number) => Math.max(1, transportTimeout - Math.min(1000, Math.ceil(transportTimeout / 4)));
+
 function waitWindow(duration: number, transportTimeout: number, caller: AbortSignal) {
   const end = performance.now() + duration;
   // Leave enough time for the last HTTP response to carry the server's final observation.
   const transportEnd = AbortSignal.timeout(Math.min(2_147_483_647, duration + Math.min(100, transportTimeout)));
   return { left: () => Math.ceil(end - performance.now()), transportEnd, signal: AbortSignal.any([caller, transportEnd]),
-    maxSlice: Math.max(1, transportTimeout - Math.min(1000, Math.ceil(transportTimeout / 4))) };
+    maxSlice: maxReceiptWaitSlice(transportTimeout) };
 }
 
 async function backOff(ms: number, remaining: number, caller: AbortSignal): Promise<void> {

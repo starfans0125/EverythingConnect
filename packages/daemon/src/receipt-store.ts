@@ -1025,17 +1025,22 @@ export class ReceiptStore {
 
   /** Each reader selects its own original attempt. Subsequent reads share an exact identity and the requested detail options. */
   waitForHistory(selector: string | ReceiptKey, timeoutMs: number, signal: AbortSignal,
-    { availableJobs = false, includeResult = false, pathIfClosed }: { availableJobs?: boolean; includeResult?: boolean; pathIfClosed?: string } = {}): Promise<TaskReceipt> {
+    { availableJobs = false, includeResult = false, pathIfClosed, expected }: {
+      availableJobs?: boolean; includeResult?: boolean; pathIfClosed?: string; expected?: ReceiptIdentity;
+    } = {}): Promise<TaskReceipt> {
     const read = (target: string | ReceiptKey) => {
-      const current = this.get(target, availableJobs, includeResult, true);
-      if (current || !pathIfClosed || this.filePath === pathIfClosed) return current;
-      return readReceiptHistory(pathIfClosed, { ...(typeof target === "string" ? { receiptId: target } : { byKey: target }), availableJobs, includeResult, limit: 1 }, 0)[0];
+      let current = this.get(target, availableJobs, includeResult, true);
+      if (!current && pathIfClosed && this.filePath !== pathIfClosed) {
+        current = readReceiptHistory(pathIfClosed, { ...(typeof target === "string" ? { receiptId: target } : { byKey: target }), availableJobs, includeResult, limit: 1 }, 0)[0];
+      }
+      if (expected && (!current || !sameReceipt(expected, current))) throw new TaskReceiptError(503, "Cannot verify the selected task receipt", expected.id);
+      return current;
     };
     return waitForTerminalReceipt(selector, timeoutMs, signal, read, (previous, stop) => {
       const target = previous?.id ?? selector;
       const path = this.db || (previous && this.memory.has(previous.id)) ? this.filePath : pathIfClosed;
       const lookup = typeof selector === "string" ? [selector] : [selector.packageId, selector.capabilityId, selector.idempotencyKey];
-      const key = JSON.stringify([path, availableJobs, includeResult, previous ? identityValues(previous) : lookup]);
+      const key = JSON.stringify([path, availableJobs, includeResult, previous ? identityValues(previous) : expected ? identityValues(expected) : lookup, !!previous]);
       return this.historyWatches.next(path, key, previous && { revision: previous.state }, () => {
         const current = read(target);
         if (previous && current && !sameReceipt(previous, current)) throw new TaskReceiptError(503, "Cannot verify the original task receipt", previous.id);

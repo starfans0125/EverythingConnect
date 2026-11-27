@@ -4,7 +4,12 @@ import { DaemonRequestError, TaskReceiptError } from "./request-error.js";
 import { sqliteBusy } from "./receipt-files.js";
 import type { ReceiptKey, TaskReceipt } from "./receipt-store.js";
 
+export const receiptWaitHeader = "x-ec-receipt-wait";
 export type ReceiptIdentity = Pick<TaskReceipt, "id" | "packageId" | "capabilityId" | "protocol" | "dryRun" | "idempotencyKey" | "requestFingerprint" | "createdAt">;
+
+export function receiptIdentity({ id, packageId, capabilityId, protocol, dryRun, idempotencyKey, requestFingerprint, createdAt }: ReceiptIdentity): ReceiptIdentity {
+  return { id, packageId, capabilityId, protocol, dryRun, idempotencyKey, requestFingerprint, createdAt };
+}
 
 export function sameReceipt(original: ReceiptIdentity, current: TaskReceipt): boolean {
   const released = current.idempotencyKey === undefined && (current.state === "failed" || current.state === "cancelled" || current.state === "unknown");
@@ -16,21 +21,26 @@ export function sameReceipt(original: ReceiptIdentity, current: TaskReceipt): bo
 export async function waitForTerminalReceipt(
   selector: string | ReceiptKey, timeoutMs: number, signal: AbortSignal,
   read: (target: string | ReceiptKey, signal: AbortSignal) => TaskReceipt | undefined | Promise<TaskReceipt | undefined>,
-  change?: (previous: TaskReceipt | undefined, signal: AbortSignal) => Promise<TaskReceipt>,
+  change?: (previous: TaskReceipt | undefined, signal: AbortSignal, remainingMs: number) => Promise<TaskReceipt | undefined> | undefined,
 ): Promise<TaskReceipt> {
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) throw new RangeError("Invalid receipt wait timeout");
-  const timer = AbortSignal.timeout(timeoutMs);
+  const end = performance.now() + timeoutMs, timer = AbortSignal.timeout(timeoutMs);
   const stop = AbortSignal.any([signal, timer]);
   let last: TaskReceipt | undefined;
   let intervalMs = 50, first = true;
+  const nextPoll = async () => {
+    await delay(intervalMs, undefined, { signal: stop });
+    intervalMs = Math.min(1000, intervalMs * 2);
+  };
   try {
     for (;;) {
       stop.throwIfAborted();
       // A retry may move the key to a different receipt while we wait.
       let receipt: TaskReceipt | undefined;
-      const watch = first ? undefined : change;
+      const watch = first ? undefined : change?.(last, stop, Math.max(1, Math.ceil(end - performance.now())));
+      if (!first && !watch) await nextPoll();
       first = false;
-      try { receipt = await untilAborted(Promise.resolve(watch ? watch(last, stop) : read(last?.id ?? selector, stop)), stop); }
+      try { receipt = await untilAborted(watch ?? Promise.resolve(read(last?.id ?? selector, stop)), stop); }
       catch (error) { if (!sqliteBusy(error)) throw error; }
       stop.throwIfAborted();
       if (receipt) {
@@ -39,10 +49,7 @@ export async function waitForTerminalReceipt(
         if (receipt.state !== last?.state) intervalMs = 50;
         last = receipt;
       }
-      if (!change) {
-        await delay(intervalMs, undefined, { signal: stop });
-        intervalMs = Math.min(1000, intervalMs * 2);
-      }
+      if (!receipt && watch) await nextPoll();
     }
   } catch (error) {
     if (timer.aborted && stop.reason === timer.reason) {

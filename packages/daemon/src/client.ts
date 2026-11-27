@@ -1,4 +1,4 @@
-import { request as httpRequest } from "node:http";
+import { request as httpRequest, type IncomingHttpHeaders } from "node:http";
 import { join } from "node:path";
 import { WebSocket } from "ws";
 import { synthesizeCapabilityInput, type PackageHealthReport, type PackageVerificationReport } from "@everything-connect/deconstructor";
@@ -12,9 +12,9 @@ import { generateClientConfigs, type ClientConfigOptions } from "./client-config
 import { processExists, readDiscovery, socketPath, type DiscoveryRecord } from "./discovery.js";
 import { maxRequestBytes } from "./http.js";
 import { boundedReceiptLimit, readReceiptHistory, ReceiptStore, sqliteBusy, type ReceiptHistoryQuery, type ReceiptKey, type TaskReceipt, type TaskReceiptState } from "./receipt-store.js";
-import { waitForTerminalReceipt } from "./receipt-wait.js";
+import { receiptIdentity, receiptWaitHeader, sameReceipt, waitForTerminalReceipt } from "./receipt-wait.js";
 import { acknowledgedCall, callJoinHeader, encodeCallJoin, observedCallRequest } from "./call-join.js";
-import { waitForCallResult, waitForRecordedOutcome } from "./client-receipt-wait.js";
+import { maxReceiptWaitSlice, waitForCallResult, waitForRecordedOutcome } from "./client-receipt-wait.js";
 import type { JobHistoryQuery, JobHistoryPage } from "./receipt-job-history.js";
 import type { JobHandleQuery, JobHandlePage } from "./receipt-handle-history.js";
 import { readHistoryWitness, type JobHistoryWitness } from "./job-history-page.js";
@@ -76,7 +76,7 @@ interface RemoteRequest {
   signal?: AbortSignal;
   text?: boolean;
   joinHeader?: string;
-  onStatus?: (status: number) => void;
+  onStatus?: (status: number, headers: IncomingHttpHeaders) => void;
 }
 const idPath = (section: string, id: string) => "/api/" + section + "/" + encodeURIComponent(id);
 const revisionQuery = ({ expectedRevision }: UpdateOptions) => expectedRevision === undefined ? "" : "?expectedRevision=" + encodeURIComponent(expectedRevision);
@@ -192,7 +192,7 @@ export class DaemonClient {
               reject(receipt ? new TaskReceiptError(status, message, receipt, receiptState, auditId) : new DaemonRequestError(status, message, affected));
             } else {
               const value = options.text ? text : JSON.parse(text);
-              options.onStatus?.(status); done(value as T);
+              options.onStatus?.(status, response.headers); done(value as T);
             }
           } catch (error) { reject(error); }
         });
@@ -316,14 +316,18 @@ export class DaemonClient {
       observeRecordedJob(this.registry, this.dispatcher, this.receiptStore, body, { ...this.options.driverContext, signal: this.getSignal(signal) }), false);
   }
 
-  private async lookupReceipt(selector: string | ReceiptKey, signal: AbortSignal | undefined, busyTimeoutMs: number, availableJobs = false, includeResult = false): Promise<TaskReceipt | undefined> {
+  private async lookupReceipt(selector: string | ReceiptKey, signal: AbortSignal | undefined, busyTimeoutMs: number,
+    availableJobs = false, includeResult = false, waitSupport?: (enabled: boolean) => void): Promise<TaskReceipt | undefined> {
     const byKey = typeof selector !== "string" ? parseRequest(receiptKeySchema, selector) : undefined;
     const params = new URLSearchParams(byKey);
     if (availableJobs) params.set("availableJobs", "true");
     const path = includeResult ? "/api/receipts/result" : (typeof selector === "string" ? idPath("receipts", selector) : "/api/receipt-lookup") + (params.size ? "?" + params : "");
     const body = { receiptId: typeof selector === "string" ? selector : undefined, byKey, availableJobs };
+    const options: RemoteRequest = includeResult ? { method: "POST", body, signal } : { signal };
+    if (waitSupport) options.onStatus = (_status, headers) => waitSupport(headers[receiptWaitHeader] === "1");
     try {
-      return await this.apply<TaskReceipt | undefined>(path, includeResult ? { method: "POST", body, signal } : { signal }, () => {
+      return await this.apply<TaskReceipt | undefined>(path, options, () => {
+        waitSupport?.(true);
         const local = this.receiptStore.sessionOnly ? this.receiptStore.get(selector, availableJobs, includeResult, true) : undefined;
         return local ?? this.readLocalReceipts({ ...body, includeResult, limit: 1 }, busyTimeoutMs)[0];
       }, false);
@@ -337,13 +341,40 @@ export class DaemonClient {
   }
 
   waitForReceipt(selector: string | ReceiptKey, options: { timeoutMs?: number; signal?: AbortSignal; availableJobs?: boolean; includeResult?: boolean } = {}): Promise<TaskReceipt> {
-    return waitForTerminalReceipt(selector, options.timeoutMs ?? 30_000, this.getSignal(options.signal), async (target, signal) => {
-      try { return await this.lookupReceipt(target, signal, 0, options.availableJobs, options.includeResult); }
+    let supportsWait = false, rejectedWait = false;
+    const read = async (target: string | ReceiptKey, signal: AbortSignal) => {
+      try { return await this.lookupReceipt(target, signal, 0, options.availableJobs, options.includeResult, enabled => { supportsWait = enabled; }); }
       catch (error) {
-        if (interruptedReceiptRead(error) ||
+        if (retryableReceiptRead(error) ||
             (options.includeResult && error instanceof DaemonRequestError && error.status === 503 && error.message === "Receipt storage is busy")) return undefined;
         throw error;
       }
+    };
+    return waitForTerminalReceipt(selector, options.timeoutMs ?? 30_000, this.getSignal(options.signal), read, (original, signal, remaining) => {
+      if (!original || !supportsWait || rejectedWait || original.id.length > 128) return;
+      const waitMs = Math.min(remaining, maxReceiptWaitSlice(this.timeout));
+      const query = { expected: receiptIdentity(original), availableJobs: options.availableJobs, includeResult: options.includeResult };
+      return this.apply<TaskReceipt>("/api/receipt-wait", { method: "POST", body: { ...query, waitMs }, signal },
+        () => this.receiptStore.waitForHistory(original.id, waitMs, signal, { ...query, pathIfClosed: join(this.stateDir, "receipts.sqlite") }), false)
+        .then(receipt => {
+          if (!receipt || !sameReceipt(original, receipt) || !["completed", "failed", "cancelled", "unknown"].includes(receipt.state) ||
+              (!options.includeResult && Object.hasOwn(receipt, "cachedResult"))) {
+            throw new TaskReceiptError(502, "Received an unexpected response for the selected task receipt", original.id);
+          }
+          return receipt;
+        }).catch(error => {
+          signal.throwIfAborted();
+          if (error instanceof TaskReceiptError && error.receiptId !== original.id) throw new TaskReceiptError(502, "Received an error for a different receipt", original.id);
+          if (error instanceof DaemonRequestError && error.status === 404 && error.message === "Unknown API route or method") {
+            rejectedWait = true; return read(original.id, signal);
+          }
+          if (error instanceof TaskReceiptError && error.status === 408 && (error.receiptState === "accepted" || error.receiptState === "dispatched")) {
+            return { ...original, state: error.receiptState };
+          }
+          if (retryableReceiptRead(error) || (error instanceof DaemonRequestError && error.status === 408)) return undefined;
+          if (error instanceof DaemonRequestError && !(error instanceof TaskReceiptError)) throw new TaskReceiptError(error.status, error.message, original.id);
+          throw error;
+        });
     });
   }
 

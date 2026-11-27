@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it, vi } from "vitest";
-import { DaemonClient, EverythingConnectDaemon, ReceiptStore } from "../dist/index.js";
+import { DaemonClient, DaemonRequestError, EverythingConnectDaemon, ReceiptStore } from "../dist/index.js";
 
 const key = { packageId: "writer", capabilityId: "save", idempotencyKey: "one" };
 
@@ -41,6 +41,48 @@ it("detects replacement of an already observed history row even if its state and
     finally { db.close(); }
     expect(await waiting).toMatchObject({ status: 503, receiptId: r.id });
   } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+it("uses authenticated, identity-bound long polls across short HTTP timeouts and propagates a read refusal", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-client-history-")), daemon = new EverythingConnectDaemon({ stateDir: dir, port: 0 });
+  const reader = new DaemonClient({ stateDir: dir, requestTimeoutMs: 260 }), writer = new ReceiptStore();
+  try {
+    await daemon.start(); writer.open(join(dir, "receipts.sqlite"));
+    const original = writer.claim({ ...key, protocol: "cli", requestFingerprint: "original" }).receipt;
+    const unauthorized = await fetch(daemon.url + "/api/receipt-wait", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    expect(unauthorized.status).toBe(401); await unauthorized.text();
+    const waiting = vi.spyOn(daemon.receiptStore, "waitForHistory"), stop = new AbortController();
+    const inspect = reader.waitForReceipt(key, { timeoutMs: 3000, includeResult: true });
+    const cancelled = reader.waitForReceipt(key, { timeoutMs: 3000, signal: stop.signal }).catch(error => error);
+    await expect.poll(() => waiting.mock.calls.length).toBeGreaterThanOrEqual(3);
+    stop.abort(new Error("left")); expect((await cancelled).message).toBe("left");
+    for (const [id, time, , options] of waiting.mock.calls) {
+      expect(id).toBe(original.id); expect(time).toBeLessThan(260);
+      expect(options?.expected).toMatchObject({ id: original.id, createdAt: original.createdAt, requestFingerprint: "original" });
+      expect(options?.expected).not.toHaveProperty("cachedResult");
+    }
+    writer.finish(original.id, { state: "completed", cachedResult: { ok: true, output: false } });
+    expect(await inspect).toMatchObject({ id: original.id, state: "completed", resultEvidence: "verified", cachedResult: { output: false } });
+    expect(daemon.receiptStore.getHistoryWaitLoad().subscriptions).toBe(0);
+    const denied = writer.claim({ ...key, idempotencyKey: "denied", protocol: "cli" }).receipt;
+    waiting.mockImplementationOnce(async () => { throw new DaemonRequestError(403, "history access denied"); });
+    await expect(reader.waitForReceipt(denied.id, { timeoutMs: 2000 })).rejects.toMatchObject({ status: 403, receiptId: denied.id });
+  } finally { await reader.close(); await daemon.close(); writer.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+it("probes a withdrawn wait route once and continues through the original ID", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-old-history-")), daemon = new EverythingConnectDaemon({ stateDir: dir, port: 0 });
+  const reader = new DaemonClient({ stateDir: dir, fallback: false }), writer = new ReceiptStore();
+  try {
+    await daemon.start(); writer.open(join(dir, "receipts.sqlite")); const original = writer.claim({ ...key, protocol: "cli" }).receipt;
+    const route = vi.spyOn(daemon.receiptStore, "waitForHistory").mockRejectedValue(new DaemonRequestError(404, "Unknown API route or method"));
+    const reads = vi.spyOn(daemon.receiptStore, "get"), waiting = reader.waitForReceipt(key, { timeoutMs: 3000 });
+    await expect.poll(() => reads.mock.calls.filter(([target]) => target === original.id).length).toBeGreaterThanOrEqual(2);
+    writer.finish(original.id, { state: "failed" });
+    const retry = writer.claim({ ...key, protocol: "cli" }).receipt; writer.finish(retry.id, { state: "completed" });
+    expect(await waiting).toMatchObject({ id: original.id, state: "failed" });
+    expect(route).toHaveBeenCalledTimes(1);
+  } finally { await reader.close(); await daemon.close(); writer.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
 it("keeps the observation deadline responsive while a legacy database is exclusively locked", async () => {

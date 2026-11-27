@@ -32,6 +32,10 @@ When several callers wait on the same receipt through the authenticated result
 endpoint or Control MCP, matching history reads share a database observer.
 `receiptWaitLoad` in `GET /api/health` reports subscriptions, groups and
 database version readers. Each caller retains its own deadline and result options.
+The CLI and SDK first select a receipt, then post its immutable identity to
+`/api/receipt-wait`. The wait defaults to metadata and accepts an explicit
+`includeResult` for the saved body. Clients of an older daemon continue polling
+the selected ID through its history API.
 
 `ec mcp --read-only` exposes task history through `ec_get_receipt`. Pass a
 `receiptId` to inspect one call, or `{"state":"unknown","limit":20}` to find

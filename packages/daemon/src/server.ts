@@ -19,7 +19,8 @@ import { generateClientConfigs, type ClientConfigOptions } from "./client-config
 import { claimDiscovery, newToken, socketPath } from "./discovery.js";
 import { closeServer, listen, requestJson, resolveStudioRoot, respond, serveStatic } from "./http.js";
 import { callJoinHeader, decodeCallJoin } from "./call-join.js";
-import { ReceiptStore, sqliteBusy } from "./receipt-store.js";
+import { ReceiptStore, sqliteBusy, type TaskReceipt } from "./receipt-store.js";
+import { receiptWaitHeader } from "./receipt-wait.js";
 import type { JobWaitLoad } from "./receipt-job-watch.js";
 import type { ReceiptWriteLoad } from "./receipt-write-wait.js";
 import { TaskReceiptError } from "./request-error.js";
@@ -85,13 +86,23 @@ export type DaemonEvent =
   { [K in keyof SafetyEvents]: { type: K; timestamp: string } & SafetyEvents[K][0] }[keyof SafetyEvents];
 
 const approvalSchema = z.strictObject({ approve: z.boolean() });
+const receiptWaitMs = z.number().int().min(1).max(2_147_483_647);
+const pinnedHistoryQuery = z.strictObject({
+  expected: z.strictObject({ id: z.string().min(1).max(128), createdAt: z.string(), packageId: z.string(), capabilityId: z.string(),
+    protocol: z.string(), dryRun: z.boolean(), idempotencyKey: z.string().optional(), requestFingerprint: z.string().optional() }),
+  waitMs: receiptWaitMs, includeResult: z.boolean().optional(), availableJobs: z.boolean().optional(),
+});
 const receiptResultQuery = z.strictObject({ receiptId: z.string().min(1).max(128).optional(), byKey: receiptKeySchema.optional(),
-  availableJobs: z.boolean().optional(), waitMs: z.number().int().min(1).max(2_147_483_647).optional() })
+  availableJobs: z.boolean().optional(), waitMs: receiptWaitMs.optional() })
   .refine(query => (query.receiptId !== undefined) !== (query.byKey !== undefined), "Choose a receipt ID or a scoped idempotency key");
 
 function availableJobEvidence(value?: string | null): boolean {
   if (value != null && value !== "false" && value !== "true") throw new DaemonRequestError(400, "availableJobs must be true or false");
   return value === "true";
+}
+function sendHistoryReceipt(response: ServerResponse, receipt: TaskReceipt): void {
+  response.setHeader(receiptWaitHeader, "1");
+  respond(response, 200, receipt);
 }
 const cookieName = "econnect_studio";
 function equalsToken(candidate: string | null | undefined, token: string): boolean {
@@ -326,6 +337,10 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
     }
     const cancellation = method === "DELETE" && /^\/api\/toolkits\/operations\/([0-9a-f-]{36})$/.exec(path);
     if (cancellation) { respond(res, 200, this.toolkitOperations.cancel(cancellation[1], auth)); return; }
+    if (method === "POST" && path === "/api/receipt-wait") {
+      const { waitMs, ...query } = parseRequest(pinnedHistoryQuery, await requestJson(req));
+      respond(res, 200, await this.receiptStore.waitForHistory(query.expected.id, waitMs, context.signal ?? this.stop.signal, query)); return;
+    }
     if (method === "POST" && path === "/api/receipts/result") {
       const query = parseRequest(receiptResultQuery, await requestJson(req)), target = query.receiptId ?? query.byKey!;
       const read = (selector: typeof target) => {
@@ -339,7 +354,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       const receipt = query.waitMs === undefined ? read(target) : await this.receiptStore.waitForHistory(target, query.waitMs,
         context.signal ?? this.stop.signal, { availableJobs: query.availableJobs, includeResult: true });
       if (!receipt) throw new DaemonRequestError(404, "Unknown task receipt");
-      respond(res, 200, receipt); return;
+      sendHistoryReceipt(res, receipt); return;
     }
     if (method === "POST" && path === "/api/receipts/recover") {
       const { receiptId } = parseRequest(z.strictObject({ receiptId: z.string().min(1).max(128) }), await requestJson(req));
@@ -431,7 +446,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
         if (collection === "receipts") {
           const receipt = availableJobEvidence(url.searchParams.get("availableJobs")) ? this.receiptStore.get(id, true) : this.receiptStore.get(id);
           if (!receipt) throw new DaemonRequestError(404, "Unknown receipt: " + id);
-          respond(res, 200, receipt); return;
+          sendHistoryReceipt(res, receipt); return;
         }
       }
     }
@@ -457,7 +472,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
         const key = parseRequest(receiptKeySchema, selector);
         const receipt = availableJobEvidence(availableJobs) ? this.receiptStore.get(key, true) : this.receiptStore.get(key);
         if (!receipt) throw new DaemonRequestError(404, "Unknown receipt for this idempotency key");
-        respond(res, 200, receipt); return;
+        sendHistoryReceipt(res, receipt); return;
       }
       if (path === "/api/receipts") {
         const rawLimit = url.searchParams.get("limit");
