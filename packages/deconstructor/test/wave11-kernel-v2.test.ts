@@ -32,13 +32,9 @@ async function scratch({ onTestFinished }: TestContext) {
 
 it("induces nested CLI command trees, -h fallbacks, enums, defaults, manpages, and --no-bool flags", async context => {
   const root = await scratch(context);
-  const tool = join(root, "polytool");
-  await writeFile(tool, `#!/bin/sh
-if [ "$1" = "--help" ]; then
-  exit 1
-elif [ "$1" = "-h" ]; then
-  cat <<'EOF'
-Polytool manages local resources.
+  const tool = join(root, "polytool.mjs");
+  const descriptions = {
+    "-h": `Polytool manages local resources.
 
 USAGE
   polytool <command> [options...]
@@ -48,52 +44,38 @@ CORE COMMANDS
   status:    Show current status
 
 ADDITIONAL COMMANDS
-  config:    Configure settings
-EOF
-elif [ "$1" = "item" ] && [ "$2" = "--help" ]; then
-  cat <<'EOF'
-Usage: polytool item <subcommand>
+  config:    Configure settings`,
+    "item --help": `Usage: polytool item <subcommand>
 
 Subcommands:
   list    List all items
-  delete  Delete an item
-EOF
-elif [ "$1" = "item" ] && [ "$2" = "list" ] && [ "$3" = "--help" ]; then
-  cat <<'EOF'
-Usage: polytool item list [OPTIONS]
+  delete  Delete an item`,
+    "item list --help": `Usage: polytool item list [OPTIONS]
 
 Options:
   -f, --format <json|yaml|text>  Output format [default: json]
   -n, --limit <COUNT>            Max items (default: 20)
       --[no-]color               Colorize output
       --rate <FLOAT>             Sampling ratio
-      --endpoint <URL>           Target endpoint
-EOF
-elif [ "$1" = "item" ] && [ "$2" = "delete" ] && [ "$3" = "--help" ]; then
-  cat <<'EOF'
-Usage: polytool item delete <id>
+      --endpoint <URL>           Target endpoint`,
+    "item delete --help": `Usage: polytool item delete <id>
 
 Options:
-  --force  Force removal
-EOF
-elif [ "$1" = "status" ] && [ "$2" = "--help" ]; then
-  cat <<'EOF'
-Usage: polytool status [--verbose|--short]
-EOF
-elif [ "$1" = "config" ] && [ "$2" = "--help" ]; then
-  cat <<'EOF'
-Usage: polytool config [options...] <key>
-EOF
-else
-  printf '%s\\n' "$@"
-fi
-`, { mode: 0o700 });
-
-  const pkg = await ingestCli(tool, { id: "polytool", inferSafety: true, maxDepth: 2 });
+  --force  Force removal`,
+    "status --help": `Usage: polytool status [--verbose|--short]`,
+    "config --help": `Usage: polytool config [options...] <key>`
+  };
+  await writeFile(tool, [
+    "const args = process.argv.slice(2);",
+    "const descriptions = " + JSON.stringify(descriptions) + ";",
+    "if (args.join(' ') === '--help') process.exitCode = 1;",
+    "else console.log(descriptions[args.join(' ')] ?? args.join('\\n'));",
+  ].join("\n"));
+  const pkg = await ingestCli(process.execPath, { entryFile: tool, id: "polytool", inferSafety: true, maxDepth: 2 });
   const byId = new Map(pkg.capabilities.map(cap => [cap.id, cap]));
   expect(byId.get("item-list")).toMatchObject({
     safetyLevel: "read-only",
-    binding: { argsTemplate: ["item", "list", "{{...flags}}", "{{...operands}}"] },
+    binding: { binary: process.execPath, argsTemplate: [tool, "item", "list", "{{...flags}}", "{{...operands}}"] },
     inputSchema: {
       properties: {
         format: { type: "string", enum: ["json", "yaml", "text"], default: "json" },

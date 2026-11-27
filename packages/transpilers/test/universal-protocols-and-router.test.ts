@@ -289,7 +289,7 @@ describe("Universal protocol compilers, Host Linker 8-target matrix, and Smart H
           description: "Pinned capability",
           safetyLevel: "read-only" as const,
           inputSchema: { type: "object", properties: {}, additionalProperties: false },
-          binding: { type: "exec" as const, binary: "/bin/echo", argsTemplate: [`pin-${i + 1}`] },
+          binding: { type: "exec" as const, binary: process.execPath, argsTemplate: ["-e", "console.log(process.argv[1])", "--", `pin-${i + 1}`] },
           evidence: [],
         })),
       });
@@ -309,7 +309,7 @@ describe("Universal protocol compilers, Host Linker 8-target matrix, and Smart H
           description: i === 14 ? "Read special archived window text" : "Bulk operation",
           safetyLevel: "read-only" as const,
           inputSchema: { type: "object", properties: {}, additionalProperties: false },
-          binding: { type: "exec" as const, binary: "/bin/echo", argsTemplate: ["special-ok"] },
+          binding: { type: "exec" as const, binary: process.execPath, argsTemplate: ["-e", "process.stdout.write('special-ok')"] },
           evidence: [],
         })),
       });
@@ -348,7 +348,7 @@ describe("Universal protocol compilers, Host Linker 8-target matrix, and Smart H
         arguments: { packageId: "bulk-unpinned", capabilityId: "window-read-special", args: {} },
       });
       const callData = JSON.parse((callRaw.content as [{ text: string }])[0].text);
-      expect(callData.ok).toBe(true);
+      expect(callData).toMatchObject({ ok: true, output: "special-ok" });
       expect(callData.receiptId).toBeTypeOf("string");
 
       const receiptRaw = await client.callTool({

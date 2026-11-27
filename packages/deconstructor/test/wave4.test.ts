@@ -148,7 +148,7 @@ it("materializes all six Hub recipes, validates JXA source, and runs Git status 
         expect(() => new Function("ecInputs", cap.binding.type === "applescript" ? cap.binding.scriptTemplate : "")).not.toThrow();
       }
     }
-    const gitOptions = { cwd, env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } };
+    const gitOptions = { cwd, env: { ...process.env, GIT_CONFIG_GLOBAL: join(cwd, "empty.gitconfig"), GIT_CONFIG_NOSYSTEM: "1" } };
     await run("git", ["init", "-q", "-b", "fixture"], gitOptions);
     await writeFile(join(cwd, "sample.txt"), "original\n");
     await run("git", ["add", "sample.txt"], gitOptions);
@@ -165,7 +165,7 @@ it("materializes all six Hub recipes, validates JXA source, and runs Git status 
       .toMatchObject({ ok: true, output: { binary: "/usr/bin/pbcopy", args: [], stdinParam: "text" } });
     const writer = clipboard.capabilities.find(cap => cap.id === "write_clipboard")!;
     if (writer.binding.type !== "exec") throw new Error("Expected clipboard exec binding");
-    const piped = packageWith({ ...writer, binding: { ...writer.binding, binary: "/bin/cat" } });
+    const piped = packageWith({ ...writer, binding: { ...writer.binding, binary: process.execPath, argsTemplate: ["-e", "process.stdin.pipe(process.stdout)"] } });
     expect(await dispatcher.executeCapability(piped, writer.id, { text: "$5; plain text\n" })).toMatchObject({ ok: true, rawText: "$5; plain text\n" });
   } finally { await dispatcher.close(); }
 });
