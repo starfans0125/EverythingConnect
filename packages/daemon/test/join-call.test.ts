@@ -1,5 +1,5 @@
 import { createServer, type RequestListener } from "node:http";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -253,4 +253,66 @@ it("lets writable MCP retain an ordinary result and read-only MCP read that sele
   const lookup = await read.callTool({ name: "ec_get_receipt", arguments: { receiptId: result.receiptId, includeResult: true } });
   const block = Array.isArray(lookup.content) && lookup.content.find(b => b.type === "text");
   expect(JSON.parse(block.text)).toMatchObject({ resultEvidence: "verified", cachedResult: { output: "report" } }); expect(requests()).toBe(1);
+});
+
+it("fails a new direct receipt before dispatch when its requested audit store cannot be opened", async ctx => {
+  const { stateDir, requests, direct } = await setup(ctx, (_req, res) => res.end("report"), false, false);
+  const auditDbPath = join(stateDir, "unrelated.sqlite"), sql = new DatabaseSync(auditDbPath);
+  sql.exec("CREATE TABLE reports(title TEXT); INSERT INTO reports VALUES ('keep')"); sql.close();
+  await chmod(auditDbPath, 0o600); const original = await readFile(auditDbPath);
+  const client = new DaemonClient({ stateDir, auditDbPath, persistLocalAudit: true });
+  try {
+    const error = await client.call(key).catch(e => e);
+    expect(error).toMatchObject({ status: 503, receiptState: "failed", message: expect.stringContaining("before execution") });
+    expect(error.auditId).toBeUndefined();
+    expect(await direct.getReceipt(key)).toMatchObject({ id: error.receiptId, state: "failed" });
+    expect(requests()).toBe(0); expect(await readFile(auditDbPath)).toEqual(original);
+  } finally { await client.close(); }
+});
+
+it("lets independent direct calls share audit startup while one caller cancels", async ctx => {
+  const { stateDir, requests, direct } = await setup(ctx, (_req, res) => res.end("report"), false, false);
+  const path = join(stateDir, "audit.sqlite"), lock = new DatabaseSync(path);
+  await chmod(path, 0o600); lock.exec("CREATE TABLE audit_entries(sequence INTEGER PRIMARY KEY,entry TEXT NOT NULL); BEGIN EXCLUSIVE");
+  const client = new DaemonClient({ stateDir, persistLocalAudit: true }), stop = new AbortController();
+  const other = { ...key, idempotencyKey: "other" };
+  try {
+    const cancelled = client.call(key, stop.signal).catch(error => error), kept = client.call(other);
+    try {
+      await expect.poll(async () => [(await direct.getReceipt(key))?.state, (await direct.getReceipt(other))?.state]).toEqual(["accepted", "accepted"]);
+      stop.abort(new Error("cancelled before audit opened")); expect((await cancelled).message).toBe("cancelled before audit opened");
+      expect((await direct.getReceipt(key))?.state).toBe("cancelled"); expect(requests()).toBe(0);
+    } finally { lock.exec("ROLLBACK"); }
+    const saved = await kept;
+    expect((await client.getAuditOverview()).entries).toMatchObject([{ id: saved.auditId, receiptId: saved.receiptId }]);
+    expect(requests()).toBe(1);
+  } finally { await client.close(); lock.close(); }
+});
+
+it("stores a new writable MCP audit and serves it later through read-only MCP", async ctx => {
+  const { stateDir, requests } = await setup(ctx, (_req, res) => res.end("report"), true, false);
+  const open = async (readOnly: boolean) => {
+    const control = new EverythingConnectControlMcpServer({ stateDir, persistLocalAudit: true, readOnly });
+    const agent = new Client({ name: "report-audit", version: "1" }), [a, b] = InMemoryTransport.createLinkedPair();
+    await control.connect(b); await agent.connect(a);
+    const close = async () => { await agent.close(); await control.close(); };
+    ctx.onTestFinished(close);
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const result = await agent.callTool({ name, arguments: args });
+      expect(result.isError).not.toBe(true);
+      const block = Array.isArray(result.content) && result.content.find(b => b.type === "text");
+      return JSON.parse(block.text);
+    };
+    return { call, close };
+  };
+  const observer = await open(true), input = { packageId: key.packageId, capabilityId: key.capabilityId };
+  const read = await observer.call("ec_call_capability", input);
+  expect((await observer.call("ec_get_call_audit", { auditId: read.auditId })).entries[0].auditSource).toBe("session");
+  await expect(stat(join(stateDir, "audit.sqlite"))).rejects.toMatchObject({ code: "ENOENT" });
+  const writer = await open(false), saved = await writer.call("ec_call_capability", { ...key, args: { title: "report" } });
+  expect((await writer.call("ec_get_call_audit", { auditId: saved.auditId })).entries).toHaveLength(1);
+  await writer.close();
+  const fresh = await open(true), { entries } = await fresh.call("ec_get_call_audit", { receiptId: saved.receiptId });
+  expect(entries).toHaveLength(1); expect(entries[0]).toMatchObject({ id: saved.auditId, receiptId: saved.receiptId });
+  expect(entries[0]).not.toHaveProperty("args"); expect(requests()).toBe(2);
 });

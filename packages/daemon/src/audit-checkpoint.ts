@@ -40,7 +40,8 @@ export function verifyAuditCheckpoint(row: AuditCheckpoint): AuditEntry {
 /** The private journal belongs to one primary history. It is created only after a primary append fails. */
 export class AuditCheckpoints {
   readonly path: string;
-  constructor(private readonly directory: string, private readonly storeId: string, private readonly capacity: number) {
+  constructor(private readonly directory: string, private readonly storeId: string,
+    private readonly retention?: () => { limit: number; confirmed: boolean }) {
     this.path = join(directory, storeId + ".sqlite");
   }
 
@@ -74,6 +75,8 @@ export class AuditCheckpoints {
   putAll(records: readonly PreparedAudit[]): void { if (records.length) this.store(records); }
 
   private store(records: readonly PreparedAudit[], retainedId?: string): boolean {
+    if (!this.retention) throw new Error("Audit checkpoint was opened for observation only");
+    const retention = this.retention;
     if (records.some(record => record.storeId !== this.storeId)) throw new Error("Audit record belongs to another history");
     this.available(true);
     const { db, info } = openAuditFile(this.path, "create")!;
@@ -119,10 +122,12 @@ export class AuditCheckpoints {
         }
         const older = db.prepare("SELECT ordering,id FROM pending_audits ORDER BY ordering DESC,id DESC LIMIT 1 OFFSET ?");
         older.setReadBigInts(true);
-        const cutoff = older.get(this.capacity);
+        const { limit, confirmed } = retention();
+        const cutoff = older.get(limit);
         if (cutoff) {
+          if (!confirmed) throw new Error("Cannot verify retention before pruning audit checkpoints");
           db.prepare("DELETE FROM pending_audits WHERE (ordering,id)<=(?,?)").run(cutoff.ordering, cutoff.id);
-          if (older.get(this.capacity)) throw new Error("Pending audit retention was not confirmed");
+          if (older.get(limit)) throw new Error("Pending audit retention was not confirmed");
         }
         verifyAuditFile(this.path, info);
         return retainedId === undefined || !!db.prepare("SELECT 1 FROM pending_audits WHERE id=?").get(retainedId);

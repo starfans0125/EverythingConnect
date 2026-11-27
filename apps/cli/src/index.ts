@@ -29,8 +29,8 @@ const formatProtocols = (pkg: ConnectPackage) =>
   (["cli", "mcp", "acp", ...(pkg.exposedProtocols.openapi === undefined ? [] : ["openapi"] as const)] as const)
     .map(key => key.toUpperCase() + ":" + (pkg.exposedProtocols[key] ? "on" : "off")).join("  ");
 
-async function useClient<T>(run: (client: DaemonClient) => Promise<T>): Promise<T> {
-  const client = new DaemonClient({ cliLaunch });
+async function useClient<T>(run: (client: DaemonClient) => Promise<T>, options: { persistLocalAudit?: boolean } = {}): Promise<T> {
+  const client = new DaemonClient({ cliLaunch, ...options });
   try { return await run(client); }
   finally { await client.close(); }
 }
@@ -583,12 +583,13 @@ for (const command of [call, callOnce]) {
   command.argument("<pkgId>").argument("<capabilityId>").argument("[extraFlags...]").allowUnknownOption()
     .option("--input-json <json>", "Provide a JSON object, or - to read UTF-8 JSON from stdin")
     .option("--retain-result", "Persist an eligible successful result for later receipt lookup")
+    .option("--persist-local-audit", "Keep the audit, including inputs, for a new call executed without a daemon")
     .option("--dry-run", "Preview without executing").option("--yes", "Approve this destructive call once")
     .option("--json", "Print the full driver result as JSON");
   program.addCommand(command);
 }
 
-type CallOptions = { inputJson?: string; dryRun?: boolean; yes?: boolean; json?: boolean; forceRetryUnknown?: boolean; retryOf?: string; join?: number; printJoinReceipt?: boolean; retainResult?: boolean };
+type CallOptions = { inputJson?: string; dryRun?: boolean; yes?: boolean; json?: boolean; forceRetryUnknown?: boolean; retryOf?: string; join?: number; printJoinReceipt?: boolean; retainResult?: boolean; persistLocalAudit?: boolean };
 const runCall = async (id: string, capabilityId: string, flags: string[], options: CallOptions, idempotencyKey?: string) => {
   if (options.printJoinReceipt && options.join === undefined) throw new Error("--print-join-receipt requires --join <ms>");
   const status = await withCliSignals(signal => useClient(async client => {
@@ -610,7 +611,7 @@ const runCall = async (id: string, capabilityId: string, flags: string[], option
     const notice = attempt && await attempt.joinedReceipt;
     if (notice) process.stderr.write(JSON.stringify(notice) + "\n");
     const result = await (attempt?.result ?? client.call(request, signal)).catch(error => {
-      if (options.json && error instanceof DaemonRequestError && (options.join || options.retainResult || error instanceof TaskReceiptError)) {
+      if (options.json && error instanceof DaemonRequestError && (options.join || options.retainResult || options.persistLocalAudit || error instanceof TaskReceiptError)) {
         json({ ok: false, status: error.status, error: error.message,
           ...(error instanceof TaskReceiptError && { receiptId: error.receiptId, receiptState: error.receiptState, auditId: error.auditId }) });
       }
@@ -629,7 +630,7 @@ const runCall = async (id: string, capabilityId: string, flags: string[], option
     if (!options.json && result.receiptStorage === "session") process.stderr.write("Task receipt " + result.receiptId + " is held in this session only\n");
     if (!options.json && result.ok && options.retainResult) process.stderr.write((result.resultRetained ? "Result saved in receipt " : "Call completed without a retained result in receipt ") + result.receiptId + "\n");
     return result.ok && (!options.retainResult || result.resultRetained === true) ? 0 : 1;
-  }));
+  }, { persistLocalAudit: options.persistLocalAudit }));
   if (status) process.exitCode = status;
 };
 call.action((id, capabilityId, flags, options) => runCall(id, capabilityId, flags, options));
@@ -736,12 +737,14 @@ interface ControlMcpCliOptions {
   toolMode?: ControlToolMode;
   maxFlatTools?: number;
   readOnly?: boolean;
+  persistLocalAudit?: boolean;
 }
 
 function addControlMcpOptions(cmd: Command): Command {
   return cmd
     .option("--http-port <port>", "Expose Control MCP over loopback Streamable HTTP instead of stdio", port)
     .option("--state-dir <dir>", "Registry state directory (defaults to ECONNECT_HOME)")
+    .option("--persist-local-audit", "Retain capability call audits, including inputs, on this writable Control MCP server")
     .option("--allow-destructive", "Permit destructive converted capabilities without per-call approval")
     .option("--no-expose-converted", "Only expose ec_* control tools without merging MCP-enabled packages")
     .addOption(new Option("--tool-mode <mode>", "Tool exposure strategy for converted packages").choices(["hybrid", "router", "flat"]).default("hybrid"))
@@ -758,6 +761,7 @@ function runControlMcp(options: ControlMcpCliOptions) {
     toolMode: options.toolMode,
     maxFlatTools: options.maxFlatTools,
     readOnly: options.readOnly,
+    persistLocalAudit: options.persistLocalAudit,
   });
   return holdServer(async stop => {
     if (options.httpPort !== undefined) {

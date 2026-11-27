@@ -48,6 +48,8 @@ import type { DaemonEvent, DaemonHealth } from "./server.js";
 
 export interface DaemonClientOptions extends StateOptions {
   auditDbPath?: string;
+  /** Retain original local fallback calls, including their inputs, across process exits. */
+  persistLocalAudit?: boolean;
   fallback?: boolean;
   preferSocket?: boolean;
   requestTimeoutMs?: number;
@@ -100,12 +102,14 @@ export class DaemonClient {
 
   constructor(private readonly options: DaemonClientOptions = {}) {
     this.registry = new PackageRegistry({ ...options, validateSnapshot: validateExposures });
-    this.guard = new SafetyGuard({ destructivePolicy: options.destructivePolicy, interactive: false });
+    this.guard = new SafetyGuard({ destructivePolicy: options.destructivePolicy, interactive: false,
+      auditDbPath: options.persistLocalAudit ? this.localAuditPath : undefined, deferAuditOpen: true });
     this.timeout = options.requestTimeoutMs ?? 720_000;
     if (!Number.isSafeInteger(this.timeout) || this.timeout < 1 || this.timeout > 2_147_483_647) throw new Error("Invalid client request timeout");
   }
 
   get stateDir(): string { return this.registry.stateDir; }
+  private get localAuditPath(): string { return this.options.auditDbPath ?? join(this.stateDir, "audit.sqlite"); }
 
   private getSignal(signal?: AbortSignal): AbortSignal {
     return AbortSignal.any([this.stop.signal, ...(signal ? [signal] : [])]);
@@ -681,9 +685,10 @@ export class DaemonClient {
   }
 
   private localAudit(filter: AuditFilter): AuditSnapshot {
+    const session = this.guard.auditSnapshot(filter);
+    if (this.guard.auditPath === this.localAuditPath) return session;
     try {
-      const saved = readAuditHistory(this.options.auditDbPath ?? join(this.stateDir, "audit.sqlite"), filter);
-      return mergeAuditSnapshot(this.guard.auditSnapshot(filter), saved, filter.limit);
+      return mergeAuditSnapshot(session, readAuditHistory(this.localAuditPath, filter), filter.limit);
     } catch (error) { throw new DaemonRequestError(503, "Cannot read audit history: " + errorMessage(error)); }
   }
 
@@ -699,9 +704,10 @@ export class DaemonClient {
     let view: AuditOverview;
     try {
       view = await this.apply(this.auditPath("/api/audit/summary", checked), { signal: options.signal }, () => {
+        const session = this.guard.auditOverview(checked);
+        if (this.guard.auditPath === this.localAuditPath) return session;
         try {
-          const saved = readAuditSummaries(this.options.auditDbPath ?? join(this.stateDir, "audit.sqlite"), checked);
-          return mergeAuditOverview(this.guard.auditOverview(checked), saved, checked.limit);
+          return mergeAuditOverview(session, readAuditSummaries(this.localAuditPath, checked), checked.limit);
         } catch (error) { throw new DaemonRequestError(503, "Cannot read audit history: " + errorMessage(error)); }
       }, false);
     } catch (error) {

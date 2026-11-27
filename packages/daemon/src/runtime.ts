@@ -23,7 +23,7 @@ import type { ReceiptOutcome } from "./receipt-outcome.js";
 import { TaskReceiptError } from "./request-error.js";
 import { jobRootRevision } from "./receipt-job-monitors.js";
 import { assertPackageId, checkPackage, DaemonRequestError, PackageRegistry, type QuarantinedPackage } from "./registry.js";
-import { AuditPersistenceError, SafetyGuard } from "./safety-guard.js";
+import { AuditAdmissionError, AuditPersistenceError, SafetyGuard } from "./safety-guard.js";
 
 const text = z.string().min(1);
 const filePath = z.string().min(1).max(4096).refine(value => value.trim().length > 0 && !value.includes("\0"), "Expected a local path");
@@ -504,11 +504,13 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
       throw error;
     }
     const cancelled = Boolean(context.signal?.aborted);
+    const observed = dispatchedWrite ? "unknown" : cancelled ? "cancelled" : "failed";
     await recordOutcome({
-      state: dispatchedWrite ? "unknown" : cancelled ? "cancelled" : "failed",
+      state: observed,
       errorKind: cancelled ? "cancelled" : "execution_failed",
       error: errorMessage(error),
     });
+    if (receipt && error instanceof AuditAdmissionError) throw new TaskReceiptError(error.status, error.message, receipt.id, observed);
     throw error;
   }
 }

@@ -49,6 +49,8 @@ export type ControlToolMode = "hybrid" | "router" | "flat";
 
 export interface ControlMcpOptions extends StateOptions {
   auditDbPath?: string;
+  /** Retain the audit of new capability calls on a writable server. */
+  persistLocalAudit?: boolean;
   cliLaunch?: ClientConfigOptions["cliLaunch"];
   driverContext?: Pick<DriverExecutionContext, "axProbeBinaryPath" | "visionOcrBinaryPath" | "cwd" | "timeoutMs">;
   /** Allow destructive capabilities to execute directly without per-call approveDestructive. Default: false. */
@@ -957,7 +959,8 @@ export class EverythingConnectControlMcpServer {
     this.guard = new SafetyGuard({
       destructivePolicy: options.allowDestructive ? "allow" : "prompt",
       interactive: false,
-      auditDbPath: undefined,
+      auditDbPath: options.persistLocalAudit && !options.readOnly ? this.localAuditPath : undefined,
+      deferAuditOpen: true,
     });
     this.exposeConverted = options.exposeConvertedTools ?? true;
     this.toolMode = options.toolMode ?? "hybrid";
@@ -967,6 +970,8 @@ export class EverythingConnectControlMcpServer {
     this.registry.on("catalogChanged", this.onCatalogChanged);
     this.registry.on("observation", this.onCatalogChanged);
   }
+
+  private get localAuditPath(): string { return this.options.auditDbPath ?? join(this.registry.stateDir, "audit.sqlite"); }
 
   private async ensureLoaded(force = false, allowUnavailable = false): Promise<void> {
     if (this.stopped) throw new Error("Control MCP server is closed");
@@ -1208,8 +1213,9 @@ export class EverythingConnectControlMcpServer {
         const selector = parseRequest(z.strictObject({ auditId: z.string().min(1).max(128).optional(), receiptId: z.string().min(1).max(128).optional() })
           .refine(q => !!(q.auditId || q.receiptId), "Provide an audit or receipt ID"), args);
         const filter = { ...selector, limit: 20 };
-        const saved = readAuditSummaries(this.options.auditDbPath ?? join(this.registry.stateDir, "audit.sqlite"), filter);
-        const view = mergeAuditOverview(this.guard.auditOverview(filter), saved, filter.limit);
+        const session = this.guard.auditOverview(filter);
+        const view = this.guard.auditPath === this.localAuditPath ? session :
+          mergeAuditOverview(session, readAuditSummaries(this.localAuditPath, filter), filter.limit);
         return jsonResult({ entries: view.entries });
       }
       case "ec_recover_task_receipt": {
@@ -1676,7 +1682,8 @@ export class EverythingConnectControlMcpServer {
     this.registry.off("observation", this.onCatalogChanged);
     await Promise.allSettled([...this.listeners].map(listener => listener.close()));
     await Promise.allSettled([...this.servers].map(server => server.close()));
-    await Promise.allSettled([this.guard.close(), this.dispatcher.close()]);
+    const [audit] = await Promise.allSettled([this.guard.close(), this.dispatcher.close()]);
     if (this.ownsReceiptStore) this.receiptStore.close();
+    if (audit.status === "rejected") throw audit.reason;
   }
 }

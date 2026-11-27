@@ -72,6 +72,29 @@ it("preserves unrelated databases and orphan journals and detects replacement of
   } finally { store.close(); }
 });
 
+it("inherits the stored retention and follows later changes across concurrent primary and checkpoint writers", async ctx => {
+  const path = join(await temporary(ctx), "audit.sqlite"), original = new AuditStore(path, 2);
+  const local = new AuditStore(path), db = new DatabaseSync(path);
+  try {
+    expect(db.prepare("SELECT capacity FROM audit_config").get()?.capacity).toBe(2);
+    const owner = new AuditStore(path, 4);
+    try {
+      for (const id of ["one", "two", "three", "four"]) local.append(entry(id));
+      expect(original.load().map(row => row.id)).toEqual(["one", "two", "three", "four"]);
+      db.exec("BEGIN IMMEDIATE");
+      for (const id of ["five", "six", "seven", "eight"]) expect(original.append(entry(id))).toBe("writer-checkpoint");
+      expect(local.history().map(row => row.id)).toEqual(["eight", "seven", "six", "five"]);
+      db.exec("COMMIT");
+    } finally { if (db.isTransaction) db.exec("ROLLBACK"); owner.close(); }
+    const reduced = new AuditStore(path, 1);
+    try {
+      local.append(entry("nine")); original.append(entry("ten"));
+      expect(local.load().map(row => row.id)).toEqual(["ten"]);
+      expect(db.prepare("SELECT COUNT(*) AS n FROM audit_entries").get()?.n).toBe(1);
+    } finally { reduced.close(); }
+  } finally { db.close(); local.close(); original.close(); }
+});
+
 it("reads old audit rows without upgrading them or creating a missing history", async ctx => {
   const dir = await temporary(ctx), path = join(dir, "audit.sqlite");
   expect(readAuditHistory(path)).toEqual([]); expect(await readdir(dir)).toEqual([]);

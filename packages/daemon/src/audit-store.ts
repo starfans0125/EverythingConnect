@@ -42,21 +42,24 @@ export function inspectAuditStore(db: DatabaseSync): AuditMeta | undefined {
   }
 }
 
-function retention(db: DatabaseSync): number | undefined {
-  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='audit_config'").get()) return;
+function configuredCapacity(db: DatabaseSync): number {
   const n = db.prepare("SELECT capacity FROM audit_config WHERE singleton=1").get()?.capacity;
   if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 1 || n > 10_000) throw new Error("Invalid audit retention setting");
   return n;
 }
 
-function snapshot<T>(db: DatabaseSync, path: string, info: BigIntStats, storeId: string | undefined, capacity: number | undefined,
+function retention(db: DatabaseSync): number | undefined {
+  if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='audit_config'").get()) return configuredCapacity(db);
+}
+
+function snapshot<T>(db: DatabaseSync, path: string, info: BigIntStats, storeId: string | undefined,
   checkpoints: AuditCheckpoints | undefined, memory: ReadonlyMap<string, PreparedAudit>, filter: AuditFilter, projection: AuditProjection<T>): T[] {
   const read = (view?: AuditCheckpointView) => {
     db.exec("BEGIN");
     try {
       const meta = storeId ? metadata(db) : undefined;
       if (meta?.storeId !== storeId) throw new AuditConflict("Audit store identity has changed");
-      const result = auditHistoryView(db, capacity ?? retention(db) ?? 10_000, meta?.floor ?? 0n, view, memory, filter, storeId, projection);
+      const result = auditHistoryView(db, retention(db) ?? 10_000, meta?.floor ?? 0n, view, memory, filter, storeId, projection);
       verifyAuditFile(path, info); return result;
     } finally { db.exec("END"); }
   };
@@ -72,8 +75,8 @@ function readSavedAudit<T>(path: string, filter: AuditFilter, projection: AuditP
   }
   try {
     const meta = inspectAuditStore(primary.db);
-    const checkpoints = meta ? new AuditCheckpoints(path + ".pending", meta.storeId, 10_000) : undefined;
-    return snapshot(primary.db, path, primary.info, meta?.storeId, undefined, checkpoints, new Map(), filter, projection);
+    const checkpoints = meta ? new AuditCheckpoints(path + ".pending", meta.storeId) : undefined;
+    return snapshot(primary.db, path, primary.info, meta?.storeId, checkpoints, new Map(), filter, projection);
   } finally { primary.db.close(); }
 }
 
@@ -91,16 +94,17 @@ export class AuditStore {
   private readonly checkpoints: AuditCheckpoints;
   private readonly volatile = new Map<string, PreparedAudit>();
   private volatileBytes = 0;
+  private lastCapacity: number;
   private timer?: NodeJS.Timeout;
   private after = "";
 
-  static async openWhenAvailable(path: string, capacity: number, updated?: () => void, signal?: AbortSignal): Promise<AuditStore> {
+  static async openWhenAvailable(path: string, capacity: number | undefined, updated?: () => void, signal?: AbortSignal): Promise<AuditStore> {
     signal?.throwIfAborted();
     const expected = prepareAuditFile(path, "create")!;
     return retrySqliteBusy(() => new AuditStore(path, capacity, updated, { timeout: 0, expected }), signal, 3000);
   }
 
-  constructor(readonly path: string, private readonly capacity: number, private readonly updated?: () => void,
+  constructor(readonly path: string, capacity?: number, private readonly updated?: () => void,
     options: { timeout?: number; expected?: BigIntStats } = {}) {
     const { db, info } = openAuditFile(path, "create", options.timeout ?? 3000, options.expected)!;
     try {
@@ -126,18 +130,25 @@ export class AuditStore {
       this.cutoff.setReadBigInts(true);
       this.existing = db.prepare("SELECT min(entry=?) AS identical FROM audit_entries WHERE " + keyMatch);
       this.insert = db.prepare("INSERT INTO audit_entries(sequence,entry) VALUES (?,?)");
-      if (retention(db) !== capacity) {
+      const saved = retention(db);
+      if (saved === undefined || (capacity !== undefined && saved !== capacity)) {
         auditTransaction(db, () => {
           db.exec(`CREATE TABLE IF NOT EXISTS audit_config(singleton INTEGER PRIMARY KEY CHECK(singleton=1),capacity INTEGER NOT NULL) STRICT;
             CREATE INDEX IF NOT EXISTS audit_by_receipt ON audit_entries(json_extract(entry,'$.receiptId'),sequence DESC) WHERE json_valid(entry);
             CREATE INDEX IF NOT EXISTS audit_by_package ON audit_entries(json_extract(entry,'$.packageId'),sequence DESC) WHERE json_valid(entry)`);
-          db.prepare("INSERT INTO audit_config VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET capacity=excluded.capacity").run(capacity);
+          // A caller without an explicit policy inherits even if another writer initializes first.
+          const conflict = capacity === undefined ? "DO NOTHING" : "DO UPDATE SET capacity=excluded.capacity";
+          db.prepare("INSERT INTO audit_config VALUES(1,?) ON CONFLICT(singleton) " + conflict).run(capacity ?? 1000);
           this.prune();
         });
-      } else if (this.cutoff.get(capacity)) auditTransaction(db, () => this.prune());
+      } else if (this.cutoff.get(saved)) auditTransaction(db, () => this.prune());
+      this.lastCapacity = configuredCapacity(db);
       verifyAuditFile(path, info);
       db.exec("PRAGMA busy_timeout=0");
-      this.checkpoints = new AuditCheckpoints(path + ".pending", this.storeId, capacity);
+      this.checkpoints = new AuditCheckpoints(path + ".pending", this.storeId, () => {
+        try { this.lastCapacity = configuredCapacity(db); return { limit: this.lastCapacity, confirmed: true }; }
+        catch { return { limit: this.lastCapacity, confirmed: false }; }
+      });
       try {
         const newest = this.checkpoints.snapshot(view => view?.heads(1)[0]);
         if (newest) { if (newest.order > this.order) this.order = newest.order; this.schedule(25); }
@@ -150,7 +161,8 @@ export class AuditStore {
   }
 
   private prune(): void {
-    const cutoff = this.cutoff.get(this.capacity)?.sequence;
+    this.lastCapacity = configuredCapacity(this.db);
+    const cutoff = this.cutoff.get(this.lastCapacity)?.sequence;
     if (typeof cutoff !== "bigint") return;
     this.db.prepare("DELETE FROM audit_entries WHERE sequence<=?").run(cutoff);
     if (this.db.prepare("SELECT 1 FROM audit_entries WHERE sequence<=? LIMIT 1").get(cutoff)) throw new Error("Audit retention was not confirmed");
@@ -164,11 +176,11 @@ export class AuditStore {
   }
 
   history(filter: AuditFilter = {}): AuditEntry[] {
-    return snapshot(this.db, this.path, this.info, this.storeId, this.capacity, this.checkpoints, this.volatile, filter, fullAudit);
+    return snapshot(this.db, this.path, this.info, this.storeId, this.checkpoints, this.volatile, filter, fullAudit);
   }
 
   summaries(filter: AuditFilter = {}) {
-    return snapshot(this.db, this.path, this.info, this.storeId, this.capacity, this.checkpoints, this.volatile, filter, compactAudit);
+    return snapshot(this.db, this.path, this.info, this.storeId, this.checkpoints, this.volatile, filter, compactAudit);
   }
 
   load(): AuditEntry[] { return this.history().reverse(); }
@@ -226,7 +238,7 @@ export class AuditStore {
         this.schedule(25); return retained ? "writer-checkpoint" : undefined;
       } catch (checkpointError) {
         const bytes = Buffer.byteLength(record.encoded);
-        if (!this.volatile.has(record.id) && this.volatile.size < this.capacity && this.volatileBytes + bytes <= memoryBudget) {
+        if (!this.volatile.has(record.id) && this.volatile.size < this.lastCapacity && this.volatileBytes + bytes <= memoryBudget) {
           this.volatile.set(record.id, record); this.volatileBytes += bytes; this.schedule(50);
         }
         throw new Error("Primary audit write failed (" + detail(error) + "). Checkpoint write failed (" + detail(checkpointError) + ")");

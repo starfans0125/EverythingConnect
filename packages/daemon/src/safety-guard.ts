@@ -58,6 +58,9 @@ export type AuditedResult = DriverExecutionResult & { auditId: string; auditSour
 export class AuditPersistenceError extends DaemonRequestError {
   constructor(readonly auditId: string, reason: unknown) { super(503, "Could not persist audit " + auditId + ": " + errorMessage(reason)); }
 }
+export class AuditAdmissionError extends DaemonRequestError {
+  constructor(reason: unknown) { super(503, "Cannot open audit history before execution: " + errorMessage(reason)); }
+}
 export interface SafetyEvents {
   "call:started": [CallSummary];
   "call:finished": [CallSummary & Pick<AuditEntry, "status" | "durationMs">];
@@ -69,6 +72,8 @@ export interface SafetyGuardOptions {
   destructivePolicy?: DestructivePolicy;
   auditCapacity?: number;
   auditDbPath?: string;
+  /** Open the writer only when an original call reaches the guard. */
+  deferAuditOpen?: boolean;
   maxPendingApprovals?: number;
   approvalTimeoutMs?: number;
   interactive?: boolean;
@@ -119,12 +124,12 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
     this.timeout = limit(options.approvalTimeoutMs ?? 60_000, 600_000, "approval timeout");
     this.maxPending = limit(options.maxPendingApprovals ?? 32, 256, "pending approval limit");
     this.audit = Array(limit(options.auditCapacity ?? 1000, 10_000, "audit capacity"));
-    if (options.auditDbPath) this.openAudit(options.auditDbPath);
+    if (options.auditDbPath && !options.deferAuditOpen) this.openAudit(options.auditDbPath);
   }
 
   openAudit(path: string): void {
     if (this.closed || this.opening || this.store || this.active || this.cursor || this.audit[0]) throw new Error("Audit persistence must be initialized before calls");
-    this.store = new AuditStore(path, this.audit.length, () => this.notify("audit:updated", { timestamp: new Date().toISOString() }));
+    this.store = new AuditStore(path, this.options.auditCapacity, () => this.notify("audit:updated", { timestamp: new Date().toISOString() }));
   }
 
   get auditPath(): string | undefined { return this.store?.path; }
@@ -142,7 +147,7 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
     if (!job) {
       if (this.store || this.active || this.cursor || this.audit[0]) throw new Error("Audit persistence must be initialized before calls");
       const stop = new AbortController();
-      const ready = AuditStore.openWhenAvailable(path, this.audit.length, () => this.notify("audit:updated", { timestamp: new Date().toISOString() }), stop.signal)
+      const ready = AuditStore.openWhenAvailable(path, this.options.auditCapacity, () => this.notify("audit:updated", { timestamp: new Date().toISOString() }), stop.signal)
         .then(store => {
           if (stop.signal.aborted) { store.close(); throw stop.signal.reason; }
           this.store = store;
@@ -172,7 +177,7 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
   }
 
   private auditRows<T>(filter: AuditFilter, project: (entry: AuditEntry) => T, read: (store: AuditStore, query: AuditFilter) => T[]): T[] {
-    const limit = filter.limit ?? this.audit.length + this.pending.size;
+    const limit = filter.limit ?? (this.store ? 10_000 : this.audit.length) + this.pending.size;
     const entries = [...this.pending.values()].reverse().map(p => p.audit).filter(e => matchesAudit(e, filter)).slice(0, limit).map(project);
     if (entries.length >= limit) return entries;
     if (this.store) {
@@ -259,7 +264,11 @@ export class SafetyGuard extends EventEmitter<SafetyEvents> {
   }
 
   async execute(call: GuardCall, run: (args: Inputs) => Promise<DriverExecutionResult>): Promise<AuditedResult> {
-    if (this.opening) await this.openAuditWhenAvailable(this.opening.path, call.signal);
+    const path = this.opening?.path ?? (this.options.deferAuditOpen && this.options.auditDbPath);
+    if (path && !this.store) {
+      try { await this.openAuditWhenAvailable(path, call.signal); }
+      catch (error) { call.signal?.throwIfAborted(); throw new AuditAdmissionError(error); }
+    }
     this.active++;
     try { return await this.executeCall(call, run); }
     finally { if (--this.active === 0) this.onIdle?.(); }
