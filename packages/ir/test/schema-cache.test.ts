@@ -15,3 +15,15 @@ it("preserves formats and local references for retained validators across compil
     }
   }
 });
+
+it("uses the current nested schema after an in-place edit and isolates other callers' validators", () => {
+  const cap = { inputSchema: { type: "object", properties: { size: { type: "integer", maximum: 20 } } } };
+  const original = structuredClone(cap);
+  expect(validateCapabilityInput(cap, { size: 15 })).toEqual({ size: 15 });
+  expect(validateCapabilityInput(original, { size: 15 })).toEqual({ size: 15 });
+  cap.inputSchema.properties.size.maximum = 10;
+  expect(() => validateCapabilityInput(cap, { size: 15 })).toThrow(/Invalid capability input/);
+  expect(validateCapabilityInput(original, { size: 15 })).toEqual({ size: 15 });
+  cap.inputSchema.properties.size.maximum = 20;
+  expect(validateCapabilityInput(cap, { size: 15 })).toEqual({ size: 15 });
+});

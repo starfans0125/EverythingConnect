@@ -414,7 +414,7 @@ export function fingerprintResolvedCapability(capability: Capability, pkg?: Conn
 const options = { strict: false, allErrors: true, ownProperties: true, addUsedSchema: false };
 const Ajv2020 = Ajv2020Import as unknown as typeof import("ajv/dist/2020.js").Ajv2020;
 const addFormats = addFormatsImport as unknown as typeof import("ajv-formats").default;
-const validators = new WeakMap<JsonSchema, ValidateFunction>();
+const validators = new WeakMap<JsonSchema, { hash: string; validate: ValidateFunction }>();
 const validatorHashCache = new Map<string, ValidateFunction>();
 const MAX_SCHEMA_HASH_CACHE = 512;
 // Ajv retains compiled environments and generated code independently of our result LRU.
@@ -456,38 +456,29 @@ export function resetSchemaCacheStats(): void {
 }
 
 function validator(schema: JsonSchema): ValidateFunction {
+  const hash = sha256Hex(canonicalJson(schema));
   const cached = validators.get(schema);
-  if (cached) {
+  if (cached?.hash === hash) {
     schemaL1Hits++;
-    return cached;
+    return cached.validate;
+  }
+  const byHash = validatorHashCache.get(hash);
+  if (byHash) {
+    schemaL2Hits++;
+    validatorHashCache.delete(hash);
+    validatorHashCache.set(hash, byHash);
+    validators.set(schema, { hash, validate: byHash });
+    return byHash;
   }
   const dialect = schema.$schema;
-  const isDraft7 = dialect === undefined || (typeof dialect === "string" && /draft-07/.test(dialect));
-  let hashKey: string | undefined;
-  try {
-    hashKey = (isDraft7 ? "7:" : "2020:") + sha256Hex(canonicalJson(schema));
-    const byHash = validatorHashCache.get(hashKey);
-    if (byHash) {
-      schemaL2Hits++;
-      // Refresh LRU insertion order and bind to WeakMap for zero-hash L1 hits on the same object
-      validatorHashCache.delete(hashKey);
-      validatorHashCache.set(hashKey, byHash);
-      validators.set(schema, byHash);
-      return byHash;
-    }
-  } catch { /* Fall through to direct Ajv compilation so malformed schema errors match Ajv diagnostics. */ }
-  const compile = isDraft7 ? compileDraft7 : compileDraft2020;
-  const compiled = compile(schema as AnySchema);
+  const compile = dialect === undefined || (typeof dialect === "string" && /draft-07/.test(dialect)) ? compileDraft7 : compileDraft2020;
+  // Neither Ajv's identity cache nor an existing validator may follow later edits to this object.
+  const compiled = compile(structuredClone(schema) as AnySchema);
   if ("$async" in compiled && compiled.$async) throw new Error("Asynchronous JSON Schema validators are not supported");
   schemaCompiles++;
-  validators.set(schema, compiled);
-  if (hashKey) {
-    if (validatorHashCache.size >= MAX_SCHEMA_HASH_CACHE) {
-      const oldest = validatorHashCache.keys().next().value;
-      if (oldest !== undefined) validatorHashCache.delete(oldest);
-    }
-    validatorHashCache.set(hashKey, compiled);
-  }
+  validators.set(schema, { hash, validate: compiled });
+  if (validatorHashCache.size >= MAX_SCHEMA_HASH_CACHE) validatorHashCache.delete(validatorHashCache.keys().next().value!);
+  validatorHashCache.set(hash, compiled);
   return compiled;
 }
 
