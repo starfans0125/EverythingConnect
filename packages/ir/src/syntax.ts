@@ -17,6 +17,16 @@ export function isSafeKey(key: string): boolean {
   return key.length > 0 && !forbiddenKeys.has(key);
 }
 
+function isArrayIndex(key: string, length: number): boolean {
+  return /^(?:0|[1-9][0-9]*)$/.test(key) && Number(key) < length;
+}
+
+function ownDataValue(container: object, key: string): unknown {
+  if (Array.isArray(container) && !isArrayIndex(key, container.length)) return undefined;
+  const desc = Object.getOwnPropertyDescriptor(container, key);
+  return desc && Object.hasOwn(desc, "value") ? desc.value : undefined;
+}
+
 export function sha256Hex(value: string | Uint8Array): string {
   return createHash("sha256").update(value).digest("hex");
 }
@@ -62,12 +72,12 @@ function checkStructure(value: unknown, limits: SyntaxLimits, ancestors?: Set<ob
       if (proto !== Object.prototype && proto !== null) throw new Error("Expected plain JSON objects, not class instances");
     }
     if (Object.getOwnPropertySymbols(item).length) throw new Error("JSON objects must not contain symbol keys");
-    const descriptors = Object.getOwnPropertyDescriptors(item);
-    if (isArr && Object.keys(descriptors).length !== item.length + 1) throw new Error("Sparse arrays or custom array properties are not valid JSON");
+    const descriptors = Object.entries(Object.getOwnPropertyDescriptors(item));
+    if (isArr && descriptors.length !== item.length + 1) throw new Error("Sparse arrays or custom array properties are not valid JSON");
     ancestors.add(item);
-    for (const [key, desc] of Object.entries(descriptors)) {
+    for (const [key, desc] of descriptors) {
       if (isArr && key === "length") continue;
-      if (!desc.enumerable || !("value" in desc) || (isArr && !/^(?:0|[1-9][0-9]*)$/.test(key))) {
+      if (!desc.enumerable || !Object.hasOwn(desc, "value") || (isArr && !isArrayIndex(key, item.length))) {
         throw new Error("JSON must contain only enumerable data properties");
       }
       if (!isArr && desc.value === undefined) continue;
@@ -125,22 +135,18 @@ export function selectPointer(root: unknown, pointer: string): unknown {
   let current: unknown = root;
   for (const seg of pointerKeys(pointer)) {
     if (current === null || current === undefined || typeof current !== "object") return undefined;
-    if (Array.isArray(current)) {
-      if (!/^(?:0|[1-9][0-9]*)$/.test(seg)) return undefined;
-      const idx = Number(seg);
-      if (!Number.isSafeInteger(idx) || idx < 0 || idx >= current.length) return undefined;
-      current = current[idx];
-    } else {
-      if (!Object.hasOwn(current, seg)) return undefined;
-      current = Object.getOwnPropertyDescriptor(current, seg)?.value;
-    }
+    current = ownDataValue(current, seg);
   }
   return current;
 }
 
 /** Recursively sort object keys for key-order-independent deterministic hashing. */
 export function canonicalize<T>(value: T): T {
-  if (Array.isArray(value)) return value.map(item => canonicalize(item)) as unknown as T;
+  if (Array.isArray(value)) {
+    const result = [];
+    for (let i = 0; i < value.length; i++) result.push(canonicalize(value[i]));
+    return result as unknown as T;
+  }
   if (value !== null && typeof value === "object") {
     const entries = Object.entries(value as Record<string, unknown>)
       .filter(([, v]) => v !== undefined)
@@ -218,15 +224,7 @@ export function resolveInputPath(params: Record<string, unknown>, rawPath: strin
     if (current === null || current === undefined || typeof current !== "object") {
       return { found: false, value: undefined };
     }
-    if (Array.isArray(current)) {
-      if (!/^(?:0|[1-9][0-9]*)$/.test(part)) return { found: false, value: undefined };
-      const index = Number(part);
-      if (index < 0 || index >= current.length) return { found: false, value: undefined };
-      current = current[index];
-    } else {
-      if (!Object.hasOwn(current, part)) return { found: false, value: undefined };
-      current = Object.getOwnPropertyDescriptor(current, part)?.value;
-    }
+    current = ownDataValue(current, part);
   }
   return { found: current !== undefined, value: current };
 }
