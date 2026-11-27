@@ -12,6 +12,8 @@ export async function retrySqliteBusy<T>(work: () => T | Promise<T>, signal?: Ab
       if (!sqliteBusy(error) || left <= 0) throw error;
       try { await delay(Math.min(backoff, left), undefined, { signal }); }
       catch (aborted) { signal?.throwIfAborted(); throw aborted; }
+      signal?.throwIfAborted();
+      if (performance.now() >= end) throw error;
     }
   }
 }

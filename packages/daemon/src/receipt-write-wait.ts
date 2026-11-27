@@ -2,7 +2,7 @@ import { sqliteBusy } from "./receipt-files.js";
 
 export type ReceiptWriteKind = "opens" | "reservations" | "dispatches" | "jobRecords";
 export type ReceiptWriteLoad = Record<ReceiptWriteKind, number>;
-interface Waiter { ready: () => void; fail: (reason: unknown) => void }
+interface Waiter { end: number; busy: unknown; ready: () => void; fail: (reason: unknown) => void }
 
 /** One SQLite writer probe per store. Each waiter keeps its own deadline and repeats its original transaction after admission. */
 export class ReceiptWriteWaits {
@@ -24,7 +24,11 @@ export class ReceiptWriteWaits {
         this.counts[kind]--; clearTimeout(expiry); signal?.removeEventListener("abort", abort);
         if (!this.waiting.size) { clearTimeout(this.timer); this.timer = undefined; this.interval = 5; }
       };
-      const waiter = { ready: () => { detach(); resolve(); }, fail: (reason: unknown) => { detach(); reject(reason); } };
+      const waiter = { end, busy, ready: () => {
+        detach();
+        if (performance.now() >= end) reject(busy);
+        else resolve();
+      }, fail: (reason: unknown) => { detach(); reject(reason); } };
       const abort = () => waiter.fail(signal?.reason);
       const expiry = setTimeout(() => waiter.fail(busy), Math.ceil(remaining));
       this.waiting.add(waiter); this.counts[kind]++;
@@ -37,6 +41,13 @@ export class ReceiptWriteWaits {
     if (this.timer || !this.waiting.size) return;
     this.timer = setTimeout(() => {
       this.timer = undefined;
+      // The event loop may resume after every deadline, before individual expiry timers run.
+      const now = performance.now();
+      for (const waiter of this.waiting) {
+        if (waiter.end > now) break;
+        waiter.fail(waiter.busy);
+      }
+      if (!this.waiting.size) return;
       try { this.probe(); }
       catch (error) {
         if (sqliteBusy(error)) {
