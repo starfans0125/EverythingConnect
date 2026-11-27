@@ -1,11 +1,12 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, realpath, rm, rmdir, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { bundleGeneration, fileIdentity as inode, inspectPath as inspect, sameGeneration } from "./macos-bundle-generation.mjs";
-import { listMacBundleStages, lockStage, readPublicationState, recordPublication, stageNameMatches } from "./macos-publication-record.mjs";
+import { checkFinishedStage, finishedBase, finishedName, leaseName, listMacBundleStages, lockStage, readPublicationState, recordName, recordPublication, stageNameMatches } from "./macos-publication-record.mjs";
+import { inspectRetirement, prepareRetirement, removeRetiredEntries } from "./macos-bundle-retirement.mjs";
 
 const exec = promisify(execFile);
 const codegen = fileURLToPath(new URL("../../../packages/codegen/", import.meta.url));
@@ -28,18 +29,16 @@ async function snapshot(path, message, signal) {
   return identity && bundleGeneration(path, identity, signal);
 }
 
-async function commit(candidate, destination, selected, previous, signal, toolBundle = candidate) {
-  const stage = dirname(candidate);
-  const args = ["--publish-app", dirname(destination), basename(stage), basename(destination), selected, previous ?? "-"];
+async function publishNames(toolBundle, args, destination, signal, legacyArgs) {
   async function tryTool(binary) {
     signal?.throwIfAborted();
     try { await exec(binary, args); return true; }
     catch (failure) {
       let error = failure;
-      if (error.code === 64 && previous === undefined) {
+      if (error.code === 64 && legacyArgs) {
         // Older bundled helpers already support exclusive publication for a first installation.
         signal?.throwIfAborted();
-        try { await exec(binary, [candidate, destination]); return true; } catch (legacy) { error = legacy; }
+        try { await exec(binary, legacyArgs); return true; } catch (legacy) { error = legacy; }
       }
       if (["ENOENT", "ENOEXEC", 64].includes(error.code)) return false;
       if (error.code === 2) throw new Error("App destination or candidate changed before publication: " + destination, { cause: error });
@@ -55,6 +54,11 @@ async function commit(candidate, destination, selected, previous, signal, toolBu
     await exec(process.execPath, [join(codegen, "scripts/build-publisher.mjs"), scratch]);
     if (!await tryTool(join(scratch, tool))) throw new Error("The native app directory publisher is unavailable");
   } finally { await rm(scratch, { recursive: true, force: true }); }
+}
+
+function commit(candidate, destination, selected, previous, signal, toolBundle = candidate) {
+  return publishNames(toolBundle, ["--publish-app", dirname(destination), basename(dirname(candidate)), basename(destination), selected, previous ?? "-"],
+    destination, signal, previous === undefined ? [candidate, destination] : undefined);
 }
 
 // A known rejection leaves the prepared app intact. An uncertain disposition throws and keeps both locations.
@@ -104,11 +108,14 @@ export async function withMacBundleStage(destination, prefix, prepare, signal) {
     const selected = await snapshot(candidate, "Expected a prepared EverythingConnect bundle at ", signal);
     if (!selected) throw new Error("Prepared app bundle is missing: " + candidate);
     if (!sameGeneration(await snapshot(destination, undefined, signal), previous)) throw new Error("App destination changed during preparation: " + destination);
-    await recordPublication(stage, destination, selected, previous);
+    if ((await readdir(stage)).some(name => name !== leaseName && name !== basename(destination))) {
+      disposable = false; throw new Error("Unrecognized entry in app stage retained at " + stage);
+    }
+    const record = await recordPublication(stage, destination, selected, previous);
     disposable = false;
     const rejection = await commitAndConfirm(candidate, destination, selected, previous, signal);
-    disposable = true;
-    if (rejection) throw rejection;
+    if (rejection) { disposable = true; throw rejection; }
+    await pruneLocked(stage, destination, prefix, record, "published", undefined, signal);
   } finally {
     try { if (disposable) await rm(stage, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); }
     finally { lease?.close(); }
@@ -125,6 +132,7 @@ export async function recoverMacBundleStage(destination, prefix, name, restorePr
   if (!lease) throw new Error("This publication stage is still active: " + name);
   try {
     const { state, record, detail } = await readPublicationState(stage, destination, signal);
+    if (state === "pruning") throw new Error("Stage retirement has started; continue with --prune-stage " + name);
     if (state !== "ready" && state !== "published") throw new Error("Cannot recover the changed stage " + name + ": " + detail);
     if (restorePrevious && !record.previous) throw new Error("This publication has no previous app to restore");
     const desired = restorePrevious ? "ready" : "published", changed = state !== desired;
@@ -145,7 +153,66 @@ export async function recoverMacBundleStage(destination, prefix, name, restorePr
   } finally { lease.close(); }
 }
 
-export const stageOptions = { "list-stages": { type: "boolean" }, "resume-stage": { type: "string" }, "restore-previous": { type: "string" } };
+async function clearFinished(stage, destination, prefix, signal) {
+  const entries = await checkFinishedStage(stage, destination, prefix);
+  const stageId = inode(await inspect(stage));
+  for (const { name, info } of entries) {
+    signal?.throwIfAborted();
+    const current = await inspect(join(stage, name));
+    if (!info || !current || inode(current) !== inode(info) || current.ctimeNs !== info.ctimeNs ||
+        inode(await inspect(stage)) !== stageId) throw new Error("Final stage entry changed: " + name);
+    await unlink(join(stage, name));
+  }
+  if (inode(await inspect(stage)) !== stageId) throw new Error("Final stage directory changed");
+  await rmdir(stage);
+}
+
+async function pruneLocked(stage, destination, prefix, record, phase, pruning, signal) {
+  const permitted = new Set([leaseName, recordName, record.target, pruning?.name]);
+  if ((await readdir(stage)).some(name => !permitted.has(name))) throw new Error("Unrecognized entry retained at " + stage);
+  if (!pruning || pruning.partial) {
+    const name = await prepareRetirement(stage, record, phase, pruning?.name, signal);
+    pruning = await inspectRetirement(stage, destination, record, name, signal);
+  }
+  await removeRetiredEntries(stage, record, pruning, signal);
+  signal?.throwIfAborted();
+  if (inode(await inspect(stage)) !== record.stage || (await readdir(stage)).some(name => ![leaseName, recordName, pruning.name].includes(name))) {
+    throw new Error("Stage changed during retirement: " + stage);
+  }
+  const final = join(dirname(stage), finishedName(basename(stage), record.parent, record.stage));
+  try { await publishNames(destination, [stage, final], final, signal); }
+  catch (error) { if (inode(await inspect(final)) !== record.stage || await inspect(stage)) throw error; }
+  await clearFinished(final, destination, prefix, signal);
+}
+
+export async function pruneMacBundleStage(destination, prefix, name, signal) {
+  if (!stageNameMatches(name, prefix) && !finishedBase(name, prefix)) throw new Error("Expected a stage name returned by --list-stages");
+  const parent = await realpath(dirname(destination));
+  destination = join(parent, basename(destination));
+  const found = (await readdir(parent)).filter(entry => entry === name || finishedBase(entry, prefix) === name);
+  if (!found.length) return { destination, stage: name, state: "absent", changed: false };
+  if (found.length !== 1) throw new Error("Ambiguous stage name: " + name);
+  const [actual] = found, stage = join(parent, actual), finishing = finishedBase(actual, prefix);
+  const needsLease = !finishing || (await checkFinishedStage(stage, destination, prefix)).some(entry => entry.name === leaseName);
+  const lease = needsLease ? await lockStage(stage) : undefined;
+  if (needsLease && !lease) throw new Error("This publication stage is still active: " + actual);
+  try {
+    if (finishing) await clearFinished(stage, destination, prefix, signal);
+    else {
+      const { state, record, pruning, detail } = await readPublicationState(stage, destination, signal);
+      if (state === "changed") throw new Error("Cannot prune a changed stage: " + detail);
+      const phase = pruning?.phase ?? state, visible = phase === "published" ? record.selected : record.previous;
+      if (!visible) throw new Error("No visible app to retain; resume the first installation before pruning");
+      await exec("/usr/bin/codesign", ["--verify", "--deep", "--strict", destination]);
+      signal?.throwIfAborted();
+      await pruneLocked(stage, destination, prefix, record, phase, pruning, signal);
+    }
+    return { destination, stage: name, state: "pruned", changed: true };
+  } finally { lease?.close(); }
+}
+
+export const stageOptions = { "list-stages": { type: "boolean" }, "resume-stage": { type: "string" },
+  "restore-previous": { type: "string" }, "prune-stage": { type: "string" } };
 
 export function manageMacBundleStage(destination, prefix, values, signal) {
   const actions = Object.keys(stageOptions).filter(key => values[key] !== undefined);
@@ -153,5 +220,6 @@ export function manageMacBundleStage(destination, prefix, values, signal) {
   if (actions.length > 1) throw new Error("Choose one publication stage operation");
   const [action] = actions;
   if (action === "list-stages") return listMacBundleStages(destination, prefix, signal);
+  if (action === "prune-stage") return pruneMacBundleStage(destination, prefix, values[action], signal);
   return recoverMacBundleStage(destination, prefix, values[action], action === "restore-previous", signal);
 }

@@ -1,18 +1,40 @@
 import { createHash } from "node:crypto";
-import { lstat, readdir } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, open, readdir } from "node:fs/promises";
 import { join } from "node:path";
 
 export const fileIdentity = info => info && info.dev + ":" + info.ino;
 export const inspectPath = path => lstat(path, { bigint: true }).catch(error => { if (error.code !== "ENOENT") throw error; });
+export const privateEntry = info => info && info.uid === BigInt(process.getuid()) && (info.mode & 0o077n) === 0n;
+
+export async function readStageFile(path, maxBytes) {
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await file.stat({ bigint: true });
+    if (!privateEntry(info) || !info.isFile() || info.nlink !== 1n || (maxBytes !== undefined && info.size > BigInt(maxBytes))) {
+      throw new Error("Invalid private stage file: " + path);
+    }
+    const bytes = await file.readFile();
+    if ((await file.stat({ bigint: true })).ctimeNs !== info.ctimeNs) throw new Error("Stage file changed while reading: " + path);
+    return bytes;
+  } finally { await file.close(); }
+}
+
+export function entryWitness(name, info) {
+  return [name, fileIdentity(info), String(info.birthtimeNs), Number(info.mode), Number(info.uid), Number(info.gid),
+    String(info.nlink), String(info.size), String(info.mtimeNs), name ? String(info.ctimeNs) : null];
+}
 
 // A rename may change the root ctime. Bind the names, inodes and modification metadata of every entry below it.
-export async function bundleGeneration(root, identity, signal) {
+export async function bundleGeneration(root, identity, signal, collect) {
   const first = await lstat(root, { bigint: true });
   if (!first.isDirectory() || fileIdentity(first) !== identity) throw new Error("App directory changed: " + root);
   const hash = createHash("sha256");
+  let entriesSeen = 0, witnessBytes = 0;
   function observe(name, info) {
-    hash.update(JSON.stringify([name, fileIdentity(info), String(info.birthtimeNs), Number(info.mode), Number(info.uid), Number(info.gid),
-      String(info.nlink), String(info.size), String(info.mtimeNs), name ? String(info.ctimeNs) : null]) + "\n");
+    const row = entryWitness(name, info), line = JSON.stringify(row) + "\n";
+    hash.update(line); entriesSeen++; witnessBytes += Buffer.byteLength(line);
+    collect?.(row);
   }
   observe("", first);
   const directories = [{ path: root, relative: "", info: first }];
@@ -42,7 +64,7 @@ export async function bundleGeneration(root, identity, signal) {
       if (item.info.isDirectory()) directories.push(item);
     }
   }
-  return { identity, stamp: hash.digest("hex") };
+  return { identity, stamp: hash.digest("hex"), entries: entriesSeen, witnessBytes };
 }
 
 export const sameGeneration = (left, right) => left?.identity === right?.identity && left?.stamp === right?.stamp;

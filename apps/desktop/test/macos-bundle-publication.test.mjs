@@ -1,10 +1,10 @@
 import { execFile } from "node:child_process";
-import { copyFile, mkdtemp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, link, mkdtemp, mkdir, readFile, readdir, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
-import { recoverMacBundleStage, withMacBundleStage } from "../scripts/macos-bundle-publication.mjs";
+import { pruneMacBundleStage, recoverMacBundleStage, withMacBundleStage } from "../scripts/macos-bundle-publication.mjs";
 import { listMacBundleStages } from "../scripts/macos-publication-record.mjs";
 
 const exec = promisify(execFile);
@@ -39,6 +39,36 @@ async function cutHook(hook) {
       };
       syncBuiltinESMExports();
     `);
+}
+
+async function signedStage(ctx, cut = "before") {
+  const root = await mkdtemp(join(tmpdir(), "ec-signed-recovery-"));
+  ctx.onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const apps = join(root, "Applications"), dest = join(apps, name), source = join(root, "release", name);
+  for (const [path, version] of [[dest, "1"], [source, "2"]]) {
+    const contents = join(path, "Contents");
+    await mkdir(join(contents, "MacOS"), { recursive: true });
+    const metadata = plist.replace("</dict>", "<key>CFBundleExecutable</key><string>Fixture</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleVersion</key><string>" + version + "</string></dict>");
+    await writeFile(join(contents, "Info.plist"), metadata);
+    await copyFile("/usr/bin/true", join(contents, "MacOS/Fixture"));
+    if (path === dest) {
+      const resources = join(contents, "Resources");
+      await mkdir(join(resources, "sub"), { recursive: true });
+      await writeFile(join(resources, "linked"), "same bytes");
+      await link(join(resources, "linked"), join(resources, "sub/deep-alias"));
+    }
+    await exec("/usr/bin/codesign", ["--force", "--sign", "-", path]);
+  }
+  const original = (await stat(dest, { bigint: true })).ino, hook = join(root, "cut.mjs");
+  await cutHook(hook);
+  await expect(exec(process.execPath, ["--import", hook, "--input-type=module", "-e", `
+    import { cp } from "node:fs/promises";
+    const [lib, dest, prefix, src] = process.argv.slice(1);
+    const { withMacBundleStage } = await import(lib);
+    await withMacBundleStage(dest, prefix, candidate => cp(src, candidate, { recursive: true }));
+  `, publication, dest, prefix, source], { env: { ...process.env, EC_TEST_CUT: cut } })).rejects.toMatchObject({ signal: "SIGKILL" });
+  const [{ name: stage }] = (await listMacBundleStages(dest, prefix)).stages;
+  return { root, apps, dest, stage, original };
 }
 
 describe.skipIf(process.platform !== "darwin")("macOS directory publication", () => {
@@ -161,26 +191,7 @@ describe.skipIf(process.platform !== "darwin")("macOS directory publication", ()
   });
 
   it("resumes and reverses the same signed generations, and rejects a modified retained app", async ctx => {
-    const root = await mkdtemp(join(tmpdir(), "ec-signed-recovery-"));
-    ctx.onTestFinished(() => rm(root, { recursive: true, force: true }));
-    const apps = join(root, "Applications"), dest = join(apps, name), source = join(root, "release", name);
-    for (const [path, version] of [[dest, "1"], [source, "2"]]) {
-      const contents = join(path, "Contents");
-      await mkdir(join(contents, "MacOS"), { recursive: true });
-      const metadata = plist.replace("</dict>", "<key>CFBundleExecutable</key><string>Fixture</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleVersion</key><string>" + version + "</string></dict>");
-      await writeFile(join(contents, "Info.plist"), metadata);
-      await copyFile("/usr/bin/true", join(contents, "MacOS/Fixture"));
-      await exec("/usr/bin/codesign", ["--force", "--sign", "-", path]);
-    }
-    const original = (await stat(dest, { bigint: true })).ino, hook = join(root, "cut.mjs");
-    await cutHook(hook);
-    await expect(exec(process.execPath, ["--import", hook, "--input-type=module", "-e", `
-      import { cp } from "node:fs/promises";
-      const [lib, dest, prefix, src] = process.argv.slice(1);
-      const { withMacBundleStage } = await import(lib);
-      await withMacBundleStage(dest, prefix, candidate => cp(src, candidate, { recursive: true }));
-    `, publication, dest, prefix, source], { env: { ...process.env, EC_TEST_CUT: "before" } })).rejects.toMatchObject({ signal: "SIGKILL" });
-    const [{ name: stage }] = (await listMacBundleStages(dest, prefix)).stages;
+    const { apps, dest, stage, original } = await signedStage(ctx);
     const recover = restore => recoverMacBundleStage(dest, prefix, stage, restore);
     expect(await recover(false)).toMatchObject({ state: "published", changed: true });
     const installed = (await stat(dest, { bigint: true })).ino;
@@ -195,5 +206,71 @@ describe.skipIf(process.platform !== "darwin")("macOS directory publication", ()
     expect(await readFile(edited, "utf8")).toBe("preserve me");
     expect((await stat(dest, { bigint: true })).ino).toBe(original);
     await expect(recoverMacBundleStage(dest, prefix, "../" + stage, false)).rejects.toThrow("stage name");
+  });
+
+  it("resumes pruning after a hard link and again during final cleanup, preserving late arrivals", async ctx => {
+    const { root, apps, dest, stage } = await signedStage(ctx, "after"), visible = (await stat(dest, { bigint: true })).ino;
+    const hook = join(root, "cut-retirement.mjs"), staged = join(apps, stage, name);
+    await writeFile(hook, `
+      import fs from "node:fs/promises";
+      import { syncBuiltinESMExports } from "node:module";
+      const remove = fs.unlink;
+      fs.unlink = async path => {
+        await remove(path);
+        if (process.env.EC_TEST_PRUNE === "entries" ? path.endsWith("/sub/deep-alias") :
+            path.includes(".done-") && path.endsWith("/.ec-app-publication.json")) process.kill(process.pid, "SIGKILL");
+      };
+      syncBuiltinESMExports();
+    `);
+    const interrupt = phase => expect(exec(process.execPath, ["--import", hook, "--input-type=module", "-e", `
+      const [lib, dest, prefix, stage] = process.argv.slice(1);
+      await (await import(lib)).pruneMacBundleStage(dest, prefix, stage);
+    `, publication, dest, prefix, stage], { env: { ...process.env, EC_TEST_PRUNE: phase } })).rejects.toMatchObject({ signal: "SIGKILL" });
+    await interrupt("entries");
+    expect(await readFile(join(staged, "Contents/Resources/linked"), "utf8")).toBe("same bytes");
+    expect((await listMacBundleStages(dest, prefix)).stages).toMatchObject([{ state: "pruning", from: "published" }]);
+    await expect(recoverMacBundleStage(dest, prefix, stage, true)).rejects.toThrow("retirement has started");
+    const note = join(staged, "my-note");
+    await writeFile(note, "new file");
+    await expect(pruneMacBundleStage(dest, prefix, stage)).rejects.toThrow("changed stage");
+    expect(await readFile(note, "utf8")).toBe("new file"); await unlink(note);
+    await interrupt("metadata");
+    expect((await listMacBundleStages(dest, prefix)).stages).toMatchObject([{ state: "finishing" }]);
+    expect(await pruneMacBundleStage(dest, prefix, stage)).toMatchObject({ state: "pruned", changed: true });
+    expect(await pruneMacBundleStage(dest, prefix, stage)).toMatchObject({ state: "absent", changed: false });
+    expect((await stat(dest, { bigint: true })).ino).toBe(visible);
+    expect(await readdir(apps)).toEqual([name]);
+    await exec("/usr/bin/codesign", ["--verify", "--deep", "--strict", dest]);
+  });
+
+  it("completes an interrupted inventory write only from its exact recorded prefix", async ctx => {
+    const { root, apps, dest, stage } = await signedStage(ctx, "after"), hook = join(root, "cut-plan.mjs");
+    await writeFile(hook, `
+      import fs from "node:fs/promises";
+      import { syncBuiltinESMExports } from "node:module";
+      const open = fs.open;
+      fs.open = async (path, ...args) => {
+        const file = await open(path, ...args);
+        if (args[0] === "wx" && path.includes("/.ec-app-prune-")) {
+          const write = file.writeFile.bind(file);
+          file.writeFile = async bytes => { await write(bytes.subarray(0, 37)); process.kill(process.pid, "SIGKILL"); };
+        }
+        return file;
+      };
+      syncBuiltinESMExports();
+    `);
+    await expect(exec(process.execPath, ["--import", hook, "--input-type=module", "-e", `
+      const [lib, dest, prefix, stage] = process.argv.slice(1);
+      await (await import(lib)).pruneMacBundleStage(dest, prefix, stage);
+    `, publication, dest, prefix, stage])).rejects.toMatchObject({ signal: "SIGKILL" });
+    const path = join(apps, stage), file = join(path, (await readdir(path)).find(name => name.startsWith(".ec-app-prune-")));
+    const bytes = await readFile(file); expect(bytes.length).toBe(37);
+    expect((await listMacBundleStages(dest, prefix)).stages[0].state).toBe("pruning");
+    await writeFile(file, "my note");
+    await expect(pruneMacBundleStage(dest, prefix, stage)).rejects.toThrow("changed stage");
+    expect(await readFile(file, "utf8")).toBe("my note");
+    await writeFile(file, bytes);
+    expect(await pruneMacBundleStage(dest, prefix, stage)).toMatchObject({ state: "pruned" });
+    expect(await readdir(apps)).toEqual([name]);
   });
 });
