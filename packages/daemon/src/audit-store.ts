@@ -4,7 +4,8 @@ import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { AuditEntry, AuditFilter } from "./safety-guard.js";
 import { auditTransaction, openAuditFile, verifyAuditFile } from "./audit-database.js";
 import { AuditCheckpoints, verifyAuditCheckpoint, type AuditCheckpoint, type AuditCheckpointView } from "./audit-checkpoint.js";
-import { auditHistoryView } from "./audit-history.js";
+import { auditHistoryView, primaryEntries } from "./audit-history.js";
+import { auditProofLayout, ensureAuditProofs, writeAuditProof } from "./audit-primary-proof.js";
 
 const auditFormat = 0x45434131; // ECA1
 const keyMatch = "json_valid(entry) AND json_extract(entry,'$.id')=?";
@@ -54,7 +55,7 @@ function snapshot(db: DatabaseSync, path: string, info: BigIntStats, storeId: st
     try {
       const meta = storeId ? metadata(db) : undefined;
       if (meta?.storeId !== storeId) throw new AuditConflict("Audit store identity has changed");
-      const result = auditHistoryView(db, capacity ?? retention(db) ?? 10_000, meta?.floor ?? 0n, view, memory, filter);
+      const result = auditHistoryView(db, capacity ?? retention(db) ?? 10_000, meta?.floor ?? 0n, view, memory, filter, storeId);
       verifyAuditFile(path, info); return result;
     } finally { db.exec("END"); }
   };
@@ -142,6 +143,10 @@ export class AuditStore {
     if (typeof cutoff !== "bigint") return;
     this.db.prepare("DELETE FROM audit_entries WHERE sequence<=?").run(cutoff);
     if (this.db.prepare("SELECT 1 FROM audit_entries WHERE sequence<=? LIMIT 1").get(cutoff)) throw new Error("Audit retention was not confirmed");
+    if (auditProofLayout(this.db).proofs) {
+      this.db.prepare("DELETE FROM audit_primary_proofs WHERE sequence<=?").run(cutoff);
+      if (this.db.prepare("SELECT 1 FROM audit_primary_proofs WHERE sequence<=? LIMIT 1").get(cutoff)) throw new Error("Audit proof retention was not confirmed");
+    }
     if (this.db.prepare("UPDATE audit_meta SET pruned_through=max(pruned_through,?) WHERE singleton=1").run(cutoff).changes !== 1) {
       throw new Error("Audit retention boundary is unavailable");
     }
@@ -167,6 +172,9 @@ export class AuditStore {
     auditTransaction(this.db, () => {
       const meta = metadata(this.db);
       if (meta.storeId !== this.storeId) throw new AuditConflict("Audit store identity has changed");
+      ensureAuditProofs(this.db);
+      const layout = { marker: true, proofs: true };
+      const owner = this.db.prepare("SELECT 1 FROM audit_primary_proofs WHERE json_valid(summary) AND json_extract(summary,'$.id')=? AND sequence>?");
       const occupied = this.db.prepare("SELECT 1 FROM audit_entries WHERE sequence=?");
       const confirm = this.db.prepare("SELECT 1 FROM audit_entries WHERE sequence=? AND entry=? AND " + keyMatch);
       for (const record of records) {
@@ -174,14 +182,17 @@ export class AuditStore {
         const existing = this.existing.get(record.encoded, record.id)?.identical;
         if (existing !== null && existing !== undefined) {
           if (existing !== 1) throw new AuditConflict("A different audit entry already owns ID " + record.id);
+          if (!primaryEntries(this.db, { auditId: record.id }, 1, undefined, this.storeId, layout, meta.floor).length) throw new AuditConflict("Missing primary audit " + record.id);
           continue;
         }
+        if (owner.get(record.id, meta.floor)) throw new AuditConflict("Cannot verify the primary row for audit " + record.id);
         if (record.order <= meta.floor) continue;
         let slot = record.order;
         while (slot <= maxSequence && occupied.get(slot)) slot++;
         if (slot > maxSequence) throw new Error("Audit sequence range exhausted");
         if (this.insert.run(slot, record.encoded).changes !== 1) throw new Error("Audit insert was not confirmed");
         if (!confirm.get(slot, record.encoded, record.id)) throw new Error("Stored audit entry does not match the observed call");
+        writeAuditProof(this.db, this.storeId, record.id, slot, record.encoded);
         if (slot > this.order) this.order = slot;
       }
       this.prune();
@@ -219,7 +230,8 @@ export class AuditStore {
       if (meta.storeId !== this.storeId) throw new AuditConflict("Audit store identity has changed");
       return this.checkpoints.release(tokens, record => {
         const match = this.existing.get(record.encoded, record.id)?.identical;
-        return match === 1 || (match === null && record.order <= meta.floor);
+        if (match === 1) return primaryEntries(this.db, { auditId: record.id }, 1, undefined, this.storeId, auditProofLayout(this.db), meta.floor).length === 1;
+        return match === null && record.order <= meta.floor;
       }, verifyPrimary);
     });
   }

@@ -182,3 +182,36 @@ it("recovers independent volatile entries at shutdown when one ID belongs to a d
     expect((failure as Error).message).toMatch(/1 audit entry.*conflict/);
   } finally { journal.close(); db.close(); }
 });
+
+it("binds primary bytes to the original audit and receipt and isolates an unrelated lookup", async ctx => {
+  const path = join(await temporary(ctx), "audit.sqlite"), store = new AuditStore(path, 8);
+  const report = { ...entry("report"), receiptId: "first-receipt" }, other = { ...entry("other"), receiptId: "other-receipt" };
+  store.append(report); store.append(other); store.close();
+  const db = new DatabaseSync(path);
+  try {
+    const original = JSON.stringify(report), changed = { ...report, id: "misfiled-id", receiptId: "misfiled-receipt", resultSummary: "wrong report" };
+    db.prepare("UPDATE audit_entries SET entry=? WHERE entry=?").run(JSON.stringify(changed), original);
+    for (const filter of [{ auditId: report.id }, { receiptId: report.receiptId }, { auditId: changed.id }, { receiptId: changed.receiptId }]) {
+      expect(() => readAuditHistory(path, filter)).toThrow(/verify the retained audit/);
+    }
+    expect(readAuditHistory(path, { receiptId: other.receiptId })).toEqual([other]);
+    db.prepare("UPDATE audit_entries SET entry=? WHERE entry=?").run(original, JSON.stringify(changed));
+    expect(readAuditHistory(path, { auditId: report.id })).toEqual([report]);
+    db.prepare("DELETE FROM audit_entries WHERE entry=?").run(original);
+    expect(() => readAuditHistory(path, { receiptId: report.receiptId })).toThrow(/verify the retained audit/);
+    expect(readAuditHistory(path, { auditId: other.id })).toEqual([other]);
+  } finally { db.close(); }
+});
+
+it("rejects a missing primary witness and removes both copies at the normal retention boundary", async ctx => {
+  const path = join(await temporary(ctx), "audit.sqlite"), store = new AuditStore(path, 2), db = new DatabaseSync(path);
+  try {
+    store.append(entry("first")); store.append(entry("second")); store.append(entry("third"));
+    expect(readAuditHistory(path, { auditId: "first" })).toEqual([]);
+    expect(db.prepare("SELECT count(*) AS n FROM audit_primary_proofs").get()?.n).toBe(2);
+    db.prepare("DELETE FROM audit_primary_proofs WHERE json_extract(summary,'$.id')='second'").run();
+    expect(() => store.history({ auditId: "second" })).toThrow(/verify the retained audit/);
+    db.prepare("UPDATE audit_entries SET audit_seal=NULL WHERE json_extract(entry,'$.id')='third'").run();
+    expect(() => readAuditHistory(path, { auditId: "third" })).toThrow(/verify the retained audit/);
+  } finally { store.close(); db.close(); }
+});

@@ -3,51 +3,60 @@ import { verifyAuditCheckpoint, type AuditCheckpointView } from "./audit-checkpo
 import type { PreparedAudit } from "./audit-store.js";
 import type { AuditEntry, AuditFilter, AuditSnapshot } from "./safety-guard.js";
 
-export function summarizeAudit(entry: AuditEntry) {
-  return { id: entry.id, receiptId: entry.receiptId, packageId: entry.packageId, capabilityId: entry.capabilityId,
-    protocol: entry.protocol, safetyLevel: entry.safetyLevel, dryRun: entry.dryRun, status: entry.status, observedOutcome: entry.observedOutcome, timestamp: entry.timestamp,
-    completedAt: entry.completedAt, durationMs: entry.durationMs, evidenceCount: entry.evidenceUsed.length, auditSource: entry.auditSource };
-}
+import { auditFields as fields, matchesAudit } from "./audit-view.js";
+import { auditProofLayout, readPrimaryObservation, type AuditProofLayout, type PrimaryObservation } from "./audit-primary-proof.js";
+export { matchesAudit, summarizeAudit } from "./audit-view.js";
 
-const fields = { auditId: "id", receiptId: "receiptId", packageId: "packageId", capabilityId: "capabilityId", protocol: "protocol", status: "status" } as const;
-export function matchesAudit(entry: AuditEntry, filter: AuditFilter): boolean {
-  return Object.entries(fields).every(([key, field]) => {
-    const wanted = filter[key as keyof typeof fields];
-    return wanted === undefined || entry[field] === wanted;
-  });
-}
 type Item = { order: bigint; id: string; item: AuditEntry };
 const newest = (a: { order: bigint; id: string }, b: { order: bigint; id: string }) =>
   a.order > b.order ? -1 : a.order < b.order ? 1 : a.id === b.id ? 0 : a.id > b.id ? -1 : 1;
 
-function primaryEntries(db: DatabaseSync, filter: AuditFilter, limit: number, lower?: bigint): Item[] {
-  if (!limit) return [];
+function selection(table: string, column: string, filter: AuditFilter, lower?: bigint, floor?: bigint) {
   const terms: string[] = [], params: (string | bigint)[] = [];
   if (lower !== undefined) { terms.push("sequence>=?"); params.push(lower); }
-  for (const [key, field] of Object.entries(fields)) {
-    const wanted = filter[key as keyof typeof fields];
-    if (wanted !== undefined) { terms.push("json_extract(entry,'$." + field + "')=?"); params.push(wanted); }
+  if (floor !== undefined) { terms.push("sequence>?"); params.push(floor); }
+  const selectors = Object.entries(fields).filter(([key]) => filter[key as keyof typeof fields] !== undefined);
+  if (selectors.length) terms.push("json_valid(" + column + ")");
+  for (const [key, field] of selectors) {
+    terms.push("json_extract(" + column + ",'$." + field + "')=?"); params.push(filter[key as keyof typeof fields]!);
   }
-  if (filter.auditId || filter.receiptId || filter.packageId) terms.push("json_valid(entry)");
-  const sql = "SELECT sequence,entry FROM audit_entries" + (terms.length ? " WHERE " + terms.join(" AND ") : "") + " ORDER BY sequence DESC LIMIT ?";
-  const query = db.prepare(sql); query.setReadBigInts(true);
-  return query.all(...params, limit).map(row => ({ order: row.sequence as bigint, id: "", item: JSON.parse(String(row.entry)) as AuditEntry }));
+  return { sql: "SELECT sequence FROM " + table + (terms.length ? " WHERE " + terms.join(" AND ") : ""), params };
+}
+
+export function primaryEntries(db: DatabaseSync, filter: AuditFilter, limit: number, lower: bigint | undefined,
+  storeId: string | undefined, layout: AuditProofLayout, floor: bigint): Item[] {
+  if (!limit) return [];
+  const data = selection("audit_entries", "entry", filter, lower);
+  // Look up both the current and originally recorded identity. A moved or missing row cannot turn into an empty lookup.
+  const proof = layout.proofs ? selection("audit_primary_proofs", "summary", filter, lower, floor) : undefined;
+  const selected = data.sql + (proof ? " UNION " + proof.sql : "") + " ORDER BY sequence DESC LIMIT ?";
+  const query = db.prepare("WITH selected AS (" + selected + ") SELECT s.sequence,e.entry," +
+    (layout.marker ? "e.audit_seal" : "NULL") + " AS marker," + (proof ? "p.summary,p.body_hash,p.seal" : "NULL AS summary,NULL AS body_hash,NULL AS seal") +
+    " FROM selected s LEFT JOIN audit_entries e ON e.sequence=s.sequence" +
+    (proof ? " LEFT JOIN audit_primary_proofs p ON p.sequence=s.sequence" : "") + " ORDER BY s.sequence DESC");
+  query.setReadBigInts(true);
+  return query.all(...data.params, ...(proof?.params ?? []), limit).map(row => ({
+    order: row.sequence as bigint, id: "", item: readPrimaryObservation(row as unknown as PrimaryObservation, storeId),
+  }));
 }
 
 /** Rank the retained history before applying the user's filter. Only materialize candidate payloads. */
 export function auditHistoryView(db: DatabaseSync, capacity: number, floor: bigint, pending: AuditCheckpointView | undefined,
-  memory: ReadonlyMap<string, PreparedAudit>, filter: AuditFilter): AuditEntry[] {
+  memory: ReadonlyMap<string, PreparedAudit>, filter: AuditFilter, storeId?: string): AuditEntry[] {
   const limit = Math.min(capacity, Math.max(0, filter.limit ?? capacity));
   if (!limit || filter.status === "pending-approval") return [];
+  const layout = auditProofLayout(db);
+  const ranksSql = "SELECT sequence FROM audit_entries" + (layout.proofs ? " UNION SELECT sequence FROM audit_primary_proofs WHERE sequence>?" : "") + " ORDER BY sequence DESC";
+  const rankParams = layout.proofs ? [floor] : [];
   const heads = pending?.heads(capacity) ?? [];
   if (!heads.length && !memory.size) {
     // Old or concurrently opened writers can have different capacities.
     let lower: bigint | undefined;
     if (Object.keys(fields).some(k => filter[k as keyof typeof fields] !== undefined)) {
-      const boundary = db.prepare("SELECT sequence FROM audit_entries ORDER BY sequence DESC LIMIT 1 OFFSET ?");
-      boundary.setReadBigInts(true); lower = boundary.get(capacity - 1)?.sequence as bigint | undefined;
+      const boundary = db.prepare(ranksSql + " LIMIT 1 OFFSET ?");
+      boundary.setReadBigInts(true); lower = boundary.get(...rankParams, capacity - 1)?.sequence as bigint | undefined;
     }
-    return primaryEntries(db, filter, limit, lower).map(r => r.item);
+    return primaryEntries(db, filter, limit, lower, storeId, layout, floor).map(r => r.item);
   }
   type Extra = { order: bigint; id: string; source: "writer-checkpoint" | "session" };
   const extras = new Map<string, Extra>();
@@ -80,13 +89,13 @@ export function auditHistoryView(db: DatabaseSync, capacity: number, floor: bigi
   }
   for (const h of heads) include({ ...h, source: "writer-checkpoint" });
   for (const m of memory.values()) include({ id: m.id, order: m.order, source: "session" });
-  const sequence = db.prepare("SELECT sequence FROM audit_entries ORDER BY sequence DESC LIMIT ?"); sequence.setReadBigInts(true);
-  const ranks: { order: bigint; id: string; extra?: Extra }[] = sequence.all(capacity).map(row => ({ order: row.sequence as bigint, id: "" }));
+  const sequence = db.prepare(ranksSql + " LIMIT ?"); sequence.setReadBigInts(true);
+  const ranks: { order: bigint; id: string; extra?: Extra }[] = sequence.all(...rankParams, capacity).map(row => ({ order: row.sequence as bigint, id: "" }));
   for (const extra of extras.values()) ranks.push({ order: extra.order, id: extra.id, extra });
   const kept = ranks.sort(newest).slice(0, capacity);
   let lower: bigint | undefined;
   for (const row of kept) if (!row.extra) lower = row.order;
-  const items = lower !== undefined ? primaryEntries(db, filter, limit, lower) : [];
+  const items = lower !== undefined ? primaryEntries(db, filter, limit, lower, storeId, layout, floor) : [];
   let extraCount = 0;
   for (const { extra } of kept) {
     if (!extra || (filter.auditId && filter.auditId !== extra.id)) continue;
