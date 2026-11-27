@@ -1,3 +1,4 @@
+import { maxDaemonEventBytes, notifyObservers } from "./notifications.js";
 import { timingSafeEqual } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { lstat, unlink } from "node:fs/promises";
@@ -75,6 +76,7 @@ export interface DaemonHealth {
   registryObservation?: PackageRegistry["observation"];
   activeApprovals: number;
   eventSubscribers?: number;
+  eventObserverIssue?: { type: DaemonEvent["type"]; count: number; lastAt: string };
   driverLoad?: DriverLoad;
   resultCache?: ReturnType<DriverDispatcher["getResultCacheStats"]>;
   jobWaitLoad?: JobWaitLoad;
@@ -178,6 +180,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
   private heartbeat?: ReturnType<typeof setInterval>;
   private jobHistoryIndexIssue?: string;
   private stopRegistryWatcher?: () => Promise<void>;
+  private eventObserverIssue?: DaemonHealth["eventObserverIssue"];
   private startedAt = performance.now();
   private boundPort?: number;
   private endpoint?: string;
@@ -240,6 +243,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       ok: true, pid: process.pid, uptimeMs: Math.floor(performance.now() - this.startedAt),
       packageCount: this.registry.size, quarantinedCount: this.registry.quarantinedCount,
       registryObservation: this.registry.observation,
+      ...(this.eventObserverIssue && { eventObserverIssue: { ...this.eventObserverIssue } }),
       activeApprovals: this.safetyGuard.activeApprovals, eventSubscribers: this.sockets.clients.size, driverLoad: this.dispatcher.getLoad(), resultCache: this.dispatcher.getResultCacheStats(),
       jobWaitLoad: this.receiptStore.getJobWaitLoad(),
       receiptWriteLoad: this.receiptStore.getReceiptWriteLoad(),
@@ -264,12 +268,17 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
   }
 
   private broadcast(event: DaemonEvent): void {
-    const message = JSON.stringify(event);
-    for (const socket of this.sockets.clients) if (socket.readyState === WebSocket.OPEN) {
-      if (socket.bufferedAmount > 512 * 1024) socket.terminate();
-      else socket.send(message, error => { if (error) socket.terminate(); });
+    if (this.sockets.clients.size) {
+      const message = JSON.stringify(event), bytes = Buffer.byteLength(message);
+      for (const socket of this.sockets.clients) if (socket.readyState === WebSocket.OPEN) {
+        if (socket.bufferedAmount + bytes > maxDaemonEventBytes) { socket.terminate(); continue; }
+        try { socket.send(message, error => { if (error) socket.terminate(); }); }
+        catch { socket.terminate(); }
+      }
     }
-    this.emit("event", event);
+    notifyObservers(this.rawListeners("event"), this, () => [structuredClone(event)], () => {
+      this.eventObserverIssue = { type: event.type, count: (this.eventObserverIssue?.count ?? 0) + 1, lastAt: new Date().toISOString() };
+    });
   }
 
   private acceptableHost(request: IncomingMessage, unix: boolean): boolean {

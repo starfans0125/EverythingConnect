@@ -1,3 +1,4 @@
+import { maxDaemonEventBytes } from "./notifications.js";
 import { request as httpRequest, type IncomingHttpHeaders } from "node:http";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
@@ -871,7 +872,7 @@ export class DaemonClient {
 
   private createEventSocket(record: DiscoveryRecord & { port: number }): WebSocket {
     const socket = new WebSocket("ws://127.0.0.1:" + record.port + "/ws", {
-      headers: { Authorization: "Bearer " + record.token }, handshakeTimeout: 3_000, maxPayload: 512 * 1024,
+      headers: { Authorization: "Bearer " + record.token }, handshakeTimeout: 3_000, maxPayload: maxDaemonEventBytes,
     });
     this.sockets.add(socket);
     socket.once("close", () => { this.sockets.delete(socket); });

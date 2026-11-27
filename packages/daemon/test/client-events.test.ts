@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WebSocketServer } from "ws";
 import { expect, it, type TestContext } from "vitest";
-import { DaemonClient } from "../dist/index.js";
+import { DaemonClient, EverythingConnectDaemon } from "../dist/index.js";
 
 async function fixture(ctx: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), "ec-event-stream-")), client = new DaemonClient({ stateDir: dir, fallback: false });
@@ -71,4 +71,24 @@ it("reads ordered bursts, releases an interrupted iterator and reports a lost co
   lastPeer.send(JSON.stringify(received[0])); expect((await last).value).toEqual(received[0]);
   const lost = lastStream.next(); lastPeer.terminate();
   await expect(lost).rejects.toMatchObject({ status: 503 });
+});
+
+
+it("preserves committed events for independent local and WebSocket observers", async ctx => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-event-delivery-")), daemon = new EverythingConnectDaemon({ stateDir: dir, port: 0 });
+  const client = new DaemonClient({ stateDir: dir, fallback: false });
+  ctx.onTestFinished(async () => { await client.close(); await daemon.close(); await rm(dir, { recursive: true, force: true }); });
+  await daemon.start();
+  const remote: string[] = [], local: string[] = [];
+  await client.connectEvents(event => { if (event.type === "package:updated") remote.push(event.packageId); });
+  daemon.on("event", event => { if (event.type === "package:updated") { event.packageId = "altered"; throw new Error("listener failed"); } });
+  daemon.on("event", async event => { if (event.type === "package:updated") throw new Error("listener rejected"); });
+  daemon.on("event", event => { if (event.type === "package:updated") local.push(event.packageId); });
+  const registered = await client.register({ irVersion: "2.0", id: "notes", name: "Notes", version: "1", description: "",
+    sourceType: "custom", sessionStrategy: "stateless", exposedProtocols: { cli: true, acp: false, mcp: false }, capabilities: [] });
+  expect(registered.id).toBe("notes");
+  expect(local).toEqual(["notes"]);
+  await expect.poll(() => remote).toEqual(["notes"]);
+  expect((await client.health())?.eventObserverIssue).toMatchObject({ type: "package:updated", count: 2 });
+  expect(daemon.registry.observation.notificationIssue).toBeUndefined();
 });
