@@ -116,7 +116,8 @@ export class DaemonClient {
   private readonly receiptStore = new ReceiptStore();
   private readonly dispatcher = new DriverDispatcher();
   private readonly stop = new AbortController();
-  private readonly sockets = new Set<WebSocket>();
+  private readonly sockets = new Map<WebSocket, Promise<void>>();
+  private closing?: Promise<void>;
   private readonly timeout: number;
 
   constructor(private readonly options: DaemonClientOptions = {}) {
@@ -910,8 +911,7 @@ export class DaemonClient {
     const socket = new WebSocket("ws://127.0.0.1:" + record.port + "/ws", {
       headers: { Authorization: "Bearer " + record.token }, handshakeTimeout: 3_000, maxPayload: maxDaemonEventBytes,
     });
-    this.sockets.add(socket);
-    socket.once("close", () => { this.sockets.delete(socket); });
+    this.sockets.set(socket, new Promise(resolve => socket.once("close", () => { this.sockets.delete(socket); resolve(); })));
     return socket;
   }
 
@@ -939,10 +939,26 @@ export class DaemonClient {
   }
 
   /** Live, ordered events. Breaking the loop closes its socket; a disconnection is never replayed. */
-  async *events(caller?: AbortSignal): AsyncGenerator<DaemonEvent> {
-    const signal = this.getSignal(caller);
+  events(caller?: AbortSignal): AsyncGenerator<DaemonEvent> & AsyncDisposable {
+    const lifetime = new AbortController(), returned = new Error("Event iterator returned");
+    const signal = AbortSignal.any([this.getSignal(caller), lifetime.signal]);
+    const stream = this.readEvents(signal);
+    // A native generator queues return() behind a pending next(). Wake an idle socket first.
+    return {
+      next: (...args) => stream.next(...args).catch(error => {
+        if (error === returned) return { done: true as const, value: undefined };
+        throw error;
+      }),
+      return(value) { lifetime.abort(returned); return stream.return(value); },
+      throw(error) { lifetime.abort(error); return stream.throw(error); },
+      [Symbol.asyncIterator]() { return this; },
+      async [Symbol.asyncDispose]() { await this.return(undefined); },
+    };
+  }
+
+  private async *readEvents(signal: AbortSignal): AsyncGenerator<DaemonEvent> {
     signal.throwIfAborted();
-    const record = await this.connection();
+    const record = await untilAborted(this.connection(), signal);
     signal.throwIfAborted();
     const socket = this.createEventSocket(record);
     let closeCode = 1006;
@@ -966,13 +982,19 @@ export class DaemonClient {
       signal.throwIfAborted();
       if (closeCode !== 1000 && closeCode !== 1001) throw new DaemonRequestError(503, "Daemon event stream disconnected");
     } catch (error) { signal.throwIfAborted(); throw error; }
-    finally { signal.removeEventListener("abort", stop); stop(); }
+    finally { signal.removeEventListener("abort", stop); stop(); await this.sockets.get(socket); }
   }
 
-  async close(): Promise<void> {
+  close(): Promise<void> { return this.closing ??= this.shutdown(); }
+
+  private async shutdown(): Promise<void> {
+    const closedSockets = [...this.sockets.values()];
     this.stop.abort(new Error("Daemon client closed"));
-    for (const socket of this.sockets) socket.terminate();
-    try { await Promise.all([this.guard.close(), this.dispatcher.close()]); }
-    finally { this.receiptStore.close(); }
+    for (const socket of this.sockets.keys()) socket.terminate();
+    try {
+      const settled = await Promise.allSettled([...closedSockets, this.guard.close(), this.dispatcher.close()]);
+      const failure = settled.find(result => result.status === "rejected");
+      if (failure) throw failure.reason;
+    } finally { this.receiptStore.close(); }
   }
 }

@@ -92,3 +92,19 @@ it("preserves committed events for independent local and WebSocket observers", a
   expect((await client.health())?.eventObserverIssue).toMatchObject({ type: "package:updated", count: 2 });
   expect(daemon.registry.observation.notificationIssue).toBeUndefined();
 });
+
+it("ends queued pulls when an idle iterator is returned and joins sockets during client shutdown", async ctx => {
+  const { client, server } = await fixture(ctx);
+  const connected = once(server, "connection"), stream = client.events();
+  const first = stream.next(), second = stream.next();
+  const [peer] = await connected;
+  const peerClosed = once(peer, "close");
+  const end = stream.return("finished");
+  expect(await Promise.all([first, second])).toEqual([{ done: true, value: undefined }, { done: true, value: undefined }]);
+  expect(await end).toEqual({ done: true, value: "finished" });
+  await peerClosed;
+  const socket = await client.connectEvents(() => {}), closing = client.close();
+  expect(client.close()).toBe(closing);
+  await closing;
+  expect(socket.readyState).toBe(socket.CLOSED);
+});
