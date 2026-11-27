@@ -83,3 +83,34 @@ it("admits one process per state directory and reclaims its record after an ungr
   const next = new EverythingConnectDaemon({ stateDir, port: 0 });
   try { await next.start(); expect(next.url).toMatch(/^http:/); } finally { await next.close(); }
 }, 40_000);
+
+it.for([false, true])("retries atomic discovery publication only while it owns the record (replaced %s)", { timeout: 20_000 }, async (replaced, ctx) => {
+  const dir = await mkdtemp(join(tmpdir(), "ec-discovery-publish-"));
+  ctx.onTestFinished(() => rm(dir, { recursive: true, force: true }));
+  const script = `
+    import fs from 'node:fs/promises';import {syncBuiltinESMExports} from 'node:module';
+    import {join} from 'node:path';import {randomBytes} from 'node:crypto';
+    const dir=await fs.realpath(process.argv[1]), replaced=process.argv[3]==='true',path=join(dir,'daemon.json');
+    const other={pid:process.pid,token:randomBytes(32).toString('hex')};
+    const rename=fs.rename;let attempts=0,partial=false;
+    fs.rename=async function(from,to){
+      if(to===path && ++attempts<=2){
+        const record=JSON.parse(await fs.readFile(path,'utf8')); partial ||= record.port!==undefined;
+        if(replaced) await fs.writeFile(path,JSON.stringify(other));
+        throw Object.assign(new Error('temporarily busy'),{code:'EBUSY'});
+      }
+      return rename(from,to);
+    };
+    syncBuiltinESMExports();
+    const {EverythingConnectDaemon}=await import(process.argv[2]);const daemon=new EverythingConnectDaemon({stateDir:dir,port:0});
+    let ready=false,message='';
+    try {await daemon.start();ready=JSON.parse(await fs.readFile(path,'utf8')).port===Number(new URL(daemon.url).port);}
+    catch(e){message=e.message}finally{await daemon.close()}
+    const preserved=await fs.readFile(path,'utf8').then(t=>JSON.parse(t).token===other.token,()=>false);
+    console.log(JSON.stringify({ready,message,attempts,preserved,partial}));
+  `;
+  const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", script, dir,
+    new URL("../dist/index.js", import.meta.url).href, String(replaced)]);
+  expect(JSON.parse(stdout)).toEqual(replaced ? { ready: false, message: expect.stringMatching(/ownership changed/), attempts: 1, preserved: true, partial: false } :
+    { ready: true, message: "", attempts: 3, preserved: false, partial: false });
+});

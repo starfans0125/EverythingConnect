@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { link, lstat, open, rename, unlink, writeFile } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
 import { parseJsonDocument } from "@everything-connect/ir";
 import { z } from "zod";
@@ -57,7 +58,7 @@ export function processExists(pid: number): boolean {
 }
 
 export async function claimDiscovery(stateDir: string): Promise<{
-  token: string; publish(port: number, socket: boolean): Promise<void>; close(): Promise<void>;
+  token: string; publish(port: number, socket: boolean, signal?: AbortSignal): Promise<void>; close(): Promise<void>;
 }> {
   await ensureStateDirectory(stateDir);
   const lock = lockDiscovery(stateDir);
@@ -66,10 +67,10 @@ export async function claimDiscovery(stateDir: string): Promise<{
     let closing: Promise<void> | undefined;
     return {
       token: record.token,
-      async publish(port, socket) {
+      async publish(port, socket, signal) {
         if (closing) throw new Error("Daemon ownership has been released");
         lock.verify();
-        await record.publish(port, socket);
+        await record.publish(port, socket, signal);
       },
       close() {
         return closing ??= (async () => {
@@ -115,16 +116,17 @@ async function claimRecord(stateDir: string) {
 
   return {
     token,
-    async publish(port: number, socket: boolean) {
+    async publish(port: number, socket: boolean, signal?: AbortSignal) {
       try {
         await write({ ...record, port, socket });
-        try {
-          await rename(temporary, path);
-        } catch (err) {
-          if (process.platform === "win32" && hasCode(err, "EPERM", "EACCES")) {
-            await writeFile(path, JSON.stringify({ ...record, port, socket }) + "\n", { mode: 0o600 });
-          } else {
-            throw err;
+        for (let attempt = 0; ; attempt++) {
+          signal?.throwIfAborted();
+          if ((await readDiscovery(stateDir))?.token !== token) throw new Error("Daemon discovery ownership changed before publication");
+          signal?.throwIfAborted();
+          try { await rename(temporary, path); return; }
+          catch (error) {
+            if (attempt >= 6 || !hasCode(error, "EBUSY", "EPERM", "EACCES")) throw error;
+            await delay(10 * 2 ** attempt, undefined, { signal });
           }
         }
       } finally { await clean(temporary); }

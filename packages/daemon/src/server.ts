@@ -723,7 +723,7 @@ export class EverythingConnectDaemon extends EventEmitter<{ event: [DaemonEvent]
       this.openapiUrl = (await this.openapiGateway.listen(options)).url;
     }
     this.startedAt = performance.now();
-    await this.discovery.publish(address.port, !!this.unix);
+    await this.discovery.publish(address.port, !!this.unix, this.stop.signal);
     return this;
   }
 
