@@ -154,3 +154,32 @@ it("finishes closing the ACP process before releasing its working directory", as
     expect(alive(pid)).toBe(false);
   } finally { await session.close(); }
 });
+
+it("delivers ACP command updates to concurrent subscribers after one cancels", async ctx => {
+  const dir = await scratch(ctx), agent = join(dir, "catalog-agent.mjs");
+  await writeFile(agent, [
+    'import { createInterface } from "node:readline";',
+    'import { existsSync } from "node:fs";',
+    'const send = msg => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\\n");',
+    'for await (const line of createInterface({ input: process.stdin })) {',
+    '  const { id, method, params } = JSON.parse(line); if (id === undefined) continue;',
+    '  if (method === "initialize") send({ id, result: { protocolVersion: params.protocolVersion, agentCapabilities: {} } });',
+    '  if (method === "session/new") {',
+    '    send({ id, result: { sessionId: "work" } });',
+    '    const poll = setInterval(() => { if (!existsSync("publish")) return; clearInterval(poll);',
+    '      send({method: "session/update", params: {sessionId: "work", update: {sessionUpdate: "available_commands_update",',
+    '        availableCommands: [{name: "read", description: "Read"}]}}}); }, 10);',
+    '  }',
+    '}',
+  ].join("\n"));
+  const session = await connectAcp({ command: process.execPath, args: [agent], cwd: dir });
+  const stop = new AbortController(), bound = AbortSignal.timeout(3000);
+  try {
+    const cancelled = session.waitForCommands(10_000, stop.signal).catch(error => error);
+    const readers = Promise.all([session.waitForCommands(10_000, bound), session.waitForCommands(10_000, bound)]);
+    stop.abort(new Error("caller left"));
+    expect(await cancelled).toMatchObject({ message: "caller left" });
+    await writeFile(join(dir, "publish"), "");
+    for (const commands of await readers) expect(commands).toEqual([{ name: "read", description: "Read" }]);
+  } finally { await session.close(); }
+});

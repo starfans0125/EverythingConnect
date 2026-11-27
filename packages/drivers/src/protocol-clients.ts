@@ -95,7 +95,7 @@ export async function connectAcp(config: AcpEndpoint, ctx: DriverExecutionContex
   });
   const closed = new Promise<void>(resolve => child.once("close", () => resolve()));
   const advertised = new Map<string, AvailableCommand[]>();
-  let indicateCommands: (() => void) | undefined;
+  const commandWaiters = new Set<() => void>();
   type Capture = { updates: SessionUpdate[]; bytes: number; overflow: AbortController };
   let active: Capture | undefined;
   let sessionId: string | undefined;
@@ -107,7 +107,7 @@ export async function connectAcp(config: AcpEndpoint, ctx: DriverExecutionContex
         if (advertised.size < 32 || advertised.has(params.sessionId)) {
           advertised.set(params.sessionId, params.update.availableCommands);
         }
-        if (params.sessionId === sessionId) indicateCommands?.();
+        if (params.sessionId === sessionId) for (const wake of commandWaiters) wake();
       }
       if (active && params.sessionId === sessionId && !active.overflow.signal.aborted) {
         active.bytes += Buffer.byteLength(JSON.stringify(params.update));
@@ -127,14 +127,12 @@ export async function connectAcp(config: AcpEndpoint, ctx: DriverExecutionContex
     killProcessGroupSafe(child);
   };
   // A helper can inherit stdout and keep the protocol pipe open after the agent exits.
-  child.once("exit", () => {
-    stopWorker();
-    child.stdin.destroy();
-    child.stdout.destroy();
-  });
+  child.once("exit", stopWorker);
   const close = () => {
     stopWorker();
     connection.close();
+    child.stdin.destroy();
+    child.stdout.destroy();
     return closed;
   };
   void connection.closed.then(stopWorker, stopWorker);
@@ -150,16 +148,19 @@ export async function connectAcp(config: AcpEndpoint, ctx: DriverExecutionContex
       connection, initialization, sessionId, commands, close,
       isAlive: () => child.exitCode === null && child.signalCode === null && !connection.signal.aborted,
       async waitForCommands(ms, signal) {
+        signal.throwIfAborted();
         if (advertised.has(session.sessionId) || ms === 0) return commands();
         const timer = new AbortController();
         const id = setTimeout(() => timer.abort(), ms);
+        let notify!: () => void;
+        const changed = new Promise<void>(resolve => { notify = resolve; });
+        commandWaiters.add(notify);
         try {
-          await untilAborted(new Promise<void>(resolve => { indicateCommands = resolve; }),
-            AbortSignal.any([signal, timer.signal, connection.signal]));
+          await untilAborted(changed, AbortSignal.any([signal, timer.signal, connection.signal]));
         } catch {
           signal.throwIfAborted();
           connection.signal.throwIfAborted();
-        } finally { clearTimeout(id); indicateCommands = undefined; }
+        } finally { clearTimeout(id); commandWaiters.delete(notify); }
         return commands();
       },
       async prompt(text, signal) {
