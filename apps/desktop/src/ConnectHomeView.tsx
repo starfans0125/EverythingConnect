@@ -554,7 +554,7 @@ export function ConnectHomeView({
     <div className="connect-home">
       <header className="connect-hero">
         <div className="connect-hero-copy">
-          <div className="eyebrow"><span>01</span><i />开始连接</div>
+          <div className="eyebrow">连接</div>
           <h1>三步让任意 Agent 操控你的应用</h1>
           <p className="muted">
             把本机桌面软件、命令行或现有接口统一转换成 <strong>MCP / CLI / ACP / OpenAPI</strong>，让你的智能体自由调用全部能力。

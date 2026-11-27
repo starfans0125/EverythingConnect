@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { ArrowRight, ChevronRight, Search, ShieldAlert, X, type LucideIcon } from "lucide-react";
 import type { Capability, ConnectPackage } from "@everything-connect/ir";
-import { ApprovalDecision } from "./PlaygroundAuditView.js";
+import { ApprovalDecision } from "./AuditCenterView.js";
 import type { Studio } from "./useStudio.js";
 import { Badge, DriverBadge, Empty, protocols, safetyLabels, safetyTone, sourceMeta } from "./ui.js";
 

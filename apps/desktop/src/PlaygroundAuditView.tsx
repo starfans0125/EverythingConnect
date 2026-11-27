@@ -1,24 +1,19 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { Activity, CircleSlash2, Clock3, Code2, FlaskConical, ListFilter, LoaderCircle, Play, ShieldAlert, ShieldCheck } from "lucide-react";
+import { Clock3, Code2, FlaskConical, ListFilter, LoaderCircle, Play, Search, ShieldAlert } from "lucide-react";
 import type { CallRequest, JoinedCallReceipt, ReceiptReference } from "@everything-connect/daemon";
 import type { Capability, ConnectPackage, JsonSchema } from "@everything-connect/ir";
-import { ApiError, json, message, type AuditFilter, type CallResult } from "./api.js";
+import { ApiError, json, message, type CallResult } from "./api.js";
 import { PipelineOutput } from "./Phase3PackageTools.js";
 import { ReceiptInspector, type ReceiptTarget } from "./ReceiptInspector.js";
 import { studioCall } from "./studio-call.js";
 import { clearReceiptAddress, receiptLink, rememberReceipt } from "./receipt-location.js";
-import { auditLabels, CallAuditEntry } from "./CallAuditView.js";
-import { Badge, CopyButton, DriverBadge, Empty, EvidenceList, PageHead, safetyLabels, safetyTone, time } from "./ui.js";
+import { Badge, CopyButton, DriverBadge, Empty, EvidenceList, PageHead, safetyLabels, safetyTone } from "./ui.js";
 import type { Studio } from "./useStudio.js";
 
 export type PlaySelection = { packageId: string; capabilityId?: string };
-type Decision = Studio["pending"][number];
 type Scalar = string | number | boolean | null;
 type Fields = Record<string, unknown>;
 type FieldSchema = { type?: unknown; enum?: unknown[]; title?: string; description?: string; default?: unknown; $ref?: string };
-const callStates = { ...auditLabels, active: "调用中" };
-const auditProtocols = ["cli", "mcp", "acp", "openapi", "http", "studio"] as const;
-const auditStatuses = ["completed", "failed", "blocked", "pending-approval"] as const;
 
 function object(value: unknown): value is Fields { return !!value && typeof value === "object" && !Array.isArray(value); }
 function parseObject(value: string): Fields {
@@ -203,64 +198,129 @@ function CapabilityForm({ pkg, cap, update, earlyReceipts }: { pkg: ConnectPacka
   </>;
 }
 
-export function ApprovalDecision({ item, decide }: { item: Decision; decide: Studio["decide"] }) {
-  const [busy, setBusy] = useState(false);
-  const [problem, setProblem] = useState("");
-  async function resolve(approve: boolean) {
-    setBusy(true); setProblem("");
-    try { await decide(item.id, approve); }
-    catch (error) { setProblem(message(error)); }
-    finally { setBusy(false); }
-  }
-  return <div className="form approval-item approval-prompt">
-    <span className="seal-stamp" aria-hidden="true">待批</span>
-    <div className="approval-heading"><p className="seal-kicker"><ShieldAlert size={14} />高危操作待审批</p><strong className="mono break-text">{item.packageId} / {item.capabilityId}</strong><time>{time(item.createdAt)}</time></div>
-    <details className="details"><summary>审批参数</summary>{item.args ? <pre>{json(item.args)}</pre> : item.readProblem ?
-      <p className="error" role="alert">{item.readProblem}</p> : <p className="muted">正在读取审批参数…</p>}</details>
-    <div className="row wrap approval-actions"><button className="button seal-allow compact" disabled={busy || !item.args} onClick={() => void resolve(true)}><ShieldAlert size={15} />批准执行</button><button className="button compact" disabled={busy} onClick={() => void resolve(false)}><CircleSlash2 size={15} />拒绝拦截</button></div>
-    {problem && <p className="error" role="alert">{problem}</p>}
-  </div>;
+function CapabilityTree({ packages, activePkgId, activeCapId, onSelect }: {
+  packages: readonly ConnectPackage[];
+  activePkgId?: string;
+  activeCapId?: string;
+  onSelect: (selection: PlaySelection) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const needle = query.trim().toLowerCase();
+
+  const groups = packages.map(pkg => {
+    const pkgMatches = !needle || [pkg.name, pkg.id].some(v => v.toLowerCase().includes(needle));
+    const caps = pkg.capabilities.filter(cap =>
+      pkgMatches || [cap.name, cap.id, cap.description].some(v => v.toLowerCase().includes(needle)),
+    );
+    return { pkg, caps };
+  }).filter(group => group.caps.length > 0 || (!needle && group.pkg.capabilities.length === 0));
+
+  return <aside className="capability-tree surface" aria-label="能力树">
+    <div className="capability-tree-head">
+      <label className="search">
+        <Search size={15} />
+        <input aria-label="搜索可试调能力" value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索包或能力" />
+      </label>
+    </div>
+    <div className="capability-tree-body">
+      {groups.length ? groups.map(({ pkg, caps }) => (
+        <div className="tree-group" key={pkg.id}>
+          <div className="tree-group-head">
+            <span>{pkg.name}</span>
+            <small className="mono">{caps.length}</small>
+          </div>
+          {caps.length ? caps.map(cap => {
+            const current = pkg.id === activePkgId && cap.id === activeCapId;
+            return <button
+              type="button"
+              key={cap.id}
+              className={`tree-item ${current ? "current" : ""}`}
+              aria-current={current ? "true" : undefined}
+              onClick={() => onSelect({ packageId: pkg.id, capabilityId: cap.id })}
+            >
+              <i className={`safety-dot ${safetyTone[cap.safetyLevel]}`} aria-hidden="true" />
+              <span className="tree-item-copy">
+                <strong>{cap.name}</strong>
+                <small className="mono">{cap.id}</small>
+              </span>
+            </button>;
+          }) : <p className="muted tree-empty">暂无可调用能力</p>}
+        </div>
+      )) : <p className="muted tree-empty">没有匹配的能力</p>}
+    </div>
+  </aside>;
 }
 
-export function PlaygroundAuditView({ studio, selection, select, goLab, goMatrix }: { studio: Studio; selection?: PlaySelection; select: (value: PlaySelection) => void; goLab: () => void; goMatrix: () => void }) {
-  const [inspector, setInspector] = useState<{ initial?: string }>();
-  const pkg = studio.packages.find(item => item.id === selection?.packageId) ?? studio.packages[0];
+export function PlaygroundView({ studio, selection, select, goLab, goMatrix, showInPackages, openReceipts }: {
+  studio: Studio;
+  selection?: PlaySelection;
+  select: (value: PlaySelection) => void;
+  goLab: () => void;
+  goMatrix: () => void;
+  showInPackages: (packageId: string, capabilityId?: string) => void;
+  openReceipts: () => void;
+}) {
+  const pkg = studio.packages.find(item => item.id === selection?.packageId) ?? studio.packages.find(item => item.capabilities.length > 0) ?? studio.packages[0];
   const cap = pkg?.capabilities.find(item => item.id === selection?.capabilityId) ?? pkg?.capabilities[0];
-  const { audit, auditFilter, auditError, auditLoading, changeAuditFilter } = studio;
-  const live = auditFilter.status ? [] : studio.liveCalls.filter(event =>
-    (!auditFilter.protocol || auditFilter.protocol === event.protocol) && !studio.pending.some(item => item.id === event.id));
+
   return <>
-    <PageHead index="03" eyebrow="安全验证" title="在线试调与审批" actions={<div className="row wrap">
-      <button className="button" onClick={() => setInspector({})}>任务回执</button>
-      <Badge dot tone={studio.ws === "online" ? "mint" : ""}>{studio.ws === "online" ? "审计流在线" : "审计流未连接"}</Badge></div>} />
-    <div className="play-grid">
-      <section className="surface tool-panel"><header className="section-head"><div className="section-title"><FlaskConical size={18} /><h2>能力调试</h2></div></header>
-        <div className="tool-body form">{pkg ? <><div className="form form-pair"><label className="field">连接包<select aria-label="连接包" value={pkg.id} onChange={event => select({ packageId: event.target.value })}>{studio.packages.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}</select></label>
-          <label className="field">能力<select aria-label="能力" value={cap?.id ?? ""} disabled={!cap} onChange={event => select({ packageId: pkg.id, capabilityId: event.target.value })}>{!cap && <option value="">暂无能力</option>}{pkg.capabilities.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}</select></label></div>
-          {cap ? <CapabilityForm key={`${pkg.id}/${JSON.stringify(cap)}`} cap={cap} pkg={pkg} update={studio.reloadAudit} earlyReceipts={studio.health?.callReceiptVersion === 1} /> : <Empty title="此连接包没有可调用能力"><button className="button" onClick={goMatrix}>查看转换矩阵</button></Empty>}
-        </> : <Empty icon={FlaskConical} title="没有可调试的连接包"><button className="button" onClick={goLab}>接入来源</button></Empty>}</div>
-      </section>
-      <section className="surface tool-panel"><header className="section-head"><div className="section-title"><ShieldCheck size={18} /><h2>安全护栏</h2></div><Badge tone={studio.pending.length ? "red" : "mint"}>{studio.pending.length} 项待审批</Badge></header>
-        <div className="tool-body audit-panel"><h3>审批队列</h3>{studio.pending.length ? studio.pending.map(item => <ApprovalDecision key={item.id} item={item} decide={studio.decide} />) : <p className="inline-empty"><ShieldCheck size={16} />暂无待审批操作</p>}
-          <div className="section-title audit-heading"><Activity size={17} /><h3>调用审计流</h3></div>
-          <div className="form form-pair">
-            <label className="field">审计协议<select aria-label="审计协议" value={auditFilter.protocol ?? ""} onChange={event =>
-              changeAuditFilter({ ...auditFilter, protocol: (event.target.value || undefined) as AuditFilter["protocol"] })}>
-              <option value="">全部协议</option>{auditProtocols.map(protocol => <option key={protocol} value={protocol}>{protocol === "studio" ? "Studio" : protocol.toUpperCase()}</option>)}
-            </select></label>
-            <label className="field">审计状态<select aria-label="审计状态" value={auditFilter.status ?? ""} onChange={event =>
-              changeAuditFilter({ ...auditFilter, status: (event.target.value || undefined) as AuditFilter["status"] })}>
-              <option value="">全部状态</option>{auditStatuses.map(status => <option key={status} value={status}>{callStates[status]}</option>)}
-            </select></label>
-          </div>
-          {auditError && <p className="error" role="alert">{auditError}</p>}
-          {live.map(item => <div className="audit-row live-row" key={item.id}><time>{time(item.timestamp)}</time><span className="audit-name">{item.packageId} / {item.capabilityId}</span><Badge tone="cyan" dot>{callStates.active}</Badge></div>)}
-          {audit.map(item => <CallAuditEntry key={item.id + ":" + item.entryRevision} item={item} showReceipt={initial => setInspector({ initial })} />)}
-          {!audit.length && !live.length && !auditError && <p className="inline-empty">{auditLoading ? "正在读取审计记录…" :
-            auditFilter.protocol || auditFilter.status ? "没有符合筛选条件的调用记录" : "尚无调用记录"}</p>}
+    <PageHead eyebrow="运行" title="能力试调" actions={<div className="row wrap">
+      <button type="button" className="button" onClick={openReceipts}>任务回执</button>
+      <Badge dot tone={studio.ws === "online" ? "mint" : ""}>{studio.ws === "online" ? "审计流在线" : "审计流未连接"}</Badge>
+    </div>} />
+
+    {pkg ? (
+      <div className="play-layout">
+        <CapabilityTree
+          packages={studio.packages}
+          activePkgId={pkg.id}
+          activeCapId={cap?.id}
+          onSelect={select}
+        />
+        <div className="play-stage">
+          {cap ? <>
+            <section className="surface play-head">
+              <div className="row spread wrap">
+                <div className="play-head-copy">
+                  <small className="muted">{pkg.name}</small>
+                  <h2>{cap.name}</h2>
+                </div>
+                <button type="button" className="button text-button compact" onClick={() => showInPackages(pkg.id, cap.id)}>
+                  在我的连接中查看
+                </button>
+              </div>
+              <div className="row wrap">
+                <Badge tone={safetyTone[cap.safetyLevel]}>{safetyLabels[cap.safetyLevel]}</Badge>
+                <DriverBadge driver={cap.binding.type} />
+                <code className="muted">{pkg.id} / {cap.id}</code>
+              </div>
+            </section>
+            <section className="surface play-body">
+              <div className="tool-body form">
+                <CapabilityForm
+                  key={`${pkg.id}/${JSON.stringify(cap)}`}
+                  cap={cap}
+                  pkg={pkg}
+                  update={studio.reloadAudit}
+                  earlyReceipts={studio.health?.callReceiptVersion === 1}
+                />
+              </div>
+            </section>
+          </> : (
+            <section className="surface blank-panel">
+              <Empty title="此连接包没有可调用能力">
+                <button className="button" onClick={goMatrix}>查看我的连接</button>
+              </Empty>
+            </section>
+          )}
         </div>
+      </div>
+    ) : (
+      <section className="surface blank-panel">
+        <Empty icon={FlaskConical} title="没有可调试的连接包">
+          <button className="button primary" onClick={goLab}>接入来源</button>
+        </Empty>
       </section>
-    </div>
-    {inspector && <ReceiptInspector initial={inspector.initial} close={() => setInspector(undefined)} />}
+    )}
   </>;
 }

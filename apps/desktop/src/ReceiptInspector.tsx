@@ -157,12 +157,12 @@ function ReceiptList({ filter, select }: { filter: string; select: (id: string) 
   </section>;
 }
 
-export function ReceiptInspector({ initial, close, review }: { initial?: ReceiptTarget; close: () => void; review?: RetrySelection }) {
+export function ReceiptBrowser({ initial, review }: { initial?: ReceiptTarget; review?: RetrySelection }) {
   const [target, setTarget] = useState(initial);
   const [section, setSection] = useState<"receipts" | "jobs">("receipts");
   const [filter, setFilter] = useState("");
   const [id, setId] = useState("");
-  return <DialogSurface drawer title="任务回执" close={close}><div className="form">
+  return <div className="form">
     {!target && <div className="segments narrow" role="group" aria-label="回执视图">
       <button type="button" aria-pressed={section === "receipts"} className={section === "receipts" ? "selected" : ""} onClick={() => setSection("receipts")}>调用回执</button>
       <button type="button" aria-pressed={section === "jobs"} className={section === "jobs" ? "selected" : ""} onClick={() => setSection("jobs")}>异步任务</button></div>}
@@ -178,5 +178,11 @@ export function ReceiptInspector({ initial, close, review }: { initial?: Receipt
         <option value="">全部状态</option>{Object.entries(states).map(([value, [label]]) => <option key={value} value={value}>{label}</option>)}</select></label>
       <ReceiptList key={filter} filter={filter} select={setTarget} />
     </>}
-  </div></DialogSurface>;
+  </div>;
+}
+
+export function ReceiptInspector({ initial, close, review }: { initial?: ReceiptTarget; close: () => void; review?: RetrySelection }) {
+  return <DialogSurface drawer title="任务回执" close={close}>
+    <ReceiptBrowser initial={initial} review={review} />
+  </DialogSurface>;
 }

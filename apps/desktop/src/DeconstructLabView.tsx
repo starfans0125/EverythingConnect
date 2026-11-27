@@ -28,7 +28,7 @@ function argv(value: string): string[] {
   return parsed;
 }
 
-export function DeconstructLabView({ studio, inspect, embedded = false }: { studio: Studio; inspect: (pkg: ConnectPackage) => void; embedded?: boolean }) {
+export function DeconstructLabView({ studio, inspect }: { studio: Studio; inspect: (pkg: ConnectPackage) => void }) {
   const [path, setPath] = useState("");
   const [pid, setPid] = useState<number>();
   const [cdp, setCdp] = useState("");
@@ -146,7 +146,7 @@ export function DeconstructLabView({ studio, inspect, embedded = false }: { stud
 
   const inputLabel = kind === "cli" ? "可执行文件" : kind === "acp" ? "启动命令" : kind === "openapi" ? "规范文件或 URL" : transport === "http" ? "HTTP 端点" : "启动命令";
   return <>
-    {!embedded && <PageHead index="04" eyebrow="高级实验室" title="拆解与导入实验室" actions={<Badge tone="cyan" dot>{window.ecDesktop ? "桌面文件接入" : "本机路径接入"}</Badge>} />}
+    <PageHead eyebrow="工具" title="拆解与导入实验室" actions={<Badge tone="cyan" dot>{window.ecDesktop ? "桌面文件接入" : "本机路径接入"}</Badge>} />
     <ConnectHubPanel studio={studio} inspect={inspect} />
     <div className="lab-grid">
       <section className="surface tool-panel"><header className="section-head"><div className="section-title"><ScanLine size={18} /><h2>闭源软件四级拆解舱</h2></div><Badge>L1–L4</Badge></header>

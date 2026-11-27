@@ -55,8 +55,32 @@ export function VerifyBadge({ status }: { status: "passed" | "partial" | "failed
   return <Badge dot tone={tone}>{label}</Badge>;
 }
 
-export function PageHead({ index, title, eyebrow, actions }: { index: string; title: string; eyebrow: string; actions?: ReactNode }) {
-  return <div className="page-head"><div><div className="eyebrow"><span>{index}</span><i />{eyebrow}</div><h1>{title}</h1></div>{actions && <div className="head-actions">{actions}</div>}</div>;
+export function PageHead({ index, title, eyebrow, actions }: { index?: string; title: string; eyebrow: string; actions?: ReactNode }) {
+  return <div className="page-head"><div><div className="eyebrow">{index && <><span>{index}</span><i /></>}{eyebrow}</div><h1>{title}</h1></div>{actions && <div className="head-actions">{actions}</div>}</div>;
+}
+
+export interface TabItem<T extends string> {
+  id: T;
+  label: ReactNode;
+  count?: number;
+  tone?: string;
+}
+
+export function Tabs<T extends string>({ items, value, onChange, label }: {
+  items: readonly TabItem<T>[];
+  value: T;
+  onChange: (next: T) => void;
+  label: string;
+}) {
+  return <div className="segments tabs" role="tablist" aria-label={label}>
+    {items.map(item => {
+      const selected = item.id === value;
+      return <button type="button" role="tab" key={item.id} aria-selected={selected} className={selected ? "selected" : ""} onClick={() => onChange(item.id)}>
+        {item.label}
+        {item.count !== undefined && <small className={`nav-count ${item.tone ?? ""}`}>{item.count}</small>}
+      </button>;
+    })}
+  </div>;
 }
 
 /** Collapsible secondary content; closed by default so each view only shows what is needed now. */
