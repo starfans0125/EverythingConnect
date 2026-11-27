@@ -2,6 +2,7 @@ import { createServer, type RequestListener } from "node:http";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { expect, it, vi, type TestContext } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -89,6 +90,33 @@ it("reports the selected receipt when a remote-only observer remains offline unt
   const joined = client.call({ ...key, joinWaitMs: 500 }).catch(error => error);
   await expect.poll(() => watch.mock.calls.length).toBe(1); await daemon.close(); finish(); await original;
   expect(await joined).toMatchObject({ status: 503, receiptId: id, receiptState: "dispatched" }); expect(requests()).toBe(1);
+});
+
+it.for(["saved", "revoked", "corrupt"] as const)("uses read-only recovery after shutdown and checks the saved call (%s)", async (mode, ctx) => {
+  let received!: () => void, finish!: () => void, cold!: () => void, resume!: () => void;
+  const entered = new Promise<void>(r => { received = r; }), offline = new Promise<void>(r => { cold = r; }), gate = new Promise<void>(r => { resume = r; });
+  const { direct, daemon, pkg, stateDir, requests } = await setup(ctx, (_req, res) => { finish = () => res.end('{"pages":0}'); received(); }, false, false);
+  const reader = new DaemonClient({ stateDir }); ctx.onTestFinished(() => reader.close());
+  const writing = direct.call(key); await entered; await daemon.start();
+  const watch = vi.spyOn(daemon.receiptStore, "waitForExecution"), refresh = reader.registry.refresh.bind(reader.registry);
+  vi.spyOn(reader.registry, "refresh").mockImplementationOnce(async () => { cold(); await gate; await refresh(); });
+  const following = reader.call({ ...key, protocol: "cli", joinWaitMs: 3500, retainResult: true }).catch(error => error);
+  await expect.poll(() => watch.mock.calls.length).toBe(1); await daemon.close(); await offline;
+  finish(); const saved = await writing, db = new DatabaseSync(join(stateDir, "receipts.sqlite"));
+  try {
+    if (mode === "revoked") await direct.updatePackage(pkg.id, { ...pkg, exposedProtocols: { ...pkg.exposedProtocols, cli: false } });
+    if (mode === "corrupt") db.prepare("UPDATE task_receipts SET result_json=? WHERE id=?").run('{"ok":true,"output":"changed"}', saved.receiptId!);
+    db.exec("BEGIN IMMEDIATE");
+    const opens = vi.spyOn(ReceiptStore.prototype, "openWhenAvailable");
+    try {
+      resume(); const seen = await following;
+      if (mode === "saved") {
+        expect(seen).toMatchObject({ joined: true, resultRetained: true, output: { pages: 0 }, receiptId: saved.receiptId, auditId: saved.auditId });
+        expect(seen.receiptStorage).toBeUndefined();
+      } else expect(seen).toMatchObject({ status: mode === "revoked" ? 403 : 503, receiptId: saved.receiptId });
+      expect(opens).not.toHaveBeenCalled(); expect(requests()).toBe(1);
+    } finally { opens.mockRestore(); }
+  } finally { resume(); if (db.isTransaction) db.exec("ROLLBACK"); db.close(); }
 });
 
 it("does not resubmit a new call after its connection closes before any join receipt acknowledgement", async ctx => {

@@ -25,7 +25,7 @@ import { mergeAuditSnapshot } from "./audit-history.js";
 import { installationIdPattern, type InstallationPageQuery } from "./toolkit-installations.js";
 import { catalogRevision, DaemonRequestError, hasCode, PackageRegistry, type CatalogSyncResult, type ProtocolExposure, type QuarantinedPackage, type StateOptions, type UpdateOptions } from "./registry.js";
 import {
-  applyHostLinks, auditFilterSchema, callCapability, callSchema, deconstructPackage, doctorPackage, doctorPackages, exportPackage,
+  applyHostLinks, auditFilterSchema, callCapability, callSchema, deconstructPackage, doctorPackage, doctorPackages, exportPackage, followCall,
   getKernelStatus, getRunningApps, importToolkit, ingestPackage, parseRequest, planHostLinks, receiptKeySchema, receiptStateSchema, recoverToolkit, requirePackage, rollbackToolkit, uninstallToolkit, upgradeToolkit, validateExposures, verifyPackage, verifyPackages,
   backupInstallation, verifyInstallation, type MembershipBackupRequest, type InstallationVerificationRequest, type ApplyHostLinksRequest, type DoctorReport, type HostLinksRequest, type KernelStatus,
   type CallRequest, type CallResult, type CdpPreviewRequest, type CdpTrafficPreview, type DeconstructRequest, type ExportRequest,
@@ -436,9 +436,13 @@ export class DaemonClient {
     const parsed = callJoinSelection.safeParse(selected && "joinReceipt" in response && response.joinReceipt);
     if (!parsed.success || parsed.data.protocol !== (body.protocol ?? "http")) throw new DaemonRequestError(502, "Invalid call join acknowledgement");
     const { approveDestructive: _approval, forceRetryUnknown: _force, retryOf: _retry, ...follow } = body;
-    const header = encodeCallJoin(parsed.data);
-    return waitForCallResult(parsed.data, body.joinWaitMs!, this.timeout, this.getSignal(signal), async (waitMs, stop) => {
-      try { return await this.request<CallResult>("/api/call/follow", { method: "POST", joinHeader: header, body: { ...follow, joinWaitMs: waitMs }, signal: stop }); }
+    const selection = parsed.data, header = encodeCallJoin(selection);
+    return waitForCallResult(selection, body.joinWaitMs!, this.timeout, this.getSignal(signal), async (waitMs, stop) => {
+      const query = { ...follow, joinWaitMs: waitMs };
+      try {
+        return await this.apply<CallResult>("/api/call/follow", { method: "POST", joinHeader: header, body: query, signal: stop },
+          () => followCall(this.registry, this.receiptStore, selection, query, stop, join(this.stateDir, "receipts.sqlite")), false);
+      }
       catch (error) {
         if (error instanceof DaemonRequestError && error.status === 404 && error.message === "Unknown API route or method") {
           throw new DaemonRequestError(501, "The running daemon does not support following this call receipt");

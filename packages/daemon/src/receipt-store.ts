@@ -276,6 +276,27 @@ function observeClaim(row: OwnedReceiptRow, path: string | undefined, includeRes
   try { return projectStopped(row, proofs, includeResult)!; } finally { proofs.close(); }
 }
 
+function readPersistedReplay(db: DatabaseSync, path: string | undefined, selector: string | ReceiptKey,
+  fingerprint: string | undefined, allowRollback: boolean): TaskReceipt | undefined {
+  const byId = typeof selector === "string", values = byId ? [selector] : [selector.packageId, selector.capabilityId, selector.idempotencyKey];
+  const read = () => {
+    const row = receiptStatement(db, `SELECT ${receiptColumns},owner_pid,owner_id,
+      CASE WHEN state='completed' AND (NULLIF(request_fingerprint,'') IS NULL OR request_fingerprint=?) AND octet_length(result_json)<=${maxResultBytes} THEN result_json END AS result_json
+      FROM task_receipts WHERE ${byId ? "id=?" : keyMatch}`).get(fingerprint ?? null, ...values) as OwnedReceiptRow | undefined;
+    const include = !row?.request_fingerprint || row.request_fingerprint === fingerprint;
+    checkResultProof(db, row && rowToReceipt(row, false), selector, include ? row?.result_json : undefined);
+    return row && observeClaim(row, path, include, allowRollback);
+  };
+  return db.isTransaction ? read() : readSnapshot(db, read);
+}
+
+function readJoinedReceiptFile(path: string, id: string, fingerprint?: string): TaskReceipt | undefined {
+  if (!inspectReceiptFiles(path)) return;
+  const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
+  const db = new DatabaseSync(path, { readOnly: true, timeout: 0 });
+  try { return readPersistedReplay(db, path, id, fingerprint, false); } finally { db.close(); }
+}
+
 function receiptMetadata({ cachedResult: _, resultAvailable: _available, resultEvidence: _evidence, resultOmitted: _omitted, receiptStorage: _storage,
   jobs: _jobs, jobMonitors: _monitors, jobEvidenceIssues: _issues, ...metadata }: TaskReceipt): TaskReceipt {
   return metadata;
@@ -755,19 +776,7 @@ export class ReceiptStore {
   }
 
   private readForReplay(selector: string | ReceiptKey, fingerprint: string | undefined, allowRollback = true): TaskReceipt | undefined {
-    if (this.db) {
-      const byId = typeof selector === "string", values = byId ? [selector] : [selector.packageId, selector.capabilityId, selector.idempotencyKey];
-      const db = this.db;
-      const read = () => {
-        const row = receiptStatement(db, `SELECT ${receiptColumns},owner_pid,owner_id,
-          CASE WHEN state='completed' AND (NULLIF(request_fingerprint,'') IS NULL OR request_fingerprint=?) AND octet_length(result_json)<=${maxResultBytes} THEN result_json END AS result_json
-          FROM task_receipts WHERE ${byId ? "id=?" : keyMatch}`).get(fingerprint ?? null, ...values) as OwnedReceiptRow | undefined;
-        const include = !row?.request_fingerprint || row.request_fingerprint === fingerprint;
-        checkResultProof(db, row && rowToReceipt(row, false), selector, include ? row?.result_json : undefined);
-        return row && observeClaim(row, this.filePath, include, allowRollback);
-      };
-      return db.isTransaction ? read() : readSnapshot(db, read);
-    }
+    if (this.db) return readPersistedReplay(this.db, this.filePath, selector, fingerprint, allowRollback);
     const stored = typeof selector === "string" ? this.memory.get(selector) : this.memoryByKey(selector);
     if (!stored) return;
     const receipt = receiptMetadata(stored);
@@ -982,12 +991,13 @@ export class ReceiptStore {
   }
 
   /** Follow only the original admission, even if a later reviewed retry takes over the logical key. */
-  async waitForExecution(original: ReceiptIdentity & Pick<TaskReceipt, "state">, timeoutMs: number, signal: AbortSignal): Promise<TaskReceipt> {
+  async waitForExecution(original: ReceiptIdentity & Pick<TaskReceipt, "state">, timeoutMs: number, signal: AbortSignal, readOnlyPath?: string): Promise<TaskReceipt> {
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) throw new RangeError("Invalid receipt join timeout");
     const timer = AbortSignal.timeout(timeoutMs), stop = AbortSignal.any([signal, timer]);
     const read = () => {
       const lookup = () => this.readForReplay(original.id, original.requestFingerprint, false);
-      const current = this.db ? withoutBusyWait(this.db, lookup) : lookup();
+      const current = readOnlyPath ? readJoinedReceiptFile(readOnlyPath, original.id, original.requestFingerprint)
+        : this.db ? withoutBusyWait(this.db, lookup) : lookup();
       const releasedKey = current?.idempotencyKey === undefined && (current?.state === "failed" || current?.state === "cancelled" || current?.state === "unknown");
       if (!current || current.id !== original.id || current.packageId !== original.packageId || current.capabilityId !== original.capabilityId ||
           current.protocol !== original.protocol || current.dryRun !== original.dryRun || current.createdAt !== original.createdAt ||
@@ -998,7 +1008,8 @@ export class ReceiptStore {
     };
     const terminal = (r: TaskReceipt) => r.state !== "accepted" && r.state !== "dispatched";
     try {
-      return await this.resultWatches.next(this.filePath, resultWaitKey(original), undefined, () => {
+      const key = resultWaitKey(original);
+      return await this.resultWatches.next(readOnlyPath ?? this.filePath, readOnlyPath ? JSON.stringify([readOnlyPath, key]) : key, undefined, () => {
         const receipt = read(); return terminal(receipt) ? receipt : undefined;
       }, stop);
     } catch (error) {

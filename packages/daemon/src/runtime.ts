@@ -330,7 +330,7 @@ function callTarget(registry: PackageRegistry, request: CallRequest) {
   return { protocol, pkg, capability, fingerprint, requestFingerprint, currentPackage, resolvePackage };
 }
 
-async function existingCallResult(registry: PackageRegistry, request: CallRequest, receiptStore: ReceiptStore | undefined,
+async function existingCallResult(registry: PackageRegistry, request: CallRequest, sessionOnly: boolean,
   prior: TaskReceipt, currentPackage: () => ConnectPackage | undefined, joined: boolean, signal?: AbortSignal): Promise<CallResult> {
   if (request.joinWaitMs !== undefined || registry.needsRefresh) {
     try { await registry.refresh(); } catch { throw new TaskReceiptError(503, "Cannot recheck the registered capability for this receipt", prior.id, prior.state); }
@@ -340,7 +340,7 @@ async function existingCallResult(registry: PackageRegistry, request: CallReques
   if (prior.state === "completed") {
     const cached = prior.cachedResult as DriverExecutionResult | undefined;
     if (cached?.ok === true) return { ...cached, receiptId: prior.id, receiptState: "completed", deduplicated: true,
-      ...(receiptStore?.sessionOnly && { receiptStorage: "session" }), ...(request.retainResult && { resultRetained: true }), ...(joined && { joined: true }) };
+      ...(sessionOnly && { receiptStorage: "session" }), ...(request.retainResult && { resultRetained: true }), ...(joined && { joined: true }) };
     throw new TaskReceiptError(409, "Call already completed (receipt " + prior.id + "); its result is unavailable for replay", prior.id, prior.state);
   }
   if (prior.state === "unknown") {
@@ -359,7 +359,7 @@ const followCallSchema = callSchema.omit({ approveDestructive: true, retryOf: tr
 
 /** Read only the selected attempt. This path has no dispatcher, admission or key lookup. */
 export async function followCall(registry: PackageRegistry, store: ReceiptStore, selection: CallJoinSelection,
-  body: CallRequest, signal: AbortSignal): Promise<CallResult> {
+  body: CallRequest, signal: AbortSignal, readOnlyPath?: string): Promise<CallResult> {
   const request = parseRequest(followCallSchema, body);
   let target: ReturnType<typeof callTarget>;
   try {
@@ -379,8 +379,8 @@ export async function followCall(registry: PackageRegistry, store: ReceiptStore,
     id: selection.receiptId, packageId: target.pkg.id, capabilityId: target.capability.id, protocol: selection.writerProtocol,
     dryRun: Boolean(request.dryRun), idempotencyKey: request.idempotencyKey, requestFingerprint: target.requestFingerprint,
     createdAt: selection.createdAt, state: selection.state,
-  }, request.joinWaitMs, signal);
-  return existingCallResult(registry, request, store, prior, target.currentPackage, true, signal);
+  }, request.joinWaitMs, signal, readOnlyPath);
+  return existingCallResult(registry, request, !readOnlyPath && store.sessionOnly, prior, target.currentPackage, true, signal);
 }
 
 export function callCapability(registry: PackageRegistry, dispatcher: DriverDispatcher, guard: SafetyGuard,
@@ -427,7 +427,7 @@ export async function callCapability(registry: PackageRegistry, dispatcher: Driv
         prior = await receiptStore!.waitForExecution(prior, request.joinWaitMs, context.signal ?? AbortSignal.any([])); joined = true;
       }
     }
-    return existingCallResult(registry, request, receiptStore, prior, currentPackage, joined, context.signal);
+    return existingCallResult(registry, request, Boolean(receiptStore?.sessionOnly), prior, currentPackage, joined, context.signal);
   }
 
   const receipt = claim?.receipt;
