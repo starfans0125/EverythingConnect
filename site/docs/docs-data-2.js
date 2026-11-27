@@ -1,4 +1,4 @@
-// EverythingConnect v0.5.3 Technical Manual — Chapters 06–10 (Bilingual ZH / EN)
+// EverythingConnect v0.5.4 Technical Manual — Chapters 06–10 (Bilingual ZH / EN)
 window.EC_DOCS_PART_2 = [
   {
     slug: 'deconstructor',
@@ -176,8 +176,8 @@ window.EC_DOCS_PART_2 = [
     group: 'ops',
     titleZh: '持久回执、幂等键与 SQLite 审计',
     titleEn: 'Durable Receipts, Idempotency & Audit',
-    summaryZh: 'v0.5.3 的调用回执、结果留存、按引用交接、异步任务、核对后重试与本地审计。',
-    summaryEn: 'Call receipts, result retention, handoff by reference, async jobs, reviewed retries, and the local audit log in v0.5.3.',
+    summaryZh: 'v0.5.4 的调用回执、结果留存、按引用交接、异步任务、核对后重试与本地审计。',
+    summaryEn: 'Call receipts, result retention, handoff by reference, async jobs, reviewed retries, and the local audit log in v0.5.4.',
     bodyZh: `
       <h2 id="call-once">幂等调用（<code>call-once</code>）与缓存规则</h2>
       <p><code>ec call-once &lt;key&gt; &lt;id&gt; &lt;capability&gt;</code> 将幂等键按「连接包 + 能力」存入状态目录的 <code>receipts.sqlite</code>。守护进程与直接运行的 CLI 共享同一状态目录时，会准确识别同一次调用：</p>

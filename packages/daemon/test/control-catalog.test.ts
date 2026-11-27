@@ -116,7 +116,9 @@ it("lists resource descriptors without materializing the overview or copying ful
   expect((await f.client.listResources()).resources.some(row => row.uri === uri)).toBe(true);
   expect(summaries).not.toHaveBeenCalled();
   const overview = await f.client.readResource({ uri });
-  expect(JSON.parse(String(overview.contents[0].text))).toMatchObject({ packageCount: 1, packages: [{ id: "notes", capabilities: 1 }] });
+  const content = overview.contents[0];
+  if (!("text" in content)) throw new Error("Expected the JSON overview as text");
+  expect(JSON.parse(content.text)).toMatchObject({ packageCount: 1, packages: [{ id: "notes", capabilities: 1 }] });
   expect(summaries).toHaveBeenCalledTimes(1);
   expect(full).not.toHaveBeenCalled();
   f.registry.listPackageSummaries()[0].exposedProtocols.mcp = false;

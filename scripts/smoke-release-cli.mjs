@@ -54,7 +54,16 @@ try {
   assert.equal(receipt.id, call.receiptId);
   assert.equal(receipt.state, "completed");
   assert.deepEqual(receipt.cachedResult.output, call.output);
-  console.log(`Verified archived CLI and SQLite receipt ${version} on ${process.platform} ${process.arch}`);
+  const entry = "smoke-report.mjs";
+  await writeFile(join(bundle, entry), [
+    'const [flag, value] = process.argv.slice(2);',
+    'if (flag === "--help") console.log("Usage: report [options]\\nOptions:\\n  --name <NAME>  Report name");',
+    'else console.log(JSON.stringify({ name: value }));',
+  ].join("\n"));
+  const script = JSON.parse(run(["ingest", "cli", process.execPath, "--entry-file", entry, "--id", "report", "--no-subcommands", "--save"]));
+  assert.equal(script.capabilities[0].safetyLevel, "destructive");
+  assert.deepEqual(JSON.parse(run(["call", "report", "run", "--name", "weekly", "--yes", "--json"])).output, { name: "weekly" });
+  console.log(`Verified archived CLI, script entry and SQLite receipt ${version} on ${process.platform} ${process.arch}`);
 } finally {
   // The Windows loader can briefly retain the executable after the launcher exits.
   try {
