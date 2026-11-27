@@ -248,11 +248,16 @@ export function interpolateTemplateString(
   params: Record<string, unknown>,
   encode: (value: unknown, key: string) => string,
 ): string {
+  return renderTemplateString(template, key => resolveInputPath(params, key).value, encode);
+}
+
+export function renderTemplateString(template: string, lookup: (key: string) => unknown,
+  encode: (value: unknown, key: string) => string): string {
   return template.replace(templateExprToken, (_, literal: string | undefined, expr: string) => {
     if (literal) return literal;
     const parsed = parseTemplateExpr(expr);
-    const resolved = resolveInputPath(params, parsed.path);
-    if (resolved.found) return encode(resolved.value, parsed.path);
+    const value = lookup(parsed.path);
+    if (value !== undefined) return encode(value, parsed.path);
     if (parsed.hasFallback) return encode(parsed.fallback, parsed.path);
     throw new Error("Missing template parameter: " + parsed.path);
   });

@@ -4,7 +4,7 @@ import Ajv2020Import from "ajv/dist/2020.js";
 import addFormatsImport from "ajv-formats";
 import { parseStructuredDocument, stringifyStructuredDocument } from "./document.js";
 import {
-  canonicalJson, evaluateTemplateExpr, interpolateTemplateString, jsonPointerSchema, renderStructuredValue,
+  canonicalJson, evaluateTemplateExpr, interpolateTemplateString, jsonPointerSchema, parseTemplateExpr, renderStructuredValue, renderTemplateString,
   resolveInputPath, sha256Hex, validateJsonStructure,
 } from "./syntax.js";
 
@@ -520,7 +520,6 @@ export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-const token = /\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g;
 const wholeToken = /^\{\{\s*([A-Za-z0-9_.-]+(?:\s*\?\?\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s{}]+))?)\s*\}\}$/;
 const optionalArgToken = /^\{\{\?\s*([A-Za-z0-9_.-]+)\s*\}\}$/;
 const conditionalFlagSwitchToken = /^\{\{\?\s*([A-Za-z0-9_.-]+)\s*:\s*(--[A-Za-z0-9][A-Za-z0-9_.-]*|-[A-Za-z0-9][A-Za-z0-9_.-]*)\s*\}\}$/;
@@ -583,7 +582,6 @@ function lookupPipelinePath(reference: string, input: Inputs, stepOutputs: Reado
 export function resolvePipelineValue(template: unknown, input: Inputs, stepOutputs: Readonly<Inputs>, preview?: PipelinePreview): unknown {
   const lookup = (reference: string): unknown => {
     const value = lookupPipelinePath(reference, input, stepOutputs, preview);
-    if (value === undefined) throw new Error("Missing pipeline template parameter: " + reference);
     assertSafeJsonKeys(value);
     return value;
   };
@@ -596,13 +594,14 @@ export function resolvePipelineValue(template: unknown, input: Inputs, stepOutpu
         return val;
       }
       const match = wholeToken.exec(value);
-      if (match && !match[1].includes("??")) return lookup(match[1]);
-      if (match && match[1].includes("??")) {
-        const [ref, fb] = match[1].split("??").map(s => s.trim());
-        const val = lookupPipelinePath(ref, input, stepOutputs, preview);
-        return val !== undefined ? val : evaluateTemplateExpr({}, `missing ?? ${fb}`);
+      if (match) {
+        const expr = parseTemplateExpr(match[1]);
+        const result = lookup(expr.path);
+        if (result !== undefined) return result;
+        if (expr.hasFallback) return expr.fallback;
+        throw new Error("Missing pipeline template parameter: " + expr.path);
       }
-      return value.replace(token, (_, key: string) => scalarText(lookup(key)));
+      return renderTemplateString(value, lookup, scalarText);
     }
     if (Array.isArray(value)) return value.map(render).filter(item => item !== undefined);
     if (value !== null && typeof value === "object") {
@@ -624,11 +623,10 @@ export function resolvePipelineValue(template: unknown, input: Inputs, stepOutpu
         const cleanKey = isOpt ? rawKey.slice(1) : rawKey;
         if (forbiddenPathKeys.has(cleanKey)) throw new Error("Unsafe pipeline template key: " + cleanKey);
         if (isOpt && typeof child === "string" && wholeToken.test(child)) {
-          const ref = wholeToken.exec(child)![1].split("??")[0].trim();
-          const val = lookupPipelinePath(ref, input, stepOutputs, preview);
-          if (val === undefined) continue;
-          assertSafeJsonKeys(val);
-          out[cleanKey] = val;
+          const expr = parseTemplateExpr(wholeToken.exec(child)![1]);
+          const val = lookup(expr.path);
+          if (val !== undefined) out[cleanKey] = val;
+          else if (expr.hasFallback) out[cleanKey] = expr.fallback;
           continue;
         }
         const rendered = render(child);
