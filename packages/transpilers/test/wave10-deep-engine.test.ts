@@ -116,7 +116,7 @@ it("round-trips a real CLI through MCP, ACP and a live authenticated OpenAPI lis
     expect(await dispatcher.executeCapability(http, "show", { body: { label: "from-http" }, bearerToken: "wave10-fixture-token" }))
       .toMatchObject({ ok: true, output: { label: "from-http" } });
     expect(await (await fetch(endpoint, post({ label: "preview" }, { ...headers, "x-ec-dry-run": "true" }))).json())
-      .toMatchObject({ ok: true, dryRun: true, output: { args: ["show", "--label", "preview"] } });
+      .toMatchObject({ ok: true, dryRun: true, output: { args: [entryFile, "show", "--label", "preview"] } });
     expect(await (await fetch(endpoint, post({ label: "envelope" }, { ...headers, "x-ec-envelope": "true" }))).json())
       .toMatchObject({ ok: true, output: { label: "envelope" } });
     expect((await fetch(endpoint, post({ label: "" }, headers))).status).toBe(400);

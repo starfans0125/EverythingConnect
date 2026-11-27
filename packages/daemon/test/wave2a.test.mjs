@@ -14,7 +14,8 @@ const prefix = fileURLToPath(new URL("../../../.econnect-wave2a-", import.meta.u
 const cli = fileURLToPath(new URL("../../../apps/cli/dist/index.js", import.meta.url));
 const runFile = promisify(execFile);
 const inputSchema = { type: "object", additionalProperties: false };
-const timeout = 20_000;
+const timeout = 30_000;
+const echo = value => ({ type: "exec", binary: process.execPath, argsTemplate: ["-e", "console.log(process.argv[1])", "--", value] });
 
 function sample(id = "sample") {
   return {
@@ -22,10 +23,10 @@ function sample(id = "sample") {
     sessionStrategy: "daemon-pooled", sourceType: "custom", exposedProtocols: { cli: true, mcp: true, acp: true },
     capabilities: [
       { id: "read", name: "Read", description: "Echo a fixed value", safetyLevel: "read-only", inputSchema,
-        binding: { type: "exec", binary: "/bin/echo", argsTemplate: ["ready"] },
-        evidence: [{ layer: "L0-PROTOCOL", source: "fixture", locator: "/bin/echo", confidence: 1 }] },
+        binding: echo("ready"),
+        evidence: [{ layer: "L0-PROTOCOL", source: "fixture", locator: "echo fixture", confidence: 1 }] },
       { id: "write", name: "Write", description: "Exercise approval without side effects", safetyLevel: "destructive", inputSchema,
-        binding: { type: "exec", binary: "/bin/echo", argsTemplate: ["approved"] }, evidence: [] },
+        binding: echo("approved"), evidence: [] },
     ],
   };
 }
@@ -39,16 +40,14 @@ test("built CLI: ingest, YAML register, list, arbitrary flags, dry run and trust
   try {
     const stateDir = join(root, "state");
     const env = { ...process.env, ECONNECT_HOME: stateDir };
-    const run = async (...args) => (await runFile(cli, args, { env, timeout: 5_000 })).stdout;
-    const binary = join(root, "example");
-    await writeFile(binary, `#!/bin/sh
-if [ "$1" = "--help" ]; then
-  printf '%s\\n' 'Usage: example [OPTIONS]' '' 'Options:' '  --count <N>  Count'
-else
-  printf '%s\\n' "$@"
-fi
-`, { mode: 0o700 });
-    const pkg = JSON.parse(await run("ingest", "cli", binary, "--id", "tiny", "--no-subcommands"));
+    const run = async (...args) => (await runFile(process.execPath, [cli, ...args], { env, timeout: 5_000 })).stdout;
+    const entryFile = join(root, "example {{label}}.mjs");
+    await writeFile(entryFile, [
+      'const args = process.argv.slice(2);',
+      'if (args[0] === "--help") console.log("Usage: example [OPTIONS]\\n\\nOptions:\\n  --count <N>  Count");',
+      'else console.log(args.join("\\n"));',
+    ].join("\n"));
+    const pkg = JSON.parse(await run("ingest", "cli", process.execPath, "--entry-file", entryFile, "--id", "tiny", "--no-subcommands"));
     const file = join(root, "example.yaml");
     await writeFile(file, serializeConnectPackage(pkg, "yaml"));
     assert.match(await run("register", file), /Registered tiny/);
@@ -57,7 +56,7 @@ fi
     const dry = JSON.parse(await run("call", "tiny", "run", "--count", "2", "--dry-run", "--json"));
     assert.equal(dry.ok, true);
     assert.equal(dry.dryRun, true);
-    assert.deepEqual(dry.output.args, ["--count", "2"]);
+    assert.deepEqual(dry.output.args, [entryFile, "--count", "2"]);
     await assert.rejects(run("call", "tiny", "run", "--count", "2", "--json"), error =>
       JSON.parse(error.stdout).error.includes("requires approval"));
     assert.equal(JSON.parse(await run("call", "tiny", "run", "--count=2", "--json", "--yes")).rawText.trim(), "--count\n2");
@@ -69,8 +68,8 @@ fi
     assert.match(await run("export", "tiny", "--out", out, "--target", "cli"), /Exported/);
     await access(join(out, "bin", "cli.mjs"));
 
-    const child = spawn(cli, ["serve", "daemon", "--port", "0", "--state-dir", stateDir], { env, stdio: ["ignore", "pipe", "pipe"] });
-    const exited = once(child, "exit");
+    const child = spawn(process.execPath, [cli, "serve", "daemon", "--port", "0", "--state-dir", stateDir], { env, stdio: ["ignore", "pipe", "pipe"] });
+    const exited = once(child, "close");
     const client = new DaemonClient({ stateDir, fallback: false });
     try {
       const [ready] = await once(child.stdout, "data", { signal: AbortSignal.timeout(4000) });
@@ -83,17 +82,17 @@ fi
       await exited;
     }
 
-    const mcp = await connectMcp({ transport: "stdio", endpoint: "/usr/bin/env", args: ["ECONNECT_HOME=" + stateDir, cli, "serve", "mcp", "tiny"] });
+    const mcp = await connectMcp({ transport: "stdio", endpoint: process.execPath, args: [cli, "serve", "mcp", "tiny", "--state-dir", stateDir] });
     try {
       assert.deepEqual((await mcp.client.listTools()).tools.map(tool => tool.name), ["run"]);
     } finally { await mcp.close(); }
-    const selfHost = await connectMcp({ transport: "stdio", endpoint: cli, args: ["deconstruct-mcp"] });
+    const selfHost = await connectMcp({ transport: "stdio", endpoint: process.execPath, args: [cli, "deconstruct-mcp"] });
     try {
       assert.ok((await selfHost.client.listTools()).tools.length > 0);
     } finally { await selfHost.close(); }
     await run("toggle", "tiny", "--acp", "on");
     const acp = await connectAcp({
-      command: "/usr/bin/env", args: ["ECONNECT_HOME=" + stateDir, cli, "serve", "acp", "tiny", "--no-confirm"], cwd: root,
+      command: process.execPath, args: [cli, "serve", "acp", "tiny", "--state-dir", stateDir, "--no-confirm"], cwd: root,
     });
     try {
       const reply = await acp.prompt("/run --count 3", AbortSignal.timeout(4000));
@@ -107,6 +106,7 @@ test("daemon: UDS, auth, Studio assets, real WS approval, export, deconstruction
   const root = await mkdtemp(prefix);
   const stateDir = join(root, "s"), studio = join(root, "studio");
   const daemon = new EverythingConnectDaemon({
+    cliLaunch: { command: process.execPath, args: [cli] },
     stateDir, port: 0, unixSocket: process.platform !== "win32", mcp: true, studioDistDir: studio, approvalTimeoutMs: 2000,
   });
   const client = new DaemonClient({ stateDir, fallback: false, preferSocket: true });
@@ -155,8 +155,8 @@ test("daemon: UDS, auth, Studio assets, real WS approval, export, deconstruction
     assert.equal((await mcp.client.listTools()).tools.length, 2);
     const configs = await client.clientConfigs();
     assert.equal(configs.cursor.http.mcpServers["everything-connect"].url, daemon.mcpEndpoint);
-    const bridgeArgs = configs.claudeDesktop.http.mcpServers["everything-connect"].args;
-    const bridge = await connectMcp({ transport: "stdio", endpoint: cli, args: bridgeArgs });
+    const bridgeLaunch = configs.claudeDesktop.http.mcpServers["everything-connect"];
+    const bridge = await connectMcp({ transport: "stdio", endpoint: bridgeLaunch.command, args: bridgeLaunch.args });
     try {
       assert.deepEqual((await bridge.client.listTools()).tools.map(tool => tool.name), ["sample.read", "sample.write"]);
       assert.equal((await bridge.client.callTool({ name: "sample.read" })).isError, undefined);
@@ -190,7 +190,7 @@ test("daemon: UDS, auth, Studio assets, real WS approval, export, deconstruction
     const outdated = client.call(request);
     const outdatedId = (await changing).id;
     const updated = sample();
-    updated.capabilities[1].binding.argsTemplate = ["changed"];
+    updated.capabilities[1].binding = echo("changed");
     await client.register(updated);
     await client.resolveApproval(outdatedId, true);
     assert.match((await outdated).error, /changed while the call was pending/);
