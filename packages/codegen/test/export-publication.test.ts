@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { expect, it, type TestContext } from "vitest";
 import { validateConnectPackage } from "@everything-connect/ir";
-import { exportStandalonePackage, verifyStandaloneToolkit } from "../dist/index.js";
+import { exportStandalonePackage, recoverStandaloneToolkit, verifyStandaloneToolkit } from "../dist/index.js";
 
 const run = promisify(execFile);
 const codegen = new URL("../dist/index.js", import.meta.url).href;
@@ -304,7 +304,8 @@ it.for(["link", "copy", "legacy-copy"])("resumes an interrupted in-place %s with
       await exportStandalonePackage(JSON.parse(process.argv[2]), { outDir: process.argv[3], target: 'cli' });
     `, codegen, JSON.stringify(pkg), outDir]);
   } else {
-    const recover = () => run(process.execPath, [fileURLToPath(new URL("../../../apps/cli/dist/index.js", import.meta.url)), "recover-toolkit", outDir, "--json"]);
+    const cli = fileURLToPath(new URL("../../../apps/cli/dist/index.js", import.meta.url));
+    const recover = (...args: string[]) => run(process.execPath, [cli, "recover-toolkit", outDir, ...args, "--json"]);
     const note = join(outDir, "src", "user-note");
     await writeFile(note, "keep this");
     await expect(recover()).rejects.toMatchObject({ stderr: expect.stringContaining("user-note") });
@@ -312,11 +313,9 @@ it.for(["link", "copy", "legacy-copy"])("resumes an interrupted in-place %s with
     const destination = join(root, "recovered");
     await mkdir(destination, { mode: 0o750 });
     const identity = (await stat(destination)).ino;
-    const copy = (dir: string) => run(process.execPath, [fileURLToPath(new URL("../../../apps/cli/dist/index.js", import.meta.url)),
-      "recover-toolkit", outDir, "--to", dir, "--json"]);
-    await expect(copy(join(outDir, "inside"))).rejects.toMatchObject({ stderr: expect.stringContaining("separate directories") });
-    expect(JSON.parse((await copy(destination)).stdout)).toMatchObject({ outDir: destination, integrity: { packageId: pkg.id, ok: true } });
-    expect(JSON.parse((await copy(destination)).stdout)).toMatchObject({ alreadyPublished: true });
+    await expect(recoverStandaloneToolkit(outDir, { outDir: join(outDir, "inside") })).rejects.toThrow("separate directories");
+    expect(JSON.parse((await recover("--to", destination)).stdout)).toMatchObject({ outDir: destination, integrity: { packageId: pkg.id, ok: true } });
+    expect(await recoverStandaloneToolkit(outDir, { outDir: destination })).toMatchObject({ alreadyPublished: true });
     expect((await stat(destination)).ino).toBe(identity);
     expect(await readFile(note, "utf8")).toBe("keep this");
     expect((await stat(join(outDir, "src/runtime.mjs"))).size).toBe(1024);
@@ -326,7 +325,7 @@ it.for(["link", "copy", "legacy-copy"])("resumes an interrupted in-place %s with
     const partial = join(outDir, "src/runtime.mjs");
     const originalBytes = await readFile(partial);
     await writeFile(partial, "edited externally");
-    await expect(recover()).rejects.toMatchObject({ stderr: expect.stringContaining("preserved file") });
+    await expect(recoverStandaloneToolkit(outDir)).rejects.toThrow("preserved file");
     expect(await readFile(partial, "utf8")).toBe("edited externally");
     await writeFile(partial, originalBytes);
     expect(JSON.parse((await recover()).stdout).integrity).toMatchObject({ packageId: pkg.id, ok: true });
