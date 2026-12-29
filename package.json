@@ -4,6 +4,14 @@
   "private": true,
   "license": "Apache-2.0",
   "description": "Universal deterministic protocol mesh (CLI <-> MCP <-> ACP) and progressive closed-source software deconstructor",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/starfans0125/EverythingConnect.git"
+  },
+  "bugs": {
+    "url": "https://github.com/starfans0125/EverythingConnect/issues"
+  },
+  "homepage": "https://everythingconnect.pages.dev/",
   "type": "module",
   "packageManager": "pnpm@10.0.0",
   "scripts": {
