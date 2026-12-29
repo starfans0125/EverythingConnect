@@ -105,7 +105,10 @@ jobs:
           for (const file of ['package-linux-packages.mjs', 'package-windows-installer.mjs']) {
             const path = 'apps/desktop/scripts/' + file;
             const source = readFileSync(path, 'utf8');
-            writeFileSync(path, source.replaceAll('https://github.com/jiangxingfan1-coder/EverythingConnect', 'https://github.com/starfans0125/EverythingConnect'));
+            writeFileSync(path, source.replace(
+              /https:\/\/github\.com\/[\w.-]+\/EverythingConnect\b/g,
+              'https://github.com/' + process.env.GITHUB_REPOSITORY
+            ));
           }
           JS
 
