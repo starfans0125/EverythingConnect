@@ -162,7 +162,7 @@ window.EC_DOCS_PART_1 = [
     summaryEn: 'Choose a v0.5.9 release package, start Studio, use the bundled CLI, or build from the tagged source.',
     bodyZh: `
       <h2 id="release-install">下载安装 v0.5.9</h2>
-      <p>从 <a href="https://github.com/jiangxingfan1-coder/EverythingConnect/releases/tag/v0.5.9">GitHub Releases</a> 获取对应平台的文件。下载后可与同一版本的 <a href="https://github.com/jiangxingfan1-coder/EverythingConnect/releases/download/v0.5.9/SHA256SUMS.txt"><code>SHA256SUMS.txt</code></a> 比对。发布包含桌面 Studio、守护进程和 CLI。</p>
+      <p>从 <a href="https://github.com/starfans0125/EverythingConnect/releases/tag/v0.5.9">GitHub Releases</a> 获取对应平台的文件。下载后可与同一版本的 <a href="https://github.com/starfans0125/EverythingConnect/releases/download/v0.5.9/SHA256SUMS.txt"><code>SHA256SUMS.txt</code></a> 比对。发布包含桌面 Studio、守护进程和 CLI。</p>
       <div class="doc-table-wrap"><table class="doc-table">
         <thead><tr><th>平台</th><th>选择</th></tr></thead>
         <tbody>
@@ -185,7 +185,7 @@ ec --version</code></pre></div>
       </ul>
 
       <h2 id="full-build-test">macOS 构建、打包与测试</h2>
-      <p>以下命令在 <a href="https://github.com/jiangxingfan1-coder/EverythingConnect/tree/v0.5.9"><code>v0.5.9</code> 源码</a>的根目录运行。</p>
+      <p>以下命令在 <a href="https://github.com/starfans0125/EverythingConnect/tree/v0.5.9"><code>v0.5.9</code> 源码</a>的根目录运行。</p>
       <div class="doc-code"><div class="doc-code-bar"><span>Shell · 仓库根目录</span><button type="button" class="btn-sm" data-doc-copy>复制</button></div><pre><code>pnpm install --frozen-lockfile
 pnpm run build
 pnpm run desktop:bundle
@@ -217,7 +217,7 @@ ec completion fish | source</code></pre></div>
     `,
     bodyEn: `
       <h2 id="release-install">Download and install v0.5.9</h2>
-      <p>Get the package for your platform from <a href="https://github.com/jiangxingfan1-coder/EverythingConnect/releases/tag/v0.5.9">GitHub Releases</a>. The matching <a href="https://github.com/jiangxingfan1-coder/EverythingConnect/releases/download/v0.5.9/SHA256SUMS.txt"><code>SHA256SUMS.txt</code></a> contains the download checksums. Release packages bundle Studio, the daemon, and the CLI.</p>
+      <p>Get the package for your platform from <a href="https://github.com/starfans0125/EverythingConnect/releases/tag/v0.5.9">GitHub Releases</a>. The matching <a href="https://github.com/starfans0125/EverythingConnect/releases/download/v0.5.9/SHA256SUMS.txt"><code>SHA256SUMS.txt</code></a> contains the download checksums. Release packages bundle Studio, the daemon, and the CLI.</p>
       <div class="doc-table-wrap"><table class="doc-table">
         <thead><tr><th>Platform</th><th>Package</th></tr></thead>
         <tbody>
@@ -240,7 +240,7 @@ ec --version</code></pre></div>
       </ul>
 
       <h2 id="full-build-test">Build, bundle, and test on macOS</h2>
-      <p>Run these commands at the root of the <a href="https://github.com/jiangxingfan1-coder/EverythingConnect/tree/v0.5.9"><code>v0.5.9</code> source tree</a>.</p>
+      <p>Run these commands at the root of the <a href="https://github.com/starfans0125/EverythingConnect/tree/v0.5.9"><code>v0.5.9</code> source tree</a>.</p>
       <div class="doc-code"><div class="doc-code-bar"><span>Shell · Repository Root</span><button type="button" class="btn-sm" data-doc-copy>Copy</button></div><pre><code>pnpm install --frozen-lockfile
 pnpm run build
 pnpm run desktop:bundle

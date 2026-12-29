@@ -16,13 +16,13 @@
   <a href="https://everythingconnect.pages.dev/">项目主页</a> ·
   <a href="https://everythingconnect.pages.dev/docs/">技术手册</a> ·
   <a href="https://everythingconnect.pages.dev/examples/">实操示例</a> ·
-  <a href="https://github.com/jiangxingfan1-coder/EverythingConnect/releases">下载安装包</a>
+  <a href="https://github.com/starfans0125/EverythingConnect/releases">下载安装包</a>
 </p>
 
 <p align="center">
   <a href="LICENSE"><img alt="许可证：Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-0e6b63?style=flat-square" /></a>
   <a href="package.json"><img alt="Node.js 24.10 及以上" src="https://img.shields.io/badge/node-%E2%89%A524.10-0e6b63?style=flat-square" /></a>
-  <a href="https://github.com/jiangxingfan1-coder/EverythingConnect/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/jiangxingfan1-coder/EverythingConnect/actions/workflows/ci.yml/badge.svg" /></a>
+  <a href="https://github.com/starfans0125/EverythingConnect/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/starfans0125/EverythingConnect/actions/workflows/ci.yml/badge.svg" /></a>
 </p>
 
 <p align="center">
@@ -68,7 +68,7 @@ pnpm ec export macos-version --out ./exports/macos-version --target all
 
 ### 方式一：下载桌面端安装包（推荐）
 
-从 [GitHub Releases](https://github.com/jiangxingfan1-coder/EverythingConnect/releases) 下载对应平台的安装包。桌面端内置 **Studio、守护进程、CLI 与原生探针**，无需单独安装 Node.js：
+从 [GitHub Releases](https://github.com/starfans0125/EverythingConnect/releases) 下载对应平台的安装包。桌面端内置 **Studio、守护进程、CLI 与原生探针**，无需单独安装 Node.js：
 
 - **macOS (`arm64` / `x64`)**：`EverythingConnect-<version>-macOS-<arch>.dmg`（拖入「应用程序」）与 `.zip`
 - **Windows (`x64`)**：`EverythingConnect-<version>-win-x64-setup.exe`（安装向导）与 `-portable.zip`（免安装便携包）
@@ -79,7 +79,7 @@ pnpm ec export macos-version --out ./exports/macos-version --target all
 需要 **Node.js 24.10+** 与 **pnpm 10**（macOS 上构建原生 AX 探针还需包含 Swift 的 Xcode Command Line Tools）：
 
 ```sh
-git clone https://github.com/jiangxingfan1-coder/EverythingConnect.git
+git clone https://github.com/starfans0125/EverythingConnect.git
 cd EverythingConnect
 pnpm install --frozen-lockfile
 pnpm run build

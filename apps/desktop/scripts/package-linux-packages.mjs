@@ -85,7 +85,7 @@ async function buildDeb({ bundleDir, outDir, version, arch }) {
       "Priority: optional",
       `Architecture: ${debArch}`,
       "Maintainer: EverythingConnect Contributors <everythingconnect@localhost>",
-      "Homepage: https://github.com/jiangxingfan1-coder/EverythingConnect",
+      "Homepage: https://github.com/starfans0125/EverythingConnect",
       "Depends: libgtk-3-0, libnss3, libxss1, libasound2t64 | libasound2, libgbm1",
       "Description: Universal deterministic protocol mesh (CLI <-> MCP <-> ACP)",
       " Connect local CLI tools, APIs, and desktop apps into unified ConnectIR",

@@ -96,6 +96,19 @@ jobs:
           node-version: "24"
           cache: pnpm
 
+      - name: Use current installer links when rebuilding older tags
+        if: github.sha != needs.source.outputs.commit
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          import { readFileSync, writeFileSync } from 'node:fs';
+          for (const file of ['package-linux-packages.mjs', 'package-windows-installer.mjs']) {
+            const path = 'apps/desktop/scripts/' + file;
+            const source = readFileSync(path, 'utf8');
+            writeFileSync(path, source.replaceAll('https://github.com/jiangxingfan1-coder/EverythingConnect', 'https://github.com/starfans0125/EverythingConnect'));
+          }
+          JS
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
