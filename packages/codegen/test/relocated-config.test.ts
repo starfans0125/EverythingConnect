@@ -17,6 +17,7 @@ const pkg = validateConnectPackage({ irVersion: "2.0", id: "portable", name: "Po
   capabilities: [{ id: "version", name: "Version", description: "Node version", safetyLevel: "read-only",
     inputSchema: { type: "object" }, binding: { type: "exec", binary: process.execPath, argsTemplate: ["--version"] }, evidence: [] }] });
 
+// Both relocation paths start separate CLI, MCP and ACP processes. Allow for cold starts.
 it("generates working MCP and ACP host configurations after moving a toolkit", async ctx => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "ec-relocation-")));
   ctx.onTestFinished(() => rm(root, { recursive: true, force: true }));
@@ -38,7 +39,7 @@ it("generates working MCP and ACP host configurations after moving a toolkit", a
   finally { await acpClient.close(); }
   await writeFile(join(moved, "src/acp-agent.mjs"), "// incomplete copy");
   await expect(run(process.execPath, [cli, "toolkit-config", moved, "--protocol", "acp"])).rejects.toMatchObject({ code: 1 });
-});
+}, 20_000);
 
 it("advertises only exported launchers and gives usable manual commands for an MCP-only target", async ctx => {
   const root = await mkdtemp(join(tmpdir(), "ec-protocol-config-"));
@@ -86,4 +87,4 @@ it("ships usable static host configs in recovered copies and preserves archive b
   const acpClient = await connectAcp({ command: acp.command, args: acp.args, cwd: root });
   try { expect(await acpClient.prompt("/version", AbortSignal.timeout(3000))).toMatchObject({ ok: true }); }
   finally { await acpClient.close(); }
-});
+}, 20_000);

@@ -68,7 +68,13 @@ it("explicitly retains independent CLI outputs and returns the actual oversized 
   const run = async (...args: string[]) => JSON.parse((await promisify(execFile)(process.execPath, [cli, ...args, "--json"], options)).stdout);
   let large = false, posts = 0;
   const service = createServer((_req, res) => { posts++; res.end(large ? "x".repeat(550000) : JSON.stringify({ report: posts })); });
-  ctx.onTestFinished(async () => { await client.close(); service.closeAllConnections(); await new Promise<void>(r => service.close(() => r())); await rm(stateDir, { recursive: true, force: true }); });
+  ctx.onTestFinished(async () => {
+    await client.close();
+    service.closeAllConnections();
+    await new Promise<void>(r => service.close(() => r()));
+    // Windows can briefly hold the receipt DB open as the CLI exits.
+    await rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
   await new Promise<void>(r => service.listen(0, "127.0.0.1", r)); const a = service.address(); if (!a || typeof a === "string") throw new Error("Missing report service");
   await client.register({ irVersion: "2.0", id: "reports", name: "Reports", version: "1", description: "", sourceType: "custom", sessionStrategy: "stateless",
     exposedProtocols: { cli: true, mcp: false, acp: false }, capabilities: [{ id: "create", name: "Create", description: "", inputSchema: { type: "object" },
@@ -81,4 +87,4 @@ it("explicitly retains independent CLI outputs and returns the actual oversized 
   const second = JSON.parse(failure.stdout);
   expect(second).toMatchObject({ ok: true, resultRetained: false, receiptState: "completed" }); expect(second.output.length).toBe(550000);
   expect(second.receiptId).not.toBe(first.receiptId); expect(posts).toBe(2);
-});
+}, 30_000); // Three sequential CLI processes, each with an 8 s deadline.
