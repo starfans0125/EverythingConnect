@@ -17,7 +17,7 @@ import {
   convertSoftware, EverythingConnectControlMcpServer, PackageRegistry,
 } from "../../daemon/dist/index.js";
 import {
-  deconstructTarget, scanElectronJavaScript, unpackAsarFiles, verifyPackageContracts,
+  deconstructTarget, listAsarFiles, readAsarFile, scanElectronJavaScript, unpackAsarFiles, verifyPackageContracts,
   type ElectronData,
 } from "../dist/index.js";
 
@@ -38,6 +38,24 @@ function parseToolJson(raw: unknown): any {
   if (result.isError) throw new Error("Tool returned error: " + text);
   return JSON.parse(text);
 }
+
+it("uses slash-separated ASAR member names for nested files on every platform", async context => {
+  const root = await scratch(context);
+  const staging = join(root, "staging");
+  const archive = join(root, "nested.asar");
+  const member = "dist/chunks/nested.txt";
+  await mkdir(join(staging, "dist", "chunks"), { recursive: true });
+  await writeFile(join(staging, member), "nested");
+  await createPackage(staging, archive);
+
+  expect(await listAsarFiles(archive)).toEqual([member]);
+  expect((await readAsarFile(archive, member)).toString()).toBe("nested");
+  await expect(readAsarFile(archive, "dist\\chunks\\nested.txt")).rejects.toThrow(/Invalid archive member/);
+  const out = join(root, "out");
+  const result = await unpackAsarFiles(archive, out);
+  expect(result.extracted).toEqual([{ file: member, bytes: 6 }]);
+  expect(await readFile(join(out, member), "utf8")).toBe("nested");
+});
 
 it("unpacks large/minified Electron ASARs with lexical scope isolation, Object.entries bridge loops, direct IPC channels, and safe disk extraction", async context => {
   const root = await scratch(context);
@@ -145,7 +163,7 @@ it("unpacks large/minified Electron ASARs with lexical scope isolation, Object.e
   expect(await readFile(join(unpackDir, "dist/zzz-preload-chunk.js"), "utf8")).toContain("acme.internal.editor");
 
   const symOut = join(root, "sym-out");
-  await symlink(unpackDir, symOut);
+  await symlink(unpackDir, symOut, process.platform === "win32" ? "junction" : "dir");
   await expect(unpackAsarFiles(asarPath, symOut)).rejects.toThrow(/Symbolic/i);
 }, 30_000);
 

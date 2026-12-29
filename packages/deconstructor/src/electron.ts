@@ -62,10 +62,11 @@ export async function listAsarFiles(path: string): Promise<string[]> {
   const archive = await checkedArchive(path);
   uncache(archive);
   return listPackage(archive, { isPack: false }).flatMap(member => {
-    const name = member.replace(/^[/\\]+/, "");
+    // @electron/asar lists native paths rooted at sep. Keep public member names portable.
+    const name = member.split(sep).join("/").replace(/^\//, "");
     try {
       memberPath(name);
-      return "size" in statFile(archive, name, false) ? [name] : [];
+      return "size" in statFile(archive, name.replaceAll("/", sep), false) ? [name] : [];
     } catch { return []; }
   }).sort();
 }
@@ -99,7 +100,9 @@ export async function readAsarFile(path: string, file: string, maxBytes = DEFAUL
   if (!Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > 8 * 1024 * 1024) throw new Error("Invalid maximum read size");
   const member = memberPath(file);
   const archive = await checkedArchive(path);
-  const info = statFile(archive, member, false);
+  // The library splits nested directories on the host separator.
+  const nativeMember = member.replaceAll("/", sep);
+  const info = statFile(archive, nativeMember, false);
   if (!("size" in info) || !Number.isSafeInteger(info.size) || info.size < 0 || info.size > maxBytes) {
     throw new Error("ASAR entry is not a regular file or exceeds the read limit");
   }
@@ -107,7 +110,7 @@ export async function readAsarFile(path: string, file: string, maxBytes = DEFAUL
     const root = archive + ".unpacked";
     return readLocal(root, join(root, member), maxBytes);
   }
-  const content = extractFile(archive, member, false);
+  const content = extractFile(archive, nativeMember, false);
   if (content.byteLength !== info.size) throw new Error("Invalid ASAR member size");
   return content;
 }
