@@ -76,7 +76,10 @@ jobs:
           New-Item -ItemType Directory -Path $testHome -Force | Out-Null
           try {
             $env:ECONNECT_HOME = $testHome
-            pnpm test
+            # Several suites start multiple CLI processes and SQLite writers per test.
+            # Keep concurrency inside the tests without racing unrelated suites at startup.
+            pnpm exec vitest run --no-file-parallelism
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $testHome
           }
